@@ -1,0 +1,312 @@
+//! Risk Manager (§8): owns the [`PositionTracker`] and [`PnLAccount`], runs
+//! pre-trade checks (§8.1) on every [`OrderCmd`] from the Quoting engine
+//! before forwarding to the Router, and updates position/P&L on every
+//! [`Fill`].
+//!
+//! Sits in the Quoting -> Risk -> Router chain (ADR-003): consumes
+//! `order_cmd` `mpsc`, re-publishes approved commands on a second `mpsc` to
+//! the router. Also subscribes to `fill_tx` to keep position/P&L current,
+//! and publishes [`PositionState`]/[`PnLState`] on their broadcast
+//! channels.
+
+use chrono::Utc;
+use rust_decimal::Decimal;
+use shared_core::types::{BotError, Fill, OrderCmd, PositionState, VenueStatus};
+use tracing::{error, warn};
+
+use super::kill_switch::KillSwitch;
+use super::limits::{PreTradeCheckInput, RiskLimits, RiskLimitsConfig};
+use super::pnl::PnLAccount;
+use super::position::PositionTracker;
+
+/// Daily-loss / drawdown tracking state, updated as fills and mid-price
+/// observations arrive.
+pub struct DrawdownTracker {
+    /// Equity at the start of the trading day (for daily-loss %).
+    day_start_equity: Decimal,
+    /// Peak equity observed so far (for drawdown %).
+    peak_equity: Decimal,
+}
+
+impl DrawdownTracker {
+    #[must_use]
+    pub fn new(starting_equity: Decimal) -> Self {
+        Self {
+            day_start_equity: starting_equity,
+            peak_equity: starting_equity,
+        }
+    }
+
+    /// Updates the peak-equity high-water mark and returns the current
+    /// drawdown as a fraction of peak (`0.0` if at or above peak).
+    pub fn update(&mut self, current_equity: Decimal) -> f64 {
+        if current_equity > self.peak_equity {
+            self.peak_equity = current_equity;
+        }
+        if self.peak_equity.is_zero() {
+            return 0.0;
+        }
+        let drawdown = (self.peak_equity - current_equity) / self.peak_equity;
+        shared_core::math::to_f64(drawdown.max(Decimal::ZERO))
+    }
+
+    /// Returns `current_equity - day_start_equity` (daily P&L in USD).
+    #[must_use]
+    pub fn daily_pnl(&self, current_equity: Decimal) -> Decimal {
+        current_equity - self.day_start_equity
+    }
+
+    /// Resets the day-start equity (called at UTC midnight rollover).
+    pub fn reset_day(&mut self, current_equity: Decimal) {
+        self.day_start_equity = current_equity;
+    }
+}
+
+/// Risk Manager: owns position/P&L state and gates orders through the §8.1
+/// pre-trade checks.
+pub struct RiskManager {
+    position: PositionTracker,
+    pnl: PnLAccount,
+    drawdown: DrawdownTracker,
+    limits: RiskLimits,
+    kill_switch: KillSwitch,
+}
+
+impl RiskManager {
+    #[must_use]
+    pub fn new(limits_cfg: RiskLimitsConfig, kill_switch: KillSwitch) -> Self {
+        Self {
+            position: PositionTracker::new(limits_cfg.max_position_eth),
+            pnl: PnLAccount::new(),
+            drawdown: DrawdownTracker::new(Decimal::ZERO),
+            limits: RiskLimits::new(limits_cfg),
+            kill_switch,
+        }
+    }
+
+    /// Applies a fill: updates the FIFO position tracker and P&L account.
+    /// `mid_at_fill` is the orderbook mid price at the time of the fill
+    /// (for spread-capture attribution, §5.6).
+    pub fn on_fill(&mut self, fill: &Fill, mid_at_fill: Decimal) {
+        let match_result = self.position.apply_fill(fill);
+        self.pnl.on_fill(fill, match_result.realized_pnl, mid_at_fill);
+    }
+
+    /// Builds the current [`PositionState`] snapshot.
+    #[must_use]
+    pub fn position_snapshot(&self) -> PositionState {
+        self.position.snapshot(Utc::now())
+    }
+
+    /// Builds the current [`shared_core::types::PnLState`] snapshot given
+    /// the latest mid price.
+    #[must_use]
+    pub fn pnl_snapshot(&self, mid_price: Decimal) -> shared_core::types::PnLState {
+        self.pnl
+            .snapshot(self.position.net_eth(), self.position.avg_entry(), mid_price, Utc::now())
+    }
+
+    /// Total account equity = `net_usd + net_eth * mid_price` (cash +
+    /// mark-to-market inventory value), used for daily-loss/drawdown checks.
+    #[must_use]
+    pub fn equity(&self, mid_price: Decimal) -> Decimal {
+        self.position.net_usd() + self.position.net_eth() * mid_price
+    }
+
+    /// Updates the drawdown tracker's peak-equity high-water mark from the
+    /// current mark-to-market equity and returns the current drawdown
+    /// fraction.
+    pub fn update_drawdown(&mut self, mid_price: Decimal) -> f64 {
+        self.drawdown.update(self.equity(mid_price))
+    }
+
+    /// Runs the §8.1 pre-trade checks for a candidate [`OrderCmd`]. Only
+    /// [`OrderCmd::Place`] carries a position delta; `Cancel` and
+    /// `CancelAllVenue` commands skip the position check but still respect
+    /// the kill switch (check 4).
+    ///
+    /// `mid_price` is used for the daily-loss/drawdown equity calculation.
+    /// `data_age_ms` and `venue_status` describe the venue this command
+    /// targets.
+    pub fn check_order(
+        &mut self,
+        cmd: &OrderCmd,
+        mid_price: Decimal,
+        data_age_ms: u64,
+        venue_status: VenueStatus,
+    ) -> Result<(), BotError> {
+        let (order_size_eth, venue) = match cmd {
+            OrderCmd::Place(place) => (place.size * Decimal::from(place.side.sign()), place.venue),
+            OrderCmd::Cancel(cancel) => (Decimal::ZERO, cancel.venue),
+            OrderCmd::CancelAllVenue(v) => (Decimal::ZERO, *v),
+        };
+
+        let equity = self.equity(mid_price);
+        let drawdown_pct = self.update_drawdown(mid_price);
+        let daily_pnl_usd = self.drawdown.daily_pnl(equity);
+
+        let input = PreTradeCheckInput {
+            net_eth: self.position.net_eth(),
+            order_size_eth,
+            daily_pnl_usd,
+            current_drawdown_pct: drawdown_pct,
+            kill_switch_active: self.kill_switch.is_triggered(),
+            data_age_ms,
+            venue,
+            venue_status,
+        };
+
+        let result = self.limits.check(&input);
+        if let Err(ref err) = result {
+            match err {
+                BotError::KillSwitchActivated => {
+                    warn!("order rejected: kill switch active");
+                }
+                BotError::RiskLimitBreached { limit, value, max } => {
+                    error!(limit = %limit, value, max, "pre-trade check failed: risk limit breached");
+                    // Daily loss / drawdown breaches trigger the kill switch
+                    // (§8.3).
+                    if limit == "daily_loss_limit_usd" || limit == "max_drawdown_pct" {
+                        self.kill_switch.trigger();
+                    }
+                }
+                _ => {
+                    warn!(error = %err, "pre-trade check failed");
+                }
+            }
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+    use shared_core::types::{PlaceOrderCmd, Side, Venue};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    fn limits_cfg() -> RiskLimitsConfig {
+        RiskLimitsConfig {
+            max_position_eth: dec!(2),
+            daily_loss_limit_usd: dec!(200),
+            max_drawdown_pct: 0.20,
+            stale_threshold_ms: 500,
+        }
+    }
+
+    fn manager() -> RiskManager {
+        RiskManager::new(limits_cfg(), KillSwitch::new(Arc::new(AtomicBool::new(false))))
+    }
+
+    fn place_cmd(side: Side, size: Decimal) -> OrderCmd {
+        OrderCmd::Place(PlaceOrderCmd {
+            client_order_id: Uuid::new_v4(),
+            venue: Venue::Binance,
+            side,
+            price: dec!(2000),
+            size,
+            post_only: true,
+        })
+    }
+
+    #[test]
+    fn approves_order_within_limits() {
+        let mut mgr = manager();
+        let cmd = place_cmd(Side::Buy, dec!(0.5));
+        assert!(mgr
+            .check_order(&cmd, dec!(2000), 100, VenueStatus::Connected)
+            .is_ok());
+    }
+
+    #[test]
+    fn rejects_order_exceeding_position_limit() {
+        let mut mgr = manager();
+        let cmd = place_cmd(Side::Buy, dec!(3));
+        let err = mgr
+            .check_order(&cmd, dec!(2000), 100, VenueStatus::Connected)
+            .unwrap_err();
+        assert!(matches!(err, BotError::RiskLimitBreached { ref limit, .. } if limit == "max_position_eth"));
+    }
+
+    #[test]
+    fn rejects_order_when_kill_switch_active() {
+        let mut mgr = manager();
+        mgr.kill_switch.trigger();
+        let cmd = place_cmd(Side::Buy, dec!(0.1));
+        let err = mgr
+            .check_order(&cmd, dec!(2000), 100, VenueStatus::Connected)
+            .unwrap_err();
+        assert!(matches!(err, BotError::KillSwitchActivated));
+    }
+
+    #[test]
+    fn rejects_order_on_stale_data() {
+        let mut mgr = manager();
+        let cmd = place_cmd(Side::Buy, dec!(0.1));
+        let err = mgr
+            .check_order(&cmd, dec!(2000), 1000, VenueStatus::Connected)
+            .unwrap_err();
+        assert!(matches!(err, BotError::StaleData { .. }));
+    }
+
+    #[test]
+    fn cancel_commands_skip_position_check() {
+        let mut mgr = manager();
+        // Push position to the limit first.
+        mgr.position = PositionTracker::new(dec!(2));
+        let cmd = OrderCmd::Cancel(shared_core::types::CancelOrderCmd {
+            venue: Venue::Binance,
+            order_id: "abc".to_string(),
+        });
+        assert!(mgr
+            .check_order(&cmd, dec!(2000), 100, VenueStatus::Connected)
+            .is_ok());
+    }
+
+    #[test]
+    fn on_fill_updates_position_and_pnl() {
+        let mut mgr = manager();
+        let fill = Fill {
+            fill_id: "f1".to_string(),
+            venue: Venue::Binance,
+            side: Side::Buy,
+            size: dec!(1),
+            price: dec!(2000),
+            fee: dec!(0),
+            pnl: None,
+            order_id: "o1".to_string(),
+            timestamp: Utc::now(),
+        };
+        mgr.on_fill(&fill, dec!(2000));
+        let snap = mgr.position_snapshot();
+        assert_eq!(snap.net_eth, dec!(1));
+    }
+
+    #[test]
+    fn daily_loss_breach_triggers_kill_switch() {
+        let mut mgr = manager();
+        // Simulate a large loss by directly crediting a big sell at a much
+        // lower price after buying high (manufactures negative equity).
+        let buy = Fill {
+            fill_id: "f1".to_string(),
+            venue: Venue::Binance,
+            side: Side::Buy,
+            size: dec!(1),
+            price: dec!(2000),
+            fee: dec!(0),
+            pnl: None,
+            order_id: "o1".to_string(),
+            timestamp: Utc::now(),
+        };
+        mgr.on_fill(&buy, dec!(2000));
+        // net_usd = -2000, net_eth = 1. At mid=1000, equity = -2000 + 1000 = -1000
+        // daily_pnl = equity - day_start_equity(0) = -1000, breaches -200 limit.
+        let cmd = place_cmd(Side::Buy, dec!(0.01));
+        let result = mgr.check_order(&cmd, dec!(1000), 100, VenueStatus::Connected);
+        assert!(result.is_err());
+        assert!(mgr.kill_switch.is_triggered());
+    }
+}

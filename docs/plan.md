@@ -1,0 +1,106 @@
+# MM Bot — Build Plan (MVP / Paper Trading)
+
+> Dependency-ordered, layer-tagged task breakdown for orchestrator dispatch.
+> Layers: **[INFRA] [DB] [BACKEND] [FRONTEND] [TEST] [DOCS]**.
+> Each task: `id · [LAYER] · what · depends-on · acceptance`. Priority: **P0** = MVP-critical,
+> **P1** = MVP but non-blocking polish, **P2** = nice-to-have / phase-2 seam.
+> Refs are to `MM_BOT_V2.md` §N and `docs/SPEC.md`.
+>
+> **Parallelism:** after Wave 0, the FRONTEND track (T-30…T-42) runs fully in parallel with the
+> BACKEND track (T-10…T-29) because the frontend builds against the mock WS generator (T-31) and
+> the frozen §10.1 message contract (T-30). They converge at T-42 (live WS integration).
+
+---
+
+## Wave 0 — Foundation [INFRA] [DB]
+
+| id | layer | task | depends-on | acceptance | prio |
+|---|---|---|---|---|---|
+| T-01 | INFRA | Git repo init; `Cargo.toml` workspace (members: shared_core, bot_core, dashboard_api); `rust-toolchain.toml` pin 1.96 stable-msvc; `.gitignore` | — | `cargo build` succeeds on empty crates | P0 |
+| T-02 | INFRA | `docker-compose.yml`: timescaledb (pg16), redis 7, prometheus, grafana. Dev profile brings up only tsdb+redis on Win11 Docker Desktop | T-01 | `docker compose up timescaledb redis` healthy; psql + redis-cli connect | P0 |
+| T-03 | INFRA | `.env.example` + `config/config.yaml` skeleton (paper latencies/fees §2.4/2.5, risk limits §8, venue pairs); `config.rs` loader+validation (`config` crate) | T-01 | bot reads config, rejects invalid with clear error (ConfigError) | P0 |
+| T-04 | DB | sqlx migrations: §6.3 tables (fills, quotes_sent, signals, daily_pnl) as hypertables | T-02 | `sqlx migrate run` creates all 4 hypertables | P0 |
+| T-05 | DB | Migrations for MVP additions: `alerts`, `venue_health` hypertables (ARCHITECTURE §4) | T-04 | tables + indexes exist | P0 |
+| T-06 | INFRA | CI skeleton (GitHub Actions): fmt, clippy `-D warnings` (R-08/09), `cargo build`, unit `cargo test`, `cargo sqlx prepare --check` (ADR-007), `cargo audit` (S-09) | T-01 | CI green on scaffold; SQLX_OFFLINE build passes without DB | P0 |
+| T-07 | INFRA | `prometheus.yml` scrape config targeting bot `/metrics`; grafana service (empty) | T-02 | prometheus target shows UP once bot exposes metrics | P1 |
+
+---
+
+## Wave 1A — Backend: shared_core foundation [BACKEND] [TEST]
+
+| id | layer | task | depends-on | acceptance | prio |
+|---|---|---|---|---|---|
+| T-10 | BACKEND | `shared_core/types/`: all §6.1 types (Side, Venue, Regime, Trade, Level, Orderbook, Fill, Quote, RegimeState, PositionState, PnLState, SignalState) + `OrderCmd`/`OpenOrder`. serde derive, rust_decimal for money (R-04) | T-01 | types compile; serde+msgpack round-trip test passes | P0 |
+| T-11 | BACKEND | `shared_core/types/`: `BotError` (§6.2, thiserror) | T-10 | compiles | P0 |
+| T-12 | BACKEND | `shared_core/math/`: rolling stats, decimal helpers, stats (realized vol, log returns) | T-10 | unit tests for rolling window + vol | P0 |
+| T-13 | BACKEND | `shared_core/venues/`: `VenueClient` trait (§7.1) + `Venue` plumbing | T-10,T-11 | trait compiles with async_trait | P0 |
+| T-14 | BACKEND | `shared_core/venues/paper.rs`: **`PaperVenueClient`** (SPEC §2) — internal resting book, order lifecycle CREATED→SENT→ACK→FILLED/PART/CANCELLED, fill model §2.3, sim latency §2.4 (tokio sleep), maker fees §2.5; subscribes to orderbook/trade broadcasts | T-13,T-12 | unit tests: resting bid fills on Sell-print ≤ bid price; partial fill reduces remaining_size; cancel-before-ACK no fill; fee math §2.5 | P0 |
+
+## Wave 1B — Backend: engine pipeline [BACKEND] [TEST]
+*(linear data dependency: each consumes prior stage's channel)*
+
+| id | layer | task | depends-on | acceptance | prio |
+|---|---|---|---|---|---|
+| T-15 | BACKEND | `bot_core/bus.rs`: `Bus` with all channels per ARCHITECTURE §3 (broadcast + mpsc + kill_switch atomic + mode_state) | T-10 | Bus::new builds; capacities as specified | P0 |
+| T-16 | BACKEND | `market_data/`: 3 public-WS feeds (tokio-tungstenite, Binance/Coinbase/Kraken ETH-USDC), L2 aggregator (price-level merge §5.1), orderbook_store, tape_store, stale detection (>500ms), reconnect backoff 1→60s + REST snapshot resync (§5.1,§7.3) | T-15,T-13 | feeds connect; aggregated book published; killing a feed → backoff + DEGRADED | P0 |
+| T-17 | BACKEND | `signals/`: CumDelta, OFI, Momentum, VolAccel, LargePrint (§5.2); publishes `SignalState` per tick | T-16,T-12 | unit: balanced book → OFI≈0; ranges ∈[-1,1]; coverage ≥95% (§14.3) | P0 |
+| T-18 | BACKEND | `regime/`: `trait Classifier` + `RuleClassifier` (§5.3 thresholds) + `features.rs`; `GmmClassifier` behind `ml` feature with fallback-on-missing-model (ADR-006, SPEC §4) | T-17 | rules output RANGING/TRENDING/CHAOTIC+confidence; `--features ml` no model → falls back, logs warn, no panic; coverage ≥90% | P0 |
+| T-19 | BACKEND | `quoting/`: spread, skew (§5.4/§8.2 inventory skew + Avellaneda ref §18), sizer, engine 500ms cycle; pause on stale data | T-18,T-16 | unit: short position moves ask down (§14.2); requote every 500ms; coverage ≥90% | P0 |
+| T-20 | BACKEND | `risk/`: position tracker, pnl (§5.6 FIFO realized + unrealized + spread capture + adverse selection), limits (§8.1 six checks), kill_switch (§8.3) | T-19,T-14 | all 6 pre-trade checks block on breach; check <1μs (bench); kill cancels all <1s; coverage **100%** | P0 |
+| T-21 | BACKEND | `routing/`: router (latency-aware Binance→Coinbase→Kraken, post-only, per-venue rate buckets §7.2, venue pause >200ms p50) + reconciler (5s orphan detection) against PaperVenueClient instances | T-20,T-14 | order flows Quoting→Risk→Router→PaperVenueClient; reconciler detects orphan; coverage ≥80% | P0 |
+| T-22 | BACKEND | `persistence/`: db.rs (sqlx pool), redis.rs, repositories (fills/quotes/signals/alerts/venue_health), buffered 100ms batch writer + never-drop fill path (ADR-005), force-flush on shutdown | T-21,T-04,T-05 | fills/quotes/signals persisted; survive restart (SPEC §5.6); batch flush ≤100ms | P0 |
+| T-23 | BACKEND | HealthMonitor task: component status grid data (§9 Page6.1), venue latency/update-rate → `health_tx` + venue_health table | T-22,T-16 | health snapshot every 5s; status reflects venue up/down | P0 |
+| T-24 | BACKEND | `main.rs`: wire startup sequence (§16.2), spawn all tasks on multi-thread runtime, ctrl-c/SIGTERM graceful shutdown (§16.3), prometheus `/metrics` exposition | T-22,T-23 | cold start ≤5s; clean shutdown cancels orders + flushes | P0 |
+
+## Wave 1C — Backend: dashboard_api [BACKEND] [TEST]
+
+| id | layer | task | depends-on | acceptance | prio |
+|---|---|---|---|---|---|
+| T-25 | BACKEND | `dashboard_api` as **lib crate**; `serve(bus_handle, cfg)` spawns Axum on shared runtime (ADR-002) | T-15 | server starts as task inside bot_core | P0 |
+| T-26 | BACKEND | `auth.rs`: `POST /api/login` (argon2 verify AUTH_PASSWORD → JWT HS256 1h), JWT middleware on all routes, PIN check helper (ADR-008, SPEC §3) | T-25 | valid pw→JWT; bad/expired JWT→401 | P0 |
+| T-27 | BACKEND | `ws_handler.rs` + `serializers.rs`: WS upgrade (JWT via `?token=`), per-client task draining broadcasts, per-stream cadence gating (§10.1), rmp-serde encode at edge (ADR-004) | T-26,T-25 | client receives all 10 msg types at correct cadence; msgpack frames decode in JS | P0 |
+| T-28 | BACKEND | `rest_handlers.rs`: read-only REST (current pnl/position/health/config snapshot, historical fills/signals for panels) + control endpoints `pause`/`unpause`/`kill` (PIN-gated, §3) | T-26,T-20 | kill endpoint w/ correct PIN cancels all + sets kill_switch; wrong PIN rejected, no state change | P0 |
+| T-29 | TEST | Integration tests (`--features integration`): login→JWT→WS handshake; kill flow E2E; persistence round-trip vs TimescaleDB service container | T-28,T-22 | green in CI integration job | P1 |
+
+---
+
+## Wave 1-FE — Frontend (parallel with Wave 1A–1C) [FRONTEND]
+
+| id | layer | task | depends-on | acceptance | prio |
+|---|---|---|---|---|---|
+| T-30 | FRONTEND | **Freeze WS contract**: `types/index.ts` — all §10.1 `WsMessage` union + data shapes + REST DTOs. Single source of truth for mock + real backend | T-01 | TS types compile; mirror §6.1/§10.1 | P0 |
+| T-31 | FRONTEND | `lib/mockWsServer.ts`: in-browser generator emitting §10.1 messages on real cadences (random-walk book/trades, periodic fills/regime/health), msgpack-encoded (ADR-009) | T-30 | mock emits all 10 msg types; decodable | P0 |
+| T-32 | FRONTEND | Next.js 14 App Router scaffold + Tailwind; design system §12 (colors, JetBrains Mono/Inter, panel anatomy) as tokens/globals | T-01 | `next build` ok; tokens applied | P0 |
+| T-33 | FRONTEND | Layout: global top bar (§9.1: status dot+paper-mode badge, regime, uptime, fills, net PnL, position%, PAUSE/KILL) + nav (§9.2, 8 entries) | T-32,T-30 | top bar + nav render on all routes | P0 |
+| T-34 | FRONTEND | `ui/` primitives: KpiCard, StatusDot, ProgressBar, Badge, ConfirmModal (PIN entry for PAUSE/KILL) | T-32 | components render; ConfirmModal collects PIN | P0 |
+| T-35 | FRONTEND | Zustand stores (8, ARCHITECTURE §5.2) with bounded ring buffers + push actions | T-30 | stores compile; bounded growth | P0 |
+| T-36 | FRONTEND | `useWebSocket` + `useMsgpack` + ref-buffer/rAF batching (ARCHITECTURE §5.3), `mock|live` env switch, reconnect, JWT-query handshake | T-31,T-35 | mock data flows into stores; canvas panels update via rAF, no per-tick React render | P0 |
+| T-37 | FRONTEND | Login page + JWT storage + route guard (redirect on missing/expired) | T-32 | unauth→login; token persisted | P0 |
+| T-38 | FRONTEND | Live panels group A (charts): 1.1 PrintChart, 1.2 CumDelta, 1.4 OrderbookHeatmap, 1.9 PhaseSpace 2D/3D, 1.11 Signals sparklines (libs per §11.2 / ARCHITECTURE §5.1) | T-36,T-34 | all render off mock data; interactivity per §9 | P0 |
+| T-39 | FRONTEND | Live panels group B (data/tables): 1.3 Histogram, 1.5 Tape, 1.6 P&L+equity, 1.7 Inventory&Risk, 1.8 LiveQuotes, 1.10 Regime, 1.12 OrderbookAgg, 1.13 PerExchangeStats, 1.14 FillsFeed, 1.15 AlertLog | T-36,T-34 | all 10 render off mock data | P0 |
+| T-40 | FRONTEND | Page 1 assembly: 3-col react-grid-layout, draggable/resizable (§9 Page1) | T-38,T-39 | Page 1 = 15 panels, draggable | P0 |
+| T-41 | FRONTEND | Page 6 System Health: 6.1 status grid, 6.2 latency history, 6.3 data quality, 6.4 resource, 6.5 error rate | T-36,T-34 | 5 panels render off mock health | P0 |
+| T-42 | FRONTEND | Stub Pages 2,3,4,5,7,8: "Coming soon" placeholders in nav (SPEC §6) | T-33 | routes render, no error | P0 |
+| T-FE-INT | FRONTEND | **Convergence**: flip `NEXT_PUBLIC_WS_MODE=live`, point at real dashboard_api; verify all panels off live backend | T-27,T-40,T-41 | Page 1 + Page 6 live over real WS; lag ≤250ms | P0 |
+
+---
+
+## Wave 2 — Verification & Docs [TEST] [DOCS]
+
+| id | layer | task | depends-on | acceptance | prio |
+|---|---|---|---|---|---|
+| T-43 | TEST | Coverage gates §14.3 (risk 100/signals 95/quoting 90/regime 90/routing 80/overall 85) wired into CI (`cargo llvm-cov`) | T-21 | CI fails under target | P0 |
+| T-44 | TEST | criterion benchmarks: signal compute p99 ≤1ms, risk check <1μs (§17) | T-20 | benches assert thresholds | P1 |
+| T-45 | TEST | E2E paper-trading scenario: feeds→signal→regime→quote→paper-fill→pnl→persist→dashboard; daily-loss/drawdown auto-kill (SPEC §5.4) | T-FE-INT,T-29 | full pipeline acceptance §5 passes | P0 |
+| T-46 | TEST | NFR measurement harness: quote refresh p99 ≤500ms, dashboard lag ≤250ms, cold start ≤5s (§17/SPEC §5.7) | T-45 | metrics within targets | P1 |
+| T-47 | DOCS | `README.md` (setup on Win11, docker dev profile, run native, env vars) + `/llms.txt` for dashboard_api REST+WS (mandatory) | T-28 | README reproduces a running stack; llms.txt lists all endpoints | P0 |
+| T-48 | DOCS | Paper-trading simplifications doc (no queue position, optimistic fills §2.3) surfaced in Page 1 description text + config comments | T-14 | simplifications visible to user, not mistaken for realism | P1 |
+
+---
+
+## Summary
+- **Waves:** 0 (foundation) → 1A/1B/1C (backend, mostly serial within) ∥ 1-FE (frontend, parallel) → 2 (test/docs).
+- **Tasks:** 48 total — 7 INFRA, 4 DB (incl. 2 in Wave0), 20 BACKEND, 14 FRONTEND, 6 TEST, 2 DOCS (counts overlap where a task spans build+test).
+- **Parallelizable now:** entire frontend track (T-30→T-42) runs against mock WS the moment the §10.1 contract is frozen (T-30) — user sees the full dashboard animating before any engine code exists.
+- **Critical path:** T-01→T-10→T-13→T-14→T-15→T-16→T-17→T-18→T-19→T-20→T-21→T-22→T-25→T-27→T-FE-INT→T-45.
+- **MVP boundary:** all P0 = MVP. P1 = ships in MVP but won't block the "done" definition. Pages 2/3/4/5/7/8 are stubs (T-42) only.

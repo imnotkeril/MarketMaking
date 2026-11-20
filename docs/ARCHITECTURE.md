@@ -1,0 +1,325 @@
+# MM Bot — System Architecture (MVP / Paper Trading)
+
+> Derived from `MM_BOT_V2.md` (master ТЗ, **§N**) + `docs/SPEC.md` (MVP scope).
+> Master ТЗ is authoritative for structure (§2/§4), modules (§5), types (§6), venue trait
+> (§7), risk (§8), panels (§9), WS protocol (§10), frontend (§11), design (§12), Rust
+> standards (§13), testing (§14), NFRs (§17). This document resolves the gaps the ТЗ
+> leaves open and records the decisions an implementer needs before writing code.
+
+---
+
+## 1. Workspace Layout
+
+Follows §4 exactly, with the MVP-specific additions called out. Single Cargo workspace
+at repo root; Next.js dashboard and Python live as sibling top-level dirs (per
+`folders.md` — services in subfolders).
+
+```
+MarketMaking/
+├── Cargo.toml                     # [workspace] — members = shared_core, bot_core, dashboard_api
+├── Cargo.lock
+├── rust-toolchain.toml            # pin 1.96 stable-msvc
+├── .sqlx/                         # sqlx offline query cache (committed, see ADR-007)
+├── crates/
+│   ├── shared_core/               # types, math, venue trait + PaperVenueClient (ADR-001)
+│   │   └── src/{types,math,venues}/   # venues/{paper.rs,binance.rs,coinbase.rs,kraken.rs}
+│   ├── bot_core/                  # the trading engine — one binary (main.rs) (ADR-002)
+│   │   └── src/{market_data,signals,regime,quoting,risk,routing,persistence}/
+│   │       └── bus.rs             # NEW: central channel registry (ADR-003)
+│   └── dashboard_api/             # Axum REST+WS — a LIBRARY crate, spawned by bot_core (ADR-002)
+│       └── src/{ws_handler,rest_handlers,auth,serializers,broadcast}.rs
+├── python/                        # PyO3 side, only compiled under `ml` feature (off by default)
+│   ├── regime_classifier.py
+│   └── requirements.txt
+├── dashboard/                     # Next.js 14 App Router (§11)
+│   ├── app/ components/ stores/ hooks/ types/
+│   └── lib/mockWsServer.ts        # NEW: mock WS data generator (ADR-009)
+├── migrations/                    # sqlx migrations (§6.3 + MVP additions §6 below)
+├── config/config.yaml             # runtime config (paper latencies/fees, risk limits)
+├── docker-compose.yml             # tsdb + redis + prometheus + grafana (dev: DB/Redis only)
+├── prometheus.yml
+└── .env.example
+```
+
+**Crate dependency direction:** `shared_core` ← `bot_core` ← (`dashboard_api` as lib).
+`shared_core` has zero deps on the others. `dashboard_api` depends on `shared_core` types
+and on a thin `bus` handle exported by `bot_core` (or a shared `bus` crate — see ADR-002).
+
+---
+
+## 2. Architecture Decision Records
+
+### ADR-001 — `PaperVenueClient` lives in `shared_core/venues/`
+**Decision:** `PaperVenueClient` is implemented at `crates/shared_core/src/venues/paper.rs`,
+alongside the (phase-2) `binance.rs`/`coinbase.rs`/`kraken.rs` live clients.
+**Why:** The `VenueClient` trait (§7.1) is defined in `shared_core/venues/`. The whole point
+of the SPEC (§2) is that Order Router/Risk/Quoting are *unaware* they talk to a simulator —
+which only holds if paper and live clients are interchangeable drop-ins from the same module.
+`bot_core` `use`s `shared_core::venues::PaperVenueClient` exactly as it would the live ones.
+**Tradeoff:** `shared_core` gains a `tokio`+`tokio::sync` dependency (for the broadcast
+subscriptions and `sleep`-based latency sim). Acceptable — AlphaLab shares this core and also
+runs on tokio. Pure-math modules stay tokio-free; the dependency is feature-gated where it
+matters (`venues` behind a default `venues` feature).
+
+### ADR-002 — Single process; `dashboard_api` is a library spawned as a tokio task
+**Decision:** One binary: `bot_core/src/main.rs`. It builds the channel bus, spawns all engine
+tasks (§2.2), then spawns the Axum server by calling `dashboard_api::serve(bus_handle, cfg)`
+as a tokio task on the **same multi-thread runtime**. `dashboard_api` is a `lib` crate, not a
+second binary. No Redis pub/sub between bot and dashboard.
+**Why:** The ≤250ms dashboard-lag NFR (§17) and "dashboard unaware of simulator" goal are both
+trivially met when the WS fan-out reads the *same in-process tokio broadcast channels* the
+engine already publishes to — zero serialization/transport hop between engine and API.
+Two-binaries-over-Redis would add a serialize→Redis→deserialize round trip on every tick and a
+second moving part for no MVP benefit. Two runtimes in one process adds complexity with no
+latency win over one shared multi-thread runtime (Axum gets its own worker threads via tokio's
+scheduler already). Simplest thing that meets the NFR wins.
+**Tradeoff:** Bot and dashboard share a fate (one crashes → both down). For a single-user paper
+bot that is acceptable and actually desirable (dashboard is meaningless without the engine).
+The `redis` crate is still wired for the §6.3 persistence/pub-sub-to-future-consumers path, not
+for bot↔dashboard.
+**Phase-2 escape hatch:** `dashboard_api::serve()` takes a `BusHandle` trait object. Swapping the
+in-process handle for a Redis-subscribing handle later is a localized change.
+
+### ADR-003 — Channel bus: typed `tokio::broadcast` per stream, one `mpsc` order pipe
+**Decision:** A `Bus` struct (in `bot_core/src/bus.rs`) owns one `broadcast::Sender<T>` per
+domain stream and hands out `Sender`s to producers + `subscribe()` to consumers. Order flow
+(Quoting→Risk→Router) uses bounded `mpsc`, not broadcast (single consumer, backpressure wanted).
+**Why:** Broadcast = fan-out to many readers (engine tasks AND the dashboard WS layer subscribe
+to the same `Orderbook`/`Trade`/`Fill`/`Quote`/`Signal`/`Regime`/`Pnl`/`Position`/`Health`
+senders). §13.1 R-03 forbids `Mutex` in the hot path — message passing is the mandated pattern.
+See §3 below for the full channel map + capacities.
+**Tradeoff:** `broadcast` drops oldest for slow receivers (lagged). That is correct for a live
+dashboard (skip stale ticks) but **wrong for persistence** — so the PersistenceWriter consumes
+via a dedicated unbounded-ish path (large-capacity broadcast + lag alarm, or a tee'd mpsc) so no
+fill is ever dropped (§17 "fill reconciliation 100% accuracy"). Fills specifically also flow on
+an `mpsc` to the writer, not only broadcast.
+
+### ADR-004 — WS fan-out: per-client task draining shared `broadcast::Receiver`s, msgpack at the edge
+**Decision:** On WS upgrade, `dashboard_api` spawns one task per connected client. That task
+holds its own `broadcast::Receiver` clone for each subscribed stream, `select!`s across them,
+applies the per-stream cadence (§10.1: tick 250ms, orderbook 100ms, signal/pnl 1s, health 5s,
+fill/quote/regime/position on-change), encodes with `rmp-serde` **inside the per-client task**
+(serialize once per client, immediately before `send`), and writes to the socket.
+**Why:** Serializing at the edge (not centrally) keeps the engine free of any msgpack work and
+lets each client be at a different cadence/backpressure state without coupling. With a single
+MVP user the cost is negligible; the design still scales to a handful of clients. A central
+"serialize once, send to all" optimization is deferred (premature for N≈1).
+**Cadence implementation:** each rate-limited stream wraps its receiver in a
+`tokio::time::interval` gate (coalesce: keep latest, emit on tick) so a 4kHz orderbook feed
+becomes a 10Hz (100ms) WS stream — meets ≤250ms lag with margin and bounds client bandwidth.
+**Auth:** JWT validated **at handshake** (Bearer in `Sec-WebSocket-Protocol` or query param,
+since browsers can't set WS headers — decided: query param `?token=`, validated before upgrade;
+see ADR-008). Invalid/expired → 401, no upgrade.
+
+### ADR-005 — Persistence write path: buffered 100ms batch writer, replay-friendly
+**Decision:** `PersistenceWriter` is one task draining the fills/quotes/signals streams into
+in-memory `Vec` buffers, flushed every 100ms (or on buffer size threshold, whichever first) via
+**sqlx multi-row `INSERT`** inside one transaction per table per flush. On kill/shutdown the
+buffer is force-flushed (§8.3 step 4, §16.3 step 4).
+**Why:** Per-row inserts at tick rate would saturate the DB and add latency jitter to the hot
+path; 100ms batching matches §2.2 ("PersistenceWriter buffered 100ms") and keeps the writer off
+the quoting cycle entirely (it's a separate task reading channels). Every row carries the
+authoritative `ts TIMESTAMPTZ` from the event, so Session Replay (phase-2 Page 5) reconstructs
+state purely by replaying rows ordered by `ts` — no extra event-sourcing log needed.
+**Tradeoff:** Up to 100ms of un-persisted data lost on a hard crash (not graceful shutdown).
+Acceptable for paper trading; fills also pass through Redis (§6.3) as a secondary durability hop
+if needed later.
+
+### ADR-006 — Regime classifier: one `RegimeClassifier` enum behind `trait Classifier`
+**Decision:** `regime/mod.rs` exposes `trait Classifier { fn classify(&self, f: &SignalFeatures)
+-> RegimeState; }`. Two impls: `RuleClassifier` (`regime/rules.rs`, §5.3 thresholds, the MVP
+default) and `GmmClassifier` (`regime/classifier.rs`, PyO3, compiled only under `--features ml`).
+A constructor `RegimeClassifier::new(cfg)` returns `Box<dyn Classifier>`: picks Gmm when `ml` is
+on AND a model file exists, else falls back to `RuleClassifier` (logs a warning — never panics,
+per SPEC §4). `features.rs` computes the §5.3 vector for both paths regardless of feature flag.
+**Why:** Same interface for present (rules) and future (GMM) satisfies SPEC §4 and §5.3 with no
+call-site changes when the model lands. PyO3, `pyo3`, and the `python/` build are all behind the
+`ml` cfg so the default MVP build needs no Python toolchain.
+**Tradeoff:** `Box<dyn>` dynamic dispatch on the 1s regime task — irrelevant cost at 1Hz.
+
+### ADR-007 — sqlx offline mode for CI without a DB
+**Decision:** Build/CI uses `SQLX_OFFLINE=true` against the committed `.sqlx/` query-metadata
+cache. Developers regenerate it with `cargo sqlx prepare` (sqlx-cli) after changing any query,
+and CI runs `cargo sqlx prepare --check` to fail if the cache is stale.
+**Why:** `sqlx`'s compile-time query checking otherwise needs a live `DATABASE_URL` at build
+time; CI on GitHub Actions shouldn't depend on a running TimescaleDB just to `cargo build`/clippy.
+The integration-test job *does* spin up TimescaleDB (service container) and runs migrations.
+**Tradeoff:** Contributors must remember `cargo sqlx prepare`; the `--check` gate enforces it.
+
+### ADR-008 — Auth shape (single-user, read-only + 2 PIN-gated mutations)
+**Decision:** `POST /api/login` (password from `AUTH_PASSWORD`, argon2-verified) → JWT (HS256,
+`JWT_SECRET`, 1h exp, no refresh — re-login on expiry, SPEC §3). Every REST route except
+`/api/login` and the WS upgrade requires a valid `Authorization: Bearer` JWT (axum middleware).
+WS upgrade takes the token as `?token=` query param (browser WS can't set headers). Only three
+mutating endpoints exist — `POST /api/control/pause`, `/api/control/unpause`, `/api/control/kill`
+— each additionally requires a correct `CONTROL_PIN` in the body (server-side check). All other
+endpoints are read-only (S-05).
+**Why:** Matches SPEC §3 exactly; argon2 (not bcrypt) per current Rust crypto guidance.
+
+### ADR-009 — Frontend buildable against a mock WS generator before backend exists
+**Decision:** `dashboard/lib/mockWsServer.ts` is a client-side generator that emits the exact
+`WsMessage` union (§10.1) shapes on the same cadences, fed into the same `useWebSocket` decode
+path via a `NEXT_PUBLIC_WS_MODE=mock|live` env switch. In `mock` mode `useWebSocket` swaps the
+real `WebSocket` for an in-browser emitter producing plausible random-walk market data + periodic
+fills/regime/health. msgpack encode/decode is exercised in mock mode too (encode in the mock,
+decode in the hook) so the binary path is real.
+**Why:** Lets the user see all 15 Live panels + Health page animating **before any Rust ships**
+(SPEC requirement). The contract is the §10.1 TS types — frozen first (T-30) so mock and real
+backend target the identical schema.
+
+---
+
+## 3. Channel / Data-Flow Map
+
+All channels created in `bot_core::Bus::new()`. Payloads are `shared_core` types (or thin
+wrappers). `broadcast` unless noted. Capacities chosen for ~hours of ETH/USDC tick rate with
+headroom; lagged-receiver warnings are logged.
+
+| Channel | Kind | Payload | Cap | Producers → Consumers |
+|---|---|---|---|---|
+| `orderbook_tx` | broadcast | `Orderbook` (per venue) | 1024 | MarketData → Signals, Quoting(mid), PaperVenueClient(fill model), WS, Persistence |
+| `trade_tx` | broadcast | `Trade` | 4096 | MarketData → Signals, **PaperVenueClient (drives fills)**, WS(tape), Persistence |
+| `signal_tx` | broadcast | `SignalState` | 256 | Signals → Regime(features), Quoting, WS, Persistence |
+| `regime_tx` | broadcast | `RegimeState` | 64 | Regime → Quoting, WS, Persistence |
+| `quote_tx` | broadcast | `Quote` (per venue) | 256 | Quoting → WS, Persistence |
+| `order_cmd` | **mpsc** | `OrderCmd` (place/cancel) | 512 | Quoting → Risk(gate) → Router (single consumer chain, backpressure) |
+| `fill_tx` | broadcast | `Fill` | 1024 | PaperVenueClient → Risk/Position, Pnl, WS, Persistence |
+| `fill_persist` | **mpsc** | `Fill` | unbounded* | PaperVenueClient → PersistenceWriter (never-drop path, ADR-003) |
+| `position_tx` | broadcast | `PositionState` | 64 | Risk → Quoting(skew), Pnl, WS |
+| `pnl_tx` | broadcast | `PnLState` | 64 | Pnl → WS, Persistence(daily rollup) |
+| `alert_tx` | broadcast | `Alert` | 256 | any task → WS(panel 1.15), Persistence(`alerts`), tracing log |
+| `health_tx` | broadcast | `HealthSnapshot` | 16 | HealthMonitor → WS(page 6) |
+| `kill_switch` | `Arc<AtomicBool>` | — | — | Risk/signals set; all tasks read (lock-free, §8.3) |
+| `mode_state` | `Arc<RwLock<RunMode>>` | Running/Paused/Killed | — | control endpoints write; Quoting reads |
+
+\* `fill_persist`: use a high-capacity bounded mpsc (e.g. 65536) with a hard error+alert if it
+ever fills, rather than truly unbounded, to bound memory while preserving 100%-fill guarantee.
+
+**Hot-path rule (R-03):** the Quoting→Risk→Router chain uses `mpsc` + atomics only; no `Mutex`.
+Risk pre-trade checks (§8.1) read `PositionState`/`AtomicBool`/cached limits from memory — <1μs.
+
+---
+
+## 4. Database (TimescaleDB)
+
+§6.3 schema is used **as-is** (`fills`, `quotes_sent`, `signals`, `daily_pnl` hypertables).
+MVP additions required by the Health page (Page 6) and the Alert Log panel (1.15):
+
+```sql
+-- alerts (hypertable) — backs Panel 1.15 + Page 6.5 error-rate chart + persistence of alert_tx
+CREATE TABLE alerts (
+    severity TEXT NOT NULL,          -- INFO | WARNING | ERROR | CRITICAL
+    kind     TEXT NOT NULL,          -- VenueError | StaleData | Reconciliation | RiskWarning | System
+    venue    TEXT,                   -- nullable
+    message  TEXT NOT NULL,
+    ts       TIMESTAMPTZ NOT NULL
+);
+SELECT create_hypertable('alerts', 'ts');
+CREATE INDEX ON alerts (ts DESC, severity);
+
+-- venue_health (hypertable) — backs Page 6.1/6.2 latency history + status grid
+CREATE TABLE venue_health (
+    venue       TEXT NOT NULL,
+    status      TEXT NOT NULL,       -- CONNECTED | DEGRADED | DOWN
+    latency_ms  NUMERIC,
+    update_rate NUMERIC,             -- msgs/s, for Page 6.3 data quality
+    ts          TIMESTAMPTZ NOT NULL
+);
+SELECT create_hypertable('venue_health', 'ts');
+CREATE INDEX ON venue_health (ts DESC, venue);
+```
+
+- `quotes_sent`/`signals` already carry `regime` so the regime timeline (phase-2) is replayable.
+- `daily_pnl` is a rollup written once/day (or recomputed on demand) by the Pnl task.
+- Retention: add a TimescaleDB retention policy (e.g. drop raw `orderbook`-level data >7d) in a
+  later migration — not MVP-critical, raw orderbook isn't even persisted in MVP (only signals/
+  quotes/fills/alerts/health are), so storage stays bounded.
+- All queries parameterized via sqlx (S-08); `.sqlx/` cache committed (ADR-007).
+
+---
+
+## 5. Frontend Architecture (§11)
+
+### 5.1 Chart libraries — confirmed per panel (§11.2)
+MVP renders Page 1 (panels 1.1–1.15) + Page 6 (6.1–6.5). Library assignment is taken from
+§11.2 verbatim; the MVP-relevant set:
+
+| Panel | Library |
+|---|---|
+| 1.1 Print Chart, 1.2 Cum Delta | TradingView Lightweight Charts (canvas, fast) |
+| 1.3 Trade Histogram | Recharts BarChart |
+| 1.4 Orderbook Heatmap | D3.js custom |
+| 1.9 Phase Space 2D / 3D | Recharts Scatter / React Three Fiber |
+| 1.11 Signals (sparklines) | Lightweight Charts mini |
+| 1.5 Tape, 1.6 P&L*, 1.7 Inventory, 1.8 Quotes, 1.10 Regime, 1.12 Book, 1.13 PerVenue, 1.14 Fills, 1.15 Alerts | plain React + Tailwind + `ui/` primitives |
+| 1.6 equity curve | Lightweight Charts line |
+| 6.2 Latency history, 6.4 Resource, 6.5 Error rate | Recharts line/bar |
+| 6.1 Status grid, 6.3 Data quality | plain React + StatusDot |
+
+### 5.2 Zustand store layout (§11)
+One store per domain stream, matching the channel map — `marketStore`, `signalStore`,
+`regimeStore`, `positionStore`, `pnlStore`, `fillStore`, `alertStore`, `healthStore`. Each store
+exposes a `pushX(msg)` action called by the WS hook and selectors panels subscribe to. Stores
+hold **bounded ring buffers** (e.g. last N ticks / 50 alerts / 200 tape rows) — never unbounded
+growth.
+
+### 5.3 Single `useWebSocket` hook + msgpack decode + render batching
+**Decision (the batching pattern):** the WS hook decodes each binary frame (`useMsgpack`) and
+routes it to the right store action — but **high-frequency streams do not call `set()` per
+tick**. Instead:
+- The hook accumulates incoming ticks into a **mutable `useRef` buffer** (no React render on
+  arrival).
+- A single `requestAnimationFrame` loop (≈60fps, ~16ms) flushes the latest buffered value into
+  Zustand once per frame via a batched `set()`. Charts that draw imperatively (Lightweight
+  Charts / D3 / R3F) read from the ref directly and call their own `.update()` in the same rAF —
+  **bypassing React render entirely** for the canvas panels.
+- Low-frequency / discrete events (fill, regime, alert, position, health) go straight to `set()`
+  — they're rare enough that a render per event is fine.
+
+**Why:** A 10Hz orderbook + 4Hz tick + tape stream would thrash React if each frame called
+`set()`. Ref-buffer + single rAF flush caps re-renders at screen refresh rate and keeps the
+≤250ms dashboard-lag NFR with huge margin while staying smooth. This is the explicit "refs not
+re-render per tick" pattern the build brief asks for.
+
+`useWebSocket` also owns: reconnect with backoff, JWT-in-query handshake (ADR-008), and the
+`mock|live` switch (ADR-009).
+
+---
+
+## 6. Process Lifecycle (§16.2 / §16.3, MVP)
+
+**Startup:** TimescaleDB ready → `sqlx migrate run` → Redis ready → bot: load+validate
+`config.yaml` → (skip PyO3 unless `ml`) → `MarketDataManager` connects 3 public WS feeds → REST
+snapshot sync → kill-switch self-test → build `Bus`, spawn engine tasks → spawn
+`dashboard_api::serve()` → enter loop. Cold start ≤5s (§17).
+**Shutdown (SIGTERM/SIGINT, Windows: ctrl-c handler):** set `kill_switch=true` → `cancel_all()`
+on all 3 `PaperVenueClient`s in parallel → log final position+P&L → force-flush persistence
+buffer → close DB/Redis → emit "stopped" alert (log, not Telegram per SPEC §1) → exit(0).
+
+---
+
+## 7. Non-Functional Mapping
+
+| NFR (§17) | How the architecture meets it |
+|---|---|
+| Dashboard lag ≤250ms | In-process broadcast (ADR-002/004) + 100ms orderbook coalesce + rAF flush (§5.3) |
+| Quote refresh p99 ≤500ms | Dedicated Quoting task on 500ms interval, no Mutex (R-03), mpsc order pipe |
+| Order placement p99 ≤50ms | Paper sim latencies ≤20ms by construction; instrumentation path exists for phase-2 |
+| Signal compute p99 ≤1ms | Pure-Rust signals, no I/O, criterion benchmark gate (T-43) |
+| Fill reconciliation 100% | Never-drop `fill_persist` mpsc (ADR-003) + 5s reconciler |
+| Memory ≤256MB | Bounded channels + ring-buffer stores; no unbounded growth |
+| Cold start ≤5s | No model load in default build (ADR-006); parallel WS connect |
+| Unit suite ≤30s | Pure-logic unit tests, DB/Redis behind `--features integration` |
+
+---
+
+## 8. Security (§15, MVP subset)
+S-04 (JWT 1h), S-05 (read-only + PIN-gated PAUSE/KILL/UNPAUSE only), S-06 (no eval/exec),
+S-07 (serde strict parsing on all venue WS data), S-08 (sqlx parameterized), S-09 (`cargo audit`
+in CI). S-01/S-02/S-03/S-10 (exchange API keys, IP whitelist, outbound firewall) are **N/A in
+MVP** — no API keys exist anywhere (SPEC §6 non-goals); they re-enter scope in phase-2 live mode.
+
+---
+
+*MM Bot Architecture v1 (MVP) — single workspace, single process, paper execution in
+shared_core, in-process broadcast bus to an Axum-served Next.js dashboard.*

@@ -1,0 +1,778 @@
+//! `PaperVenueClient` — simulated venue implementing [`VenueClient`]
+//! (SPEC §2, ADR-001).
+//!
+//! Subscribes to the same `Orderbook`/`Trade` broadcast streams that
+//! `MarketDataManager` produces (SPEC §2.1) — no separate data source.
+//! Maintains an internal resting-order book and fills orders against the
+//! live trade tape per the fill model in SPEC §2.3.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use rust_decimal::Decimal;
+use tokio::sync::{broadcast, Mutex};
+use tracing::{debug, instrument, warn};
+use uuid::Uuid;
+
+use crate::types::{BotError, Fill, OpenOrder, Orderbook, OrderState, Side, Trade, Venue};
+
+use super::client::VenueClient;
+
+/// Default broadcast channel capacity for this client's own `fill_tx`
+/// (matches `ARCHITECTURE.md` §3 `fill_tx` cap of 1024).
+const FILL_CHANNEL_CAPACITY: usize = 1024;
+
+/// Per-venue simulated latency configuration (SPEC §2.4).
+#[derive(Debug, Clone, Copy)]
+pub struct LatencyConfig {
+    /// Placement latency: CREATED -> SENT -> ACK.
+    pub placement_ms: u64,
+    /// Cancel confirmation latency.
+    pub cancel_ms: u64,
+}
+
+impl LatencyConfig {
+    /// Defaults per SPEC §2.4 table.
+    #[must_use]
+    pub const fn for_venue(venue: Venue) -> Self {
+        match venue {
+            Venue::Binance => Self {
+                placement_ms: 5,
+                cancel_ms: 5,
+            },
+            Venue::Coinbase => Self {
+                placement_ms: 12,
+                cancel_ms: 12,
+            },
+            Venue::Kraken => Self {
+                placement_ms: 20,
+                cancel_ms: 20,
+            },
+        }
+    }
+}
+
+/// Per-venue simulated maker fee, in basis points (SPEC §2.5).
+///
+/// `fee = size * price * (maker_fee_bps / 10_000)`.
+#[derive(Debug, Clone, Copy)]
+pub struct FeeConfig {
+    pub maker_fee_bps: Decimal,
+}
+
+impl FeeConfig {
+    /// Defaults per SPEC §2.5 table. These are realistic low-volume-account
+    /// defaults, not hardcoded constants used in computation — callers are
+    /// expected to load the actual value from `config.yaml`
+    /// (`paper.fees.<venue>_maker_bps`) and pass it via [`PaperVenueClient::with_config`].
+    #[must_use]
+    pub fn for_venue(venue: Venue) -> Self {
+        let maker_fee_bps = match venue {
+            Venue::Binance => Decimal::ZERO,
+            Venue::Coinbase => Decimal::new(40, 2),  // 0.40 bps
+            Venue::Kraken => Decimal::new(160, 2),   // 1.60 bps
+        };
+        Self { maker_fee_bps }
+    }
+}
+
+/// A resting order in the simulated book.
+#[derive(Debug, Clone)]
+struct RestingOrder {
+    order_id: String,
+    side: Side,
+    price: Decimal,
+    original_size: Decimal,
+    remaining_size: Decimal,
+    state: OrderState,
+    created_at: chrono::DateTime<Utc>,
+}
+
+impl RestingOrder {
+    fn to_open_order(&self, venue: Venue) -> OpenOrder {
+        OpenOrder {
+            order_id: self.order_id.clone(),
+            venue,
+            side: self.side,
+            price: self.price,
+            size: self.original_size,
+            remaining_size: self.remaining_size,
+            state: self.state,
+            created_at: self.created_at,
+        }
+    }
+}
+
+/// Rolling latency sample tracker for `latency_p50_ms()`.
+///
+/// MVP uses a simple rolling average of the configured simulated latency
+/// (SPEC §2.4: "`latency_p50_ms()` returns a rolling average of these
+/// simulated values"). No jitter is injected (documented open question:
+/// none currently).
+#[derive(Debug, Default)]
+struct LatencyTracker {
+    sum_ms: AtomicU64,
+    count: AtomicU64,
+}
+
+impl LatencyTracker {
+    fn record(&self, latency_ms: u64) {
+        self.sum_ms.fetch_add(latency_ms, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn p50_ms(&self) -> f64 {
+        let count = self.count.load(Ordering::Relaxed);
+        if count == 0 {
+            return 0.0;
+        }
+        let sum = self.sum_ms.load(Ordering::Relaxed);
+        #[allow(clippy::cast_precision_loss)]
+        let ratio = sum as f64 / count as f64;
+        ratio
+    }
+}
+
+/// Simulated venue client (SPEC §2). Implements [`VenueClient`].
+///
+/// One instance per venue, e.g. `PaperVenueClient::new(Venue::Binance, ...)`.
+/// Drives fills from the live `Trade` broadcast stream produced by
+/// `MarketDataManager`.
+pub struct PaperVenueClient {
+    venue: Venue,
+    latency: LatencyConfig,
+    fees: FeeConfig,
+    /// Resting orders, keyed by `order_id`. Guarded by an async `Mutex`
+    /// because it is shared between the public place/cancel API (called
+    /// from the Router task) and the background fill-matching task driven
+    /// by the trade subscription. This is *not* the R-03 quoting hot path —
+    /// the 500ms quoting cycle never locks this map directly.
+    orders: Arc<Mutex<HashMap<String, RestingOrder>>>,
+    fill_tx: broadcast::Sender<Fill>,
+    orderbook_rx_template: broadcast::Receiver<Orderbook>,
+    trade_rx_template: broadcast::Receiver<Trade>,
+    latency_tracker: Arc<LatencyTracker>,
+}
+
+impl PaperVenueClient {
+    /// Creates a new `PaperVenueClient` with default per-venue latency/fee
+    /// config (SPEC §2.4/§2.5), subscribing to the given orderbook/trade
+    /// broadcast channels (produced by `MarketDataManager`, ARCHITECTURE §3).
+    ///
+    /// The background fill-matching task is spawned immediately and runs
+    /// for the lifetime of the returned client (it holds a clone of the
+    /// internal state via `Arc`).
+    #[must_use]
+    pub fn new(
+        venue: Venue,
+        orderbook_rx: &broadcast::Receiver<Orderbook>,
+        trade_rx: broadcast::Receiver<Trade>,
+    ) -> Self {
+        Self::with_config(
+            venue,
+            orderbook_rx,
+            trade_rx,
+            LatencyConfig::for_venue(venue),
+            FeeConfig::for_venue(venue),
+        )
+    }
+
+    /// Creates a new `PaperVenueClient` with explicit latency/fee config
+    /// (loaded from `config.yaml` in production).
+    #[must_use]
+    pub fn with_config(
+        venue: Venue,
+        orderbook_rx: &broadcast::Receiver<Orderbook>,
+        trade_rx: broadcast::Receiver<Trade>,
+        latency: LatencyConfig,
+        fees: FeeConfig,
+    ) -> Self {
+        let (fill_tx, _) = broadcast::channel(FILL_CHANNEL_CAPACITY);
+
+        let client = Self {
+            venue,
+            latency,
+            fees,
+            orders: Arc::new(Mutex::new(HashMap::new())),
+            fill_tx,
+            orderbook_rx_template: orderbook_rx.resubscribe(),
+            trade_rx_template: trade_rx.resubscribe(),
+            latency_tracker: Arc::new(LatencyTracker::default()),
+        };
+
+        client.spawn_fill_matcher(trade_rx);
+        client
+    }
+
+    /// Spawns the background task that consumes the trade broadcast and
+    /// applies the fill model (SPEC §2.3).
+    fn spawn_fill_matcher(&self, mut trade_rx: broadcast::Receiver<Trade>) {
+        let venue = self.venue;
+        let orders = Arc::clone(&self.orders);
+        let fill_tx = self.fill_tx.clone();
+        let fees = self.fees;
+        let fill_seq = Arc::new(AtomicU64::new(0));
+
+        tokio::spawn(async move {
+            loop {
+                match trade_rx.recv().await {
+                    Ok(trade) => {
+                        if trade.venue != venue {
+                            // A single incoming trade can only fill orders on
+                            // the venue it printed on (SPEC §2.3).
+                            continue;
+                        }
+                        process_trade(&orders, &fill_tx, &fees, &fill_seq, &trade).await;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(
+                            venue = %venue,
+                            skipped,
+                            "PaperVenueClient trade subscriber lagged; some trade prints were \
+                             skipped and may not have been matched against resting orders"
+                        );
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        debug!(venue = %venue, "trade broadcast closed; fill matcher exiting");
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Returns a fresh subscription to this venue's orderbook stream
+    /// (re-derived from the template receiver passed at construction).
+    fn resubscribe_orderbook(&self) -> broadcast::Receiver<Orderbook> {
+        self.orderbook_rx_template.resubscribe()
+    }
+
+    /// Returns a fresh subscription to this venue's trade stream.
+    fn resubscribe_trades(&self) -> broadcast::Receiver<Trade> {
+        self.trade_rx_template.resubscribe()
+    }
+}
+
+/// Applies the SPEC §2.3 fill model for a single incoming trade against the
+/// resting-order map.
+///
+/// Split out as a free function (rather than a method) so it has no
+/// dependency on `&self` beyond the pieces it needs — keeps the lock scope
+/// minimal and the function unit-testable in isolation.
+async fn process_trade(
+    orders: &Arc<Mutex<HashMap<String, RestingOrder>>>,
+    fill_tx: &broadcast::Sender<Fill>,
+    fees: &FeeConfig,
+    fill_seq: &Arc<AtomicU64>,
+    trade: &Trade,
+) {
+    let mut guard = orders.lock().await;
+
+    // Determine which resting side this trade can match against:
+    // - aggressor Sell (hit the bid) -> matches our resting Buy (bid)
+    // - aggressor Buy  (hit the ask) -> matches our resting Sell (ask)
+    let our_side = match trade.side {
+        Side::Sell => Side::Buy,
+        Side::Buy => Side::Sell,
+    };
+
+    let mut remaining_trade_size = trade.size;
+
+    // Collect candidate order ids first to avoid holding a mutable borrow
+    // across the match-loop while also needing read access for filtering.
+    let candidate_ids: Vec<String> = guard
+        .iter()
+        .filter(|(_, order)| order.side == our_side && order.state.is_open())
+        .filter(|(_, order)| match our_side {
+            // resting bid fills if trade.price <= our_bid.price
+            Side::Buy => trade.price <= order.price,
+            // resting ask fills if trade.price >= our_ask.price
+            Side::Sell => trade.price >= order.price,
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+
+    for order_id in candidate_ids {
+        if remaining_trade_size.is_zero() {
+            break;
+        }
+
+        let Some(order) = guard.get_mut(&order_id) else {
+            continue;
+        };
+
+        let fill_size = remaining_trade_size.min(order.remaining_size);
+        if fill_size.is_zero() {
+            continue;
+        }
+
+        order.remaining_size -= fill_size;
+        remaining_trade_size -= fill_size;
+
+        order.state = if order.remaining_size.is_zero() {
+            OrderState::Filled
+        } else {
+            OrderState::PartiallyFilled
+        };
+
+        let fee = fill_size * order.price * crate::math::bps_to_fraction(fees.maker_fee_bps);
+
+        let fill = Fill {
+            fill_id: Uuid::new_v4().to_string(),
+            venue: trade.venue,
+            // Fill side = our resting order's side (the side that gets
+            // executed), not the aggressor's side.
+            side: order.side,
+            size: fill_size,
+            // Fill price = our quoted price, not the trade's print price
+            // (SPEC §2.3 — we're the passive side).
+            price: order.price,
+            fee,
+            pnl: None,
+            order_id: order.order_id.clone(),
+            timestamp: trade.timestamp,
+        };
+
+        fill_seq.fetch_add(1, Ordering::Relaxed);
+
+        debug!(
+            order_id = %fill.order_id,
+            side = ?fill.side,
+            size = %fill.size,
+            price = %fill.price,
+            state = ?order.state,
+            "paper fill"
+        );
+
+        // Best-effort broadcast: if there are no subscribers yet this
+        // returns an error that we deliberately ignore — the resting-order
+        // state above has already been updated, which is the source of
+        // truth for subsequent fills/cancels.
+        let _ = fill_tx.send(fill);
+    }
+}
+
+#[async_trait]
+impl VenueClient for PaperVenueClient {
+    #[instrument(skip(self), fields(venue = %self.venue))]
+    async fn place_limit_order(
+        &self,
+        side: Side,
+        size: Decimal,
+        price: Decimal,
+        post_only: bool,
+    ) -> Result<String, BotError> {
+        if !post_only {
+            // §5.5 / SPEC §2.6: post-only is the only order type in MVP.
+            return Err(BotError::VenueError {
+                venue: self.venue,
+                message: "PaperVenueClient only supports post_only orders in MVP".into(),
+            });
+        }
+        if size <= Decimal::ZERO || price <= Decimal::ZERO {
+            return Err(BotError::VenueError {
+                venue: self.venue,
+                message: format!("invalid order: size={size}, price={price}"),
+            });
+        }
+
+        let order_id = Uuid::new_v4().to_string();
+        let now = Utc::now();
+
+        // CREATED -> SENT: insert immediately in SENT state.
+        {
+            let mut guard = self.orders.lock().await;
+            guard.insert(
+                order_id.clone(),
+                RestingOrder {
+                    order_id: order_id.clone(),
+                    side,
+                    price,
+                    original_size: size,
+                    remaining_size: size,
+                    state: OrderState::Sent,
+                    created_at: now,
+                },
+            );
+        }
+
+        // Simulated placement latency: SENT -> ACK.
+        tokio::time::sleep(std::time::Duration::from_millis(self.latency.placement_ms)).await;
+        self.latency_tracker.record(self.latency.placement_ms);
+
+        {
+            let mut guard = self.orders.lock().await;
+            if let Some(order) = guard.get_mut(&order_id) {
+                // Could have been cancelled while waiting for ACK (cancel
+                // path removes from map directly for pre-ACK orders), but
+                // guard against a race by only transitioning if still SENT.
+                if order.state == OrderState::Sent {
+                    order.state = OrderState::Ack;
+                }
+            } else {
+                // Cancelled before ACK — SPEC §2.2: "Orders not yet ACKed
+                // when cancelled are cancelled immediately (no fill risk
+                // window)." Treat as a successful placement that was
+                // immediately cancelled; the caller's cancel already
+                // resolved separately.
+                debug!(order_id = %order_id, "order cancelled before ACK");
+            }
+        }
+
+        Ok(order_id)
+    }
+
+    #[instrument(skip(self), fields(venue = %self.venue))]
+    async fn cancel_order(&self, order_id: &str) -> Result<(), BotError> {
+        let was_open = {
+            let mut guard = self.orders.lock().await;
+            match guard.get(order_id) {
+                Some(order) if order.state == OrderState::Sent => {
+                    // Not yet ACKed: cancel immediately, no latency, no
+                    // fill risk window (SPEC §2.2).
+                    guard.remove(order_id);
+                    false
+                }
+                Some(order) if order.state.is_open() => true,
+                // Already terminal (Filled/Cancelled), or unknown id.
+                Some(_) | None => {
+                    return Err(BotError::OrderNotFound {
+                        venue: self.venue,
+                        order_id: order_id.to_string(),
+                    });
+                }
+            }
+        };
+
+        if was_open {
+            // Simulated cancel latency before the resting order is removed.
+            tokio::time::sleep(std::time::Duration::from_millis(self.latency.cancel_ms)).await;
+            self.latency_tracker.record(self.latency.cancel_ms);
+
+            let mut guard = self.orders.lock().await;
+            if let Some(order) = guard.get_mut(order_id) {
+                order.state = OrderState::Cancelled;
+                order.remaining_size = Decimal::ZERO;
+            }
+            guard.remove(order_id);
+        }
+
+        Ok(())
+    }
+
+    #[instrument(skip(self), fields(venue = %self.venue))]
+    async fn cancel_all(&self) -> Result<usize, BotError> {
+        let open_ids: Vec<String> = {
+            let guard = self.orders.lock().await;
+            guard
+                .iter()
+                .filter(|(_, o)| o.state.is_open() || o.state == OrderState::Sent)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+
+        let mut cancelled = 0usize;
+        for order_id in open_ids {
+            // Best-effort: if an order transitioned to a terminal state
+            // concurrently (e.g. filled by the matcher task), cancel_order
+            // returns OrderNotFound — not a hard error for cancel_all.
+            if self.cancel_order(&order_id).await.is_ok() {
+                cancelled += 1;
+            }
+        }
+
+        Ok(cancelled)
+    }
+
+    async fn get_open_orders(&self) -> Result<Vec<OpenOrder>, BotError> {
+        let guard = self.orders.lock().await;
+        Ok(guard
+            .values()
+            .filter(|o| o.state.is_open())
+            .map(|o| o.to_open_order(self.venue))
+            .collect())
+    }
+
+    fn subscribe_orderbook(&self) -> broadcast::Receiver<Orderbook> {
+        self.resubscribe_orderbook()
+    }
+
+    fn subscribe_trades(&self) -> broadcast::Receiver<Trade> {
+        self.resubscribe_trades()
+    }
+
+    fn subscribe_fills(&self) -> broadcast::Receiver<Fill> {
+        self.fill_tx.subscribe()
+    }
+
+    fn name(&self) -> Venue {
+        self.venue
+    }
+
+    fn latency_p50_ms(&self) -> f64 {
+        self.latency_tracker.p50_ms()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rust_decimal_macros::dec;
+    use tokio::sync::broadcast;
+
+    use super::*;
+
+    fn make_trade(venue: Venue, side: Side, price: Decimal, size: Decimal) -> Trade {
+        Trade {
+            trade_id: Uuid::new_v4().to_string(),
+            venue,
+            side,
+            size,
+            price,
+            timestamp: Utc::now(),
+            is_our_fill: false,
+        }
+    }
+
+    fn make_client(venue: Venue) -> (PaperVenueClient, broadcast::Sender<Orderbook>, broadcast::Sender<Trade>) {
+        let (ob_tx, ob_rx) = broadcast::channel(16);
+        let (trade_tx, trade_rx) = broadcast::channel(16);
+        let client = PaperVenueClient::new(venue, &ob_rx, trade_rx);
+        (client, ob_tx, trade_tx)
+    }
+
+    #[tokio::test]
+    async fn resting_bid_fills_on_sell_print_at_or_below_bid() {
+        let (client, _ob_tx, trade_tx) = make_client(Venue::Binance);
+        let mut fill_rx = client.subscribe_fills();
+
+        let order_id = client
+            .place_limit_order(Side::Buy, dec!(1.0), dec!(2978.40), true)
+            .await
+            .expect("place order");
+
+        // Aggressor sells (hits the bid) at our bid price.
+        trade_tx
+            .send(make_trade(Venue::Binance, Side::Sell, dec!(2978.40), dec!(0.5)))
+            .unwrap();
+
+        let fill = fill_rx.recv().await.expect("fill");
+        assert_eq!(fill.order_id, order_id);
+        assert_eq!(fill.side, Side::Buy);
+        assert_eq!(fill.size, dec!(0.5));
+        assert_eq!(fill.price, dec!(2978.40)); // our quoted price, not trade price
+
+        let open = client.get_open_orders().await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].remaining_size, dec!(0.5));
+        assert_eq!(open[0].state, OrderState::PartiallyFilled);
+    }
+
+    #[tokio::test]
+    async fn resting_ask_fills_on_buy_print_at_or_above_ask() {
+        let (client, _ob_tx, trade_tx) = make_client(Venue::Coinbase);
+        let mut fill_rx = client.subscribe_fills();
+
+        let order_id = client
+            .place_limit_order(Side::Sell, dec!(1.0), dec!(2980.10), true)
+            .await
+            .expect("place order");
+
+        // Aggressor buys (hits the ask) above our ask price.
+        trade_tx
+            .send(make_trade(Venue::Coinbase, Side::Buy, dec!(2981.00), dec!(1.0)))
+            .unwrap();
+
+        let fill = fill_rx.recv().await.expect("fill");
+        assert_eq!(fill.order_id, order_id);
+        assert_eq!(fill.side, Side::Sell);
+        assert_eq!(fill.size, dec!(1.0));
+        assert_eq!(fill.price, dec!(2980.10));
+
+        let open = client.get_open_orders().await.unwrap();
+        assert!(open.is_empty(), "order should be fully filled and removed from open set");
+    }
+
+    #[tokio::test]
+    async fn partial_fill_reduces_remaining_size_and_stays_resting() {
+        let (client, _ob_tx, trade_tx) = make_client(Venue::Kraken);
+        let mut fill_rx = client.subscribe_fills();
+
+        client
+            .place_limit_order(Side::Buy, dec!(2.0), dec!(2978.00), true)
+            .await
+            .expect("place order");
+
+        trade_tx
+            .send(make_trade(Venue::Kraken, Side::Sell, dec!(2977.50), dec!(0.3)))
+            .unwrap();
+        let fill1 = fill_rx.recv().await.unwrap();
+        assert_eq!(fill1.size, dec!(0.3));
+
+        trade_tx
+            .send(make_trade(Venue::Kraken, Side::Sell, dec!(2978.00), dec!(0.7)))
+            .unwrap();
+        let fill2 = fill_rx.recv().await.unwrap();
+        assert_eq!(fill2.size, dec!(0.7));
+
+        let open = client.get_open_orders().await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].remaining_size, dec!(1.0));
+        assert_eq!(open[0].state, OrderState::PartiallyFilled);
+    }
+
+    #[tokio::test]
+    async fn trade_above_bid_does_not_fill() {
+        let (client, _ob_tx, trade_tx) = make_client(Venue::Binance);
+        let mut fill_rx = client.subscribe_fills();
+
+        client
+            .place_limit_order(Side::Buy, dec!(1.0), dec!(2978.40), true)
+            .await
+            .expect("place order");
+
+        // Sell print above our bid price -> no fill.
+        trade_tx
+            .send(make_trade(Venue::Binance, Side::Sell, dec!(2978.50), dec!(0.5)))
+            .unwrap();
+
+        // Give the matcher task a moment to (not) process.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(fill_rx.try_recv().is_err());
+
+        let open = client.get_open_orders().await.unwrap();
+        assert_eq!(open[0].remaining_size, dec!(1.0));
+    }
+
+    #[tokio::test]
+    async fn cross_venue_trade_does_not_fill() {
+        let (client, _ob_tx, trade_tx) = make_client(Venue::Binance);
+        let mut fill_rx = client.subscribe_fills();
+
+        client
+            .place_limit_order(Side::Buy, dec!(1.0), dec!(2978.40), true)
+            .await
+            .expect("place order");
+
+        // Trade prints on a different venue.
+        trade_tx
+            .send(make_trade(Venue::Kraken, Side::Sell, dec!(2978.40), dec!(0.5)))
+            .unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(fill_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn cancel_before_ack_has_no_fill_risk() {
+        // Use Kraken (20ms placement latency) so we can cancel mid-ACK-wait.
+        let (ob_tx, ob_rx) = broadcast::channel(16);
+        let (trade_tx, trade_rx) = broadcast::channel(16);
+        let client = Arc::new(PaperVenueClient::new(Venue::Kraken, &ob_rx, trade_rx));
+        let _ = ob_tx;
+
+        let client_clone = Arc::clone(&client);
+        let place_handle = tokio::spawn(async move {
+            client_clone
+                .place_limit_order(Side::Buy, dec!(1.0), dec!(2978.40), true)
+                .await
+        });
+
+        // Give place_limit_order a moment to insert the SENT order, then
+        // immediately fire a matching trade — should not fill since the
+        // order is not yet ACK.
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        trade_tx
+            .send(make_trade(Venue::Kraken, Side::Sell, dec!(2978.40), dec!(1.0)))
+            .unwrap();
+
+        let order_id = place_handle.await.unwrap().expect("place order");
+
+        // After ACK, order should be resting with full remaining size
+        // (the trade printed before ACK, so SPEC's fill model — which only
+        // matches ACKed orders — should not have filled it).
+        let open = client.get_open_orders().await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].order_id, order_id);
+        assert_eq!(open[0].remaining_size, dec!(1.0));
+    }
+
+    #[tokio::test]
+    async fn fee_math_applies_maker_fee_bps() {
+        let (client, _ob_tx, trade_tx) = make_client(Venue::Kraken); // 1.6 bps
+        let mut fill_rx = client.subscribe_fills();
+
+        client
+            .place_limit_order(Side::Sell, dec!(1.0), dec!(2000), true)
+            .await
+            .expect("place order");
+
+        trade_tx
+            .send(make_trade(Venue::Kraken, Side::Buy, dec!(2000), dec!(1.0)))
+            .unwrap();
+
+        let fill = fill_rx.recv().await.unwrap();
+        // fee = 1.0 * 2000 * (1.6 / 10000) = 0.32
+        assert_eq!(fill.fee, dec!(0.32));
+    }
+
+    #[tokio::test]
+    async fn binance_zero_maker_fee() {
+        let (client, _ob_tx, trade_tx) = make_client(Venue::Binance);
+        let mut fill_rx = client.subscribe_fills();
+
+        client
+            .place_limit_order(Side::Buy, dec!(1.0), dec!(2000), true)
+            .await
+            .expect("place order");
+
+        trade_tx
+            .send(make_trade(Venue::Binance, Side::Sell, dec!(2000), dec!(1.0)))
+            .unwrap();
+
+        let fill = fill_rx.recv().await.unwrap();
+        assert_eq!(fill.fee, dec!(0));
+    }
+
+    #[tokio::test]
+    async fn non_post_only_order_rejected() {
+        let (client, _ob_tx, _trade_tx) = make_client(Venue::Binance);
+        let result = client
+            .place_limit_order(Side::Buy, dec!(1.0), dec!(2000), false)
+            .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn cancel_all_cancels_open_orders() {
+        let (client, _ob_tx, _trade_tx) = make_client(Venue::Binance);
+
+        client
+            .place_limit_order(Side::Buy, dec!(1.0), dec!(2000), true)
+            .await
+            .unwrap();
+        client
+            .place_limit_order(Side::Sell, dec!(1.0), dec!(2010), true)
+            .await
+            .unwrap();
+
+        let cancelled = client.cancel_all().await.unwrap();
+        assert_eq!(cancelled, 2);
+
+        let open = client.get_open_orders().await.unwrap();
+        assert!(open.is_empty());
+    }
+
+    #[tokio::test]
+    async fn latency_p50_reflects_configured_placement_latency() {
+        let (client, _ob_tx, _trade_tx) = make_client(Venue::Coinbase); // 12ms
+        client
+            .place_limit_order(Side::Buy, dec!(1.0), dec!(2000), true)
+            .await
+            .unwrap();
+
+        assert!((client.latency_p50_ms() - 12.0).abs() < f64::EPSILON);
+    }
+}

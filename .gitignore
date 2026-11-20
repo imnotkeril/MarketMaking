@@ -1,0 +1,10 @@
+target/
+node_modules/
+.next/
+.env
+*.log
+__pycache__/
+.venv/
+# Trained regime models — regenerable via python/train_regime.py
+python/models/
+*.joblib

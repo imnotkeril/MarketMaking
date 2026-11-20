@@ -1,0 +1,346 @@
+/**
+ * MM Bot dashboard — shared TypeScript types.
+ *
+ * Source of truth: MM_BOT_V2.md §6.1 (Rust core types) + §10.1 (WS message union).
+ * This file is the FROZEN contract (T-30) — both the mock generator
+ * (lib/mock/) and the real Rust backend (rmp-serde msgpack) must
+ * produce/consume exactly these shapes.
+ *
+ * Conventions:
+ * - All money/size/price fields are numbers on the wire (Rust Decimal ->
+ *   serialized as string or f64 via rmp-serde; we treat them as `number`
+ *   in TS for simplicity — mock generator emits numbers).
+ * - All timestamps are ISO-8601 strings (`DateTime<Utc>` -> RFC3339).
+ */
+
+// ---------------------------------------------------------------------------
+// Enums (§6.1)
+// ---------------------------------------------------------------------------
+
+export type Side = "Buy" | "Sell";
+
+export type Venue = "Binance" | "Coinbase" | "Kraken";
+
+export type Regime = "Ranging" | "Trending" | "Chaotic";
+
+export type OrderStatus =
+  | "CREATED"
+  | "SENT"
+  | "ACK"
+  | "PARTIALLY_FILLED"
+  | "FILLED"
+  | "CANCELLED";
+
+export type RunMode = "Running" | "Paused" | "Killed";
+
+export type ComponentStatus = "OK" | "DEGRADED" | "DOWN";
+
+export type AlertSeverity = "INFO" | "WARNING" | "ERROR" | "CRITICAL";
+
+export type AlertKind =
+  | "VenueError"
+  | "StaleData"
+  | "Reconciliation"
+  | "RiskWarning"
+  | "System";
+
+// ---------------------------------------------------------------------------
+// Core data shapes (§6.1)
+// ---------------------------------------------------------------------------
+
+export interface Trade {
+  trade_id: string;
+  venue: Venue;
+  side: Side; // aggressor side
+  size: number; // ETH
+  price: number; // USDC
+  timestamp: string; // ISO-8601
+  is_our_fill: boolean;
+}
+
+export interface Level {
+  price: number;
+  size: number;
+}
+
+export interface Orderbook {
+  venue: Venue;
+  bids: Level[]; // sorted desc by price
+  asks: Level[]; // sorted asc by price
+  timestamp: string;
+  sequence: number;
+}
+
+/** Aggregated L2 book across all venues, per price level (Panel 1.12). */
+export interface AggregatedLevel {
+  price: number;
+  total: number;
+  binance: number;
+  coinbase: number;
+  kraken: number;
+}
+
+export interface AggregatedOrderbook {
+  bids: AggregatedLevel[];
+  asks: AggregatedLevel[];
+  imbalance: number; // [-1, 1]
+  our_bid?: number;
+  our_ask?: number;
+  timestamp: string;
+}
+
+export interface Fill {
+  fill_id: string;
+  venue: Venue;
+  side: Side;
+  size: number;
+  price: number;
+  fee: number;
+  pnl: number | null;
+  order_id: string;
+  timestamp: string;
+}
+
+export interface Quote {
+  venue: Venue;
+  bid: number;
+  ask: number;
+  bid_size: number;
+  ask_size: number;
+  skew_bps: number;
+  mid: number;
+  spread_bps: number;
+  bid_status: OrderStatus;
+  ask_status: OrderStatus;
+  bid_age_ms: number;
+  ask_age_ms: number;
+  last_refresh_ms: number;
+  stale: boolean;
+  timestamp: string;
+}
+
+export interface RegimeState {
+  regime: Regime;
+  confidence: number; // [0, 1]
+  spread_mult: number;
+  size_mult: number;
+  ranging_prob: number; // [0, 1]
+  trending_prob: number; // [0, 1]
+  chaotic_prob: number; // [0, 1]
+  interval_ms: number;
+  quote_mode: string;
+  timestamp: string;
+}
+
+export interface PositionState {
+  net_eth: number;
+  net_usd: number;
+  avg_entry: number;
+  max_allowed_eth: number;
+  utilization_pct: number; // [0, 100+]
+  inventory_skew_bps: number;
+  side: "LONG" | "SHORT" | "FLAT";
+  delta_1pct: number;
+  gamma_1pct: number;
+  vega_1pct: number;
+  theta_1d: number;
+  hedge_ratio: number;
+  realized_vol_1h: number; // %
+  timestamp: string;
+}
+
+export interface PnLState {
+  realized: number;
+  unrealized_mid: number;
+  fees_paid: number;
+  net: number;
+  spread_capture: number;
+  inventory_risk: number;
+  adverse_selection: number;
+  equity_curve: EquityPoint[]; // recent window for Panel 1.6 chart
+  timestamp: string;
+}
+
+export interface EquityPoint {
+  time: number; // unix seconds (lightweight-charts expects this)
+  value: number;
+}
+
+export interface SignalState {
+  cum_delta: number;
+  ofi: number; // [-1, +1]
+  momentum: number; // [-1, +1]
+  vol_accel: number;
+  spread_bps: number;
+  regime_confidence: number; // [0, 1]
+  timestamp: string;
+}
+
+// ---------------------------------------------------------------------------
+// Tick (composite, 250ms cadence) — drives Print Chart / Cum Delta / Tape
+// ---------------------------------------------------------------------------
+
+export interface TickData {
+  trades: Trade[]; // new trades since last tick (tape feed)
+  mid: number;
+  bot_bid: number;
+  bot_ask: number;
+  cum_delta: number;
+  cum_delta_series: { time: number; value: number }[]; // for area series
+  vol_band_upper: number;
+  vol_band_lower: number;
+  timestamp: string;
+}
+
+// ---------------------------------------------------------------------------
+// Alerts (Panel 1.15, Page 6.5)
+// ---------------------------------------------------------------------------
+
+export interface AlertData {
+  id: string;
+  severity: AlertSeverity;
+  kind: AlertKind;
+  venue: Venue | null;
+  message: string;
+  timestamp: string;
+}
+
+// ---------------------------------------------------------------------------
+// Health (Page 6)
+// ---------------------------------------------------------------------------
+
+export interface ComponentHealth {
+  name: string;
+  status: ComponentStatus;
+  detail: string;
+  latency_ms?: number;
+}
+
+export interface VenueHealth {
+  venue: Venue;
+  status: ComponentStatus;
+  latency_ms: number;
+  update_rate_hz: number;
+  gap_events_1h: number;
+}
+
+export interface ResourceUsage {
+  cpu_pct: number;
+  mem_mb: number;
+  mem_max_mb: number;
+  net_kbps: number;
+  db_queue_depth: number;
+  redis_lag_ms: number;
+}
+
+export interface ErrorRateBucket {
+  hour: number; // 0-23
+  venue_error: number;
+  stale_data: number;
+  reconciliation: number;
+  risk_warning: number;
+}
+
+export interface HealthData {
+  components: ComponentHealth[];
+  venues: VenueHealth[];
+  latency_history: {
+    timestamp: string;
+    binance_ms: number;
+    coinbase_ms: number;
+    kraken_ms: number;
+  }[];
+  resources: ResourceUsage;
+  resource_history: { timestamp: string; resources: ResourceUsage }[];
+  error_rates: ErrorRateBucket[];
+  uptime_s: number;
+  /** Active trading pair, e.g. "ETH/USDT". */
+  symbol: string;
+  timestamp: string;
+}
+
+// ---------------------------------------------------------------------------
+// Per-exchange stats (Panel 1.13)
+// ---------------------------------------------------------------------------
+
+export interface PerExchangeStat {
+  venue: Venue;
+  latency_ms: number;
+  fill_rate_pct: number;
+  cancel_rate_pct: number;
+  fees_today: number;
+  status: ComponentStatus;
+}
+
+// ---------------------------------------------------------------------------
+// Phase space (Panel 1.9)
+// ---------------------------------------------------------------------------
+
+export interface PhaseSpacePoint {
+  imbalance: number; // X axis [-1, 1]
+  momentum: number; // Y axis [-1, 1]
+  spread_bps: number; // Z axis (for 3D)
+  regime: Regime;
+  timestamp: string;
+}
+
+// ---------------------------------------------------------------------------
+// Top-level WS message union (§10.1, FROZEN)
+// ---------------------------------------------------------------------------
+
+export type WsMessage =
+  | { type: "tick"; data: TickData } // 250ms
+  | { type: "fill"; data: Fill } // immediate
+  | { type: "quote"; data: Quote } // on requote
+  | { type: "regime"; data: RegimeState } // on change
+  | { type: "alert"; data: AlertData } // immediate
+  | { type: "signal"; data: SignalState } // 1s
+  | { type: "orderbook"; data: AggregatedOrderbook } // 100ms
+  | { type: "pnl"; data: PnLState } // 1s
+  | { type: "position"; data: PositionState } // on change
+  | { type: "health"; data: HealthData } // 5s
+  | { type: "phase_space"; data: PhaseSpacePoint } // 1s (extension for Panel 1.9)
+  | { type: "per_exchange"; data: PerExchangeStat[] }; // 1s (extension for Panel 1.13)
+
+export type WsMessageType = WsMessage["type"];
+
+// ---------------------------------------------------------------------------
+// Top bar / global status (§9.1)
+// ---------------------------------------------------------------------------
+
+export interface BotStatus {
+  mode: RunMode;
+  paper_mode: boolean;
+  regime: Regime;
+  regime_confidence: number;
+  uptime_s: number;
+  fills_today: number;
+  net_pnl: number;
+  position_pct: number; // utilization_pct, signed by side
+  position_side: "LONG" | "SHORT" | "FLAT";
+  hedge_ratio: number;
+}
+
+// ---------------------------------------------------------------------------
+// REST DTOs (auth + control, §3 / ADR-008)
+// ---------------------------------------------------------------------------
+
+export interface LoginRequest {
+  username: string;
+  password: string;
+}
+
+export interface LoginResponse {
+  token: string;
+  expires_at: string;
+}
+
+export interface ControlRequest {
+  pin: string;
+}
+
+export interface ControlResponse {
+  ok: boolean;
+  mode: RunMode;
+  message?: string;
+}

@@ -1,0 +1,33 @@
+# mm_bot — Rust backend (paper trading by default, §16.1).
+# Multi-stage: build the release binary, then ship a slim runtime image.
+# Migrations are embedded into the binary at compile time
+# (`sqlx::migrate!("../../migrations")`), so the runtime image only needs the
+# binary + config.yaml. TLS uses rustls (no OpenSSL), so only ca-certificates
+# are required at runtime for outbound exchange/DB connections.
+
+FROM rust:1-bookworm AS builder
+WORKDIR /app
+
+# Copy the full workspace (target/ is excluded via .dockerignore).
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY migrations ./migrations
+
+# Default-features build = paper execution. (Add `--features live` here to bake
+# in the live exchange clients.)
+RUN cargo build --release -p bot_core --bin mm_bot
+
+# ---- Runtime ----
+FROM debian:bookworm-slim AS runtime
+WORKDIR /app
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /app/target/release/mm_bot /usr/local/bin/mm_bot
+COPY config ./config
+
+ENV CONFIG_PATH=config/config.yaml
+EXPOSE 8080
+CMD ["mm_bot"]

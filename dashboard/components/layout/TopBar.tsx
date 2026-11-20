@@ -1,0 +1,194 @@
+/**
+ * TopBar — global status bar (§9.1), present on all pages.
+ *
+ * ● RUNNING | ETH-USDC | Regime: RANGING (64%) | Uptime: 4h 23m |
+ * Fills: 847 | Net PnL: +$110.52 | Position: -0.847 ETH (42%) |
+ * Hedge Δ: -0.21                          [PAUSE]  [KILL]
+ *
+ * Status dot: green=RUNNING, yellow=PAUSED, red=KILLED.
+ * PnL: green if >0, red if <0. Position bar color per ProgressBar thresholds.
+ * PAUSE/KILL require PIN confirmation modal (SPEC §3).
+ */
+"use client";
+
+import { useState } from "react";
+import { useUiStore } from "@/stores/uiStore";
+import { useRegimeStore } from "@/stores/regimeStore";
+import { usePnlStore } from "@/stores/pnlStore";
+import { usePositionStore } from "@/stores/positionStore";
+import { useFillStore } from "@/stores/fillStore";
+import { useHealthStore } from "@/stores/healthStore";
+import { usePairStore } from "@/stores/pairStore";
+import { useBaseAsset } from "@/hooks/usePair";
+import { useAuth } from "@/hooks/useAuth";
+import { StatusDot, type StatusKind } from "@/components/ui/StatusDot";
+import { ConfirmModal } from "@/components/ui/ConfirmModal";
+import { postControl } from "@/lib/controlApi";
+import { cn, fmtUptime, fmtUsd } from "@/lib/utils";
+import type { RunMode } from "@/types";
+
+const REGIME_LABEL_CLASS: Record<string, string> = {
+  Ranging: "text-regime-ranging",
+  Trending: "text-regime-trending",
+  Chaotic: "text-regime-chaotic",
+};
+
+const MODE_STATUS: Record<RunMode, StatusKind> = {
+  Running: "ok",
+  Paused: "warn",
+  Killed: "down",
+};
+
+const PAPER_MODE = true; // SPEC §1: paper trading only in MVP
+
+export function TopBar() {
+  // WS connection is owned by AppShell; TopBar only needs the token for
+  // PAUSE/KILL control calls.
+  const { token } = useAuth();
+
+  const mode = useUiStore((s) => s.mode);
+  const regime = useRegimeStore((s) => s.current);
+  const pnl = usePnlStore((s) => s.current);
+  const position = usePositionStore((s) => s.current);
+  const fillsTotal = useFillStore((s) => s.totalToday);
+  const health = useHealthStore((s) => s.current);
+  const pairs = usePairStore((s) => s.pairs);
+  const selectedPair = usePairStore((s) => s.selected);
+  const setPair = usePairStore((s) => s.setSelected);
+  const base = useBaseAsset();
+
+  const [modal, setModal] = useState<"pause" | "kill" | null>(null);
+
+  const netPnl = pnl?.net ?? 0;
+  const symbol = health?.symbol ?? "—";
+  const uptimeS = health?.uptime_s ?? 0;
+  const positionPct = position?.utilization_pct ?? 0;
+  const positionSide = position?.side ?? "FLAT";
+  const netEth = position?.net_eth ?? 0;
+  const netUsd = position?.net_usd ?? 0;
+  const hedgeRatio = position?.hedge_ratio ?? 0;
+
+  const handlePauseConfirm = async (pin: string) => {
+    const action = mode === "Paused" ? "unpause" : "pause";
+    const res = await postControl(action, pin, token);
+    return { ok: res.ok, message: res.message };
+  };
+
+  const handleKillConfirm = async (pin: string) => {
+    const res = await postControl("kill", pin, token);
+    return { ok: res.ok, message: res.message };
+  };
+
+  return (
+    <>
+      <header className="flex items-center gap-4 px-3 h-9 bg-bg-secondary border-b border-bg-border font-data text-sm shrink-0 overflow-x-auto whitespace-nowrap">
+        <StatusDot status={MODE_STATUS[mode]} pulse={mode !== "Running"} label={mode.toUpperCase()} />
+        {PAPER_MODE && (
+          <span className="font-ui text-xs uppercase tracking-wide text-info border border-info/40 bg-info/10 rounded-sm px-1.5 py-0.5">
+            PAPER
+          </span>
+        )}
+
+        <Divider />
+        {pairs.length > 1 ? (
+          <select
+            value={selectedPair.symbol}
+            onChange={(e) => setPair(e.target.value)}
+            title="Switch trading pair"
+            className="bg-bg-tertiary border border-bg-border rounded-sm px-1.5 py-0.5 font-data text-sm text-text-primary focus:outline-none focus:border-info cursor-pointer"
+          >
+            {pairs.map((p) => (
+              <option key={p.symbol} value={p.symbol}>
+                {p.symbol}
+              </option>
+            ))}
+          </select>
+        ) : (
+          <span className="text-text-secondary">{symbol}</span>
+        )}
+
+        <Divider />
+        <span className="text-text-muted font-ui text-xs uppercase">Regime:</span>
+        <span className={cn("font-semibold", regime ? REGIME_LABEL_CLASS[regime.regime] : "text-text-secondary")}>
+          {regime ? regime.regime.toUpperCase() : "—"}
+          {regime && ` (${Math.round(regime.confidence * 100)}%)`}
+        </span>
+
+        <Divider />
+        <span className="text-text-muted font-ui text-xs uppercase">Uptime:</span>
+        <span className="text-text-secondary">{fmtUptime(uptimeS)}</span>
+
+        <Divider />
+        <span className="text-text-muted font-ui text-xs uppercase">Fills:</span>
+        <span className="text-text-secondary">{fillsTotal}</span>
+
+        <Divider />
+        <span className="text-text-muted font-ui text-xs uppercase">Net PnL:</span>
+        <span className={cn("font-semibold", netPnl > 0 ? "text-buy" : netPnl < 0 ? "text-sell" : "text-text-secondary")}>
+          {fmtUsd(netPnl)}
+        </span>
+
+        <Divider />
+        <span className="text-text-muted font-ui text-xs uppercase">Position:</span>
+        <span className="text-text-secondary">
+          {netEth >= 0 ? "+" : ""}
+          {netEth.toFixed(3)} {base} (${Math.abs(netUsd).toFixed(0)})
+        </span>
+        {positionSide !== "FLAT" && (
+          <span className={cn("font-ui text-xs font-semibold uppercase", positionSide === "SHORT" ? "text-sell" : "text-buy")}>
+            {positionSide} {Math.round(positionPct)}%
+          </span>
+        )}
+
+        <Divider />
+        <span className="text-text-muted font-ui text-xs uppercase">Hedge Δ:</span>
+        <span className="text-text-secondary">{hedgeRatio.toFixed(2)}</span>
+
+        <div className="flex-1" />
+
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => setModal("pause")}
+            disabled={mode === "Killed"}
+            className="font-ui text-xs uppercase tracking-wide font-semibold px-3 py-1 rounded-sm border border-warn text-warn bg-warn/10 hover:bg-warn/20 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            {mode === "Paused" ? "Unpause" : "Pause"}
+          </button>
+          <button
+            onClick={() => setModal("kill")}
+            disabled={mode === "Killed"}
+            className="font-ui text-xs uppercase tracking-wide font-semibold px-3 py-1 rounded-sm border border-sell text-sell bg-sell/10 hover:bg-sell/20 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            Kill
+          </button>
+        </div>
+      </header>
+
+      <ConfirmModal
+        open={modal === "pause"}
+        title={mode === "Paused" ? "Confirm Unpause" : "Confirm Pause"}
+        description={
+          mode === "Paused"
+            ? "Resume new quote placement. Enter PIN to confirm."
+            : "Stop new quote placement. Existing resting orders will NOT be cancelled. Enter PIN to confirm."
+        }
+        confirmLabel={mode === "Paused" ? "Unpause" : "Pause"}
+        onConfirm={handlePauseConfirm}
+        onClose={() => setModal(null)}
+      />
+      <ConfirmModal
+        open={modal === "kill"}
+        title="Confirm Kill Switch"
+        description="This cancels ALL open paper orders on all venues immediately and halts trading. This action requires the control PIN."
+        confirmLabel="Kill"
+        danger
+        onConfirm={handleKillConfirm}
+        onClose={() => setModal(null)}
+      />
+    </>
+  );
+}
+
+function Divider() {
+  return <span className="text-bg-border select-none">|</span>;
+}

@@ -1,0 +1,11 @@
+# Keep the bot build context small + reproducible.
+target/
+.git/
+dashboard/node_modules/
+dashboard/.next/
+python/
+docs/
+*.jpg
+*.png
+*.log
+.env

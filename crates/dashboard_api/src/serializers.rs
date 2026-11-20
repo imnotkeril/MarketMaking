@@ -1,0 +1,461 @@
+//! Wire DTOs matching `dashboard/types/index.ts` (the FROZEN §10.1 contract).
+//!
+//! The frontend decodes msgpack maps with string keys, money as `f64`, and
+//! timestamps as RFC3339 strings — so every DTO here uses `f64`/`String`
+//! fields and must be encoded with [`rmp_serde::to_vec_named`] (positional
+//! arrays would not match `msgpack-lite`'s object decode).
+
+use serde::Serialize;
+use shared_core::math::decimal::to_f64;
+use shared_core::types::{
+    Alert, AlertSeverity, Fill, PnLState, PositionState, Regime, RegimeState, SignalState, Venue,
+};
+
+/// Top-level WS message union (§10.1). `#[serde(tag = "type", content =
+/// "data")]` produces `{ "type": "...", "data": {...} }` exactly as the
+/// frontend's `WsMessage` union expects.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum WsOut {
+    Tick(TickDto),
+    Fill(FillDto),
+    Quote(QuoteDto),
+    Regime(RegimeDto),
+    Alert(AlertDto),
+    Signal(SignalDto),
+    Orderbook(AggregatedOrderbookDto),
+    Pnl(PnlDto),
+    Position(PositionDto),
+    Health(HealthDto),
+    PhaseSpace(PhaseSpacePointDto),
+    PerExchange(Vec<PerExchangeStatDto>),
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TradeDto {
+    pub trade_id: String,
+    pub venue: String,
+    pub side: String,
+    pub size: f64,
+    pub price: f64,
+    pub timestamp: String,
+    pub is_our_fill: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SeriesPointDto {
+    /// Unix seconds (lightweight-charts time).
+    pub time: i64,
+    pub value: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TickDto {
+    pub trades: Vec<TradeDto>,
+    pub mid: f64,
+    pub bot_bid: f64,
+    pub bot_ask: f64,
+    pub cum_delta: f64,
+    pub cum_delta_series: Vec<SeriesPointDto>,
+    pub vol_band_upper: f64,
+    pub vol_band_lower: f64,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FillDto {
+    pub fill_id: String,
+    pub venue: String,
+    pub side: String,
+    pub size: f64,
+    pub price: f64,
+    pub fee: f64,
+    pub pnl: Option<f64>,
+    pub order_id: String,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QuoteDto {
+    pub venue: String,
+    pub bid: f64,
+    pub ask: f64,
+    pub bid_size: f64,
+    pub ask_size: f64,
+    pub skew_bps: f64,
+    pub mid: f64,
+    pub spread_bps: f64,
+    pub bid_status: String,
+    pub ask_status: String,
+    pub bid_age_ms: f64,
+    pub ask_age_ms: f64,
+    pub last_refresh_ms: f64,
+    pub stale: bool,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RegimeDto {
+    pub regime: String,
+    pub confidence: f64,
+    pub spread_mult: f64,
+    pub size_mult: f64,
+    pub ranging_prob: f64,
+    pub trending_prob: f64,
+    pub chaotic_prob: f64,
+    pub interval_ms: u64,
+    pub quote_mode: String,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PositionDto {
+    pub net_eth: f64,
+    pub net_usd: f64,
+    pub avg_entry: f64,
+    pub max_allowed_eth: f64,
+    pub utilization_pct: f64,
+    pub inventory_skew_bps: f64,
+    pub side: String,
+    pub delta_1pct: f64,
+    pub gamma_1pct: f64,
+    pub vega_1pct: f64,
+    pub theta_1d: f64,
+    pub hedge_ratio: f64,
+    pub realized_vol_1h: f64,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PnlDto {
+    pub realized: f64,
+    pub unrealized_mid: f64,
+    pub fees_paid: f64,
+    pub net: f64,
+    pub spread_capture: f64,
+    pub inventory_risk: f64,
+    pub adverse_selection: f64,
+    pub equity_curve: Vec<SeriesPointDto>,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SignalDto {
+    pub cum_delta: f64,
+    pub ofi: f64,
+    pub momentum: f64,
+    pub vol_accel: f64,
+    pub spread_bps: f64,
+    pub regime_confidence: f64,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AlertDto {
+    pub id: String,
+    pub severity: String,
+    pub kind: String,
+    pub venue: Option<String>,
+    pub message: String,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AggregatedLevelDto {
+    pub price: f64,
+    pub total: f64,
+    pub binance: f64,
+    pub coinbase: f64,
+    pub kraken: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AggregatedOrderbookDto {
+    pub bids: Vec<AggregatedLevelDto>,
+    pub asks: Vec<AggregatedLevelDto>,
+    pub imbalance: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub our_bid: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub our_ask: Option<f64>,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ComponentHealthDto {
+    pub name: String,
+    pub status: String,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VenueHealthDto {
+    pub venue: String,
+    pub status: String,
+    pub latency_ms: f64,
+    pub update_rate_hz: f64,
+    pub gap_events_1h: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResourceUsageDto {
+    pub cpu_pct: f64,
+    pub mem_mb: f64,
+    pub mem_max_mb: f64,
+    pub net_kbps: f64,
+    pub db_queue_depth: u64,
+    pub redis_lag_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LatencyPointDto {
+    pub timestamp: String,
+    pub binance_ms: f64,
+    pub coinbase_ms: f64,
+    pub kraken_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResourceHistoryPointDto {
+    pub timestamp: String,
+    pub resources: ResourceUsageDto,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ErrorRateBucketDto {
+    pub hour: u32,
+    pub venue_error: u32,
+    pub stale_data: u32,
+    pub reconciliation: u32,
+    pub risk_warning: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HealthDto {
+    pub components: Vec<ComponentHealthDto>,
+    pub venues: Vec<VenueHealthDto>,
+    pub latency_history: Vec<LatencyPointDto>,
+    pub resources: ResourceUsageDto,
+    pub resource_history: Vec<ResourceHistoryPointDto>,
+    pub error_rates: Vec<ErrorRateBucketDto>,
+    pub uptime_s: u64,
+    /// Active trading pair (e.g. `"ETH/USDT"`).
+    pub symbol: String,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PerExchangeStatDto {
+    pub venue: String,
+    pub latency_ms: f64,
+    pub fill_rate_pct: f64,
+    pub cancel_rate_pct: f64,
+    pub fees_today: f64,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PhaseSpacePointDto {
+    pub imbalance: f64,
+    pub momentum: f64,
+    pub spread_bps: f64,
+    pub regime: String,
+    pub timestamp: String,
+}
+
+/// Venue name as the frontend `Venue` union expects ("Binance" | ...).
+#[must_use]
+pub fn venue_str(venue: Venue) -> String {
+    match venue {
+        Venue::Binance => "Binance".to_string(),
+        Venue::Coinbase => "Coinbase".to_string(),
+        Venue::Kraken => "Kraken".to_string(),
+    }
+}
+
+#[must_use]
+pub fn regime_str(regime: Regime) -> String {
+    match regime {
+        Regime::Ranging => "Ranging".to_string(),
+        Regime::Trending => "Trending".to_string(),
+        Regime::Chaotic => "Chaotic".to_string(),
+    }
+}
+
+#[must_use]
+pub fn severity_str(severity: AlertSeverity) -> String {
+    match severity {
+        AlertSeverity::Info => "INFO".to_string(),
+        AlertSeverity::Warning => "WARNING".to_string(),
+        AlertSeverity::Error => "ERROR".to_string(),
+        AlertSeverity::Critical => "CRITICAL".to_string(),
+    }
+}
+
+impl From<&Fill> for FillDto {
+    fn from(fill: &Fill) -> Self {
+        Self {
+            fill_id: fill.fill_id.clone(),
+            venue: venue_str(fill.venue),
+            side: format!("{:?}", fill.side),
+            size: to_f64(fill.size),
+            price: to_f64(fill.price),
+            fee: to_f64(fill.fee),
+            pnl: fill.pnl.map(to_f64),
+            order_id: fill.order_id.clone(),
+            timestamp: fill.timestamp.to_rfc3339(),
+        }
+    }
+}
+
+impl From<&SignalState> for SignalDto {
+    fn from(signal: &SignalState) -> Self {
+        Self {
+            cum_delta: signal.cum_delta,
+            ofi: signal.ofi,
+            momentum: signal.momentum,
+            vol_accel: signal.vol_accel,
+            spread_bps: signal.spread_bps,
+            regime_confidence: 0.0, // enriched by the aggregator
+            timestamp: signal.timestamp.to_rfc3339(),
+        }
+    }
+}
+
+impl From<&Alert> for AlertDto {
+    fn from(alert: &Alert) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            severity: severity_str(alert.severity),
+            kind: format!("{:?}", alert.kind),
+            venue: alert.venue.map(venue_str),
+            message: alert.message.clone(),
+            timestamp: alert.timestamp.to_rfc3339(),
+        }
+    }
+}
+
+/// Builds the rich [`RegimeDto`] from the engine's [`RegimeState`]:
+/// rule-based classification yields only (regime, confidence), so the
+/// per-regime probabilities are derived as `current = confidence`, others
+/// split the remainder evenly (documented MVP approximation).
+#[must_use]
+pub fn regime_dto(state: &RegimeState, interval_ms: u64) -> RegimeDto {
+    let rest = ((1.0 - state.confidence) / 2.0).max(0.0);
+    let (ranging_prob, trending_prob, chaotic_prob) = match state.regime {
+        Regime::Ranging => (state.confidence, rest, rest),
+        Regime::Trending => (rest, state.confidence, rest),
+        Regime::Chaotic => (rest, rest, state.confidence),
+    };
+    RegimeDto {
+        regime: regime_str(state.regime),
+        confidence: state.confidence,
+        spread_mult: state.spread_mult,
+        size_mult: state.size_mult,
+        ranging_prob,
+        trending_prob,
+        chaotic_prob,
+        interval_ms,
+        quote_mode: "NORMAL".to_string(),
+        timestamp: state.timestamp.to_rfc3339(),
+    }
+}
+
+/// Builds the rich [`PositionDto`]. Greeks are MVP linear approximations of
+/// a spot position (delta-1 instrument): `delta_1pct = net_usd * 0.01`,
+/// gamma/vega/theta ~ 0 for spot.
+#[must_use]
+pub fn position_dto(
+    state: &PositionState,
+    inventory_skew_bps: f64,
+    realized_vol_1h_pct: f64,
+) -> PositionDto {
+    let net_eth = to_f64(state.net_eth);
+    let net_usd = to_f64(state.net_usd);
+    let max_eth = to_f64(state.max_allowed_eth);
+    let side = if net_eth > 0.0 {
+        "LONG"
+    } else if net_eth < 0.0 {
+        "SHORT"
+    } else {
+        "FLAT"
+    };
+    let hedge_ratio = if max_eth > 0.0 { -net_eth / max_eth } else { 0.0 };
+    PositionDto {
+        net_eth,
+        net_usd,
+        avg_entry: to_f64(state.avg_entry),
+        max_allowed_eth: max_eth,
+        utilization_pct: state.utilization_pct,
+        inventory_skew_bps,
+        side: side.to_string(),
+        delta_1pct: net_usd * 0.01,
+        gamma_1pct: 0.0,
+        vega_1pct: 0.0,
+        theta_1d: 0.0,
+        hedge_ratio,
+        realized_vol_1h: realized_vol_1h_pct,
+        timestamp: state.timestamp.to_rfc3339(),
+    }
+}
+
+/// Builds [`PnlDto`] from the engine's [`PnLState`] plus the aggregator's
+/// rolling equity curve.
+#[must_use]
+pub fn pnl_dto(state: &PnLState, equity_curve: Vec<SeriesPointDto>) -> PnlDto {
+    PnlDto {
+        realized: to_f64(state.realized),
+        unrealized_mid: to_f64(state.unrealized_mid),
+        fees_paid: to_f64(state.fees_paid),
+        net: to_f64(state.net),
+        spread_capture: to_f64(state.spread_capture),
+        inventory_risk: to_f64(state.inventory_risk),
+        adverse_selection: to_f64(state.adverse_selection),
+        equity_curve,
+        timestamp: state.timestamp.to_rfc3339(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ws_out_encodes_tagged_msgpack_map() {
+        let msg = WsOut::Signal(SignalDto {
+            cum_delta: 1.0,
+            ofi: 0.5,
+            momentum: -0.2,
+            vol_accel: 0.0,
+            spread_bps: 17.0,
+            regime_confidence: 0.64,
+            timestamp: "2026-06-13T00:00:00Z".to_string(),
+        });
+        let bytes = rmp_serde::to_vec_named(&msg).expect("encode");
+        let value: rmp_serde::decode::Error = match rmp_serde::from_slice::<serde_json::Value>(&bytes) {
+            Ok(v) => {
+                assert_eq!(v["type"], "signal");
+                assert_eq!(v["data"]["spread_bps"], 17.0);
+                return;
+            }
+            Err(e) => e,
+        };
+        panic!("decode failed: {value}");
+    }
+
+    #[test]
+    fn phase_space_variant_uses_snake_case_tag() {
+        let msg = WsOut::PhaseSpace(PhaseSpacePointDto {
+            imbalance: 0.1,
+            momentum: 0.2,
+            spread_bps: 12.0,
+            regime: "Ranging".to_string(),
+            timestamp: "2026-06-13T00:00:00Z".to_string(),
+        });
+        let bytes = rmp_serde::to_vec_named(&msg).expect("encode");
+        let v: serde_json::Value = rmp_serde::from_slice(&bytes).expect("decode");
+        assert_eq!(v["type"], "phase_space");
+    }
+}

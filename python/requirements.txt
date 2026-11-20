@@ -1,0 +1,7 @@
+# Python side of the PyO3 bridge (SPEC §1.4, §5.3).
+# Install into the interpreter that PyO3 links against (the one on PATH when
+# bot_core is built/run with `--features ml`). Pinned to compatible ranges.
+numpy>=1.26,<3.0
+scipy>=1.11,<2.0
+scikit-learn>=1.3,<2.0
+joblib>=1.3,<2.0

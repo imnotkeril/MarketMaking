@@ -1,0 +1,124 @@
+# MM Bot — runtime configuration (ТЗ §3.4, ARCHITECTURE §6).
+#
+# Loaded by `bot_core::config::AppConfig::load()` via the `config` crate.
+# Secrets (DB/Redis URLs, JWT secret, control PIN, auth password hash) come
+# from environment variables / `.env` — see `.env.example` — and are layered
+# on top of this file.
+#
+# NOTE (SPEC §2.6 / Page 1 description text): PaperVenueClient uses an
+# optimistic fill assumption (no queue-position modeling) — we assume we are
+# always at the front of the book at our quoted price. This is a documented
+# simplification, not a realistic fill model.
+
+trading:
+  # Liquid pair so the primary venue (Binance) streams a full, fresh book +
+  # dense trade tape. ETH/USDT has far higher volume than ETH/USDC.
+  symbol: "ETH/USDT"
+  # Per-venue symbol spellings for market-data subscriptions.
+  symbols:
+    binance: "ETHUSDT"
+    coinbase: "ETH-USDT"
+    kraken: "ETH/USDT"
+
+execution:
+  # Order-execution backend (§7): "paper" (simulated fills, default) or "live"
+  # (real orders). "live" requires building with `--features live` AND per-venue
+  # API credentials in the environment (see .env.example). Leave as "paper"
+  # unless you intend to trade real funds.
+  mode: "paper"
+
+market_data:
+  # Stale-data threshold (§5.1/§5.4): no update for this long -> alert + pause
+  # quoting for that venue.
+  stale_threshold_ms: 500
+  # L2 depth requested from each venue's public WS feed.
+  orderbook_depth: 20
+  # Rolling trade-tape window retained in memory for signal computation.
+  tape_window_secs: 300
+  reconnect:
+    initial_backoff_secs: 1
+    max_backoff_secs: 60
+    degraded_after_attempts: 5
+    down_after_attempts: 10
+
+signals:
+  # Cumulative delta rolling window (§5.2).
+  cum_delta_window_secs: 60
+  # Order Flow Imbalance: top-N book levels (§5.2).
+  ofi_levels: 5
+  # Trade momentum rolling window (sample count, §5.2).
+  momentum_window_trades: 100
+  # Realized volatility window (sample count) + sampling interval for
+  # annualization (§5.2 vol_accel).
+  vol_window_size: 120
+  vol_sample_interval_secs: 1.0
+  # Large print detector (§5.2).
+  large_print_threshold_eth: "10"
+  large_print_tail_window_secs: 60
+  large_print_tail_threshold: 3
+
+regime:
+  # Optional trained GMM model (§5.3, PyO3 bridge). Produced by
+  # `python/train_regime.py`. When unset (default) OR the file is missing OR
+  # the binary was built without the `ml` feature, the rule-based fallback
+  # below is used. Example: "python/models/regime_gmm.joblib".
+  model_path: null
+  # Rule-based fallback thresholds (§5.3).
+  chaotic_vol_threshold: 0.80
+  trending_momentum_threshold: 0.70
+  # Confidence heuristic: distance-from-threshold normalized to [0.5, 1.0].
+  min_confidence: 0.5
+  max_confidence: 1.0
+  # Regime multiplier table (§5.3).
+  multipliers:
+    ranging:  { spread_mult: 1.0, size_mult: 1.0 }
+    trending: { spread_mult: 1.5, size_mult: 0.7 }
+    chaotic:  { spread_mult: 2.5, size_mult: 0.4 }
+
+quoting:
+  # Quoting cycle interval (§5.4).
+  cycle_interval_ms: 500
+  base_spread_bps: "10"
+  max_skew_bps: "25"
+  quote_size_eth: "0.65"
+  # Avellaneda & Stoikov risk-aversion parameter (§18.1 reference).
+  risk_aversion_gamma: 0.1
+
+risk:
+  max_position_eth: "2.0"
+  daily_loss_limit_usd: "200"
+  max_drawdown_pct: 0.20
+
+paper:
+  fees:
+    binance_maker_bps: "0.0"
+    coinbase_maker_bps: "0.40"
+    kraken_maker_bps: "1.60"
+  latency:
+    binance_placement_ms: 5
+    binance_cancel_ms: 5
+    coinbase_placement_ms: 12
+    coinbase_cancel_ms: 12
+    kraken_placement_ms: 20
+    kraken_cancel_ms: 20
+
+persistence:
+  # PersistenceWriter batch flush interval (ADR-005).
+  flush_interval_ms: 100
+  flush_max_rows: 500
+
+dashboard:
+  host: "0.0.0.0"
+  port: 8080
+  # JWT expiry (SPEC §3 / S-04).
+  jwt_expiry_secs: 3600
+
+health:
+  # HealthMonitor snapshot interval (Page 6).
+  snapshot_interval_secs: 5
+  # Venue pause threshold: pause venue if rolling p50 latency exceeds this
+  # (§5.5).
+  latency_pause_threshold_ms: 200
+
+reconciler:
+  interval_secs: 5

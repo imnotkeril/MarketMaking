@@ -1,0 +1,543 @@
+//! Application configuration loader (ТЗ §3.4, ARCHITECTURE §6).
+//!
+//! Layers `config/config.yaml` (or `$CONFIG_PATH`) with environment
+//! variables (`.env`), validates the result, and exposes a typed
+//! [`AppConfig`]. Per R-04, all money/size values are [`Decimal`].
+
+use std::path::Path;
+
+use config::{Config, Environment, File};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use shared_core::types::{BotError, Venue};
+
+/// Default path to the YAML config file, relative to the process working
+/// directory (overridable via `CONFIG_PATH`).
+const DEFAULT_CONFIG_PATH: &str = "config/config.yaml";
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TradingConfig {
+    pub symbol: String,
+    pub symbols: SymbolMap,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SymbolMap {
+    pub binance: String,
+    pub coinbase: String,
+    pub kraken: String,
+}
+
+impl SymbolMap {
+    /// Returns the venue-native symbol spelling for `venue`.
+    #[must_use]
+    pub fn for_venue(&self, venue: Venue) -> &str {
+        match venue {
+            Venue::Binance => &self.binance,
+            Venue::Coinbase => &self.coinbase,
+            Venue::Kraken => &self.kraken,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReconnectConfig {
+    pub initial_backoff_secs: u64,
+    pub max_backoff_secs: u64,
+    pub degraded_after_attempts: u32,
+    pub down_after_attempts: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MarketDataConfig {
+    pub stale_threshold_ms: u64,
+    pub orderbook_depth: usize,
+    pub tape_window_secs: u64,
+    pub reconnect: ReconnectConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SignalsConfig {
+    pub cum_delta_window_secs: u64,
+    pub ofi_levels: usize,
+    pub momentum_window_trades: usize,
+    pub vol_window_size: usize,
+    pub vol_sample_interval_secs: f64,
+    pub large_print_threshold_eth: Decimal,
+    pub large_print_tail_window_secs: u64,
+    pub large_print_tail_threshold: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RegimeMultiplier {
+    pub spread_mult: f64,
+    pub size_mult: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RegimeMultipliers {
+    pub ranging: RegimeMultiplier,
+    pub trending: RegimeMultiplier,
+    pub chaotic: RegimeMultiplier,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RegimeConfig {
+    pub chaotic_vol_threshold: f64,
+    pub trending_momentum_threshold: f64,
+    pub min_confidence: f64,
+    pub max_confidence: f64,
+    pub multipliers: RegimeMultipliers,
+    /// Optional path to a trained GMM model file (joblib, produced by
+    /// `python/train_regime.py`). When set AND the `ml` feature is compiled
+    /// in AND the file exists, the PyO3 [`crate::regime::classifier::GmmClassifier`]
+    /// is used; otherwise the rule-based fallback (§5.3). Defaults to `None`.
+    #[serde(default)]
+    pub model_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct QuotingConfig {
+    pub cycle_interval_ms: u64,
+    pub base_spread_bps: Decimal,
+    pub max_skew_bps: Decimal,
+    pub quote_size_eth: Decimal,
+    pub risk_aversion_gamma: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RiskConfig {
+    pub max_position_eth: Decimal,
+    pub daily_loss_limit_usd: Decimal,
+    pub max_drawdown_pct: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PaperFeesConfig {
+    pub binance_maker_bps: Decimal,
+    pub coinbase_maker_bps: Decimal,
+    pub kraken_maker_bps: Decimal,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PaperLatencyConfig {
+    pub binance_placement_ms: u64,
+    pub binance_cancel_ms: u64,
+    pub coinbase_placement_ms: u64,
+    pub coinbase_cancel_ms: u64,
+    pub kraken_placement_ms: u64,
+    pub kraken_cancel_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PaperConfig {
+    pub fees: PaperFeesConfig,
+    pub latency: PaperLatencyConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PersistenceConfig {
+    pub flush_interval_ms: u64,
+    pub flush_max_rows: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DashboardConfig {
+    pub host: String,
+    pub port: u16,
+    pub jwt_expiry_secs: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HealthConfig {
+    pub snapshot_interval_secs: u64,
+    pub latency_pause_threshold_ms: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReconcilerConfig {
+    pub interval_secs: u64,
+}
+
+/// Order-execution backend selector (§2, §7). `Paper` (default) routes orders
+/// to the simulated `PaperVenueClient`; `Live` routes to the real exchange
+/// clients (requires the `live` build feature AND per-venue API credentials).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExecutionMode {
+    #[default]
+    Paper,
+    Live,
+}
+
+/// Execution configuration (§7). `mode` defaults to `paper` so an unconfigured
+/// deployment can never accidentally trade live.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExecutionConfig {
+    #[serde(default)]
+    pub mode: ExecutionMode,
+}
+
+impl Default for ExecutionConfig {
+    fn default() -> Self {
+        Self {
+            mode: ExecutionMode::Paper,
+        }
+    }
+}
+
+/// Per-venue live API credentials, loaded from environment (never `config.yaml`).
+/// Each is `None` unless the corresponding `*_API_KEY`/`*_API_SECRET` env vars
+/// are set. Required only when `execution.mode = live` for that venue.
+#[derive(Debug, Clone, Default)]
+pub struct LiveApiKeys {
+    pub binance: Option<(String, String)>,
+    /// `(api_key, api_secret, passphrase?)`.
+    pub coinbase: Option<(String, String, Option<String>)>,
+    pub kraken: Option<(String, String)>,
+}
+
+/// Secrets layered from environment variables (`.env`, SPEC §3, S-01).
+#[derive(Debug, Clone, Deserialize)]
+pub struct SecretsConfig {
+    pub database_url: String,
+    pub redis_url: String,
+    pub auth_password_hash: String,
+    pub jwt_secret: String,
+    pub control_pin: String,
+    /// Live exchange API keys (optional; populated from env in `load_secrets`).
+    #[serde(skip)]
+    pub live_keys: LiveApiKeys,
+}
+
+/// Top-level application configuration (ТЗ §3.4).
+#[derive(Debug, Clone, Deserialize)]
+pub struct AppConfig {
+    pub trading: TradingConfig,
+    #[serde(default)]
+    pub execution: ExecutionConfig,
+    pub market_data: MarketDataConfig,
+    pub signals: SignalsConfig,
+    pub regime: RegimeConfig,
+    pub quoting: QuotingConfig,
+    pub risk: RiskConfig,
+    pub paper: PaperConfig,
+    pub persistence: PersistenceConfig,
+    pub dashboard: DashboardConfig,
+    pub health: HealthConfig,
+    pub reconciler: ReconcilerConfig,
+    #[serde(skip)]
+    pub secrets: Option<SecretsConfig>,
+}
+
+impl AppConfig {
+    /// Loads configuration from `$CONFIG_PATH` (default
+    /// `config/config.yaml`) merged with environment variables, then
+    /// validates it.
+    ///
+    /// # Errors
+    /// Returns [`BotError::ConfigError`] if the file is missing/malformed,
+    /// required env vars are absent, or validation fails.
+    pub fn load() -> Result<Self, BotError> {
+        let config_path =
+            std::env::var("CONFIG_PATH").unwrap_or_else(|_| DEFAULT_CONFIG_PATH.to_string());
+
+        Self::load_from(&config_path)
+    }
+
+    /// Loads configuration from an explicit file path. Split out from
+    /// [`AppConfig::load`] for testability.
+    pub fn load_from(path: impl AsRef<Path>) -> Result<Self, BotError> {
+        let path = path.as_ref();
+
+        let builder = Config::builder().add_source(File::from(path).required(true));
+
+        let raw = builder
+            .build()
+            .map_err(|e| BotError::ConfigError(format!("failed to load {}: {e}", path.display())))?;
+
+        let mut cfg: Self = raw
+            .try_deserialize()
+            .map_err(|e| BotError::ConfigError(format!("failed to parse config: {e}")))?;
+
+        // Per-instance pair override (multi-pair, ADR): `MM_SYMBOL=BTC/USDT`
+        // lets one image serve any pair. Venue-native spellings are derived
+        // from the canonical `BASE/QUOTE` form.
+        if let Ok(symbol) = std::env::var("MM_SYMBOL") {
+            cfg.apply_symbol(&symbol)?;
+        }
+
+        cfg.secrets = Some(Self::load_secrets()?);
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Overrides the trading pair from a canonical `BASE/QUOTE` symbol (e.g.
+    /// `"BTC/USDT"`), deriving each venue's native spelling:
+    /// Binance = no separator (`BTCUSDT`), Coinbase = dash (`BTC-USDT`),
+    /// Kraken = slash (`BTC/USDT`). Returns an error if `symbol` is not
+    /// `BASE/QUOTE`.
+    fn apply_symbol(&mut self, symbol: &str) -> Result<(), BotError> {
+        let parts: Vec<&str> = symbol.split('/').collect();
+        if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+            return Err(BotError::ConfigError(format!(
+                "MM_SYMBOL must be BASE/QUOTE (e.g. ETH/USDT), got {symbol:?}"
+            )));
+        }
+        let (base, quote) = (parts[0].to_uppercase(), parts[1].to_uppercase());
+        self.trading.symbol = format!("{base}/{quote}");
+        self.trading.symbols.binance = format!("{base}{quote}");
+        self.trading.symbols.coinbase = format!("{base}-{quote}");
+        self.trading.symbols.kraken = format!("{base}/{quote}");
+        Ok(())
+    }
+
+    /// Loads the [`SecretsConfig`] from environment variables.
+    fn load_secrets() -> Result<SecretsConfig, BotError> {
+        let env_source = Environment::default();
+        let env_config = Config::builder()
+            .add_source(env_source)
+            .build()
+            .map_err(|e| BotError::ConfigError(format!("failed to read environment: {e}")))?;
+
+        let database_url = env_config
+            .get_string("database_url")
+            .map_err(|_| BotError::ConfigError("DATABASE_URL is required".into()))?;
+        let redis_url = env_config
+            .get_string("redis_url")
+            .map_err(|_| BotError::ConfigError("REDIS_URL is required".into()))?;
+        let auth_password_hash = env_config
+            .get_string("auth_password_hash")
+            .map_err(|_| BotError::ConfigError("AUTH_PASSWORD_HASH is required".into()))?;
+        let jwt_secret = env_config
+            .get_string("jwt_secret")
+            .map_err(|_| BotError::ConfigError("JWT_SECRET is required".into()))?;
+        let control_pin = env_config
+            .get_string("control_pin")
+            .map_err(|_| BotError::ConfigError("CONTROL_PIN is required".into()))?;
+
+        // Live API keys are optional — only needed when execution.mode = live.
+        let opt = |key: &str| env_config.get_string(key).ok();
+        let pair = |k: &str, s: &str| -> Option<(String, String)> {
+            match (opt(k), opt(s)) {
+                (Some(key), Some(secret)) => Some((key, secret)),
+                _ => None,
+            }
+        };
+        let live_keys = LiveApiKeys {
+            binance: pair("binance_api_key", "binance_api_secret"),
+            coinbase: match (opt("coinbase_api_key"), opt("coinbase_api_secret")) {
+                (Some(key), Some(secret)) => Some((key, secret, opt("coinbase_api_passphrase"))),
+                _ => None,
+            },
+            kraken: pair("kraken_api_key", "kraken_api_secret"),
+        };
+
+        Ok(SecretsConfig {
+            database_url,
+            redis_url,
+            auth_password_hash,
+            jwt_secret,
+            control_pin,
+            live_keys,
+        })
+    }
+
+    /// Returns the loaded secrets, or [`BotError::ConfigError`] if
+    /// [`AppConfig::load_from`] has not populated them yet (should not
+    /// happen for configs returned by `load`/`load_from`).
+    pub fn secrets(&self) -> Result<&SecretsConfig, BotError> {
+        self.secrets
+            .as_ref()
+            .ok_or_else(|| BotError::ConfigError("secrets not loaded".to_string()))
+    }
+
+    /// Validates cross-field invariants not expressible via `serde`.
+    fn validate(&self) -> Result<(), BotError> {
+        if self.risk.max_position_eth <= Decimal::ZERO {
+            return Err(BotError::ConfigError(
+                "risk.max_position_eth must be > 0".to_string(),
+            ));
+        }
+        if self.risk.daily_loss_limit_usd <= Decimal::ZERO {
+            return Err(BotError::ConfigError(
+                "risk.daily_loss_limit_usd must be > 0".to_string(),
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.risk.max_drawdown_pct) {
+            return Err(BotError::ConfigError(
+                "risk.max_drawdown_pct must be in [0.0, 1.0]".to_string(),
+            ));
+        }
+        if self.quoting.cycle_interval_ms == 0 {
+            return Err(BotError::ConfigError(
+                "quoting.cycle_interval_ms must be > 0".to_string(),
+            ));
+        }
+        if self.quoting.quote_size_eth <= Decimal::ZERO {
+            return Err(BotError::ConfigError(
+                "quoting.quote_size_eth must be > 0".to_string(),
+            ));
+        }
+        if self.market_data.orderbook_depth == 0 {
+            return Err(BotError::ConfigError(
+                "market_data.orderbook_depth must be > 0".to_string(),
+            ));
+        }
+        if self.market_data.reconnect.initial_backoff_secs == 0 {
+            return Err(BotError::ConfigError(
+                "market_data.reconnect.initial_backoff_secs must be > 0".to_string(),
+            ));
+        }
+        if self.market_data.reconnect.max_backoff_secs < self.market_data.reconnect.initial_backoff_secs {
+            return Err(BotError::ConfigError(
+                "market_data.reconnect.max_backoff_secs must be >= initial_backoff_secs".to_string(),
+            ));
+        }
+        if self.dashboard.port == 0 {
+            return Err(BotError::ConfigError(
+                "dashboard.port must be > 0".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    /// Minimal stand-in for `tempfile` (not a workspace dependency): writes
+    /// to a uniquely-named file in `std::env::temp_dir()` and removes it on
+    /// drop.
+    struct TempFile {
+        path: PathBuf,
+    }
+
+    impl TempFile {
+        fn new(contents: &str) -> Self {
+            let mut path = std::env::temp_dir();
+            path.push(format!("mm_bot_config_test_{}.yaml", uuid::Uuid::new_v4()));
+            let mut f = fs::File::create(&path).expect("create temp config");
+            f.write_all(contents.as_bytes()).expect("write temp config");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    const VALID_YAML: &str = r#"
+trading:
+  symbol: "ETH/USDC"
+  symbols:
+    binance: "ETHUSDC"
+    coinbase: "ETH-USDC"
+    kraken: "ETH/USDC"
+market_data:
+  stale_threshold_ms: 500
+  orderbook_depth: 20
+  tape_window_secs: 300
+  reconnect:
+    initial_backoff_secs: 1
+    max_backoff_secs: 60
+    degraded_after_attempts: 5
+    down_after_attempts: 10
+signals:
+  cum_delta_window_secs: 60
+  ofi_levels: 5
+  momentum_window_trades: 100
+  vol_window_size: 120
+  vol_sample_interval_secs: 1.0
+  large_print_threshold_eth: "10"
+  large_print_tail_window_secs: 60
+  large_print_tail_threshold: 3
+regime:
+  chaotic_vol_threshold: 0.8
+  trending_momentum_threshold: 0.7
+  min_confidence: 0.5
+  max_confidence: 1.0
+  multipliers:
+    ranging: { spread_mult: 1.0, size_mult: 1.0 }
+    trending: { spread_mult: 1.5, size_mult: 0.7 }
+    chaotic: { spread_mult: 2.5, size_mult: 0.4 }
+quoting:
+  cycle_interval_ms: 500
+  base_spread_bps: "10"
+  max_skew_bps: "25"
+  quote_size_eth: "0.65"
+  risk_aversion_gamma: 0.1
+risk:
+  max_position_eth: "2.0"
+  daily_loss_limit_usd: "200"
+  max_drawdown_pct: 0.2
+paper:
+  fees:
+    binance_maker_bps: "0.0"
+    coinbase_maker_bps: "0.40"
+    kraken_maker_bps: "1.60"
+  latency:
+    binance_placement_ms: 5
+    binance_cancel_ms: 5
+    coinbase_placement_ms: 12
+    coinbase_cancel_ms: 12
+    kraken_placement_ms: 20
+    kraken_cancel_ms: 20
+persistence:
+  flush_interval_ms: 100
+  flush_max_rows: 500
+dashboard:
+  host: "0.0.0.0"
+  port: 8080
+  jwt_expiry_secs: 3600
+health:
+  snapshot_interval_secs: 5
+  latency_pause_threshold_ms: 200
+reconciler:
+  interval_secs: 5
+"#;
+
+    #[test]
+    fn loads_valid_config_with_env_secrets() {
+        std::env::set_var("DATABASE_URL", "postgres://test");
+        std::env::set_var("REDIS_URL", "redis://test");
+        std::env::set_var("AUTH_PASSWORD_HASH", "hash");
+        std::env::set_var("JWT_SECRET", "0123456789abcdef");
+        std::env::set_var("CONTROL_PIN", "123456");
+
+        let file = TempFile::new(VALID_YAML);
+        let cfg = AppConfig::load_from(&file.path).expect("load config");
+
+        assert_eq!(cfg.trading.symbol, "ETH/USDC");
+        assert_eq!(cfg.trading.symbols.for_venue(Venue::Binance), "ETHUSDC");
+        assert_eq!(cfg.risk.max_position_eth, Decimal::new(20, 1));
+        assert!(cfg.secrets().is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_max_position() {
+        std::env::set_var("DATABASE_URL", "postgres://test");
+        std::env::set_var("REDIS_URL", "redis://test");
+        std::env::set_var("AUTH_PASSWORD_HASH", "hash");
+        std::env::set_var("JWT_SECRET", "0123456789abcdef");
+        std::env::set_var("CONTROL_PIN", "123456");
+
+        let bad_yaml = VALID_YAML.replace("max_position_eth: \"2.0\"", "max_position_eth: \"0\"");
+        let file = TempFile::new(&bad_yaml);
+        let result = AppConfig::load_from(&file.path);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn missing_file_errors() {
+        let result = AppConfig::load_from("does/not/exist.yaml");
+        assert!(result.is_err());
+    }
+}

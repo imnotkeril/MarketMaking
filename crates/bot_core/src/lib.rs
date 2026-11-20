@@ -1,0 +1,16 @@
+//! `bot_core`: the MM Bot's core async runtime (ТЗ v2.0, ARCHITECTURE.md).
+//!
+//! This crate is built as the `mm_bot` binary (see `src/main.rs`) but
+//! exposes its modules as a library so integration tests and
+//! `dashboard_api` can depend on shared types like [`bus::Bus`] and
+//! [`config::AppConfig`].
+
+pub mod bus;
+pub mod config;
+pub mod market_data;
+pub mod persistence;
+pub mod quoting;
+pub mod regime;
+pub mod risk;
+pub mod routing;
+pub mod signals;

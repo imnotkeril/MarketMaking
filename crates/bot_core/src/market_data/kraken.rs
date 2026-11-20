@@ -1,0 +1,366 @@
+//! Kraken WebSocket v2 market data feed (§5.1, §7).
+//!
+//! Subscribes to the public WS v2 feed (`wss://ws.kraken.com/v2`) `trade`
+//! and `book` channels for `ETH/USDC`, publishes [`Orderbook`]/[`Trade`]
+//! onto the bus, and reconnects with exponential backoff (§7.3) on any
+//! error.
+//!
+//! The `book` channel sends a `snapshot` message first (full top-N book)
+//! then `update` messages (deltas: `(price, qty)` pairs where `qty == 0`
+//! removes the level).
+
+use chrono::Utc;
+use futures_util::{SinkExt, StreamExt};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use shared_core::types::{Level, Orderbook, Side, Trade, Venue};
+use tokio_tungstenite::tungstenite::Message;
+use tracing::{debug, info, warn};
+
+use super::{alert_on_reconnect_attempt, backoff_delay};
+use crate::bus::Bus;
+use crate::config::ReconnectConfig;
+
+const WS_URL: &str = "wss://ws.kraken.com/v2";
+
+/// Runs the Kraken market data feed task until `bus.is_killed()`.
+///
+/// `symbol` is the Kraken-native symbol (e.g. `"ETH/USDC"`).
+pub async fn run(bus: Bus, symbol: String, depth: usize, reconnect_cfg: ReconnectConfig) {
+    let mut attempt: u32 = 0;
+
+    loop {
+        if bus.is_killed() {
+            return;
+        }
+
+        match run_once(&bus, &symbol, depth).await {
+            Ok(()) => {
+                attempt = 0;
+                info!(venue = %Venue::Kraken, "stream ended, reconnecting");
+            }
+            Err(err) => {
+                attempt = attempt.saturating_add(1);
+                warn!(venue = %Venue::Kraken, attempt, error = %err, "feed error, reconnecting");
+                alert_on_reconnect_attempt(&bus, Venue::Kraken, attempt, &reconnect_cfg, &err);
+            }
+        }
+
+        if bus.is_killed() {
+            return;
+        }
+        let delay = backoff_delay(attempt.max(1), &reconnect_cfg);
+        tokio::time::sleep(delay).await;
+    }
+}
+
+async fn run_once(bus: &Bus, symbol: &str, depth: usize) -> Result<(), String> {
+    let (ws_stream, _) = tokio_tungstenite::connect_async(WS_URL)
+        .await
+        .map_err(|e| format!("connect: {e}"))?;
+    info!(venue = %Venue::Kraken, %symbol, "connected");
+
+    let (mut write, mut read) = ws_stream.split();
+
+    let subscribe_trade = SubscribeMessage {
+        method: "subscribe",
+        params: SubscribeParams {
+            channel: "trade",
+            symbol: vec![symbol.to_string()],
+            depth: None,
+        },
+    };
+    let subscribe_book = SubscribeMessage {
+        method: "subscribe",
+        params: SubscribeParams {
+            channel: "book",
+            symbol: vec![symbol.to_string()],
+            depth: Some(depth_to_kraken_depth(depth)),
+        },
+    };
+
+    write
+        .send(Message::Text(
+            serde_json::to_string(&subscribe_trade)
+                .map_err(|e| format!("encode subscribe: {e}"))?
+                .into(),
+        ))
+        .await
+        .map_err(|e| format!("ws send: {e}"))?;
+    write
+        .send(Message::Text(
+            serde_json::to_string(&subscribe_book)
+                .map_err(|e| format!("encode subscribe: {e}"))?
+                .into(),
+        ))
+        .await
+        .map_err(|e| format!("ws send: {e}"))?;
+
+    let mut book = Orderbook {
+        venue: Venue::Kraken,
+        bids: vec![],
+        asks: vec![],
+        timestamp: Utc::now(),
+        sequence: 0,
+    };
+
+    while let Some(msg) = read.next().await {
+        if bus.is_killed() {
+            return Ok(());
+        }
+
+        let msg = msg.map_err(|e| format!("ws read: {e}"))?;
+        match msg {
+            Message::Text(text) => {
+                handle_message(bus, &text, &mut book, depth);
+            }
+            Message::Ping(_) | Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => {}
+            Message::Close(frame) => {
+                return Err(format!("ws closed: {frame:?}"));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Kraken `book` channel `depth` parameter must be one of 10/25/100/500/1000.
+/// Maps our configured depth to the smallest supported value `>= depth`.
+fn depth_to_kraken_depth(depth: usize) -> u32 {
+    if depth <= 10 {
+        10
+    } else if depth <= 25 {
+        25
+    } else if depth <= 100 {
+        100
+    } else if depth <= 500 {
+        500
+    } else {
+        1000
+    }
+}
+
+fn handle_message(bus: &Bus, text: &str, book: &mut Orderbook, depth: usize) {
+    let envelope: ChannelEnvelope = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(e) => {
+            debug!(venue = %Venue::Kraken, error = %e, "failed to parse message");
+            return;
+        }
+    };
+
+    let Some(channel) = envelope.channel.as_deref() else {
+        return;
+    };
+
+    match channel {
+        "trade" => handle_trades(bus, &envelope.data),
+        "book" => handle_book(bus, &envelope, book, depth),
+        _ => {}
+    }
+}
+
+fn handle_trades(bus: &Bus, data: &[serde_json::Value]) {
+    for item in data {
+        let Ok(raw) = serde_json::from_value::<RawTrade>(item.clone()) else {
+            continue;
+        };
+        let side = match raw.side.as_str() {
+            "buy" => Side::Buy,
+            "sell" => Side::Sell,
+            _ => continue,
+        };
+        let timestamp = raw
+            .timestamp
+            .parse::<chrono::DateTime<Utc>>()
+            .unwrap_or_else(|_| Utc::now());
+
+        let trade = Trade {
+            trade_id: raw.trade_id.to_string(),
+            venue: Venue::Kraken,
+            side,
+            size: raw.qty,
+            price: raw.price,
+            timestamp,
+            is_our_fill: false,
+        };
+        let _ = bus.trade_tx.send(trade);
+    }
+}
+
+fn handle_book(bus: &Bus, envelope: &ChannelEnvelope, book: &mut Orderbook, depth: usize) {
+    let Some(msg_type) = envelope.msg_type.as_deref() else {
+        return;
+    };
+
+    match msg_type {
+        "snapshot" => {
+            book.bids.clear();
+            book.asks.clear();
+            for item in &envelope.data {
+                let Ok(raw) = serde_json::from_value::<RawBookSnapshot>(item.clone()) else {
+                    continue;
+                };
+                book.bids = raw.bids.iter().map(|l| Level::new(l.price, l.qty)).collect();
+                book.asks = raw.asks.iter().map(|l| Level::new(l.price, l.qty)).collect();
+                book.bids.sort_by(|a, b| b.price.cmp(&a.price));
+                book.asks.sort_by(|a, b| a.price.cmp(&b.price));
+                book.bids.truncate(depth);
+                book.asks.truncate(depth);
+            }
+        }
+        "update" => {
+            for item in &envelope.data {
+                let Ok(raw) = serde_json::from_value::<RawBookUpdate>(item.clone()) else {
+                    continue;
+                };
+                apply_book_deltas(book, &raw.bids, &raw.asks, depth);
+            }
+        }
+        _ => return,
+    }
+
+    book.timestamp = Utc::now();
+    book.sequence = book.sequence.wrapping_add(1);
+    let _ = bus.orderbook_tx.send(book.clone());
+}
+
+/// Applies `(price, qty)` deltas to `book`: `qty == 0` removes the level,
+/// otherwise inserts/replaces it. Re-sorts and truncates to `depth`.
+fn apply_book_deltas(book: &mut Orderbook, bid_deltas: &[RawLevel], ask_deltas: &[RawLevel], depth: usize) {
+    for delta in bid_deltas {
+        book.bids.retain(|lvl| lvl.price != delta.price);
+        if !delta.qty.is_zero() {
+            book.bids.push(Level::new(delta.price, delta.qty));
+        }
+    }
+    for delta in ask_deltas {
+        book.asks.retain(|lvl| lvl.price != delta.price);
+        if !delta.qty.is_zero() {
+            book.asks.push(Level::new(delta.price, delta.qty));
+        }
+    }
+    book.bids.sort_by(|a, b| b.price.cmp(&a.price));
+    book.asks.sort_by(|a, b| a.price.cmp(&b.price));
+    book.bids.truncate(depth);
+    book.asks.truncate(depth);
+}
+
+#[derive(Debug, Serialize)]
+struct SubscribeMessage {
+    method: &'static str,
+    params: SubscribeParams,
+}
+
+#[derive(Debug, Serialize)]
+struct SubscribeParams {
+    channel: &'static str,
+    symbol: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    depth: Option<u32>,
+}
+
+/// Kraken WS v2 channel envelope. `channel`/`type` are absent on
+/// connection-status / subscription-ack messages, which we ignore.
+#[derive(Debug, Deserialize)]
+struct ChannelEnvelope {
+    #[serde(default)]
+    channel: Option<String>,
+    #[serde(default, rename = "type")]
+    msg_type: Option<String>,
+    #[serde(default)]
+    data: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawTrade {
+    side: String,
+    price: Decimal,
+    qty: Decimal,
+    trade_id: u64,
+    timestamp: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawLevel {
+    price: Decimal,
+    qty: Decimal,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawBookSnapshot {
+    bids: Vec<RawLevel>,
+    asks: Vec<RawLevel>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawBookUpdate {
+    #[serde(default)]
+    bids: Vec<RawLevel>,
+    #[serde(default)]
+    asks: Vec<RawLevel>,
+}
+
+#[cfg(test)]
+mod tests {
+    use rust_decimal_macros::dec;
+
+    use super::*;
+
+    #[test]
+    fn depth_mapping_rounds_up_to_supported_values() {
+        assert_eq!(depth_to_kraken_depth(5), 10);
+        assert_eq!(depth_to_kraken_depth(10), 10);
+        assert_eq!(depth_to_kraken_depth(20), 25);
+        assert_eq!(depth_to_kraken_depth(25), 25);
+        assert_eq!(depth_to_kraken_depth(50), 100);
+        assert_eq!(depth_to_kraken_depth(1000), 1000);
+    }
+
+    #[test]
+    fn apply_book_deltas_inserts_and_removes() {
+        let mut book = Orderbook {
+            venue: Venue::Kraken,
+            bids: vec![Level::new(dec!(2978.40), dec!(1.5))],
+            asks: vec![],
+            timestamp: Utc::now(),
+            sequence: 0,
+        };
+        let bid_deltas = vec![
+            RawLevel { price: dec!(2978.40), qty: dec!(0) },
+            RawLevel { price: dec!(2978.50), qty: dec!(0.5) },
+        ];
+        apply_book_deltas(&mut book, &bid_deltas, &[], 20);
+
+        assert_eq!(book.bids.len(), 1);
+        assert_eq!(book.bids[0].price, dec!(2978.50));
+    }
+
+    #[test]
+    fn snapshot_parses_bids_and_asks() {
+        let json = serde_json::json!({
+            "symbol": "ETH/USDC",
+            "bids": [{"price": "2978.40", "qty": "1.5"}],
+            "asks": [{"price": "2980.10", "qty": "2.0"}]
+        });
+        let raw: RawBookSnapshot = serde_json::from_value(json).expect("parse snapshot");
+        assert_eq!(raw.bids[0].price, dec!(2978.40));
+        assert_eq!(raw.asks[0].price, dec!(2980.10));
+    }
+
+    #[test]
+    fn trade_event_parses() {
+        let json = serde_json::json!({
+            "symbol": "ETH/USDC",
+            "side": "buy",
+            "price": "2978.40",
+            "qty": "1.5",
+            "ord_type": "market",
+            "trade_id": 123,
+            "timestamp": "2024-01-01T00:00:00.000000Z"
+        });
+        let raw: RawTrade = serde_json::from_value(json).expect("parse trade");
+        assert_eq!(raw.side, "buy");
+        assert_eq!(raw.price, dec!(2978.40));
+    }
+}

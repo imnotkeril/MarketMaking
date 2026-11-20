@@ -1,0 +1,43 @@
+[package]
+name = "dashboard_api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "dashboard_api"
+path = "src/lib.rs"
+
+[dependencies]
+shared_core = { path = "../shared_core" }
+
+tokio.workspace = true
+futures-util.workspace = true
+async-trait.workspace = true
+
+axum.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+
+serde.workspace = true
+serde_json.workspace = true
+rmp-serde.workspace = true
+
+rust_decimal.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+sqlx.workspace = true
+
+tracing.workspace = true
+
+jsonwebtoken.workspace = true
+argon2.workspace = true
+
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

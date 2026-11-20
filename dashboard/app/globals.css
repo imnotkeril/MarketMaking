@@ -1,0 +1,80 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --background: #0d0d0d;
+  --foreground: #ffffff;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  color: var(--foreground);
+  background: var(--background);
+  font-family: var(--font-inter), Inter, system-ui, sans-serif;
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* thin scrollbars to match the dense terminal aesthetic */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #2a2a2a #111111;
+}
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+*::-webkit-scrollbar-track {
+  background: #111111;
+}
+*::-webkit-scrollbar-thumb {
+  background: #2a2a2a;
+  border-radius: 3px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: #3a3a3a;
+}
+
+@layer utilities {
+  .text-balance {
+    text-wrap: balance;
+  }
+}
+
+@layer components {
+  /* Panel anatomy per §12.3 */
+  .panel {
+    @apply flex flex-col h-full bg-bg-secondary border border-bg-border rounded-sm overflow-hidden;
+    /* subtle depth so panels read as distinct cards on the near-black canvas */
+    box-shadow: 0 1px 0 0 rgba(255, 255, 255, 0.02) inset, 0 2px 8px -4px rgba(0, 0, 0, 0.6);
+  }
+  .panel-header {
+    @apply flex items-center justify-between px-2.5 py-1.5 border-b border-bg-border shrink-0;
+    /* faint top-lit gradient on the header bar (reference look) */
+    background: linear-gradient(180deg, #1c1c1c 0%, #161616 100%);
+  }
+  .panel-title {
+    @apply font-ui font-semibold text-xs uppercase tracking-wider text-accent;
+  }
+  .panel-title::before {
+    content: "";
+    @apply inline-block w-[3px] h-[11px] mr-2 align-middle rounded-full bg-accent;
+    box-shadow: 0 0 6px 0 rgba(45, 212, 191, 0.5);
+  }
+  .panel-body {
+    @apply flex-1 overflow-auto p-2;
+  }
+  .panel-footer {
+    @apply px-2.5 py-1 border-t border-bg-border text-xs text-text-muted font-data shrink-0;
+  }
+}

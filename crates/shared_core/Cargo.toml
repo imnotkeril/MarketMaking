@@ -1,0 +1,53 @@
+[package]
+name = "shared_core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["venues"]
+# Pure-math/types modules are tokio-free; `venues` pulls in tokio for
+# broadcast subscriptions + sleep-based latency simulation (ADR-001).
+venues = ["tokio", "async-trait", "futures-util"]
+# Live exchange clients (§7): real REST order entry + signed user-data WS.
+# Off by default — MVP ships paper trading only (ADR-001). Pulls in an HTTP
+# client, a WS client, and request-signing crates.
+live = [
+    "venues",
+    "dep:reqwest",
+    "dep:tokio-tungstenite",
+    "dep:hmac",
+    "dep:sha2",
+    "dep:hex",
+    "dep:base64",
+]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+rust_decimal.workspace = true
+rust_decimal_macros.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+tokio = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+
+# Live-only deps (feature `live`).
+reqwest = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+
+[dev-dependencies]
+rmp-serde.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

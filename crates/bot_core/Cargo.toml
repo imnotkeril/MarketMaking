@@ -1,0 +1,66 @@
+[package]
+name = "bot_core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "mm_bot"
+path = "src/main.rs"
+
+[features]
+default = []
+# PyO3/GMM regime classifier path (ADR-006). Off by default — no trained
+# model ships with MVP; RegimeClassifier::new() falls back to rules if the
+# feature is enabled but no model file is present.
+ml = ["pyo3"]
+# Live exchange execution (§7): forwards to shared_core's `live` feature so
+# the real Binance/Coinbase/Kraken clients are compiled in. Off by default —
+# MVP trades on paper.
+live = ["shared_core/live"]
+# Enables integration tests requiring a live TimescaleDB/Redis (ADR-007).
+integration = []
+
+[dependencies]
+shared_core = { path = "../shared_core" }
+dashboard_api = { path = "../dashboard_api" }
+
+tokio.workspace = true
+tokio-util.workspace = true
+futures-util.workspace = true
+async-trait.workspace = true
+
+tokio-tungstenite.workspace = true
+reqwest.workspace = true
+
+serde.workspace = true
+serde_json.workspace = true
+rmp-serde.workspace = true
+
+sqlx.workspace = true
+redis.workspace = true
+
+rust_decimal.workspace = true
+rust_decimal_macros.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+
+tracing.workspace = true
+tracing-subscriber.workspace = true
+prometheus-client.workspace = true
+
+config.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+argon2.workspace = true
+
+rayon.workspace = true
+
+pyo3 = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
