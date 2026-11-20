@@ -1,6 +1,6 @@
 # MM Bot — full stack (ТЗ §16.1). One command brings up everything:
 #   docker compose up --build
-# Then open http://localhost:3000 (dashboard). Login password "admin", PIN 000000.
+# Then open http://localhost:3300 (dashboard; override with MM_DASHBOARD_PORT). Login password "admin", PIN 000000.
 # Backend API/WS: http://localhost:8080. Paper trading by default.
 
 services:
@@ -10,10 +10,10 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-mm_bot}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mm_bot}
       POSTGRES_DB: ${POSTGRES_DB:-mm_bot}
-    # Host port 5433 (5432 may be held by another local project); the bot reaches
-    # it via internal compose DNS `timescaledb:5432` regardless of host mapping.
+    # Host port is configurable (5432/5433 are often held by other local
+    # projects); the bot reaches it via compose DNS `timescaledb:5432`.
     ports:
-      - "5433:5432"
+      - "${MM_TSDB_PORT:-5434}:5432"
     volumes:
       - tsdb_data:/var/lib/postgresql/data
     healthcheck:
@@ -27,7 +27,7 @@ services:
     image: redis:7-alpine
     command: redis-server --appendonly yes
     ports:
-      - "6380:6379"
+      - "${MM_REDIS_PORT:-6380}:6379"
     volumes:
       - redis_data:/data
     restart: unless-stopped
@@ -95,8 +95,9 @@ services:
         NEXT_PUBLIC_DATA_MODE: live
         NEXT_PUBLIC_API_URL: http://localhost:8080
         NEXT_PUBLIC_WS_URL: ws://localhost:8080/ws
+    # Host port configurable: 3000 is commonly taken by other local projects.
     ports:
-      - "3000:3000"
+      - "${MM_DASHBOARD_PORT:-3300}:3000"
     depends_on:
       - bot
     restart: unless-stopped

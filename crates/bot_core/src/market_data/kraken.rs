@@ -23,14 +23,14 @@ use crate::config::ReconnectConfig;
 
 const WS_URL: &str = "wss://ws.kraken.com/v2";
 
-/// Runs the Kraken market data feed task until `bus.is_killed()`.
+/// Runs the Kraken market data feed task until `bus.is_shutdown()`.
 ///
 /// `symbol` is the Kraken-native symbol (e.g. `"ETH/USDC"`).
 pub async fn run(bus: Bus, symbol: String, depth: usize, reconnect_cfg: ReconnectConfig) {
     let mut attempt: u32 = 0;
 
     loop {
-        if bus.is_killed() {
+        if bus.is_shutdown() {
             return;
         }
 
@@ -46,7 +46,7 @@ pub async fn run(bus: Bus, symbol: String, depth: usize, reconnect_cfg: Reconnec
             }
         }
 
-        if bus.is_killed() {
+        if bus.is_shutdown() {
             return;
         }
         let delay = backoff_delay(attempt.max(1), &reconnect_cfg);
@@ -105,7 +105,7 @@ async fn run_once(bus: &Bus, symbol: &str, depth: usize) -> Result<(), String> {
     };
 
     while let Some(msg) = read.next().await {
-        if bus.is_killed() {
+        if bus.is_shutdown() {
             return Ok(());
         }
 

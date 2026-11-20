@@ -8,7 +8,7 @@
 //! multi-row `INSERT` inside its own transaction via `sqlx::query()`
 //! (runtime API — no compile-time DB connection required, per task brief).
 //!
-//! On shutdown (`bus.is_killed()` + all inputs drained), the writer
+//! On shutdown (`bus.is_shutdown()` + all inputs drained), the writer
 //! force-flushes all buffers before returning.
 
 use std::time::Duration;
@@ -99,7 +99,7 @@ impl PersistenceWriter {
         }
     }
 
-    /// Runs the writer loop until `bus.is_killed()`, then force-flushes.
+    /// Runs the writer loop until `bus.is_shutdown()`, then force-flushes.
     pub async fn run(mut self) {
         let mut ticker = tokio::time::interval(Duration::from_millis(self.cfg.flush_interval_ms));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -107,7 +107,7 @@ impl PersistenceWriter {
         info!("persistence writer started");
 
         loop {
-            if self.bus.is_killed() {
+            if self.bus.is_shutdown() {
                 break;
             }
 

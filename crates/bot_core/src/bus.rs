@@ -64,6 +64,11 @@ pub struct Bus {
     /// Current run mode (Running/Paused/Killed), written by control
     /// endpoints, read by the Quoting engine.
     pub mode_state: Arc<RwLock<RunMode>>,
+    /// Process shutdown flag (SIGINT/SIGTERM). Distinct from the kill switch:
+    /// a kill halts quoting/routing and cancels orders, but market data,
+    /// signals, risk/P&L, persistence and the dashboard API keep running so
+    /// the operator can still see the halted state (§8.3).
+    pub shutdown: Arc<AtomicBool>,
 }
 
 /// Receiving half of the order-command pipe. Held by exactly one consumer
@@ -123,6 +128,7 @@ impl Bus {
             health_tx,
             kill_switch: Arc::new(AtomicBool::new(false)),
             mode_state: Arc::new(RwLock::new(RunMode::default())),
+            shutdown: Arc::new(AtomicBool::new(false)),
         };
 
         (
@@ -195,6 +201,17 @@ impl Bus {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// Returns `true` once process shutdown has been requested.
+    #[must_use]
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Requests process shutdown. Idempotent.
+    pub fn trigger_shutdown(&self) {
+        self.shutdown.store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Reads the current run mode.
     pub async fn run_mode(&self) -> RunMode {
         *self.mode_state.read().await
@@ -240,6 +257,10 @@ mod tests {
         assert!(!bus.is_killed());
         bus.trigger_kill_switch();
         assert!(bus.is_killed());
+        // A kill halts trading but is not a process shutdown.
+        assert!(!bus.is_shutdown());
+        bus.trigger_shutdown();
+        assert!(bus.is_shutdown());
     }
 
     #[tokio::test]

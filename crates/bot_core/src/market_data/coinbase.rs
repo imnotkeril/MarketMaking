@@ -25,14 +25,14 @@ use crate::config::ReconnectConfig;
 
 const WS_URL: &str = "wss://advanced-trade-ws.coinbase.com";
 
-/// Runs the Coinbase market data feed task until `bus.is_killed()`.
+/// Runs the Coinbase market data feed task until `bus.is_shutdown()`.
 ///
 /// `product_id` is the Coinbase-native symbol (e.g. `"ETH-USDC"`).
 pub async fn run(bus: Bus, product_id: String, depth: usize, reconnect_cfg: ReconnectConfig) {
     let mut attempt: u32 = 0;
 
     loop {
-        if bus.is_killed() {
+        if bus.is_shutdown() {
             return;
         }
 
@@ -48,7 +48,7 @@ pub async fn run(bus: Bus, product_id: String, depth: usize, reconnect_cfg: Reco
             }
         }
 
-        if bus.is_killed() {
+        if bus.is_shutdown() {
             return;
         }
         let delay = backoff_delay(attempt.max(1), &reconnect_cfg);
@@ -101,7 +101,7 @@ async fn run_once(bus: &Bus, product_id: &str, depth: usize) -> Result<(), Strin
     };
 
     while let Some(msg) = read.next().await {
-        if bus.is_killed() {
+        if bus.is_shutdown() {
             return Ok(());
         }
 

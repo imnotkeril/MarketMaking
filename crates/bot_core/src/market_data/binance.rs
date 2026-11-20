@@ -33,7 +33,7 @@ const SNAPSHOT_LIMIT: usize = 1000;
 /// to show resting walls far from mid, bounded so the broadcast stays cheap.
 const PUBLISH_DEPTH: usize = 200;
 
-/// Runs the Binance market data feed task until `bus.is_killed()`.
+/// Runs the Binance market data feed task until `bus.is_shutdown()`.
 ///
 /// `symbol` is the Binance-native symbol (e.g. `"ETHUSDC"`); it is lowercased
 /// for the WS stream names and uppercased for the REST snapshot.
@@ -44,7 +44,7 @@ pub async fn run(bus: Bus, symbol: String, depth: usize, reconnect_cfg: Reconnec
     let mut attempt: u32 = 0;
 
     loop {
-        if bus.is_killed() {
+        if bus.is_shutdown() {
             return;
         }
 
@@ -60,7 +60,7 @@ pub async fn run(bus: Bus, symbol: String, depth: usize, reconnect_cfg: Reconnec
             }
         }
 
-        if bus.is_killed() {
+        if bus.is_shutdown() {
             return;
         }
         let delay = backoff_delay(attempt.max(1), &reconnect_cfg);
@@ -148,7 +148,7 @@ async fn run_once(bus: &Bus, symbol: &str) -> Result<(), String> {
     let mut expected_next: u64 = 0;
 
     while let Some(msg) = read.next().await {
-        if bus.is_killed() {
+        if bus.is_shutdown() {
             return Ok(());
         }
 

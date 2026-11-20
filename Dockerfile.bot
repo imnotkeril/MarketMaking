@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # mm_bot — Rust backend (paper trading by default, §16.1).
 # Multi-stage: build the release binary, then ship a slim runtime image.
 # Migrations are embedded into the binary at compile time
@@ -14,8 +15,10 @@ COPY crates ./crates
 COPY migrations ./migrations
 
 # Default-features build = paper execution. (Add `--features live` here to bake
-# in the live exchange clients.)
-RUN cargo build --release -p bot_core --bin mm_bot
+# in the live exchange clients.) BuildKit cache mounts keep the cargo registry
+# and target dir between builds, so a source-only change recompiles only our
+# crates instead of the whole dependency tree.
+RUN --mount=type=cache,target=/usr/local/cargo/registry     --mount=type=cache,target=/app/target     cargo build --release -p bot_core --bin mm_bot     && cp target/release/mm_bot /usr/local/bin/mm_bot
 
 # ---- Runtime ----
 FROM debian:bookworm-slim AS runtime
@@ -25,7 +28,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /app/target/release/mm_bot /usr/local/bin/mm_bot
+COPY --from=builder /usr/local/bin/mm_bot /usr/local/bin/mm_bot
 COPY config ./config
 
 ENV CONFIG_PATH=config/config.yaml

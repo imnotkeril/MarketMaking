@@ -134,29 +134,33 @@ async fn main() -> anyhow::Result<()> {
         timestamp: Utc::now(),
     });
 
-    // 14. Kill watcher + signal handling (§16.3)
+    // 14. Kill watcher (§8.3). A kill HALTS trading — quoting/router stop and
+    //     every open order is cancelled — but the process stays up so market
+    //     data, P&L, persistence and the dashboard keep working and the
+    //     operator can see the halted state. Clearing it requires a restart.
     let kill_clients = clients.clone();
     let kill_bus = bus.clone();
-    let kill_task = tokio::spawn(async move {
+    tokio::spawn(async move {
         loop {
+            if kill_bus.is_shutdown() {
+                break;
+            }
             if kill_bus.is_killed() {
+                kill_bus.set_run_mode(RunMode::Killed).await;
                 shutdown_cancel_all(&kill_clients).await;
+                warn!("kill switch active: trading halted, all orders cancelled (restart to resume)");
                 break;
             }
             tokio::time::sleep(Duration::from_millis(KILL_POLL_INTERVAL_MS)).await;
         }
     });
 
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {
-            info!("SIGINT received, shutting down");
-            bus.set_run_mode(RunMode::Killed).await;
-            bus.trigger_kill_switch();
-        }
-        _ = kill_task => {
-            info!("kill switch triggered, shutting down");
-        }
-    }
+    // 15. Process shutdown on SIGINT / SIGTERM (§16.3).
+    wait_for_shutdown_signal().await;
+    info!("shutdown signal received, stopping");
+    bus.set_run_mode(RunMode::Killed).await;
+    bus.trigger_kill_switch();
+    bus.trigger_shutdown();
 
     // Give the kill watcher / cancel-all + persistence flush a moment.
     shutdown_cancel_all(&clients).await;
@@ -172,6 +176,30 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Resolves on SIGINT (Ctrl-C) or, on Unix, SIGTERM (`docker stop`).
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "SIGTERM handler unavailable; waiting for Ctrl-C only");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 /// Minimal `.env` loader (no extra dependency): sets vars from `./.env`
 /// only when they are not already present in the environment.
 fn load_dotenv() {
@@ -185,8 +213,16 @@ fn load_dotenv() {
         }
         if let Some((key, value)) = line.split_once('=') {
             let key = key.trim();
+            // Values may be quoted (docker compose reads the same `.env` and
+            // would otherwise interpolate the `$` in the Argon2 hash).
+            let value = value.trim();
+            let value = value
+                .strip_prefix('\'')
+                .and_then(|v| v.strip_suffix('\''))
+                .or_else(|| value.strip_prefix('"').and_then(|v| v.strip_suffix('"')))
+                .unwrap_or(value);
             if std::env::var_os(key).is_none() {
-                std::env::set_var(key, value.trim());
+                std::env::set_var(key, value);
             }
         }
     }
@@ -375,7 +411,7 @@ fn spawn_signal_and_regime(cfg: &AppConfig, bus: &Bus, classifier: Box<dyn Class
         let mut last_regime: Option<shared_core::types::Regime> = None;
 
         loop {
-            if bus.is_killed() {
+            if bus.is_shutdown() {
                 break;
             }
             tokio::select! {
@@ -479,7 +515,9 @@ fn spawn_risk_publisher(cfg: &AppConfig, bus: &Bus) {
         };
 
         loop {
-            if bus.is_killed() && kill_alerted {
+            // Keep publishing position/P&L after a kill so the dashboard shows
+            // the halted book; only a process shutdown stops this task.
+            if bus.is_shutdown() {
                 break;
             }
             tokio::select! {
@@ -539,7 +577,7 @@ fn spawn_health_sampler(cfg: &AppConfig, bus: &Bus, clients: &HashMap<Venue, Arc
         let mut update_counts: HashMap<Venue, u64> = HashMap::new();
 
         loop {
-            if bus.is_killed() {
+            if bus.is_shutdown() {
                 break;
             }
             tokio::select! {
