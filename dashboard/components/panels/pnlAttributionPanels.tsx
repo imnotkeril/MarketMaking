@@ -14,7 +14,7 @@ import type { Fill, Venue } from "@/types";
 import { cn, fmtNum, fmtUsd } from "@/lib/utils";
 
 const AXIS_TICK = { fill: "#888888", fontSize: 10, fontFamily: "var(--font-jetbrains-mono)" };
-const TOOLTIP = { contentStyle: { background: "#1a1a1a", border: "1px solid #2a2a2a", fontSize: 11 }, labelStyle: { color: "#aaa" } };
+const TOOLTIP = { contentStyle: { background: "#141b26", border: "1px solid #1e2633", fontSize: 11 }, labelStyle: { color: "#aaa" } };
 
 // --- 4.2 Fee Analysis -------------------------------------------------------
 
@@ -52,9 +52,9 @@ export function FeeAnalysis() {
         <div className="flex-1 min-h-0">
           <ResponsiveContainer width="100%" height="100%">
             <BarChart data={byVenue} margin={{ top: 6, right: 6, left: 0, bottom: 0 }}>
-              <CartesianGrid strokeDasharray="2 2" stroke="#1a1a1a" vertical={false} />
-              <XAxis dataKey="venue" tick={AXIS_TICK} axisLine={{ stroke: "#2a2a2a" }} tickLine={false} />
-              <YAxis tick={AXIS_TICK} axisLine={{ stroke: "#2a2a2a" }} tickLine={false} width={40} />
+              <CartesianGrid strokeDasharray="2 2" stroke="#141b26" vertical={false} />
+              <XAxis dataKey="venue" tick={AXIS_TICK} axisLine={{ stroke: "#1e2633" }} tickLine={false} />
+              <YAxis tick={AXIS_TICK} axisLine={{ stroke: "#1e2633" }} tickLine={false} width={40} />
               <Tooltip {...TOOLTIP} />
               <Bar dataKey="fees" fill={COLORS.warn} radius={[2, 2, 0, 0]} />
             </BarChart>
@@ -141,9 +141,9 @@ export function SpreadCaptureDist() {
       <div className="panel-body p-1 relative">
         <ResponsiveContainer width="100%" height="100%">
           <BarChart data={data} margin={{ top: 6, right: 6, left: 0, bottom: 0 }}>
-            <CartesianGrid strokeDasharray="2 2" stroke="#1a1a1a" vertical={false} />
-            <XAxis dataKey="bucket" tick={AXIS_TICK} axisLine={{ stroke: "#2a2a2a" }} tickLine={false} />
-            <YAxis tick={AXIS_TICK} axisLine={{ stroke: "#2a2a2a" }} tickLine={false} width={32} />
+            <CartesianGrid strokeDasharray="2 2" stroke="#141b26" vertical={false} />
+            <XAxis dataKey="bucket" tick={AXIS_TICK} axisLine={{ stroke: "#1e2633" }} tickLine={false} />
+            <YAxis tick={AXIS_TICK} axisLine={{ stroke: "#1e2633" }} tickLine={false} width={32} />
             <Tooltip {...TOOLTIP} />
             <Bar dataKey="count" radius={[2, 2, 0, 0]}>
               {data.map((d, i) => <Cell key={i} fill={d.mid >= 0 ? COLORS.buy : COLORS.sell} />)}

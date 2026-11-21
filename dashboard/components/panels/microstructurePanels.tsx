@@ -19,9 +19,9 @@ import type { Regime, Venue } from "@/types";
 import { fmtNum } from "@/lib/utils";
 
 const AXIS_TICK = { fill: "#888888", fontSize: 10, fontFamily: "var(--font-jetbrains-mono)" };
-const TOOLTIP = { contentStyle: { background: "#1a1a1a", border: "1px solid #2a2a2a", fontSize: 11 }, labelStyle: { color: "#aaa" } };
+const TOOLTIP = { contentStyle: { background: "#141b26", border: "1px solid #1e2633", fontSize: 11 }, labelStyle: { color: "#aaa" } };
 const REGIMES: Regime[] = ["Ranging", "Trending", "Chaotic"];
-const REGIME_COLOR: Record<string, string> = { Ranging: "#9966ff", Trending: COLORS.buy, Chaotic: COLORS.sell };
+const REGIME_COLOR: Record<string, string> = { Ranging: "#a78bfa", Trending: COLORS.buy, Chaotic: COLORS.sell };
 
 function Frame({ title, header, children }: { title: string; header?: React.ReactNode; children: React.ReactNode }) {
   return (
@@ -173,7 +173,7 @@ export function RegimeTransition() {
                     <td style={{ color: REGIME_COLOR[from] }}>{from.slice(0, 4)}</td>
                     {REGIMES.map((to) => {
                       const p = matrix[from][to] / tot;
-                      return <td key={to} className="text-center" style={{ background: `rgba(45,212,191,${p * 0.5})`, color: p > 0.4 ? "#fff" : "#888" }}>{(p * 100).toFixed(0)}%</td>;
+                      return <td key={to} className="text-center" style={{ background: `rgba(240,166,172,${p * 0.5})`, color: p > 0.4 ? "#fff" : "#888" }}>{(p * 100).toFixed(0)}%</td>;
                     })}
                   </tr>
                 );
@@ -218,9 +218,9 @@ export function TradeAutocorrelation() {
     <Frame title="Trade Autocorrelation" header={<span className="font-data text-xs text-text-muted">ACF lag 1-20</span>}>
       <ResponsiveContainer width="100%" height="100%">
         <BarChart data={data} margin={{ top: 6, right: 6, left: 0, bottom: 0 }}>
-          <CartesianGrid strokeDasharray="2 2" stroke="#1a1a1a" vertical={false} />
-          <XAxis dataKey="lag" tick={AXIS_TICK} axisLine={{ stroke: "#2a2a2a" }} tickLine={false} />
-          <YAxis tick={AXIS_TICK} axisLine={{ stroke: "#2a2a2a" }} tickLine={false} width={36} domain={[-1, 1]} />
+          <CartesianGrid strokeDasharray="2 2" stroke="#141b26" vertical={false} />
+          <XAxis dataKey="lag" tick={AXIS_TICK} axisLine={{ stroke: "#1e2633" }} tickLine={false} />
+          <YAxis tick={AXIS_TICK} axisLine={{ stroke: "#1e2633" }} tickLine={false} width={36} domain={[-1, 1]} />
           <Tooltip {...TOOLTIP} />
           <ReferenceLine y={ci} stroke={COLORS.warn} strokeDasharray="3 3" />
           <ReferenceLine y={-ci} stroke={COLORS.warn} strokeDasharray="3 3" />
@@ -304,9 +304,9 @@ export function AdverseSelection() {
     <Frame title="Adverse Selection (by venue)" header={<span className="font-data text-xs text-text-muted">% losing fills</span>}>
       <ResponsiveContainer width="100%" height="100%">
         <BarChart data={data} margin={{ top: 6, right: 6, left: 0, bottom: 0 }}>
-          <CartesianGrid strokeDasharray="2 2" stroke="#1a1a1a" vertical={false} />
-          <XAxis dataKey="venue" tick={AXIS_TICK} axisLine={{ stroke: "#2a2a2a" }} tickLine={false} />
-          <YAxis tick={AXIS_TICK} axisLine={{ stroke: "#2a2a2a" }} tickLine={false} width={36} domain={[0, 100]} />
+          <CartesianGrid strokeDasharray="2 2" stroke="#141b26" vertical={false} />
+          <XAxis dataKey="venue" tick={AXIS_TICK} axisLine={{ stroke: "#1e2633" }} tickLine={false} />
+          <YAxis tick={AXIS_TICK} axisLine={{ stroke: "#1e2633" }} tickLine={false} width={36} domain={[0, 100]} />
           <Tooltip {...TOOLTIP} />
           <Bar dataKey="pct" radius={[2, 2, 0, 0]}>
             {data.map((d, i) => <Cell key={i} fill={d.pct > 50 ? COLORS.sell : COLORS.warn} />)}

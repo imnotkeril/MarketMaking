@@ -6,13 +6,21 @@
 import { useFillStore } from "@/stores/fillStore";
 import { cn, fmtTime, fmtUsd, pnlColor } from "@/lib/utils";
 
+const VENUE_CLS: Record<string, string> = {
+  Binance: "text-warn",
+  Coinbase: "text-info",
+  Kraken: "text-regime-ranging",
+};
+
 export function FillsFeed() {
   const fills = useFillStore((s) => s.fills);
   const totalToday = useFillStore((s) => s.totalToday);
   const winCount = useFillStore((s) => s.winCount);
 
   const winRate = totalToday > 0 ? (winCount / totalToday) * 100 : 0;
-  const avgPnl = fills.length > 0 ? fills.reduce((s, f) => s + (f.pnl ?? 0), 0) / fills.length : 0.13;
+  // average over fills that closed a position (pnl != null); no data -> no number
+  const closed = fills.filter((f) => f.pnl !== null);
+  const avgPnl = closed.length > 0 ? closed.reduce((s, f) => s + (f.pnl ?? 0), 0) / closed.length : null;
 
   return (
     <div className="panel">
@@ -39,9 +47,11 @@ export function FillsFeed() {
                   {f.side === "Buy" ? "BUY" : "SELL"}
                 </td>
                 <td className="px-1.5 py-0.5 text-right text-text-primary">{f.size.toFixed(4)}</td>
-                <td className="px-1.5 py-0.5 text-right text-text-primary">{f.price.toFixed(2)}</td>
-                <td className="px-1.5 py-0.5 text-text-secondary">{f.venue}</td>
-                <td className={cn("px-1.5 py-0.5 text-right font-semibold", pnlColor(f.pnl ?? 0))}>{fmtUsd(f.pnl ?? 0)}</td>
+                <td className="px-1.5 py-0.5 text-right text-text-primary">{f.price.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                <td className={cn("px-1.5 py-0.5", VENUE_CLS[f.venue] ?? "text-text-secondary")}>{f.venue}</td>
+                <td className={cn("px-1.5 py-0.5 text-right font-semibold", f.pnl === null ? "text-text-muted" : pnlColor(f.pnl))}>
+                  {f.pnl === null ? "—" : fmtUsd(f.pnl)}
+                </td>
               </tr>
             ))}
             {fills.length === 0 && (
@@ -57,7 +67,10 @@ export function FillsFeed() {
       <div className="panel-footer flex items-center justify-between">
         <span>Today: <span className="text-text-primary">{totalToday}</span> Fills</span>
         <span>Win Rate: <span className="text-buy">{winRate.toFixed(1)}%</span></span>
-        <span>Avg P&amp;L: <span className={pnlColor(avgPnl)}>{fmtUsd(avgPnl)}</span></span>
+        <span>
+          Avg P&amp;L:{" "}
+          {avgPnl === null ? <span className="text-text-muted">—</span> : <span className={pnlColor(avgPnl)}>{fmtUsd(avgPnl)}</span>}
+        </span>
       </div>
     </div>
   );

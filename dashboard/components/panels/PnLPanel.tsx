@@ -3,12 +3,12 @@
  * Left column: Realized / Unrealized / Fees / Net PnL, then Spread Capture /
  * Inventory Risk / Adverse Selection. Right: equity curve (lightweight-charts
  * line, green up / red down via baseline series, zero baseline).
- * Switcher: TODAY / WEEK / ALL TIME (mock data is identical across ranges —
- * switcher is wired for UI completeness per spec).
+ * Range: TODAY (since 00:00 UTC, the bot's daily-PnL reset) or 24H — both
+ * from the backfilled + live equity history (backfill covers 24h).
  */
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   BaselineSeries,
   createChart,
@@ -21,7 +21,7 @@ import { EmptyState } from "@/components/ui/EmptyState";
 import { usePnlStore } from "@/stores/pnlStore";
 import { cn, fmtUsd, pnlColor } from "@/lib/utils";
 
-const RANGES = ["TODAY", "WEEK", "ALL TIME"] as const;
+const RANGES = ["TODAY", "24H"] as const;
 type Range = (typeof RANGES)[number];
 
 export function PnLPanel() {
@@ -47,11 +47,11 @@ export function PnLPanel() {
     const series = chart.addSeries(BaselineSeries, {
       baseValue: { type: "price", price: 0 },
       topLineColor: COLORS.buy,
-      topFillColor1: "rgba(0,255,136,0.28)",
-      topFillColor2: "rgba(0,255,136,0.05)",
+      topFillColor1: "rgba(61,220,132,0.28)",
+      topFillColor2: "rgba(61,220,132,0.05)",
       bottomLineColor: COLORS.sell,
-      bottomFillColor1: "rgba(255,68,68,0.05)",
-      bottomFillColor2: "rgba(255,68,68,0.28)",
+      bottomFillColor1: "rgba(255,92,92,0.05)",
+      bottomFillColor2: "rgba(255,92,92,0.28)",
       lineWidth: 2,
       priceLineVisible: false,
       lastValueVisible: true,
@@ -73,15 +73,26 @@ export function PnLPanel() {
     };
   }, []);
 
+  const shown = useMemo(() => {
+    const d = new Date();
+    const from = range === "TODAY" ? Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) / 1000 : Date.now() / 1000 - 86_400;
+    let i = 0;
+    while (i < equity.length && equity[i].time < from) i++;
+    return i === 0 ? equity : equity.slice(i);
+  }, [equity, range]);
+
   useEffect(() => {
-    if (equity.length === 0 || !seriesRef.current) return;
-    const data = equity.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }));
-    seriesRef.current.setData(data);
-    if (!fittedRef.current) {
+    fittedRef.current = false;
+  }, [range]);
+
+  useEffect(() => {
+    if (!seriesRef.current) return;
+    seriesRef.current.setData(shown.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+    if (!fittedRef.current && shown.length > 0) {
       chartRef.current?.timeScale().fitContent();
       fittedRef.current = true;
     }
-  }, [equity]);
+  }, [shown]);
 
   const realized = pnl?.realized ?? 0;
   const unrealized = pnl?.unrealized_mid ?? 0;
@@ -124,10 +135,11 @@ export function PnLPanel() {
         </div>
         <div className="flex-1 min-w-0 relative">
           <div ref={containerRef} className="absolute inset-0" />
-          {equity.length === 0 && <EmptyState overlay />}
+          <span className={cn("absolute right-1 top-0 z-10 font-data text-xl font-semibold", pnlColor(net))}>{fmtUsd(net)}</span>
+          {shown.length === 0 && <EmptyState overlay />}
         </div>
       </div>
-      <div className="panel-footer">Equity Curve &mdash; zero baseline, green &gt; 0 / red &lt; 0</div>
+      <div className="panel-footer">Equity curve ({range === "TODAY" ? "today, UTC" : "last 24h"}) &mdash; net PnL, zero baseline</div>
     </div>
   );
 }

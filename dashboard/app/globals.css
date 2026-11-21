@@ -3,8 +3,8 @@
 @tailwind utilities;
 
 :root {
-  --background: #0d0d0d;
-  --foreground: #ffffff;
+  --background: #070a0f;
+  --foreground: #e6e9ef;
 }
 
 * {
@@ -28,17 +28,17 @@ body {
 /* thin scrollbars to match the dense terminal aesthetic */
 * {
   scrollbar-width: thin;
-  scrollbar-color: #2a2a2a #111111;
+  scrollbar-color: #1e2633 #0c1118;
 }
 *::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 *::-webkit-scrollbar-track {
-  background: #111111;
+  background: #0c1118;
 }
 *::-webkit-scrollbar-thumb {
-  background: #2a2a2a;
+  background: #1e2633;
   border-radius: 3px;
 }
 *::-webkit-scrollbar-thumb:hover {
@@ -49,27 +49,25 @@ body {
   .text-balance {
     text-wrap: balance;
   }
+  /* numbers line up in columns everywhere data font is used (ref-2) */
+  .font-data {
+    font-variant-numeric: tabular-nums;
+  }
 }
 
 @layer components {
-  /* Panel anatomy per §12.3 */
+  /* Panel anatomy (ref-2): navy-black card, filled salmon title "tab" */
   .panel {
-    @apply flex flex-col h-full bg-bg-secondary border border-bg-border rounded-sm overflow-hidden;
-    /* subtle depth so panels read as distinct cards on the near-black canvas */
-    box-shadow: 0 1px 0 0 rgba(255, 255, 255, 0.02) inset, 0 2px 8px -4px rgba(0, 0, 0, 0.6);
+    @apply flex flex-col h-full bg-bg-secondary border border-bg-border rounded overflow-hidden;
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.015) inset;
   }
   .panel-header {
-    @apply flex items-center justify-between px-2.5 py-1.5 border-b border-bg-border shrink-0;
-    /* faint top-lit gradient on the header bar (reference look) */
-    background: linear-gradient(180deg, #1c1c1c 0%, #161616 100%);
+    @apply flex items-center justify-between px-2.5 pt-2 pb-1.5 shrink-0;
   }
   .panel-title {
-    @apply font-ui font-semibold text-xs uppercase tracking-wider text-accent;
-  }
-  .panel-title::before {
-    content: "";
-    @apply inline-block w-[3px] h-[11px] mr-2 align-middle rounded-full bg-accent;
-    box-shadow: 0 0 6px 0 rgba(45, 212, 191, 0.5);
+    @apply inline-block font-data font-semibold text-[11px] leading-4 uppercase tracking-wider px-2 py-0.5 rounded-sm whitespace-nowrap;
+    background: #f0a6ac;
+    color: #1a0d10;
   }
   .panel-body {
     @apply flex-1 overflow-auto p-2;

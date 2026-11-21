@@ -35,7 +35,7 @@ export function Sparkline({ data, domain, color = "text-info", className, width 
   return (
     <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} className={cn(color, className)} preserveAspectRatio="none">
       {showZeroLine && (
-        <line x1={0} x2={width} y1={zeroY} y2={zeroY} stroke="#2a2a2a" strokeWidth={1} strokeDasharray="2,2" />
+        <line x1={0} x2={width} y1={zeroY} y2={zeroY} stroke="#1e2633" strokeWidth={1} strokeDasharray="2,2" />
       )}
       <polyline points={points} fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinejoin="round" strokeLinecap="round" />
     </svg>

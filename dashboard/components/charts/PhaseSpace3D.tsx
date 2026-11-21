@@ -24,9 +24,9 @@ import { OrbitControls, Line, Html, Grid } from "@react-three/drei";
 import type { PhaseSpacePoint } from "@/types";
 
 const REGIME_COLOR: Record<string, string> = {
-  Ranging: "#9966ff",
-  Trending: "#00cc66",
-  Chaotic: "#ff6644",
+  Ranging: "#a78bfa",
+  Trending: "#4ade80",
+  Chaotic: "#fb7185",
 };
 
 type Bounds = { min: number; max: number };
@@ -71,7 +71,7 @@ function computeBounds(trail: PhaseSpacePoint[]): { x: Bounds; y: Bounds; z: Bou
 
 /** Faint wireframe edges of the [-1,1]³ cube. */
 function CubeEdges() {
-  const c = "#2a2a2a";
+  const c = "#1e2633";
   const lw = 1;
   // top square (y=1), verticals; the bottom square is covered by the floor grid.
   return (
@@ -108,10 +108,10 @@ function AxisTriad() {
   const o: [number, number, number] = [-1, -1, -1];
   return (
     <group>
-      <Line points={[o, [1, -1, -1]]} color="#2dd4bf" lineWidth={2} />
+      <Line points={[o, [1, -1, -1]]} color="#f0a6ac" lineWidth={2} />
       <Line points={[o, [-1, 1, -1]]} color="#d4a72d" lineWidth={2} />
       <Line points={[o, [-1, -1, 1]]} color="#7a7a7a" lineWidth={2} />
-      <AxisLabel position={[1.18, -1, -1]} color="#2dd4bf">IMB +</AxisLabel>
+      <AxisLabel position={[1.18, -1, -1]} color="#f0a6ac">IMB +</AxisLabel>
       <AxisLabel position={[-1, 1.18, -1]} color="#d4a72d">MOM +</AxisLabel>
       <AxisLabel position={[-1, -1, 1.18]} color="#7a7a7a">SPRD +</AxisLabel>
     </group>

@@ -31,7 +31,7 @@ import type { Fill, Venue } from "@/types";
 import { cn, fmtNum, fmtUsd } from "@/lib/utils";
 
 const TOOLTIP = {
-  contentStyle: { background: "#1a1a1a", border: "1px solid #2a2a2a", fontSize: 11, fontFamily: "var(--font-jetbrains-mono)" },
+  contentStyle: { background: "#141b26", border: "1px solid #1e2633", fontSize: 11, fontFamily: "var(--font-jetbrains-mono)" },
   labelStyle: { color: "#aaaaaa" },
 };
 const AXIS_TICK = { fill: "#888888", fontSize: 10, fontFamily: "var(--font-jetbrains-mono)" };
@@ -114,9 +114,9 @@ export function PnlByHour() {
     <Frame title="P&L by Hour">
       <ResponsiveContainer width="100%" height="100%">
         <ComposedChart data={data} margin={{ top: 6, right: 6, left: 0, bottom: 0 }}>
-          <CartesianGrid strokeDasharray="2 2" stroke="#1a1a1a" vertical={false} />
-          <XAxis dataKey="hour" tick={AXIS_TICK} axisLine={{ stroke: "#2a2a2a" }} tickLine={false} />
-          <YAxis tick={AXIS_TICK} axisLine={{ stroke: "#2a2a2a" }} tickLine={false} width={36} />
+          <CartesianGrid strokeDasharray="2 2" stroke="#141b26" vertical={false} />
+          <XAxis dataKey="hour" tick={AXIS_TICK} axisLine={{ stroke: "#1e2633" }} tickLine={false} />
+          <YAxis tick={AXIS_TICK} axisLine={{ stroke: "#1e2633" }} tickLine={false} width={36} />
           <Tooltip {...TOOLTIP} />
           <Bar dataKey="avg" radius={[2, 2, 0, 0]}>
             {data.map((d, i) => (
@@ -155,9 +155,9 @@ export function WinRateBySize() {
     <Frame title="Win Rate by Fill Size">
       <ResponsiveContainer width="100%" height="100%">
         <BarChart data={data} margin={{ top: 6, right: 6, left: 0, bottom: 0 }}>
-          <CartesianGrid strokeDasharray="2 2" stroke="#1a1a1a" vertical={false} />
-          <XAxis dataKey="label" tick={AXIS_TICK} axisLine={{ stroke: "#2a2a2a" }} tickLine={false} />
-          <YAxis tick={AXIS_TICK} axisLine={{ stroke: "#2a2a2a" }} tickLine={false} width={36} domain={[0, 100]} />
+          <CartesianGrid strokeDasharray="2 2" stroke="#141b26" vertical={false} />
+          <XAxis dataKey="label" tick={AXIS_TICK} axisLine={{ stroke: "#1e2633" }} tickLine={false} />
+          <YAxis tick={AXIS_TICK} axisLine={{ stroke: "#1e2633" }} tickLine={false} width={36} domain={[0, 100]} />
           <Tooltip {...TOOLTIP} />
           <Bar dataKey="winRate" radius={[2, 2, 0, 0]}>
             {data.map((d, i) => (
@@ -202,9 +202,9 @@ export function VenuePerformance() {
     >
       <ResponsiveContainer width="100%" height="100%">
         <BarChart data={data} margin={{ top: 6, right: 6, left: 0, bottom: 0 }}>
-          <CartesianGrid strokeDasharray="2 2" stroke="#1a1a1a" vertical={false} />
-          <XAxis dataKey="venue" tick={AXIS_TICK} axisLine={{ stroke: "#2a2a2a" }} tickLine={false} />
-          <YAxis tick={AXIS_TICK} axisLine={{ stroke: "#2a2a2a" }} tickLine={false} width={40} />
+          <CartesianGrid strokeDasharray="2 2" stroke="#141b26" vertical={false} />
+          <XAxis dataKey="venue" tick={AXIS_TICK} axisLine={{ stroke: "#1e2633" }} tickLine={false} />
+          <YAxis tick={AXIS_TICK} axisLine={{ stroke: "#1e2633" }} tickLine={false} width={40} />
           <Tooltip {...TOOLTIP} />
           <Bar dataKey="value" radius={[2, 2, 0, 0]}>
             {data.map((d, i) => (
@@ -236,9 +236,9 @@ export function FillClustering() {
     <Frame title="Fill Clustering">
       <ResponsiveContainer width="100%" height="100%">
         <ScatterChart margin={{ top: 6, right: 6, left: 0, bottom: 0 }}>
-          <CartesianGrid strokeDasharray="2 2" stroke="#1a1a1a" />
-          <XAxis type="number" dataKey="hour" name="hour" domain={[0, 24]} tick={AXIS_TICK} axisLine={{ stroke: "#2a2a2a" }} tickLine={false} />
-          <YAxis type="number" dataKey="size" name="size" tick={AXIS_TICK} axisLine={{ stroke: "#2a2a2a" }} tickLine={false} width={36} />
+          <CartesianGrid strokeDasharray="2 2" stroke="#141b26" />
+          <XAxis type="number" dataKey="hour" name="hour" domain={[0, 24]} tick={AXIS_TICK} axisLine={{ stroke: "#1e2633" }} tickLine={false} />
+          <YAxis type="number" dataKey="size" name="size" tick={AXIS_TICK} axisLine={{ stroke: "#1e2633" }} tickLine={false} width={36} />
           <ZAxis type="number" dataKey="mag" range={[16, 120]} />
           <Tooltip {...TOOLTIP} cursor={{ strokeDasharray: "3 3" }} />
           <Scatter data={data}>
@@ -385,7 +385,7 @@ export function FillActivityHeatmap() {
       ctx.fillText(days[d], 2, d * ch + ch / 2 + 3);
       for (let hr = 0; hr < 24; hr++) {
         const v = grid[d][hr] / max;
-        ctx.fillStyle = v === 0 ? "#141414" : `rgba(45,212,191,${0.15 + v * 0.85})`;
+        ctx.fillStyle = v === 0 ? "#141414" : `rgba(240,166,172,${0.15 + v * 0.85})`;
         ctx.fillRect(padL + hr * cw + 0.5, d * ch + 0.5, cw - 1, ch - 1);
       }
     }

@@ -7,9 +7,9 @@ import { cn } from "@/lib/utils";
 export type StatusKind = "ok" | "warn" | "down" | "neutral";
 
 const COLORS: Record<StatusKind, string> = {
-  ok: "bg-buy shadow-[0_0_6px_rgba(0,255,136,0.7)]",
+  ok: "bg-buy shadow-[0_0_6px_rgba(61,220,132,0.7)]",
   warn: "bg-warn shadow-[0_0_6px_rgba(255,204,0,0.7)]",
-  down: "bg-sell shadow-[0_0_6px_rgba(255,68,68,0.7)]",
+  down: "bg-sell shadow-[0_0_6px_rgba(255,92,92,0.7)]",
   neutral: "bg-neutral",
 };
 

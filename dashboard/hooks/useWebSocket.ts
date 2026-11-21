@@ -1,14 +1,14 @@
 /**
- * useWebSocket â€” single WS connection, msgpack decode, ref-buffer + rAF
- * batched flush into Zustand stores (ARCHITECTURE Â§5.3).
+ * useWebSocket — single WS connection, msgpack decode, ref-buffer + rAF
+ * batched flush into Zustand stores (ARCHITECTURE §5.3).
  *
  * High-frequency streams (tick 250ms, orderbook 100ms) are accumulated into
- * a mutable ref and flushed once per animation frame â€” caps re-renders at
+ * a mutable ref and flushed once per animation frame — caps re-renders at
  * screen refresh rate without thrashing React on every WS frame.
  *
  * Low-frequency / discrete messages (fill, regime, alert, position, health,
  * quote, pnl, signal, phase_space, per_exchange) go straight to their store's
- * `set()` â€” rare enough that a render per event is fine.
+ * `set()` — rare enough that a render per event is fine.
  *
  * mock|live switch (ADR-009): NEXT_PUBLIC_DATA_MODE=mock substitutes
  * `MockSocket` for `WebSocket`, same onmessage/decode contract.
@@ -76,6 +76,7 @@ async function probeAuth(token: string): Promise<void> {
 
 export function useWebSocket(token: string | null) {
   const wsUrl = usePairStore((s) => s.selected.ws);
+  const pairReady = usePairStore((s) => s.hydrated);
   const statusRef = useRef<ConnectionStatus>("connecting");
   const bufferRef = useRef<HighFreqBuffer>({ tick: null, tradeChunks: [], tradeCount: 0, orderbook: null });
   const everOpenedRef = useRef(false);
@@ -87,9 +88,12 @@ export function useWebSocket(token: string | null) {
   const unmountedRef = useRef(false);
 
   useEffect(() => {
+    // wait for the saved pair to be applied, else we would open (and backfill)
+    // against the default pair's backend first
+    if (!pairReady) return;
     unmountedRef.current = false;
 
-    // rAF flush loop â€” runs once, drains the ref buffer into stores
+    // rAF flush loop — runs once, drains the ref buffer into stores
     const flush = () => {
       const buf = bufferRef.current;
       if (buf.tick) {
@@ -235,7 +239,7 @@ export function useWebSocket(token: string | null) {
           }
         }
         useConnectionStore.getState().setAttempt(reconnectAttemptRef.current + 1);
-        // exponential backoff reconnect (Â§7.3 pattern reused client-side)
+        // exponential backoff reconnect (§7.3 pattern reused client-side)
         const attempt = reconnectAttemptRef.current;
         const delay = Math.min(RECONNECT_BASE_MS * 2 ** attempt, RECONNECT_MAX_MS);
         reconnectAttemptRef.current = attempt + 1;
@@ -254,7 +258,7 @@ export function useWebSocket(token: string | null) {
       sock?.close();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [token, wsUrl]);
+  }, [token, wsUrl, pairReady]);
 
   return statusRef;
 }

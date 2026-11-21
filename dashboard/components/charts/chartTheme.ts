@@ -7,33 +7,33 @@ import { ColorType } from "lightweight-charts";
 export const CHART_OPTIONS: DeepPartial<ChartOptions> = {
   layout: {
     background: { type: ColorType.Solid, color: "transparent" },
-    textColor: "#aaaaaa",
-    fontFamily: "var(--font-jetbrains-mono), JetBrains Mono, monospace",
+    textColor: "#7d8799",
+    fontFamily: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
     fontSize: 10,
   },
   grid: {
-    vertLines: { color: "#1a1a1a" },
-    horzLines: { color: "#1a1a1a" },
+    vertLines: { color: "#141b26" },
+    horzLines: { color: "#141b26" },
   },
   rightPriceScale: {
-    borderColor: "#2a2a2a",
+    borderColor: "#1e2633",
   },
   timeScale: {
-    borderColor: "#2a2a2a",
+    borderColor: "#1e2633",
     timeVisible: true,
     secondsVisible: true,
   },
   crosshair: {
-    vertLine: { color: "#4488ff", labelBackgroundColor: "#4488ff" },
-    horzLine: { color: "#4488ff", labelBackgroundColor: "#4488ff" },
+    vertLine: { color: "#5aa9ff", labelBackgroundColor: "#5aa9ff" },
+    horzLine: { color: "#5aa9ff", labelBackgroundColor: "#5aa9ff" },
   },
 };
 
 export const COLORS = {
-  buy: "#00ff88",
-  sell: "#ff4444",
-  warn: "#ffcc00",
-  info: "#4488ff",
-  neutral: "#888888",
-  muted: "#555555",
+  buy: "#3ddc84",
+  sell: "#ff5c5c",
+  warn: "#fbbf24",
+  info: "#5aa9ff",
+  neutral: "#8b95a7",
+  muted: "#5d6878",
 };

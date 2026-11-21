@@ -1,118 +1,130 @@
 /**
- * Panel 1.7 — Inventory & Risk (§9 Page 1).
- * Position block (net position, max allowed, utilization bar, inventory
- * skew), Greeks block (delta/gamma/vega/theta, hedge ratio, realized vol),
- * Limits block (4 risk limit indicators, green OK / yellow >70% / red >90%).
+ * Panel 1.7 — Inventory & Risk (ref-2 block).
+ * Position (net, max allowed, segmented utilisation bar, inventory skew),
+ * exposure in USD vs the limit (max position × mid), greeks, and four limit
+ * tiles. Limits come from the bot's config (`/api/config` risk section), never
+ * from hardcoded numbers; drawdown is not published by the backend, so its tile
+ * shows the configured limit only.
  */
+"use client";
+
 import { usePositionStore } from "@/stores/positionStore";
 import { usePnlStore } from "@/stores/pnlStore";
+import { useMarketStore } from "@/stores/marketStore";
 import { useUiStore } from "@/stores/uiStore";
 import { useBaseAsset } from "@/hooks/usePair";
-import { ProgressBar } from "@/components/ui/ProgressBar";
-import { cn, fmtBps, fmtUsd } from "@/lib/utils";
+import { useThrottledStore } from "@/hooks/useThrottled";
+import { useRiskLimits } from "@/lib/configApi";
+import { SegBar, Tile, usageColor } from "@/components/ui/Tile";
+import { cn, fmtBps, fmtUsd, pnlColor } from "@/lib/utils";
 
-function limitColor(pct: number): string {
-  if (pct > 90) return "text-sell";
-  if (pct > 70) return "text-warn";
-  return "text-buy";
-}
+const usd0 = (v: number) => `$${Math.abs(v).toLocaleString("en-US", { maximumFractionDigits: 0 })}`;
 
 export function InventoryRisk() {
   const position = usePositionStore((s) => s.current);
-  const base = useBaseAsset();
-
-  const netEth = position?.net_eth ?? 0;
-  const netUsd = position?.net_usd ?? 0;
-  const maxEth = position?.max_allowed_eth ?? 2.0;
-  const utilization = position?.utilization_pct ?? 0;
-  const skewBps = position?.inventory_skew_bps ?? 0;
-  const side = position?.side ?? "FLAT";
   const pnl = usePnlStore((s) => s.current);
   const mode = useUiStore((s) => s.mode);
-  const killSwitchOff = mode !== "Killed";
+  const base = useBaseAsset();
+  const limits = useRiskLimits();
+  const mid = useThrottledStore(() => useMarketStore.getState().lastTick?.mid ?? 0, 1000);
 
-  // Live limit utilisation. Max Position from real inventory utilisation;
-  // drawdown / daily-loss as % of their configured limits (config defaults:
-  // max_drawdown 20%, daily loss $200) derived from live PnL.
-  const dailyLossPct = pnl ? Math.min(100, Math.max(0, (-pnl.net / 200) * 100)) : 0;
-  const limits = [
-    { label: "Max Position", pct: Math.round(utilization) },
-    { label: "Max Drawdown", pct: 0 },
-    { label: "Daily Loss Limit", pct: Math.round(dailyLossPct) },
-  ];
+  if (!position) return null; // gated upstream
+
+  const net = position.net_eth;
+  const maxPos = position.max_allowed_eth > 0 ? position.max_allowed_eth : (limits?.maxPosition ?? 0);
+  const util = position.utilization_pct;
+  const side = position.side;
+  const exposure = Math.abs(net) * mid;
+  const exposureLimit = maxPos * mid;
+  const exposurePct = exposureLimit > 0 ? (exposure / exposureLimit) * 100 : 0;
+  const lossLimit = limits?.dailyLossLimitUsd ?? null;
+  const dailyLossPct = lossLimit && pnl ? Math.max(0, (-pnl.net / lossLimit) * 100) : null;
+  const killed = mode === "Killed";
+  const sideColor = side === "SHORT" ? "text-sell" : side === "LONG" ? "text-buy" : "text-text-secondary";
+  const utilC = usageColor(util);
 
   return (
     <div className="panel">
       <div className="panel-header">
         <h3 className="panel-title">Inventory &amp; Risk</h3>
-        <span className={cn("font-data text-xs font-semibold uppercase", side === "SHORT" ? "text-sell" : side === "LONG" ? "text-buy" : "text-text-secondary")}>
-          {side} {Math.round(utilization)}%
-        </span>
       </div>
-      <div className="panel-body flex flex-col gap-3 font-data text-xs">
-        {/* Position block */}
+      <div className="panel-body flex flex-col gap-2.5 font-data text-xs">
+        {/* position */}
+        <div className="grid grid-cols-[auto_1fr_auto] items-center gap-x-3 gap-y-1.5">
+          <span className="text-text-secondary">Net Position</span>
+          <span className="text-text-primary whitespace-nowrap">
+            {net >= 0 ? "+" : ""}
+            {net.toFixed(3)} {base} {mid > 0 && <span className="text-text-muted">({usd0(exposure)})</span>}
+          </span>
+          <span className={cn("font-semibold uppercase text-right", sideColor)}>
+            {side} {Math.round(util)}%
+          </span>
+          <span className="text-text-secondary">Max Allowed</span>
+          <SegBar pct={util} color={utilC.bg} />
+          <span className="text-text-muted text-right whitespace-nowrap">
+            ±{maxPos.toFixed(maxPos < 1 ? 3 : 1)} {base}
+          </span>
+          <span className="text-warn">Inventory Skew</span>
+          <span className="text-warn col-span-2">{fmtBps(position.inventory_skew_bps)} on ask</span>
+        </div>
+
+        <div className="border-t border-bg-border" />
+
+        {/* exposure */}
         <div className="flex flex-col gap-1">
           <div className="flex items-center justify-between">
-            <span className="text-text-secondary">Net Position</span>
+            <span className="text-text-secondary">Exposure (USD)</span>
             <span className="text-text-primary">
-              {netEth >= 0 ? "+" : ""}
-              {netEth.toFixed(3)} {base} ({fmtUsd(netUsd).replace("+", "")})
+              {usd0(exposure)} <span className="text-text-muted">/ {exposureLimit > 0 ? `${usd0(exposureLimit)} limit` : "—"}</span>
             </span>
           </div>
-          <div className="flex items-center justify-between">
-            <span className="text-text-secondary">Max Allowed</span>
-            <span className="text-text-muted">&plusmn;{maxEth.toFixed(1)} {base}</span>
-          </div>
-          <ProgressBar pct={utilization} />
-          <div className="flex items-center justify-between text-text-muted">
-            <span>Inventory Skew</span>
-            <span className={skewBps >= 0 ? "text-buy" : "text-sell"}>{fmtBps(skewBps)} on ask</span>
+          <div className="flex items-center gap-2">
+            <SegBar pct={exposurePct} blocks={20} color={usageColor(exposurePct).bg} className="flex-1" />
+            <span className={cn("w-9 text-right", usageColor(exposurePct).text)}>{Math.round(exposurePct)}%</span>
           </div>
         </div>
 
         <div className="border-t border-bg-border" />
 
-        {/* Greeks block */}
-        <div className="grid grid-cols-2 gap-x-3 gap-y-1.5">
-          <GreekRow label="Delta (1% move)" value={fmtUsd(position?.delta_1pct ?? 0)} color={pnlSign(position?.delta_1pct ?? 0)} />
-          <GreekRow label="Hedge Ratio (Δ)" value={(position?.hedge_ratio ?? 0).toFixed(2)} />
-          <GreekRow label="Gamma (1% move)" value={fmtUsd(position?.gamma_1pct ?? 0, 4)} color={pnlSign(position?.gamma_1pct ?? 0)} />
-          <GreekRow label="Theta (1d)" value={fmtUsd(position?.theta_1d ?? 0)} color={pnlSign(position?.theta_1d ?? 0)} />
-          <GreekRow label="Vega (1% vol)" value={fmtUsd(position?.vega_1pct ?? 0)} color={pnlSign(position?.vega_1pct ?? 0)} />
-          <GreekRow label="Realized Vol 1h" value={`${(position?.realized_vol_1h ?? 0).toFixed(1)}%`} />
+        {/* greeks */}
+        <div className="grid grid-cols-2 gap-x-4 gap-y-1">
+          <Greek label="Delta (1% move)" value={fmtUsd(position.delta_1pct)} cls={pnlColor(position.delta_1pct)} />
+          <Greek label="Hedge Ratio (Δ)" value={position.hedge_ratio.toFixed(2)} />
+          <Greek label="Gamma (1% move)" value={fmtUsd(position.gamma_1pct, 4)} cls={pnlColor(position.gamma_1pct)} />
+          <Greek label="Theta (1d)" value={fmtUsd(position.theta_1d)} cls={pnlColor(position.theta_1d)} />
+          <Greek label="Vega (1% vol)" value={fmtUsd(position.vega_1pct)} cls={pnlColor(position.vega_1pct)} />
+          <Greek label="Realized Vol (1h)" value={`${position.realized_vol_1h.toFixed(1)}%`} />
         </div>
 
-        <div className="border-t border-bg-border" />
-
-        {/* Limits block */}
-        <div className="grid grid-cols-4 gap-2 text-center">
-          {limits.map((l) => (
-            <div key={l.label} className="flex flex-col gap-0.5">
-              <span className="text-text-muted uppercase text-[10px] leading-tight">{l.label}</span>
-              <span className={cn("font-semibold text-sm", limitColor(l.pct))}>{l.pct}%</span>
-            </div>
-          ))}
-          <div className="flex flex-col gap-0.5">
-            <span className="text-text-muted uppercase text-[10px] leading-tight">Kill Switch</span>
-            <span className={cn("font-semibold text-sm", killSwitchOff ? "text-buy" : "text-sell")}>{killSwitchOff ? "OFF" : "ON"}</span>
-          </div>
+        {/* limits */}
+        <div className="grid grid-cols-4 gap-1.5 mt-auto">
+          <Tile label="Max Position">
+            <span className={cn("text-sm font-semibold", utilC.text)}>{Math.round(util)}%</span>
+          </Tile>
+          <Tile label="Max Drawdown">
+            <span className="text-sm font-semibold text-text-secondary" title="current drawdown is not published by the bot">
+              {limits?.maxDrawdownPct != null ? `≤${Math.round(limits.maxDrawdownPct * 100)}%` : "—"}
+            </span>
+          </Tile>
+          <Tile label="Daily Loss Limit">
+            <span className={cn("text-sm font-semibold", dailyLossPct === null ? "text-text-secondary" : usageColor(dailyLossPct).text)}>
+              {dailyLossPct === null ? "—" : `${Math.round(dailyLossPct)}%`}
+            </span>
+          </Tile>
+          <Tile label="Kill Switch">
+            <span className={cn("text-sm font-semibold", killed ? "text-sell" : "text-buy")}>{killed ? "ON" : "OFF"}</span>
+          </Tile>
         </div>
       </div>
     </div>
   );
 }
 
-function pnlSign(value: number): string {
-  if (value > 0) return "text-buy";
-  if (value < 0) return "text-sell";
-  return "text-text-secondary";
-}
-
-function GreekRow({ label, value, color }: { label: string; value: string; color?: string }) {
+function Greek({ label, value, cls }: { label: string; value: string; cls?: string }) {
   return (
-    <div className="flex items-center justify-between gap-1">
+    <div className="flex items-center justify-between gap-1 min-w-0">
       <span className="text-text-secondary truncate">{label}</span>
-      <span className={cn("text-text-primary whitespace-nowrap", color)}>{value}</span>
+      <span className={cn("text-text-primary whitespace-nowrap", cls)}>{value}</span>
     </div>
   );
 }

@@ -38,7 +38,7 @@ const STATUS_ICON: Record<ComponentStatus, string> = {
 };
 
 const CHART_AXIS = { fill: "#888888", fontSize: 10, fontFamily: "var(--font-jetbrains-mono)" };
-const CHART_TOOLTIP_STYLE = { background: "#1a1a1a", border: "1px solid #2a2a2a", fontSize: 11, fontFamily: "var(--font-jetbrains-mono)" };
+const CHART_TOOLTIP_STYLE = { background: "#141b26", border: "1px solid #1e2633", fontSize: 11, fontFamily: "var(--font-jetbrains-mono)" };
 const LATENCY_ALERT_MS = 200;
 
 function hourLabel(iso: string): string {
@@ -130,15 +130,15 @@ export default function HealthPage() {
         <div className="panel-body p-2">
           <ResponsiveContainer width="100%" height="100%">
             <LineChart data={latencyData} margin={{ top: 4, right: 8, left: 0, bottom: 0 }}>
-              <CartesianGrid strokeDasharray="2 2" stroke="#1a1a1a" vertical={false} />
-              <XAxis dataKey="time" tick={CHART_AXIS} axisLine={{ stroke: "#2a2a2a" }} tickLine={false} minTickGap={32} />
-              <YAxis tick={CHART_AXIS} axisLine={{ stroke: "#2a2a2a" }} tickLine={false} width={36} unit="ms" />
+              <CartesianGrid strokeDasharray="2 2" stroke="#141b26" vertical={false} />
+              <XAxis dataKey="time" tick={CHART_AXIS} axisLine={{ stroke: "#1e2633" }} tickLine={false} minTickGap={32} />
+              <YAxis tick={CHART_AXIS} axisLine={{ stroke: "#1e2633" }} tickLine={false} width={36} unit="ms" />
               <Tooltip contentStyle={CHART_TOOLTIP_STYLE} labelStyle={{ color: "#aaaaaa" }} />
               <Legend wrapperStyle={{ fontSize: 11, fontFamily: "var(--font-ui)" }} />
-              <ReferenceLine y={LATENCY_ALERT_MS} stroke="#ffcc00" strokeDasharray="4 2" strokeOpacity={0.6} />
-              <Line type="monotone" dataKey="Binance" stroke="#4488ff" strokeWidth={1.5} dot={false} isAnimationActive={false} />
-              <Line type="monotone" dataKey="Coinbase" stroke="#00ff88" strokeWidth={1.5} dot={false} isAnimationActive={false} />
-              <Line type="monotone" dataKey="Kraken" stroke="#9966ff" strokeWidth={1.5} dot={false} isAnimationActive={false} />
+              <ReferenceLine y={LATENCY_ALERT_MS} stroke="#fbbf24" strokeDasharray="4 2" strokeOpacity={0.6} />
+              <Line type="monotone" dataKey="Binance" stroke="#5aa9ff" strokeWidth={1.5} dot={false} isAnimationActive={false} />
+              <Line type="monotone" dataKey="Coinbase" stroke="#3ddc84" strokeWidth={1.5} dot={false} isAnimationActive={false} />
+              <Line type="monotone" dataKey="Kraken" stroke="#a78bfa" strokeWidth={1.5} dot={false} isAnimationActive={false} />
             </LineChart>
           </ResponsiveContainer>
         </div>
@@ -214,12 +214,12 @@ export default function HealthPage() {
           <div className="flex-1 min-h-0 mt-1">
             <ResponsiveContainer width="100%" height="100%">
               <LineChart data={resourceData} margin={{ top: 4, right: 8, left: 0, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="2 2" stroke="#1a1a1a" vertical={false} />
-                <XAxis dataKey="time" tick={CHART_AXIS} axisLine={{ stroke: "#2a2a2a" }} tickLine={false} minTickGap={48} />
-                <YAxis tick={CHART_AXIS} axisLine={{ stroke: "#2a2a2a" }} tickLine={false} width={32} />
+                <CartesianGrid strokeDasharray="2 2" stroke="#141b26" vertical={false} />
+                <XAxis dataKey="time" tick={CHART_AXIS} axisLine={{ stroke: "#1e2633" }} tickLine={false} minTickGap={48} />
+                <YAxis tick={CHART_AXIS} axisLine={{ stroke: "#1e2633" }} tickLine={false} width={32} />
                 <Tooltip contentStyle={CHART_TOOLTIP_STYLE} labelStyle={{ color: "#aaaaaa" }} />
-                <Line type="monotone" dataKey="CPU %" stroke="#00ff88" strokeWidth={1.5} dot={false} isAnimationActive={false} />
-                <Line type="monotone" dataKey="Redis Lag ms" stroke="#9966ff" strokeWidth={1.5} dot={false} isAnimationActive={false} />
+                <Line type="monotone" dataKey="CPU %" stroke="#3ddc84" strokeWidth={1.5} dot={false} isAnimationActive={false} />
+                <Line type="monotone" dataKey="Redis Lag ms" stroke="#a78bfa" strokeWidth={1.5} dot={false} isAnimationActive={false} />
               </LineChart>
             </ResponsiveContainer>
           </div>
@@ -234,15 +234,15 @@ export default function HealthPage() {
         <div className="panel-body p-2">
           <ResponsiveContainer width="100%" height="100%">
             <BarChart data={errorData} margin={{ top: 4, right: 8, left: 0, bottom: 0 }}>
-              <CartesianGrid strokeDasharray="2 2" stroke="#1a1a1a" vertical={false} />
-              <XAxis dataKey="hour" tick={CHART_AXIS} axisLine={{ stroke: "#2a2a2a" }} tickLine={false} minTickGap={24} />
-              <YAxis tick={CHART_AXIS} axisLine={{ stroke: "#2a2a2a" }} tickLine={false} width={28} allowDecimals={false} />
+              <CartesianGrid strokeDasharray="2 2" stroke="#141b26" vertical={false} />
+              <XAxis dataKey="hour" tick={CHART_AXIS} axisLine={{ stroke: "#1e2633" }} tickLine={false} minTickGap={24} />
+              <YAxis tick={CHART_AXIS} axisLine={{ stroke: "#1e2633" }} tickLine={false} width={28} allowDecimals={false} />
               <Tooltip contentStyle={CHART_TOOLTIP_STYLE} labelStyle={{ color: "#aaaaaa" }} />
               <Legend wrapperStyle={{ fontSize: 11, fontFamily: "var(--font-ui)" }} />
-              <Bar dataKey="Venue Error" stackId="errors" fill="#ff4444" />
-              <Bar dataKey="Stale Data" stackId="errors" fill="#ffcc00" />
-              <Bar dataKey="Reconciliation" stackId="errors" fill="#4488ff" />
-              <Bar dataKey="Risk Warning" stackId="errors" fill="#9966ff" />
+              <Bar dataKey="Venue Error" stackId="errors" fill="#ff5c5c" />
+              <Bar dataKey="Stale Data" stackId="errors" fill="#fbbf24" />
+              <Bar dataKey="Reconciliation" stackId="errors" fill="#5aa9ff" />
+              <Bar dataKey="Risk Warning" stackId="errors" fill="#a78bfa" />
             </BarChart>
           </ResponsiveContainer>
         </div>

@@ -51,9 +51,9 @@ function tapeWindow(now: number, ms: number) {
 }
 
 const METRICS: MetricDef[] = [
-  { key: "tradevol", label: "TRADE VOL", color: "#4488ff", sample: ({ now }) => tapeWindow(now, 1000).notional },
-  { key: "printspeed", label: "PRINT SPEED", color: "#ffcc00", sample: ({ now }) => tapeWindow(now, 1000).count },
-  { key: "printvol", label: "PRINT VOL 5s", color: "#9966ff", sample: ({ now }) => tapeWindow(now, 5000).notional },
+  { key: "tradevol", label: "TRADE VOL", color: "#5aa9ff", sample: ({ now }) => tapeWindow(now, 1000).notional },
+  { key: "printspeed", label: "PRINT SPEED", color: "#fbbf24", sample: ({ now }) => tapeWindow(now, 1000).count },
+  { key: "printvol", label: "PRINT VOL 5s", color: "#a78bfa", sample: ({ now }) => tapeWindow(now, 5000).notional },
   {
     key: "vol",
     label: "VOLATILITY",

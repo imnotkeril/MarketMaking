@@ -23,10 +23,10 @@ function median(sorted: number[]): number {
 }
 
 const COL = {
-  buyDim: "rgba(0,255,136,0.35)",
-  sellDim: "rgba(255,68,68,0.35)",
-  buyHot: "#00ff88",
-  sellHot: "#ff4444",
+  buyDim: "rgba(61,220,132,0.35)",
+  sellDim: "rgba(255,92,92,0.35)",
+  buyHot: "#3ddc84",
+  sellHot: "#ff5c5c",
 };
 
 export function PrintHistogram() {

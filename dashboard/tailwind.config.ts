@@ -12,30 +12,30 @@ const config: Config = {
       colors: {
         // §12.1 background scale
         bg: {
-          primary: "#0d0d0d",
-          secondary: "#111111",
-          tertiary: "#1a1a1a",
-          border: "#2a2a2a",
+          primary: "#070a0f",
+          secondary: "#0c1118",
+          tertiary: "#141b26",
+          border: "#1e2633",
         },
         // semantic trading colors
-        buy: "#00ff88",
-        sell: "#ff4444",
-        warn: "#ffcc00",
-        info: "#4488ff",
-        // teal accent for panel titles / accent bars (reference look)
-        accent: "#2dd4bf",
-        neutral: "#888888",
+        buy: "#3ddc84",
+        sell: "#ff5c5c",
+        warn: "#fbbf24",
+        info: "#5aa9ff",
+        // salmon accent: filled panel-title "tabs" (ref-2)
+        accent: "#f0a6ac",
+        neutral: "#8b95a7",
         // regime colors
         regime: {
-          ranging: "#9966ff",
-          trending: "#00cc66",
-          chaotic: "#ff6644",
+          ranging: "#a78bfa",
+          trending: "#4ade80",
+          chaotic: "#fb7185",
         },
         // text scale
         text: {
-          primary: "#ffffff",
-          secondary: "#aaaaaa",
-          muted: "#555555",
+          primary: "#e6e9ef",
+          secondary: "#9aa4b2",
+          muted: "#5d6878",
         },
       },
       fontFamily: {

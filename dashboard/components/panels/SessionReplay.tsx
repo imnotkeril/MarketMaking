@@ -78,7 +78,7 @@ export function SessionReplay() {
     const markers: SeriesMarker<Time>[] = fills.map((f) => ({
       time: Math.floor(new Date(f.timestamp).getTime() / 1000) as UTCTimestamp,
       position: f.side === "Buy" ? "belowBar" : "aboveBar",
-      color: f.side === "Buy" ? COLORS.info : "#ff6699",
+      color: f.side === "Buy" ? COLORS.info : "#f472b6",
       shape: "circle",
     }));
     markersRef.current?.setMarkers(markers);

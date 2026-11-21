@@ -30,9 +30,9 @@ const PhaseSpace3D = dynamic(() => import("@/components/charts/PhaseSpace3D").th
 });
 
 const REGIME_COLOR: Record<Regime, string> = {
-  Ranging: "#9966ff",
-  Trending: "#00cc66",
-  Chaotic: "#ff6644",
+  Ranging: "#a78bfa",
+  Trending: "#4ade80",
+  Chaotic: "#fb7185",
 };
 
 type ViewMode = "2D" | "3D";
@@ -71,14 +71,14 @@ export function PhaseSpace() {
         {view === "2D" ? (
           <ResponsiveContainer width="100%" height="100%">
             <ScatterChart margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
-              <CartesianGrid strokeDasharray="2 2" stroke="#1a1a1a" />
+              <CartesianGrid strokeDasharray="2 2" stroke="#141b26" />
               <XAxis
                 type="number"
                 dataKey="x"
                 name="Imbalance"
                 domain={[-1, 1]}
                 tick={{ fill: "#888888", fontSize: 10, fontFamily: "var(--font-jetbrains-mono)" }}
-                axisLine={{ stroke: "#2a2a2a" }}
+                axisLine={{ stroke: "#1e2633" }}
                 tickLine={false}
                 label={{ value: "IMBALANCE", position: "insideBottom", offset: -2, fill: "#555555", fontSize: 10 }}
               />
@@ -88,20 +88,20 @@ export function PhaseSpace() {
                 name="Momentum"
                 domain={[-1, 1]}
                 tick={{ fill: "#888888", fontSize: 10, fontFamily: "var(--font-jetbrains-mono)" }}
-                axisLine={{ stroke: "#2a2a2a" }}
+                axisLine={{ stroke: "#1e2633" }}
                 tickLine={false}
                 width={32}
                 label={{ value: "MOMENTUM", angle: -90, position: "insideLeft", fill: "#555555", fontSize: 10 }}
               />
               <ZAxis range={[24, 24]} />
-              <ReferenceLine x={0} stroke="#2a2a2a" />
-              <ReferenceLine y={0} stroke="#2a2a2a" />
+              <ReferenceLine x={0} stroke="#1e2633" />
+              <ReferenceLine y={0} stroke="#1e2633" />
               <Tooltip
-                contentStyle={{ background: "#1a1a1a", border: "1px solid #2a2a2a", fontSize: 11, fontFamily: "var(--font-jetbrains-mono)" }}
+                contentStyle={{ background: "#141b26", border: "1px solid #1e2633", fontSize: 11, fontFamily: "var(--font-jetbrains-mono)" }}
                 labelStyle={{ color: "#aaaaaa" }}
                 formatter={(value, name) => [typeof value === "number" ? value.toFixed(3) : String(value), String(name)]}
               />
-              <Scatter data={points} fill="#9966ff" isAnimationActive={false}>
+              <Scatter data={points} fill="#a78bfa" isAnimationActive={false}>
                 {points.map((p, i) => (
                   <Cell
                     key={i}

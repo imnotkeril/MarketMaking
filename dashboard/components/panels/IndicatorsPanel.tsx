@@ -180,7 +180,7 @@ function MiniIndicator({ def, onRemove }: { def: IndicatorDef; onRemove: () => v
     if (!c) return;
     const chart = createChart(c, { ...CHART_OPTIONS, width: c.clientWidth, height: c.clientHeight, timeScale: { ...CHART_OPTIONS.timeScale, visible: false } });
     seriesRef.current = def.signed
-      ? chart.addSeries(BaselineSeries, { baseValue: { type: "price", price: 0 }, topLineColor: COLORS.buy, topFillColor1: "rgba(0,255,136,0.25)", topFillColor2: "rgba(0,255,136,0.04)", bottomLineColor: COLORS.sell, bottomFillColor1: "rgba(255,68,68,0.04)", bottomFillColor2: "rgba(255,68,68,0.25)", lineWidth: 2, priceLineVisible: false, lastValueVisible: false })
+      ? chart.addSeries(BaselineSeries, { baseValue: { type: "price", price: 0 }, topLineColor: COLORS.buy, topFillColor1: "rgba(61,220,132,0.25)", topFillColor2: "rgba(61,220,132,0.04)", bottomLineColor: COLORS.sell, bottomFillColor1: "rgba(255,92,92,0.04)", bottomFillColor2: "rgba(255,92,92,0.25)", lineWidth: 2, priceLineVisible: false, lastValueVisible: false })
       : chart.addSeries(LineSeries, { color: def.color, lineWidth: 2, priceLineVisible: false, lastValueVisible: false });
     chartRef.current = chart;
     const ro = new ResizeObserver(() => chart.applyOptions({ width: c.clientWidth, height: c.clientHeight }));

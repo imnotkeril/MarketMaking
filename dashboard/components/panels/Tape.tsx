@@ -1,53 +1,111 @@
 /**
- * Panel 1.5 — Tape (§9 Page 1, right column, full height).
- * Columns: TIME | SIDE | SIZE | PRICE | EXCH | AGGRESSOR | OURS? | P&L | FLAGS
- * Filter: ALL / LARGE ONLY / OURS ONLY. Our fills highlighted; LARGE (>10 ETH)
- * gets a yellow border, !! LARGE (>50 ETH) gets a red border + bold.
- * Auto-scroll, pause on hover. Click row -> highlight bubble in Print Chart
- * (selection broadcast via local state; cross-panel wiring is a stretch goal,
- * so this records the selected trade_id for future use).
+ * Panel 1.5 — Tape (ref-1).
+ * Market prints from the tick stream merged with OUR paper fills (fillStore),
+ * newest first. Columns: TIME | SIDE | SIZE | PRICE | EXCH | AGGRESSOR | OURS? |
+ * P&L | FLAGS.
+ * - Aggressor of a market print = its side (buy lifts the ask, sell hits the
+ *   bid); our fills are passive (maker) by construction.
+ * - LARGE tiers use USD notional against the shared threshold (uiStore):
+ *   LARGE >= threshold, !! LARGE >= 5x threshold — same meaning for every pair.
+ * Filter ALL / LARGE ONLY / OURS ONLY; the feed freezes while hovered.
  */
 "use client";
 
 import { useMemo, useRef, useState } from "react";
 import { useMarketStore } from "@/stores/marketStore";
+import { useFillStore } from "@/stores/fillStore";
+import { fmtUsdCompact, useUiStore } from "@/stores/uiStore";
 import { useBaseAsset } from "@/hooks/usePair";
-import { cn, fmtTime } from "@/lib/utils";
-import type { Trade } from "@/types";
+import { cn, fmtTime, fmtUsd, pnlColor } from "@/lib/utils";
+import type { Fill, Trade } from "@/types";
 
 type Filter = "ALL" | "LARGE" | "OURS";
 
-const LARGE_THRESHOLD = 10; // ETH
-const XLARGE_THRESHOLD = 50; // ETH
 const MAX_VISIBLE_ROWS = 80; // cap DOM rows — only the top of the feed is visible
+const XLARGE_MULT = 5;
 
-function aggressorLabel(t: Trade): string {
-  // aggressor side hit the opposite resting side; "Aggressive (Hit)" / "Passive (Hit)"
-  // is illustrative — derive a stable pseudo-flag from trade_id parity.
-  const aggressive = t.trade_id.charCodeAt(0) % 2 === 0;
-  return aggressive ? "Aggressive (Hit)" : "Passive (Hit)";
+interface Row {
+  key: string;
+  t: number;
+  iso: string;
+  buy: boolean;
+  size: number;
+  price: number;
+  usd: number;
+  venue: string;
+  ours: boolean;
+  pnl: number | null;
+}
+
+const VENUE_CLS: Record<string, string> = {
+  Binance: "text-warn",
+  Coinbase: "text-info",
+  Kraken: "text-regime-ranging",
+};
+
+function tradeRow(t: Trade): Row {
+  return {
+    key: `t:${t.venue}:${t.trade_id}`,
+    t: Date.parse(t.timestamp),
+    iso: t.timestamp,
+    buy: t.side === "Buy",
+    size: t.size,
+    price: t.price,
+    usd: t.size * t.price,
+    venue: t.venue,
+    ours: t.is_our_fill,
+    pnl: null,
+  };
+}
+
+function fillRow(f: Fill): Row {
+  return {
+    key: `f:${f.fill_id}`,
+    t: Date.parse(f.timestamp),
+    iso: f.timestamp,
+    buy: f.side === "Buy",
+    size: f.size,
+    price: f.price,
+    usd: f.size * f.price,
+    venue: f.venue,
+    ours: true,
+    pnl: f.pnl,
+  };
 }
 
 export function Tape() {
   const liveTape = useMarketStore((s) => s.tape);
+  const fills = useFillStore((s) => s.fills);
+  const largeUsd = useUiStore((s) => s.largePrintUsd);
   const base = useBaseAsset();
   const [filter, setFilter] = useState<Filter>("ALL");
   const [selected, setSelected] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
-  const frozenRef = useRef<Trade[]>([]);
+  const frozenRef = useRef<Row[]>([]);
+
+  const merged = useMemo(() => {
+    const trades = liveTape.map(tradeRow);
+    // our fills inside the tape's time span (or the latest ones when no tape yet)
+    const oldest = trades.length ? trades[trades.length - 1].t : -Infinity;
+    const ours: Row[] = [];
+    for (const f of fills) {
+      const r = fillRow(f);
+      if (r.t < oldest || ours.length >= MAX_VISIBLE_ROWS) break; // fills are newest-first
+      ours.push(r);
+    }
+    return [...trades, ...ours].sort((a, b) => b.t - a.t);
+  }, [liveTape, fills]);
 
   // Freeze the feed on hover so rows stop scrolling while the user reads them.
-  const tape = paused ? frozenRef.current : liveTape;
+  const all = paused ? frozenRef.current : merged;
 
-  const rows = useMemo(() => {
-    return tape
-      .filter((t) => {
-        if (filter === "LARGE") return t.size > LARGE_THRESHOLD;
-        if (filter === "OURS") return t.is_our_fill;
-        return true;
-      })
-      .slice(0, MAX_VISIBLE_ROWS);
-  }, [tape, filter]);
+  const rows = useMemo(
+    () =>
+      all
+        .filter((r) => (filter === "LARGE" ? r.usd >= largeUsd : filter === "OURS" ? r.ours : true))
+        .slice(0, MAX_VISIBLE_ROWS),
+    [all, filter, largeUsd],
+  );
 
   return (
     <div className="panel">
@@ -71,17 +129,17 @@ export function Tape() {
       <div
         className="panel-body p-0 overflow-auto"
         onMouseEnter={() => {
-          frozenRef.current = liveTape;
+          frozenRef.current = merged;
           setPaused(true);
         }}
         onMouseLeave={() => setPaused(false)}
       >
         <table className="w-full font-data text-xs border-collapse">
-          <thead className="sticky top-0 bg-bg-tertiary z-10">
-            <tr className="text-text-muted uppercase tracking-wide">
+          <thead className="sticky top-0 bg-bg-secondary z-10">
+            <tr className="text-text-muted uppercase tracking-wide border-b border-bg-border">
               <th className="text-left font-normal px-1.5 py-1">Time</th>
               <th className="text-left font-normal px-1.5 py-1">Side</th>
-              <th className="text-right font-normal px-1.5 py-1">Size</th>
+              <th className="text-right font-normal px-1.5 py-1">Size ({base})</th>
               <th className="text-right font-normal px-1.5 py-1">Price</th>
               <th className="text-left font-normal px-1.5 py-1">Exch</th>
               <th className="text-left font-normal px-1.5 py-1">Aggressor</th>
@@ -91,40 +149,51 @@ export function Tape() {
             </tr>
           </thead>
           <tbody>
-            {rows.map((t) => {
-              const isXLarge = t.size > XLARGE_THRESHOLD;
-              const isLarge = t.size > LARGE_THRESHOLD;
+            {rows.map((r) => {
+              const isXLarge = r.usd >= largeUsd * XLARGE_MULT;
+              const isLarge = r.usd >= largeUsd;
               return (
                 <tr
-                  key={t.trade_id}
-                  onClick={() => setSelected(t.trade_id)}
+                  key={r.key}
+                  onClick={() => setSelected(r.key)}
                   className={cn(
-                    "border-b border-bg-border/60 cursor-pointer transition-colors",
-                    t.is_our_fill && "bg-info/5",
-                    selected === t.trade_id && "bg-info/15",
-                    isXLarge && "border-l-2 border-l-sell font-bold",
-                    !isXLarge && isLarge && "border-l-2 border-l-warn",
-                    "hover:bg-bg-tertiary/60",
+                    "border-b border-bg-border/50 cursor-pointer transition-colors",
+                    r.ours && "bg-buy/[0.07]",
+                    isLarge && !r.ours && "bg-warn/[0.08]",
+                    selected === r.key && "bg-info/15",
+                    "hover:bg-bg-tertiary/70",
                   )}
                 >
-                  <td className="px-1.5 py-0.5 text-text-secondary whitespace-nowrap">{fmtTime(t.timestamp)}</td>
-                  <td className={cn("px-1.5 py-0.5 font-semibold", t.side === "Buy" ? "text-buy" : "text-sell")}>
-                    {t.side === "Buy" ? "BUY" : "SELL"}
+                  <td className="px-1.5 py-0.5 text-text-secondary whitespace-nowrap">{fmtTime(r.iso)}</td>
+                  <td className={cn("px-1.5 py-0.5 font-semibold", r.buy ? "text-buy" : "text-sell")}>{r.buy ? "BUY" : "SELL"}</td>
+                  <td className={cn("px-1.5 py-0.5 text-right", isLarge ? "text-text-primary font-semibold" : "text-text-primary")}>
+                    {r.size.toFixed(4)}
                   </td>
-                  <td className="px-1.5 py-0.5 text-right text-text-primary">{t.size.toFixed(4)}</td>
-                  <td className="px-1.5 py-0.5 text-right text-text-primary">{t.price.toFixed(2)}</td>
-                  <td className="px-1.5 py-0.5 text-text-secondary">{t.venue}</td>
-                  <td className="px-1.5 py-0.5 text-text-muted whitespace-nowrap">{aggressorLabel(t)}</td>
+                  <td className="px-1.5 py-0.5 text-right text-text-primary">
+                    {r.price.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </td>
+                  <td className={cn("px-1.5 py-0.5", VENUE_CLS[r.venue] ?? "text-text-secondary")}>{r.venue}</td>
+                  <td className="px-1.5 py-0.5 whitespace-nowrap">
+                    {r.ours ? (
+                      <span className="text-buy">Passive (maker)</span>
+                    ) : (
+                      <span className={r.buy ? "text-buy/80" : "text-sell/80"}>{r.buy ? "Lift ask" : "Hit bid"}</span>
+                    )}
+                  </td>
                   <td className="px-1.5 py-0.5 text-center">
-                    {t.is_our_fill ? <span className="text-info font-semibold">FILL</span> : <span className="text-text-muted">&mdash;</span>}
+                    {r.ours ? <span className="text-buy font-semibold">✓ FILL</span> : <span className="text-text-muted">—</span>}
                   </td>
-                  <td className="px-1.5 py-0.5 text-right text-text-muted">&mdash;</td>
-                  <td className="px-1.5 py-0.5">
+                  <td className={cn("px-1.5 py-0.5 text-right", r.pnl === null ? "text-text-muted" : pnlColor(r.pnl))}>
+                    {r.pnl === null ? "—" : fmtUsd(r.pnl)}
+                  </td>
+                  <td className="px-1.5 py-0.5 whitespace-nowrap">
                     {isXLarge ? (
                       <span className="text-sell font-bold">!! LARGE</span>
                     ) : isLarge ? (
                       <span className="text-warn">LARGE</span>
-                    ) : null}
+                    ) : (
+                      <span className="text-text-muted">—</span>
+                    )}
                   </td>
                 </tr>
               );
@@ -132,18 +201,19 @@ export function Tape() {
             {rows.length === 0 && (
               <tr>
                 <td colSpan={9} className="px-1.5 py-4 text-center text-text-muted font-ui text-sm">
-                  No trades yet
+                  {filter === "ALL" ? "No trades yet" : filter === "LARGE" ? "No large prints in the feed" : "No fills of ours in the feed"}
                 </td>
               </tr>
             )}
           </tbody>
         </table>
       </div>
-      <div className="panel-footer flex items-center justify-between">
-        <span>{rows.length} trades {paused && <span className="text-warn">(paused)</span>}</span>
+      <div className="panel-footer flex items-center justify-between gap-2">
         <span>
-          <span className="text-warn">LARGE</span> &gt; {LARGE_THRESHOLD} {base} &nbsp;
-          <span className="text-sell font-bold">!! LARGE</span> &gt; {XLARGE_THRESHOLD} {base}
+          Aggressor: <span className="text-buy">Lift ask</span> = buyer took liquidity, <span className="text-sell">Hit bid</span> = seller
+        </span>
+        <span className="shrink-0">
+          LARGE ≥ {fmtUsdCompact(largeUsd)} · !! ≥ {fmtUsdCompact(largeUsd * XLARGE_MULT)}
         </span>
       </div>
     </div>

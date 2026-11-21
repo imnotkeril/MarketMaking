@@ -45,11 +45,11 @@ export function CumulativeDelta() {
     const series = chart.addSeries(BaselineSeries, {
       baseValue: { type: "price", price: 0 },
       topLineColor: COLORS.buy,
-      topFillColor1: "rgba(0,255,136,0.28)",
-      topFillColor2: "rgba(0,255,136,0.05)",
+      topFillColor1: "rgba(61,220,132,0.28)",
+      topFillColor2: "rgba(61,220,132,0.05)",
       bottomLineColor: COLORS.sell,
-      bottomFillColor1: "rgba(255,68,68,0.05)",
-      bottomFillColor2: "rgba(255,68,68,0.28)",
+      bottomFillColor1: "rgba(255,92,92,0.05)",
+      bottomFillColor2: "rgba(255,92,92,0.28)",
       lineWidth: 2,
       priceLineVisible: false,
       lastValueVisible: false,
@@ -114,7 +114,7 @@ export function CumulativeDelta() {
               .map((t) => ({
                 time,
                 position: "inBar" as const,
-                color: t.side === "Buy" ? COLORS.info : "#ff6699",
+                color: t.side === "Buy" ? COLORS.info : "#f472b6",
                 shape: "circle" as const,
               }));
             const merged = [...markersRef.current.markers(), ...newMarkers].slice(-50);

@@ -14,11 +14,17 @@ import { useEffect } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { useAuth } from "@/hooks/useAuth";
 import { useWebSocket } from "@/hooks/useWebSocket";
+import { usePairStore } from "@/stores/pairStore";
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const { token, loading, isAuthenticated } = useAuth();
   const router = useRouter();
   const pathname = usePathname();
+
+  // Apply the saved pair after mount (same first render as the server).
+  useEffect(() => {
+    usePairStore.getState().hydrate();
+  }, []);
 
   // Opens the WS when a token is present; closes it on logout.
   useWebSocket(token);

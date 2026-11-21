@@ -78,7 +78,7 @@ export function ConfirmModal({ open, title, description, confirmLabel, danger, o
         className="w-[360px] panel border-bg-border shadow-2xl"
       >
         <div className="panel-header">
-          <h2 id="confirm-modal-title" className={cn("panel-title", danger && "text-sell")}>
+          <h2 id="confirm-modal-title" className={cn("font-data font-semibold text-sm uppercase tracking-wider", danger ? "text-sell" : "text-text-primary")}>
             {title}
           </h2>
         </div>

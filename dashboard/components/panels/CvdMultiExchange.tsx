@@ -27,7 +27,7 @@ export function CvdMultiExchange() {
       total: chart.addSeries(LineSeries, { color: "#ffffff", lineWidth: 2, priceLineVisible: false, lastValueVisible: true, title: "total" }),
       binance: chart.addSeries(LineSeries, { color: COLORS.info, lineWidth: 1, priceLineVisible: false, lastValueVisible: false, title: "BIN" }),
       bybit: chart.addSeries(LineSeries, { color: COLORS.warn, lineWidth: 1, priceLineVisible: false, lastValueVisible: false, title: "BYB" }),
-      okx: chart.addSeries(LineSeries, { color: "#9966ff", lineWidth: 1, priceLineVisible: false, lastValueVisible: false, title: "OKX" }),
+      okx: chart.addSeries(LineSeries, { color: "#a78bfa", lineWidth: 1, priceLineVisible: false, lastValueVisible: false, title: "OKX" }),
     };
     chartRef.current = chart;
     const ro = new ResizeObserver(() => chart.applyOptions({ width: container.clientWidth, height: container.clientHeight }));
