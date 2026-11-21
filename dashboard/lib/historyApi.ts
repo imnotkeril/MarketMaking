@@ -1,50 +1,61 @@
 /**
- * Historical backfill client. On load we pull the last N hours of persisted
- * series from the bot (signals / fills / alerts) and seed the zustand stores so
- * panels open with context instead of empty — charts reading store history can
- * then be scrolled/zoomed. Orderbook-derived series aren't persisted server-side
- * and stay forward-only. The Price Chart already backfills from Binance klines.
+ * Historical backfill client. Pulls persisted series for the SELECTED pair's bot
+ * (signals / fills / alerts / pnl) with the JWT, and MERGES them into the zustand
+ * stores (deduped, never replacing live data) so panels open with context and
+ * gaps after a reconnect are filled. Any 401 logs the user out.
  */
 import { usePairStore } from "@/stores/pairStore";
+import { useAuthStore } from "@/stores/authStore";
 import { useSignalStore } from "@/stores/signalStore";
 import { useFillStore } from "@/stores/fillStore";
 import { useAlertStore } from "@/stores/alertStore";
-import type { AlertData, Fill, SignalState } from "@/types";
+import { usePnlStore } from "@/stores/pnlStore";
+import type { AlertData, EquityPoint, Fill, SignalState } from "@/types";
 
-function apiBase(): string {
-  return usePairStore.getState().selected.api;
+interface PnlHistoryRow {
+  time: number; // unix seconds
+  net: number;
 }
 
 async function getJson<T>(path: string): Promise<T[]> {
+  const { token } = useAuthStore.getState();
+  if (!token) return [];
   try {
-    const r = await fetch(`${apiBase()}${path}`);
+    const base = usePairStore.getState().selected.api;
+    const r = await fetch(`${base}${path}`, { headers: { Authorization: `Bearer ${token}` } });
+    if (r.status === 401) {
+      useAuthStore.getState().logout();
+      return [];
+    }
     if (!r.ok) return [];
-    return (await r.json()) as T[];
+    const j = (await r.json()) as unknown;
+    return Array.isArray(j) ? (j as T[]) : [];
   } catch {
     return [];
   }
 }
 
-export async function backfillStores(hours = 24): Promise<void> {
-  const [signals, fills, alerts] = await Promise.all([
-    getJson<SignalState>(`/api/history/signals?hours=${hours}`),
-    getJson<Fill>(`/api/history/fills?hours=${hours}`),
-    getJson<AlertData>(`/api/history/alerts?hours=${hours}`),
-  ]);
+let inFlight: Promise<void> | null = null;
 
-  if (signals.length > 0) {
-    // keep memory bounded; charts slice what they need
-    const hist = signals.slice(-20000);
-    useSignalStore.setState({ history: hist, current: hist[hist.length - 1] });
-  }
-
-  if (fills.length > 0) {
-    const newestFirst = [...fills].reverse(); // store is newest-first
-    const wins = fills.filter((f) => (f.pnl ?? 0) > 0).length;
-    useFillStore.setState({ fills: newestFirst.slice(0, 2000), totalToday: fills.length, winCount: wins });
-  }
-
-  if (alerts.length > 0) {
-    useAlertStore.setState({ alerts: alerts.slice(0, 200) });
-  }
+export function backfillStores(hours = 24): Promise<void> {
+  if (inFlight) return inFlight;
+  inFlight = (async () => {
+    const h = Math.max(1, Math.min(168, Math.ceil(hours)));
+    const [signals, fills, alerts, pnl] = await Promise.all([
+      getJson<SignalState>(`/api/history/signals?hours=${h}&max_points=3000`),
+      getJson<Fill>(`/api/history/fills?hours=${h}`),
+      getJson<AlertData>(`/api/history/alerts?hours=${h}`),
+      getJson<PnlHistoryRow>(`/api/history/pnl?hours=${h}&max_points=3000`),
+    ]);
+    useSignalStore.getState().mergeHistory(signals);
+    useFillStore.getState().mergeFills(fills);
+    useAlertStore.getState().mergeAlerts(alerts);
+    const equity: EquityPoint[] = pnl
+      .filter((r) => typeof r.time === "number" && typeof r.net === "number")
+      .map((r) => ({ time: r.time, value: r.net }));
+    usePnlStore.getState().mergeEquity(equity);
+  })().finally(() => {
+    inFlight = null;
+  });
+  return inFlight;
 }

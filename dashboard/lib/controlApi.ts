@@ -6,6 +6,7 @@
 import type { ControlResponse, RunMode } from "@/types";
 import { useUiStore } from "@/stores/uiStore";
 import { usePairStore } from "@/stores/pairStore";
+import { useAuthStore } from "@/stores/authStore";
 
 const DATA_MODE = process.env.NEXT_PUBLIC_DATA_MODE ?? "mock";
 
@@ -42,6 +43,7 @@ export async function postControl(action: ControlAction, pin: string, token: str
       body: JSON.stringify({ pin }),
     });
     if (res.status === 401) {
+      useAuthStore.getState().logout();
       return { ok: false, mode: useUiStore.getState().mode, message: "Unauthorized — please re-login" };
     }
     if (!res.ok) {

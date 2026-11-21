@@ -11,6 +11,15 @@
 "use client";
 
 import { WidgetGrid, type WidgetDef } from "@/components/layout/WidgetGrid";
+import { WaitingGate } from "@/components/ui/EmptyState";
+import { useMarketStore } from "@/stores/marketStore";
+import { useSignalStore } from "@/stores/signalStore";
+import { usePnlStore } from "@/stores/pnlStore";
+import { usePositionStore } from "@/stores/positionStore";
+import { useRegimeStore } from "@/stores/regimeStore";
+import { useQuoteStore } from "@/stores/quoteStore";
+import { useFillStore } from "@/stores/fillStore";
+import { useAlertStore } from "@/stores/alertStore";
 
 import { PrintChart } from "@/components/panels/PrintChart";
 import { OrderbookHeatmap } from "@/components/panels/OrderbookHeatmap";
@@ -28,28 +37,51 @@ import { PerExchangeStats } from "@/components/panels/PerExchangeStats";
 import { FillsFeed } from "@/components/panels/FillsFeed";
 import { AlertLog } from "@/components/panels/AlertLog";
 
+
+type Ready = () => boolean;
+const useReadyTick: Ready = () => useMarketStore((s) => s.lastTick !== null);
+const useReadyBook: Ready = () => useMarketStore((s) => s.orderbook !== null);
+const useReadyTape: Ready = () => useMarketStore((s) => s.tape.length > 0);
+const useReadySignal: Ready = () => useSignalStore((s) => s.current !== null);
+const useReadyPhase: Ready = () => useSignalStore((s) => s.phaseSpaceTrail.length > 0);
+const useReadyPnl: Ready = () => usePnlStore((s) => s.current !== null);
+const useReadyPos: Ready = () => usePositionStore((s) => s.current !== null);
+const useReadyRegime: Ready = () => useRegimeStore((s) => s.current !== null);
+const useReadyQuotes: Ready = () => useQuoteStore((s) => Object.keys(s.quotes ?? {}).length > 0);
+const useReadyPerEx: Ready = () => useQuoteStore((s) => s.perExchange.length > 0);
+const useReadyFills: Ready = () => useFillStore((s) => s.fills.length > 0);
+const useReadyAlerts: Ready = () => useAlertStore((s) => s.alerts.length > 0);
+
+/** Wraps a panel in a "Waiting for data..." gate driven by a store selector hook. */
+function gated(useReady: Ready, node: React.ReactNode): React.ReactNode {
+  function Gate() {
+    return <WaitingGate ready={useReady()}>{node}</WaitingGate>;
+  }
+  return <Gate />;
+}
+
 // Default desktop (lg) geometry. Grid units: x/w in columns (0-11), y/h in rows.
 const WIDGETS: WidgetDef[] = [
   // --- Charts ---
-  { key: "print-chart", title: "Print Chart", node: <PrintChart />, default: { i: "print-chart", x: 0, y: 0, w: 8, h: 7, minW: 4, minH: 4 } },
-  { key: "orderbook-heatmap", title: "Orderbook Heatmap", node: <OrderbookHeatmap />, default: { i: "orderbook-heatmap", x: 8, y: 0, w: 4, h: 7, minW: 3, minH: 4 } },
+  { key: "print-chart", title: "Print Chart", node: gated(useReadyTick, <PrintChart />), default: { i: "print-chart", x: 0, y: 0, w: 8, h: 7, minW: 4, minH: 4 } },
+  { key: "orderbook-heatmap", title: "Orderbook Heatmap", node: gated(useReadyBook, <OrderbookHeatmap />), default: { i: "orderbook-heatmap", x: 8, y: 0, w: 4, h: 7, minW: 3, minH: 4 } },
   { key: "price-chart", title: "Price Chart (TF)", node: <PriceChart />, default: { i: "price-chart", x: 0, y: 7, w: 8, h: 7, minW: 4, minH: 5 } },
-  { key: "phase-space", title: "Phase Space", node: <PhaseSpace />, default: { i: "phase-space", x: 0, y: 14, w: 4, h: 7, minW: 3, minH: 4 } },
+  { key: "phase-space", title: "Phase Space", node: gated(useReadyPhase, <PhaseSpace />), default: { i: "phase-space", x: 0, y: 14, w: 4, h: 7, minW: 3, minH: 4 } },
 
   // --- Indicators (all lines/histograms live here, own toggle menu) ---
   { key: "indicators", title: "Indicators", node: <IndicatorsPanel />, default: { i: "indicators", x: 8, y: 7, w: 4, h: 14, minW: 3, minH: 6 } },
 
   // --- Data panels ---
-  { key: "tape", title: "Tape", node: <Tape />, default: { i: "tape", x: 4, y: 14, w: 4, h: 7, minW: 3, minH: 6 } },
-  { key: "signals", title: "MM Decision", node: <Signals />, default: { i: "signals", x: 0, y: 21, w: 4, h: 6, minW: 3, minH: 4 } },
-  { key: "pnl", title: "P&L", node: <PnLPanel />, default: { i: "pnl", x: 4, y: 21, w: 4, h: 6, minW: 3, minH: 4 } },
-  { key: "inventory-risk", title: "Inventory & Risk", node: <InventoryRisk />, default: { i: "inventory-risk", x: 8, y: 21, w: 4, h: 6, minW: 3, minH: 4 } },
-  { key: "live-quotes", title: "Live Quotes", node: <LiveQuotes />, default: { i: "live-quotes", x: 0, y: 27, w: 4, h: 6, minW: 3, minH: 4 } },
-  { key: "orderbook-aggregated", title: "Orderbook Aggregated", node: <OrderbookAggregated />, default: { i: "orderbook-aggregated", x: 4, y: 27, w: 4, h: 6, minW: 3, minH: 4 } },
-  { key: "market-regime", title: "Market Regime", node: <MarketRegime />, default: { i: "market-regime", x: 8, y: 27, w: 4, h: 6, minW: 3, minH: 4 } },
-  { key: "per-exchange-stats", title: "Per-Exchange Stats", node: <PerExchangeStats />, default: { i: "per-exchange-stats", x: 0, y: 33, w: 4, h: 6, minW: 3, minH: 4 } },
-  { key: "fills-feed", title: "Fills Feed", node: <FillsFeed />, default: { i: "fills-feed", x: 4, y: 33, w: 4, h: 6, minW: 3, minH: 4 } },
-  { key: "alert-log", title: "Alert Log", node: <AlertLog />, default: { i: "alert-log", x: 8, y: 33, w: 4, h: 6, minW: 3, minH: 4 } },
+  { key: "tape", title: "Tape", node: gated(useReadyTape, <Tape />), default: { i: "tape", x: 4, y: 14, w: 4, h: 7, minW: 3, minH: 6 } },
+  { key: "signals", title: "MM Decision", node: gated(useReadySignal, <Signals />), default: { i: "signals", x: 0, y: 21, w: 4, h: 6, minW: 3, minH: 4 } },
+  { key: "pnl", title: "P&L", node: gated(useReadyPnl, <PnLPanel />), default: { i: "pnl", x: 4, y: 21, w: 4, h: 6, minW: 3, minH: 4 } },
+  { key: "inventory-risk", title: "Inventory & Risk", node: gated(useReadyPos, <InventoryRisk />), default: { i: "inventory-risk", x: 8, y: 21, w: 4, h: 6, minW: 3, minH: 4 } },
+  { key: "live-quotes", title: "Live Quotes", node: gated(useReadyQuotes, <LiveQuotes />), default: { i: "live-quotes", x: 0, y: 27, w: 4, h: 6, minW: 3, minH: 4 } },
+  { key: "orderbook-aggregated", title: "Orderbook Aggregated", node: gated(useReadyBook, <OrderbookAggregated />), default: { i: "orderbook-aggregated", x: 4, y: 27, w: 4, h: 6, minW: 3, minH: 4 } },
+  { key: "market-regime", title: "Market Regime", node: gated(useReadyRegime, <MarketRegime />), default: { i: "market-regime", x: 8, y: 27, w: 4, h: 6, minW: 3, minH: 4 } },
+  { key: "per-exchange-stats", title: "Per-Exchange Stats", node: gated(useReadyPerEx, <PerExchangeStats />), default: { i: "per-exchange-stats", x: 0, y: 33, w: 4, h: 6, minW: 3, minH: 4 } },
+  { key: "fills-feed", title: "Fills Feed", node: gated(useReadyFills, <FillsFeed />), default: { i: "fills-feed", x: 4, y: 33, w: 4, h: 6, minW: 3, minH: 4 } },
+  { key: "alert-log", title: "Alert Log", node: gated(useReadyAlerts, <AlertLog />), default: { i: "alert-log", x: 8, y: 33, w: 4, h: 6, minW: 3, minH: 4 } },
 ];
 
 export default function LiveTradingPage() {

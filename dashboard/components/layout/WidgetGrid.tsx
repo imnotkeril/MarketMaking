@@ -16,10 +16,9 @@
 "use client";
 
 import "react-grid-layout/css/styles.css";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ResponsiveGridLayout,
-  useContainerWidth,
   type Layout,
   type LayoutItem,
   type ResponsiveLayouts,
@@ -90,7 +89,22 @@ function mergeHidden(
 }
 
 export function WidgetGrid({ gridId, widgets }: WidgetGridProps) {
-  const { width, containerRef } = useContainerWidth({ initialWidth: 1440 });
+  // Measure the real container (own observer: always tracks the actual width).
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(0);
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const update = () => setWidth(Math.floor(el.getBoundingClientRect().width));
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    window.addEventListener("resize", update);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", update);
+    };
+  }, []);
   const [hydrated, setHydrated] = useState(false);
 
   const defaults = useMemo(() => buildDefaults(widgets), [widgets]);
@@ -130,7 +144,7 @@ export function WidgetGrid({ gridId, widgets }: WidgetGridProps) {
   };
 
   return (
-    <div ref={containerRef as React.RefObject<HTMLDivElement>} className="p-2">
+    <div className="p-2">
       <Toolbar
         widgets={widgets}
         hidden={hidden}
@@ -140,7 +154,8 @@ export function WidgetGrid({ gridId, widgets }: WidgetGridProps) {
         onReset={() => reset(gridId)}
       />
 
-      {visible.length === 0 ? (
+      <div ref={containerRef} className="w-full">
+      {width === 0 ? null : visible.length === 0 ? (
         <div className="flex h-40 items-center justify-center rounded-sm border border-dashed border-bg-border text-text-muted font-ui text-sm">
           No widgets — add some from the toolbar.
         </div>
@@ -162,6 +177,7 @@ export function WidgetGrid({ gridId, widgets }: WidgetGridProps) {
           ))}
         </ResponsiveGridLayout>
       )}
+      </div>
     </div>
   );
 }

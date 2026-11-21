@@ -3,7 +3,7 @@
  * <WidgetGrid> engine. Each page namespaces its state under a `gridId`, so
  * Live Trading, Health, etc. keep independent layouts.
  *
- * Persisted to localStorage (`mm-dashboard-grids-v1`) via zustand `persist`.
+ * Persisted to localStorage (`mm-dashboard-grids-v3`) via zustand `persist`.
  * `skipHydration` is set so the store first renders identical to the server
  * (empty → component falls back to defaults), then <WidgetGrid> calls
  * `persist.rehydrate()` on mount to swap in saved state without a hydration
@@ -76,6 +76,8 @@ export const useLayoutStore = create<LayoutStore>()(
     }),
     {
       name: "mm-dashboard-grids-v3",
+      version: 4, // bump to drop older saved layouts once (new default layout)
+      migrate: () => ({ grids: {} }),
       storage: createJSONStorage(() => localStorage),
       skipHydration: true,
     },

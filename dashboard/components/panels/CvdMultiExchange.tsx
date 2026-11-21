@@ -11,6 +11,7 @@ import { useEffect, useRef } from "react";
 import { LineSeries, createChart, type IChartApi, type ISeriesApi, type UTCTimestamp } from "lightweight-charts";
 import { CHART_OPTIONS, COLORS } from "@/components/charts/chartTheme";
 import { usePairStore } from "@/stores/pairStore";
+import { subscribeSocket } from "@/lib/sharedSocket";
 
 export function CvdMultiExchange() {
   const pair = usePairStore((s) => s.selected.symbol); // e.g. BTC/USDT
@@ -41,60 +42,60 @@ export function CvdMultiExchange() {
   useEffect(() => {
     const [base, quote] = pair.split("/");
     const cvd = { binance: 0, bybit: 0, okx: 0 };
-    const sockets: WebSocket[] = [];
-    let closed = false;
+    const unsubs: (() => void)[] = [];
     let lastSec = -1;
     let raf: number;
 
     // --- Binance aggTrade ---
-    const binance = new WebSocket(`wss://stream.binance.com:9443/ws/${(base + quote).toLowerCase()}@aggTrade`);
-    binance.onmessage = (ev) => {
-      try {
-        const d = JSON.parse(ev.data);
-        const n = parseFloat(d.p) * parseFloat(d.q);
-        cvd.binance += d.m ? -n : n; // m=true → buyer is maker → sell aggressor
-      } catch {
-        /* ignore */
-      }
-    };
-    sockets.push(binance);
+    unsubs.push(
+      subscribeSocket({
+        url: `wss://stream.binance.com:9443/ws/${(base + quote).toLowerCase()}@aggTrade`,
+        onMessage: (data) => {
+          try {
+            const d = JSON.parse(data);
+            const n = parseFloat(d.p) * parseFloat(d.q);
+            cvd.binance += d.m ? -n : n; // m=true -> buyer is maker -> sell aggressor
+          } catch {
+            /* ignore */
+          }
+        },
+      }),
+    );
 
     // --- Bybit publicTrade ---
-    const bybit = new WebSocket("wss://stream.bybit.com/v5/public/spot");
-    bybit.onopen = () => bybit.send(JSON.stringify({ op: "subscribe", args: [`publicTrade.${base}${quote}`] }));
-    bybit.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data);
-        if (!msg.data) return;
-        for (const t of msg.data) {
-          const n = parseFloat(t.p) * parseFloat(t.v);
-          cvd.bybit += t.S === "Buy" ? n : -n;
-        }
-      } catch {
-        /* ignore */
-      }
-    };
-    sockets.push(bybit);
+    unsubs.push(
+      subscribeSocket({
+        url: "wss://stream.bybit.com/v5/public/spot",
+        subscribe: JSON.stringify({ op: "subscribe", args: [`publicTrade.${base}${quote}`] }),
+        onMessage: (data) => {
+          try {
+            const msg = JSON.parse(data);
+            if (!msg.data) return;
+            for (const t of msg.data) cvd.bybit += (t.S === "Buy" ? 1 : -1) * parseFloat(t.p) * parseFloat(t.v);
+          } catch {
+            /* ignore */
+          }
+        },
+      }),
+    );
 
-    // --- OKX trades ---
-    const okx = new WebSocket("wss://ws.okx.com:8443/ws/v5/public");
-    okx.onopen = () => okx.send(JSON.stringify({ op: "subscribe", args: [{ channel: "trades", instId: `${base}-${quote}` }] }));
-    okx.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data);
-        if (!msg.data) return;
-        for (const t of msg.data) {
-          const n = parseFloat(t.px) * parseFloat(t.sz);
-          cvd.okx += t.side === "buy" ? n : -n;
-        }
-      } catch {
-        /* ignore */
-      }
-    };
-    sockets.push(okx);
-
-    // OKX requires a ping every ~30s to stay alive
-    const okxPing = setInterval(() => okx.readyState === WebSocket.OPEN && okx.send("ping"), 25000);
+    // --- OKX trades (needs a ping every ~30s) ---
+    unsubs.push(
+      subscribeSocket({
+        url: "wss://ws.okx.com:8443/ws/v5/public",
+        subscribe: JSON.stringify({ op: "subscribe", args: [{ channel: "trades", instId: `${base}-${quote}` }] }),
+        ping: { msg: "ping", everyMs: 25000 },
+        onMessage: (data) => {
+          try {
+            const msg = JSON.parse(data);
+            if (!msg.data) return;
+            for (const t of msg.data) cvd.okx += (t.side === "buy" ? 1 : -1) * parseFloat(t.px) * parseFloat(t.sz);
+          } catch {
+            /* ignore */
+          }
+        },
+      }),
+    );
 
     const loop = () => {
       const sec = Math.floor(Date.now() / 1000);
@@ -112,11 +113,8 @@ export function CvdMultiExchange() {
     raf = requestAnimationFrame(loop);
 
     return () => {
-      closed = true;
-      void closed;
       cancelAnimationFrame(raf);
-      clearInterval(okxPing);
-      for (const ws of sockets) ws.close();
+      for (const u of unsubs) u();
     };
   }, [pair]);
 

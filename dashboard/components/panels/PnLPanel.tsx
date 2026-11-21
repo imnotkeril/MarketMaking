@@ -17,6 +17,7 @@ import {
   type UTCTimestamp,
 } from "lightweight-charts";
 import { CHART_OPTIONS, COLORS } from "@/components/charts/chartTheme";
+import { EmptyState } from "@/components/ui/EmptyState";
 import { usePnlStore } from "@/stores/pnlStore";
 import { cn, fmtUsd, pnlColor } from "@/lib/utils";
 
@@ -27,9 +28,11 @@ export function PnLPanel() {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRef = useRef<ISeriesApi<"Baseline"> | null>(null);
+  const fittedRef = useRef(false);
   const [range, setRange] = useState<Range>("TODAY");
 
   const pnl = usePnlStore((s) => s.current);
+  const equity = usePnlStore((s) => s.equityHistory);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -71,11 +74,14 @@ export function PnLPanel() {
   }, []);
 
   useEffect(() => {
-    if (!pnl || !seriesRef.current) return;
-    const data = pnl.equity_curve.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }));
+    if (equity.length === 0 || !seriesRef.current) return;
+    const data = equity.map((p) => ({ time: p.time as UTCTimestamp, value: p.value }));
     seriesRef.current.setData(data);
-    chartRef.current?.timeScale().fitContent();
-  }, [pnl]);
+    if (!fittedRef.current) {
+      chartRef.current?.timeScale().fitContent();
+      fittedRef.current = true;
+    }
+  }, [equity]);
 
   const realized = pnl?.realized ?? 0;
   const unrealized = pnl?.unrealized_mid ?? 0;
@@ -118,6 +124,7 @@ export function PnLPanel() {
         </div>
         <div className="flex-1 min-w-0 relative">
           <div ref={containerRef} className="absolute inset-0" />
+          {equity.length === 0 && <EmptyState overlay />}
         </div>
       </div>
       <div className="panel-footer">Equity Curve &mdash; zero baseline, green &gt; 0 / red &lt; 0</div>

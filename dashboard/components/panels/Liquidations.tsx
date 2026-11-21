@@ -11,6 +11,7 @@ import { useEffect, useRef, useState } from "react";
 import { HistogramSeries, createChart, type IChartApi, type ISeriesApi, type UTCTimestamp } from "lightweight-charts";
 import { CHART_OPTIONS, COLORS } from "@/components/charts/chartTheme";
 import { usePairStore } from "@/stores/pairStore";
+import { subscribeSocket } from "@/lib/sharedSocket";
 import { FSTREAM, parseForceOrder } from "@/lib/binanceFutures";
 
 const BUCKET_S = 5;
@@ -50,9 +51,6 @@ export function Liquidations() {
     // long liq (SELL) -> negative red, short liq (BUY) -> positive green
     const longBuckets = new Map<number, number>();
     const shortBuckets = new Map<number, number>();
-    let ws: WebSocket | null = null;
-    let closed = false;
-
     const redraw = () => {
       const cutoff = Math.floor(Date.now() / 1000) - WINDOW_S;
       for (const m of [longBuckets, shortBuckets]) for (const k of Array.from(m.keys())) if (k < cutoff) m.delete(k);
@@ -62,11 +60,11 @@ export function Liquidations() {
       shortRef.current?.setData(shortData);
     };
 
-    const connect = () => {
-      ws = new WebSocket(`${FSTREAM}/${symbol.toLowerCase()}@forceOrder`);
-      ws.onmessage = (ev) => {
+    return subscribeSocket({
+      url: `${FSTREAM}/${symbol.toLowerCase()}@forceOrder`,
+      onMessage: (data) => {
         try {
-          const liq = parseForceOrder(JSON.parse(ev.data));
+          const liq = parseForceOrder(JSON.parse(data));
           if (!liq) return;
           const key = Math.floor(liq.time / BUCKET_S) * BUCKET_S;
           const map = liq.side === "SELL" ? longBuckets : shortBuckets;
@@ -76,17 +74,8 @@ export function Liquidations() {
         } catch {
           /* ignore */
         }
-      };
-      ws.onclose = () => {
-        if (!closed) setTimeout(connect, 3000);
-      };
-    };
-    connect();
-
-    return () => {
-      closed = true;
-      ws?.close();
-    };
+      },
+    });
   }, [symbol]);
 
   return (

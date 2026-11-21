@@ -11,12 +11,13 @@
  */
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useUiStore } from "@/stores/uiStore";
 import { useRegimeStore } from "@/stores/regimeStore";
 import { usePnlStore } from "@/stores/pnlStore";
 import { usePositionStore } from "@/stores/positionStore";
 import { useFillStore } from "@/stores/fillStore";
+import { useConnectionStore } from "@/stores/connectionStore";
 import { useHealthStore } from "@/stores/healthStore";
 import { usePairStore } from "@/stores/pairStore";
 import { useBaseAsset } from "@/hooks/usePair";
@@ -40,6 +41,44 @@ const MODE_STATUS: Record<RunMode, StatusKind> = {
 };
 
 const PAPER_MODE = true; // SPEC §1: paper trading only in MVP
+
+function ConnectionBadge() {
+  const status = useConnectionStore((s) => s.status);
+  const lastMessageAt = useConnectionStore((s) => s.lastMessageAt);
+  const attempt = useConnectionStore((s) => s.attempt);
+  const [now, setNow] = useState(0);
+
+  useEffect(() => {
+    setNow(Date.now());
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  const age = lastMessageAt > 0 && now > 0 ? Math.max(0, Math.floor((now - lastMessageAt) / 1000)) : null;
+  let label: string;
+  let cls: string;
+  if (status === "open") {
+    label = "LIVE";
+    cls = age !== null && age > 5 ? "text-warn border-warn/40 bg-warn/10" : "text-buy border-buy/40 bg-buy/10";
+  } else if (status === "connecting" || attempt < 3) {
+    label = "RECONNECTING";
+    cls = "text-warn border-warn/40 bg-warn/10";
+  } else {
+    label = "OFFLINE";
+    cls = "text-sell border-sell/40 bg-sell/10";
+  }
+  return (
+    <span className="flex items-center gap-1.5">
+      <span
+        title={`Bot WebSocket: ${status}`}
+        className={cn("font-ui text-xs font-semibold uppercase tracking-wide border rounded-sm px-1.5 py-0.5", cls)}
+      >
+        {label}
+      </span>
+      {age !== null && age > 2 && <span className="font-data text-xs text-text-muted">last msg {age}s ago</span>}
+    </span>
+  );
+}
 
 export function TopBar() {
   // WS connection is owned by AppShell; TopBar only needs the token for
@@ -88,6 +127,8 @@ export function TopBar() {
             PAPER
           </span>
         )}
+
+        <ConnectionBadge />
 
         <Divider />
         {pairs.length > 1 ? (

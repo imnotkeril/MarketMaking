@@ -48,7 +48,7 @@ export default function LoginPage() {
           <form onSubmit={handleSubmit} className="flex flex-col gap-3 py-2">
             <div className="flex flex-col gap-1">
               <label htmlFor="username" className="font-ui text-xs uppercase tracking-wide text-text-muted">
-                Username
+                Username (optional)
               </label>
               <input
                 id="username"
@@ -58,8 +58,7 @@ export default function LoginPage() {
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 className="bg-bg-tertiary border border-bg-border rounded-sm px-2 py-1.5 font-data text-sm text-text-primary focus:outline-none focus:border-info"
-                placeholder="operator"
-                required
+                placeholder="operator (optional)"
               />
             </div>
             <div className="flex flex-col gap-1">
