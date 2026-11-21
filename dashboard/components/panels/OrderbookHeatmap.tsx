@@ -121,7 +121,7 @@ export function OrderbookHeatmap() {
         <span className="font-ui text-xs text-text-muted">Volume at Price</span>
       </div>
       <div className="panel-body p-0 relative" ref={containerRef}>
-        <div className="absolute top-1 right-12 z-10 flex flex-col items-end gap-0.5 pointer-events-none text-xs font-data">
+        <div className="absolute top-1 right-[84px] z-10 flex flex-col items-end gap-0.5 pointer-events-none text-xs font-data">
           <Legend />
         </div>
       </div>

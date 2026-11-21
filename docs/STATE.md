@@ -13,6 +13,11 @@ On a rate-limit cut or new session: read this file, then `docs/plan.md` (section
 - [x] H-B1..B6 backend (2026-11-22): per-symbol isolation (mig 007), signals 1 Hz, JWT + time_bucket downsampled history, pnl_snapshots + /api/history/pnl (mig 008), restore today's fills on restart, aggregator fixes (unique-second series, trimmed payloads, quote ages, sysinfo CPU/RSS, gap events), clippy -D clean — commit 4a5b2d1; cargo build/test/clippy green; curl 401 without token verified
 - [x] H-F1..F3 frontend (2026-11-22): shared authStore (login loop fixed), connection badge, trade accumulation, merged/deduped backfill with Bearer, shared external sockets, EmptyState, full-width grid — commit 9b6597b; tsc/lint/build green; browser: login stays on Live, LIVE badge, pair switch OK
 
+- [x] H-F4 Print Chart (2026-11-22): canvas bubble chart per ref-1 — ms time axis on server clock, USD-notional bubbles, fill triangles, 30 s quote lines, ±1σ band, BOT labels, tooltip, zoom — commit 78f969e; tsc/lint green; browser: live ETH bubbles/quotes/tooltip OK
+- [x] H-F5 visual pass (2026-11-22): navy palette + salmon title tabs + tabular nums, ref layout (Print full width top), Inventory/Regime/Quotes/P&L as ref-2 blocks, limits from /api/config, no FillsFeed/Regime/Inventory fallbacks, Tape USD tiers + real aggressor, pairStore hydration fix — commit da2436d; tsc/lint green; headless: BTC saved pair loads with no hydration errors
+- [x] H-F6 secondary pages (2026-11-22): Replay/Config used unauthenticated fetches (401) → shared JWT clients; fill-derived charts show "no paper fills yet"; recharts width(-1) warnings gone — commit eb7867b; `npm run build` green
+- [~] H-V1 QA (2026-11-22): Docker prod build, headless Chrome (scratchpad shot.mjs): Live populated ≤10 s at 1440/1600/1920, pair isolation OK, 0 console errors on 9 routes; kill/restart checks NOT run (need user's yes); found zero paper fills → H-B7; root README + docs/screenshots/live-1600.png
+
 ## Next
-- [ ] H-F4 Print Chart canvas rebuild to ref-1; H-F5 visual pass to ref-2 + default layout proportions (Print wide top; heatmap/histogram/tape row; data panels), remove hardcoded fallbacks (FillsFeed avg 0.13); fix pairStore hydration (#418/#423/#425: apply saved pair after mount)
-- [ ] H-F6 secondary pages real data/empty states; H-V1 browser QA (re-check ETH tick/orderbook after both rebuilds); root README; push
+- [ ] User decisions: (1) H-B7 paper spread/quote-life so fills happen; (2) allow kill + restart test on the running bots (H-V1 remainder); (3) push develop to GitHub
+- [ ] H-B8 drawdown in position message; then re-run H-V1 restart/kill checks with fills present
