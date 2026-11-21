@@ -103,6 +103,23 @@ pub struct QuotingConfig {
     pub max_skew_bps: Decimal,
     pub quote_size_eth: Decimal,
     pub risk_aversion_gamma: f64,
+    /// A resting side is moved toward the market once the desired price is
+    /// this many bps more aggressive than the resting one (see
+    /// `quoting::engine::plan_requote`).
+    #[serde(default = "default_requote_threshold_bps")]
+    pub requote_threshold_bps: Decimal,
+    /// Resting quotes older than this are replaced at the desired prices
+    /// even if nothing moved (refreshes skew/size, recovers rejected places).
+    #[serde(default = "default_max_quote_life_ms")]
+    pub max_quote_life_ms: u64,
+}
+
+fn default_requote_threshold_bps() -> Decimal {
+    Decimal::ONE
+}
+
+const fn default_max_quote_life_ms() -> u64 {
+    30_000
 }
 
 #[derive(Debug, Clone, Deserialize)]

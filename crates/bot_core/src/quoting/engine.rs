@@ -19,12 +19,14 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use shared_core::types::{
-    Alert, AlertKind, AlertSeverity, OrderCmd, Orderbook, Quote, RegimeState, RunMode, Venue,
+    Alert, AlertKind, AlertSeverity, Fill, OrderCmd, Orderbook, PlaceOrderCmd, Quote, RegimeState, RunMode, Side,
+    Venue,
 };
 use tracing::{debug, warn};
+use uuid::Uuid;
 
 use crate::bus::Bus;
 use crate::config::QuotingConfig;
@@ -51,6 +53,8 @@ pub struct QuotingConfigValues {
     pub base_spread_bps: Decimal,
     pub max_skew_bps: Decimal,
     pub quote_size_eth: Decimal,
+    pub requote_threshold_bps: Decimal,
+    pub max_quote_life_ms: u64,
 }
 
 impl From<&QuotingConfig> for QuotingConfigValues {
@@ -60,7 +64,76 @@ impl From<&QuotingConfig> for QuotingConfigValues {
             base_spread_bps: cfg.base_spread_bps,
             max_skew_bps: cfg.max_skew_bps,
             quote_size_eth: cfg.quote_size_eth,
+            requote_threshold_bps: cfg.requote_threshold_bps,
+            max_quote_life_ms: cfg.max_quote_life_ms,
         }
+    }
+}
+
+/// Our two-sided paper order on one venue, as last sent to the router.
+/// A side is `None` once it has been filled (it is re-placed next cycle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestingQuote {
+    pub bid: Option<Decimal>,
+    pub ask: Option<Decimal>,
+    pub size: Decimal,
+    pub placed_at: DateTime<Utc>,
+}
+
+/// Inputs of one requote decision (prices are absolute, not bps).
+#[derive(Debug, Clone, Copy)]
+pub struct RequoteInput {
+    pub desired_bid: Decimal,
+    pub desired_ask: Decimal,
+    pub size: Decimal,
+    pub half_spread: Decimal,
+    /// `requote_threshold_bps` converted to a price distance at the current mid.
+    pub threshold: Decimal,
+    pub max_life_ms: u64,
+    pub now: DateTime<Utc>,
+}
+
+/// Decides which bid/ask should rest on a venue, or `None` if the resting
+/// orders stay as they are.
+///
+/// Passive-maker rule (why fills happen at all): a side the market is moving
+/// *toward* keeps its price so the market can trade into it. A side is moved
+/// to the desired price only when
+/// - it is missing (first quote, or filled),
+/// - it fell behind: desired is more aggressive by more than `threshold`
+///   (market moved away; tighten back to the target spread),
+/// - the market ran through it without a fill: desired is less aggressive by
+///   more than a full half-spread,
+/// - the size changed or the quote is older than `max_life_ms`.
+///
+/// Re-centring both sides every cycle keeps the quotes a constant
+/// half-spread from mid, so a print could only reach them on a move larger
+/// than the half-spread within one cycle.
+#[must_use]
+pub fn plan_requote(input: &RequoteInput, resting: Option<&RestingQuote>) -> Option<(Decimal, Decimal)> {
+    let desired = (input.desired_bid, input.desired_ask);
+    let Some(r) = resting else {
+        return Some(desired);
+    };
+    let age_ms = (input.now - r.placed_at).num_milliseconds();
+    if r.size != input.size || age_ms > i64::try_from(input.max_life_ms).unwrap_or(i64::MAX) {
+        return Some(desired);
+    }
+    let bid = match r.bid {
+        Some(rb) if input.desired_bid <= rb + input.threshold && input.desired_bid >= rb - input.half_spread => rb,
+        _ => input.desired_bid,
+    };
+    let ask = match r.ask {
+        Some(ra) if input.desired_ask >= ra - input.threshold && input.desired_ask <= ra + input.half_spread => ra,
+        _ => input.desired_ask,
+    };
+    if bid >= ask {
+        return Some(desired);
+    }
+    if r.bid == Some(bid) && r.ask == Some(ask) {
+        None
+    } else {
+        Some((bid, ask))
     }
 }
 
@@ -77,6 +150,8 @@ pub struct QuotingEngine {
     /// Venues for which a stale-data alert has already been emitted, so we
     /// don't spam the alert channel every cycle while stale.
     stale_alerted: HashSet<Venue>,
+    /// Orders we believe are resting per venue (cleared on cancel/fill).
+    resting: HashMap<Venue, RestingQuote>,
 }
 
 impl QuotingEngine {
@@ -95,6 +170,7 @@ impl QuotingEngine {
             },
             net_eth: Decimal::ZERO,
             stale_alerted: HashSet::new(),
+            resting: HashMap::new(),
         }
     }
 
@@ -104,6 +180,7 @@ impl QuotingEngine {
         let mut orderbook_rx = self.bus.subscribe_orderbook();
         let mut regime_rx = self.bus.subscribe_regime();
         let mut position_rx = self.bus.subscribe_positions();
+        let mut fill_rx = self.bus.subscribe_fills();
 
         let mut ticker = tokio::time::interval(Duration::from_millis(self.cfg.quoting.cycle_interval_ms));
 
@@ -127,6 +204,9 @@ impl QuotingEngine {
                 Ok(position) = position_rx.recv() => {
                     self.net_eth = position.net_eth;
                 }
+                Ok(fill) = fill_rx.recv() => {
+                    self.on_fill(&fill);
+                }
             }
         }
     }
@@ -148,6 +228,16 @@ impl QuotingEngine {
         }
         while let Ok(position) = position_rx.try_recv() {
             self.net_eth = position.net_eth;
+        }
+    }
+
+    /// A filled side is no longer resting; the next cycle re-places it.
+    fn on_fill(&mut self, fill: &Fill) {
+        if let Some(r) = self.resting.get_mut(&fill.venue) {
+            match fill.side {
+                Side::Buy => r.bid = None,
+                Side::Sell => r.ask = None,
+            }
         }
     }
 
@@ -191,8 +281,25 @@ impl QuotingEngine {
         let (half_spread, _full_spread_bps) =
             effective_spread(mid, self.cfg.quoting.base_spread_bps, self.regime.spread_mult);
         let skew_bps = inventory_skew_bps(self.net_eth, self.cfg.max_position_eth, self.cfg.quoting.max_skew_bps);
-        let (bid, ask) = skewed_quotes(mid, half_spread, skew_bps);
+        let (desired_bid, desired_ask) = skewed_quotes(mid, half_spread, skew_bps);
         let size = quote_size(self.cfg.quoting.quote_size_eth, self.regime.size_mult);
+        let input = RequoteInput {
+            desired_bid,
+            desired_ask,
+            size,
+            half_spread,
+            threshold: mid * shared_core::math::bps_to_fraction(self.cfg.quoting.requote_threshold_bps),
+            max_life_ms: self.cfg.quoting.max_quote_life_ms,
+            now,
+        };
+        // Publish what actually rests in the (paper) book, not the target.
+        let (bid, ask) = if let Some((bid, ask)) = plan_requote(&input, self.resting.get(&venue)) {
+            self.place_quote(venue, bid, ask, size, now).await;
+            (bid, ask)
+        } else {
+            let r = self.resting[&venue];
+            (r.bid.unwrap_or(desired_bid), r.ask.unwrap_or(desired_ask))
+        };
 
         let quote = Quote {
             venue,
@@ -207,6 +314,40 @@ impl QuotingEngine {
         if self.bus.quote_tx.send(quote).is_err() {
             debug!(venue = ?venue, "no subscribers for quote_tx");
         }
+    }
+
+    /// Replaces this venue's orders: cancel everything resting, then post a
+    /// post-only bid and ask. The paper venue has no queue position, so
+    /// re-posting an unchanged side at the same price loses nothing.
+    async fn place_quote(&mut self, venue: Venue, bid: Decimal, ask: Decimal, size: Decimal, now: DateTime<Utc>) {
+        let tx = &self.bus.order_cmd_tx;
+        let place = |side: Side, price: Decimal| {
+            OrderCmd::Place(PlaceOrderCmd {
+                client_order_id: Uuid::new_v4(),
+                venue,
+                side,
+                price,
+                size,
+                post_only: true,
+            })
+        };
+        if self.resting.contains_key(&venue) && tx.send(OrderCmd::CancelAllVenue(venue)).await.is_err() {
+            warn!(venue = ?venue, "order_cmd_tx closed, cannot requote");
+            return;
+        }
+        if tx.send(place(Side::Buy, bid)).await.is_err() || tx.send(place(Side::Sell, ask)).await.is_err() {
+            warn!(venue = ?venue, "order_cmd_tx closed, cannot place quote");
+            return;
+        }
+        self.resting.insert(
+            venue,
+            RestingQuote {
+                bid: Some(bid),
+                ask: Some(ask),
+                size,
+                placed_at: now,
+            },
+        );
     }
 
     /// Cancels all open orders on `venue` (stale data or non-running mode)
@@ -229,7 +370,8 @@ impl QuotingEngine {
     }
 
     /// Sends `OrderCmd::CancelAllVenue(venue)` on the order-command pipe.
-    async fn cancel_venue(&self, venue: Venue) {
+    async fn cancel_venue(&mut self, venue: Venue) {
+        self.resting.remove(&venue);
         if self.bus.order_cmd_tx.send(OrderCmd::CancelAllVenue(venue)).await.is_err() {
             warn!(venue = ?venue, "order_cmd_tx closed, cannot cancel venue");
         }
@@ -250,6 +392,8 @@ mod tests {
                 base_spread_bps: dec!(10),
                 max_skew_bps: dec!(25),
                 quote_size_eth: dec!(0.1),
+                requote_threshold_bps: dec!(1),
+                max_quote_life_ms: 30_000,
             },
             max_position_eth: dec!(2),
             stale_threshold_ms: 500,
@@ -364,5 +508,129 @@ mod tests {
         // both sides should be pulled down vs. the flat case
         assert!(quote.bid < dec!(1999));
         assert!(quote.ask < dec!(2001));
+    }
+
+    // ---- order placement / passive requote (H-B7: the engine never placed orders) ----
+
+    fn input(bid: Decimal, ask: Decimal, now: chrono::DateTime<Utc>) -> RequoteInput {
+        RequoteInput {
+            desired_bid: bid,
+            desired_ask: ask,
+            size: dec!(0.1),
+            half_spread: dec!(1),
+            threshold: dec!(0.2),
+            max_life_ms: 30_000,
+            now,
+        }
+    }
+
+    fn resting(bid: Decimal, ask: Decimal, placed_at: chrono::DateTime<Utc>) -> RestingQuote {
+        RestingQuote { bid: Some(bid), ask: Some(ask), size: dec!(0.1), placed_at }
+    }
+
+    #[test]
+    fn requote_first_quote_uses_desired() {
+        let now = Utc::now();
+        assert_eq!(plan_requote(&input(dec!(1999), dec!(2001), now), None), Some((dec!(1999), dec!(2001))));
+    }
+
+    #[test]
+    fn requote_unchanged_market_keeps_orders() {
+        let now = Utc::now();
+        let r = resting(dec!(1999), dec!(2001), now);
+        assert_eq!(plan_requote(&input(dec!(1999.1), dec!(2001.1), now), Some(&r)), None);
+    }
+
+    #[test]
+    fn requote_market_falling_keeps_bid_and_tightens_ask() {
+        // mid 2000 -> 1999.5: desired bid 1998.5 (toward our bid: hold 1999),
+        // desired ask 2000.5 is 0.5 below the resting 2001 (> 0.2 threshold): move it
+        let now = Utc::now();
+        let r = resting(dec!(1999), dec!(2001), now);
+        assert_eq!(
+            plan_requote(&input(dec!(1998.5), dec!(2000.5), now), Some(&r)),
+            Some((dec!(1999), dec!(2000.5)))
+        );
+    }
+
+    #[test]
+    fn requote_market_ran_through_bid_pulls_it() {
+        // desired bid 1997.8 is more than a half-spread (1.0) below the resting 1999
+        let now = Utc::now();
+        let r = resting(dec!(1999), dec!(2001), now);
+        let (bid, _) = plan_requote(&input(dec!(1997.8), dec!(1999.8), now), Some(&r)).expect("requote");
+        assert_eq!(bid, dec!(1997.8));
+    }
+
+    #[test]
+    fn requote_filled_side_is_replaced() {
+        let now = Utc::now();
+        let mut r = resting(dec!(1999), dec!(2001), now);
+        r.bid = None;
+        assert_eq!(
+            plan_requote(&input(dec!(1999), dec!(2001), now), Some(&r)),
+            Some((dec!(1999), dec!(2001)))
+        );
+    }
+
+    #[test]
+    fn requote_old_quote_is_refreshed() {
+        let now = Utc::now();
+        let r = resting(dec!(1999), dec!(2001), now - chrono::Duration::seconds(31));
+        assert_eq!(
+            plan_requote(&input(dec!(1999.1), dec!(2001.1), now), Some(&r)),
+            Some((dec!(1999.1), dec!(2001.1)))
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_quote_places_post_only_bid_and_ask() {
+        let (bus, mut order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg());
+        let now = Utc::now();
+        engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(2000), now));
+
+        engine.quote_venue(Venue::Binance, now).await;
+
+        let mut placed = Vec::new();
+        while let Ok(cmd) = order_cmd_rx.try_recv() {
+            if let OrderCmd::Place(p) = cmd {
+                assert!(p.post_only);
+                assert_eq!(p.venue, Venue::Binance);
+                placed.push((p.side, p.price, p.size));
+            }
+        }
+        assert_eq!(placed, vec![(Side::Buy, dec!(1999), dec!(0.1)), (Side::Sell, dec!(2001), dec!(0.1))]);
+
+        // same market next cycle: nothing re-sent
+        engine.quote_venue(Venue::Binance, now).await;
+        assert!(order_cmd_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn fill_clears_side_and_next_cycle_requotes() {
+        let (bus, mut order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg());
+        let now = Utc::now();
+        engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(2000), now));
+        engine.quote_venue(Venue::Binance, now).await;
+        while order_cmd_rx.try_recv().is_ok() {}
+
+        engine.on_fill(&Fill {
+            fill_id: "f1".into(),
+            order_id: "o1".into(),
+            venue: Venue::Binance,
+            side: Side::Buy,
+            size: dec!(0.1),
+            price: dec!(1999),
+            fee: Decimal::ZERO,
+            pnl: None,
+            timestamp: now,
+        });
+        engine.quote_venue(Venue::Binance, now).await;
+
+        assert!(matches!(order_cmd_rx.try_recv(), Ok(OrderCmd::CancelAllVenue(Venue::Binance))));
+        assert!(matches!(order_cmd_rx.try_recv(), Ok(OrderCmd::Place(p)) if p.side == Side::Buy));
+        assert!(matches!(order_cmd_rx.try_recv(), Ok(OrderCmd::Place(p)) if p.side == Side::Sell));
     }
 }

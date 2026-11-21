@@ -81,6 +81,12 @@ quoting:
   base_spread_bps: "10"
   max_skew_bps: "25"
   quote_size_eth: "0.65"
+  # Passive requote rule: a side follows the market once it falls this many
+  # bps behind the desired price; a side the market moves toward is left
+  # resting so it can be filled (pulled only if the market runs through it).
+  requote_threshold_bps: "1"
+  # Replace resting quotes older than this even if nothing moved.
+  max_quote_life_ms: 30000
   # Avellaneda & Stoikov risk-aversion parameter (§18.1 reference).
   risk_aversion_gamma: 0.1
 
