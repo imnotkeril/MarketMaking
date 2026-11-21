@@ -20,6 +20,7 @@ import {
   YAxis,
   ZAxis,
 } from "recharts";
+import { RC_INIT } from "@/components/charts/chartTheme";
 import { useSignalStore } from "@/stores/signalStore";
 import { cn } from "@/lib/utils";
 import type { Regime } from "@/types";
@@ -69,7 +70,7 @@ export function PhaseSpace() {
       </div>
       <div className="panel-body p-0 relative">
         {view === "2D" ? (
-          <ResponsiveContainer width="100%" height="100%">
+          <ResponsiveContainer width="100%" height="100%" initialDimension={RC_INIT}>
             <ScatterChart margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
               <CartesianGrid strokeDasharray="2 2" stroke="#141b26" />
               <XAxis

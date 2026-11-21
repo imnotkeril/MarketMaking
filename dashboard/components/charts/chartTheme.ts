@@ -37,3 +37,9 @@ export const COLORS = {
   neutral: "#8b95a7",
   muted: "#5d6878",
 };
+
+/**
+ * recharts ResponsiveContainer starts at -1x-1 and warns until its
+ * ResizeObserver fires; start at 1x1 instead (no warning, same layout).
+ */
+export const RC_INIT = { width: 1, height: 1 };

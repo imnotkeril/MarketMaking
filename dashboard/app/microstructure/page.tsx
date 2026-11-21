@@ -6,6 +6,7 @@
 "use client";
 
 import { WidgetGrid, type WidgetDef } from "@/components/layout/WidgetGrid";
+import { FillsGate } from "@/components/ui/FillsGate";
 import {
   OfiAnalysis,
   CumDeltaExtended,
@@ -20,7 +21,7 @@ const WIDGETS: WidgetDef[] = [
   { key: "cum-delta-ext", title: "Cumulative Delta Extended", node: <CumDeltaExtended />, default: { i: "cum-delta-ext", x: 6, y: 0, w: 6, h: 6, minW: 3, minH: 4 } },
   { key: "regime-transition", title: "Regime Transitions", node: <RegimeTransition />, default: { i: "regime-transition", x: 0, y: 6, w: 4, h: 6, minW: 3, minH: 4 } },
   { key: "trade-acf", title: "Trade Autocorrelation", node: <TradeAutocorrelation />, default: { i: "trade-acf", x: 4, y: 6, w: 4, h: 6, minW: 3, minH: 4 } },
-  { key: "adverse-selection", title: "Adverse Selection", node: <AdverseSelection />, default: { i: "adverse-selection", x: 8, y: 6, w: 4, h: 6, minW: 3, minH: 4 } },
+  { key: "adverse-selection", title: "Adverse Selection", node: <FillsGate><AdverseSelection /></FillsGate>, default: { i: "adverse-selection", x: 8, y: 6, w: 4, h: 6, minW: 3, minH: 4 } },
   { key: "cross-venue", title: "Cross-Venue Divergence", node: <CrossVenueDivergence />, default: { i: "cross-venue", x: 0, y: 12, w: 6, h: 6, minW: 3, minH: 4 } },
 ];
 

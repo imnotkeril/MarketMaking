@@ -8,7 +8,7 @@
 import { useEffect, useMemo, useRef } from "react";
 import { Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { LineSeries, createChart, type IChartApi, type ISeriesApi, type UTCTimestamp } from "lightweight-charts";
-import { CHART_OPTIONS, COLORS } from "@/components/charts/chartTheme";
+import { CHART_OPTIONS, COLORS, RC_INIT } from "@/components/charts/chartTheme";
 import { useFillStore } from "@/stores/fillStore";
 import type { Fill, Venue } from "@/types";
 import { cn, fmtNum, fmtUsd } from "@/lib/utils";
@@ -50,7 +50,7 @@ export function FeeAnalysis() {
           ))}
         </div>
         <div className="flex-1 min-h-0">
-          <ResponsiveContainer width="100%" height="100%">
+          <ResponsiveContainer width="100%" height="100%" initialDimension={RC_INIT}>
             <BarChart data={byVenue} margin={{ top: 6, right: 6, left: 0, bottom: 0 }}>
               <CartesianGrid strokeDasharray="2 2" stroke="#141b26" vertical={false} />
               <XAxis dataKey="venue" tick={AXIS_TICK} axisLine={{ stroke: "#1e2633" }} tickLine={false} />
@@ -139,7 +139,7 @@ export function SpreadCaptureDist() {
     <div className="panel">
       <div className="panel-header"><h3 className="panel-title">Spread Capture Distribution</h3><span className="font-ui text-xs text-text-muted">per-fill P&amp;L</span></div>
       <div className="panel-body p-1 relative">
-        <ResponsiveContainer width="100%" height="100%">
+        <ResponsiveContainer width="100%" height="100%" initialDimension={RC_INIT}>
           <BarChart data={data} margin={{ top: 6, right: 6, left: 0, bottom: 0 }}>
             <CartesianGrid strokeDasharray="2 2" stroke="#141b26" vertical={false} />
             <XAxis dataKey="bucket" tick={AXIS_TICK} axisLine={{ stroke: "#1e2633" }} tickLine={false} />

@@ -5,28 +5,19 @@
  */
 "use client";
 
-import { useEffect, useState } from "react";
-import { usePairStore } from "@/stores/pairStore";
+import { useBotConfigYaml, parseRiskLimits } from "@/lib/configApi";
+import { usePnlStore } from "@/stores/pnlStore";
 import { usePositionStore } from "@/stores/positionStore";
 import { ProgressBar } from "@/components/ui/ProgressBar";
 import { cn, fmtNum } from "@/lib/utils";
 
 export function ConfigView() {
-  const apiBase = usePairStore((s) => s.selected.api);
   const pos = usePositionStore((s) => s.current);
-  const [yaml, setYaml] = useState<string | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    fetch(`${apiBase}/api/config`)
-      .then((r) => (r.ok ? r.text() : Promise.reject(new Error(`${r.status}`))))
-      .then((t) => !cancelled && setYaml(t))
-      .catch((e) => !cancelled && setErr(String(e)));
-    return () => {
-      cancelled = true;
-    };
-  }, [apiBase]);
+  const pnl = usePnlStore((s) => s.current);
+  // JWT-protected /api/config of the selected pair's bot (cached, 401 => logout)
+  const { yaml, error: err } = useBotConfigYaml();
+  const limits = yaml ? parseRiskLimits(yaml) : null;
+  const lossLimit = limits?.dailyLossLimitUsd ?? null;
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-3 gap-2 h-full p-2">
@@ -63,7 +54,16 @@ export function ConfigView() {
               <RiskRow label="Position Utilization" pct={pos.utilization_pct} detail={`${fmtNum(pos.net_eth, 3)} / ${fmtNum(pos.max_allowed_eth, 2)}`} />
               <div className="flex justify-between"><span className="text-text-secondary">Side</span><span className={cn(pos.side === "LONG" ? "text-buy" : pos.side === "SHORT" ? "text-sell" : "text-text-muted")}>{pos.side}</span></div>
               <div className="flex justify-between"><span className="text-text-secondary">Inventory Skew</span><span>{fmtNum(pos.inventory_skew_bps, 1)} bps</span></div>
-              <div className="flex justify-between"><span className="text-text-secondary">Net USD</span><span className={cn(pos.net_usd >= 0 ? "text-buy" : "text-sell")}>{fmtNum(pos.net_usd, 0)}</span></div>
+              {lossLimit !== null && pnl && (
+                <RiskRow
+                  label="Daily Loss Limit"
+                  pct={Math.max(0, (-pnl.net / lossLimit) * 100)}
+                  detail={`net ${fmtNum(pnl.net, 2)} / -${fmtNum(lossLimit, 0)} USD`}
+                />
+              )}
+              {limits?.maxDrawdownPct != null && (
+                <div className="flex justify-between"><span className="text-text-secondary">Max Drawdown (limit)</span><span>{fmtNum(limits.maxDrawdownPct * 100, 0)}%</span></div>
+              )}
             </>
           ) : (
             <span className="text-text-muted">Awaiting position data…</span>

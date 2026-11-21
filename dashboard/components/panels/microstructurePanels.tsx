@@ -9,7 +9,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Bar, BarChart, CartesianGrid, Cell, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { BaselineSeries, LineSeries, createChart, type IChartApi, type ISeriesApi, type UTCTimestamp } from "lightweight-charts";
-import { CHART_OPTIONS, COLORS } from "@/components/charts/chartTheme";
+import { CHART_OPTIONS, COLORS, RC_INIT } from "@/components/charts/chartTheme";
 import { useSignalStore } from "@/stores/signalStore";
 import { useMarketStore } from "@/stores/marketStore";
 import { useRegimeStore } from "@/stores/regimeStore";
@@ -216,7 +216,7 @@ export function TradeAutocorrelation() {
 
   return (
     <Frame title="Trade Autocorrelation" header={<span className="font-data text-xs text-text-muted">ACF lag 1-20</span>}>
-      <ResponsiveContainer width="100%" height="100%">
+      <ResponsiveContainer width="100%" height="100%" initialDimension={RC_INIT}>
         <BarChart data={data} margin={{ top: 6, right: 6, left: 0, bottom: 0 }}>
           <CartesianGrid strokeDasharray="2 2" stroke="#141b26" vertical={false} />
           <XAxis dataKey="lag" tick={AXIS_TICK} axisLine={{ stroke: "#1e2633" }} tickLine={false} />
@@ -302,7 +302,7 @@ export function AdverseSelection() {
 
   return (
     <Frame title="Adverse Selection (by venue)" header={<span className="font-data text-xs text-text-muted">% losing fills</span>}>
-      <ResponsiveContainer width="100%" height="100%">
+      <ResponsiveContainer width="100%" height="100%" initialDimension={RC_INIT}>
         <BarChart data={data} margin={{ top: 6, right: 6, left: 0, bottom: 0 }}>
           <CartesianGrid strokeDasharray="2 2" stroke="#141b26" vertical={false} />
           <XAxis dataKey="venue" tick={AXIS_TICK} axisLine={{ stroke: "#1e2633" }} tickLine={false} />

@@ -17,7 +17,8 @@ interface PnlHistoryRow {
   net: number;
 }
 
-async function getJson<T>(path: string): Promise<T[]> {
+/** GET a JSON array from the selected pair's bot with the JWT; [] on any failure, 401 => logout. */
+export async function getJson<T>(path: string): Promise<T[]> {
   const { token } = useAuthStore.getState();
   if (!token) return [];
   try {

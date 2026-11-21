@@ -24,7 +24,7 @@ import {
   ZAxis,
 } from "recharts";
 import { LineSeries, createChart, type UTCTimestamp } from "lightweight-charts";
-import { CHART_OPTIONS, COLORS } from "@/components/charts/chartTheme";
+import { CHART_OPTIONS, COLORS, RC_INIT } from "@/components/charts/chartTheme";
 import { useFillStore } from "@/stores/fillStore";
 import { usePnlStore } from "@/stores/pnlStore";
 import type { Fill, Venue } from "@/types";
@@ -112,7 +112,7 @@ export function PnlByHour() {
 
   return (
     <Frame title="P&L by Hour">
-      <ResponsiveContainer width="100%" height="100%">
+      <ResponsiveContainer width="100%" height="100%" initialDimension={RC_INIT}>
         <ComposedChart data={data} margin={{ top: 6, right: 6, left: 0, bottom: 0 }}>
           <CartesianGrid strokeDasharray="2 2" stroke="#141b26" vertical={false} />
           <XAxis dataKey="hour" tick={AXIS_TICK} axisLine={{ stroke: "#1e2633" }} tickLine={false} />
@@ -153,7 +153,7 @@ export function WinRateBySize() {
 
   return (
     <Frame title="Win Rate by Fill Size">
-      <ResponsiveContainer width="100%" height="100%">
+      <ResponsiveContainer width="100%" height="100%" initialDimension={RC_INIT}>
         <BarChart data={data} margin={{ top: 6, right: 6, left: 0, bottom: 0 }}>
           <CartesianGrid strokeDasharray="2 2" stroke="#141b26" vertical={false} />
           <XAxis dataKey="label" tick={AXIS_TICK} axisLine={{ stroke: "#1e2633" }} tickLine={false} />
@@ -200,7 +200,7 @@ export function VenuePerformance() {
         </div>
       }
     >
-      <ResponsiveContainer width="100%" height="100%">
+      <ResponsiveContainer width="100%" height="100%" initialDimension={RC_INIT}>
         <BarChart data={data} margin={{ top: 6, right: 6, left: 0, bottom: 0 }}>
           <CartesianGrid strokeDasharray="2 2" stroke="#141b26" vertical={false} />
           <XAxis dataKey="venue" tick={AXIS_TICK} axisLine={{ stroke: "#1e2633" }} tickLine={false} />
@@ -234,7 +234,7 @@ export function FillClustering() {
 
   return (
     <Frame title="Fill Clustering">
-      <ResponsiveContainer width="100%" height="100%">
+      <ResponsiveContainer width="100%" height="100%" initialDimension={RC_INIT}>
         <ScatterChart margin={{ top: 6, right: 6, left: 0, bottom: 0 }}>
           <CartesianGrid strokeDasharray="2 2" stroke="#141b26" />
           <XAxis type="number" dataKey="hour" name="hour" domain={[0, 24]} tick={AXIS_TICK} axisLine={{ stroke: "#1e2633" }} tickLine={false} />

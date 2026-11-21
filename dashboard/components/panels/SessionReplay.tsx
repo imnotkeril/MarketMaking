@@ -12,6 +12,9 @@ import { useEffect, useRef, useState } from "react";
 import { BaselineSeries, createChart, createSeriesMarkers, type IChartApi, type ISeriesApi, type ISeriesMarkersPluginApi, type SeriesMarker, type Time, type UTCTimestamp } from "lightweight-charts";
 import { CHART_OPTIONS, COLORS } from "@/components/charts/chartTheme";
 import { usePairStore } from "@/stores/pairStore";
+import { useAuthStore } from "@/stores/authStore";
+import { getJson } from "@/lib/historyApi";
+import { EmptyState } from "@/components/ui/EmptyState";
 import type { Fill, SignalState } from "@/types";
 import { cn, fmtNum } from "@/lib/utils";
 
@@ -20,6 +23,9 @@ const WINDOW = 300; // points visible
 
 export function SessionReplay() {
   const apiBase = usePairStore((s) => s.selected.api);
+  const pairReady = usePairStore((s) => s.hydrated);
+  const token = useAuthStore((s) => s.token);
+  const [loaded, setLoaded] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRef = useRef<ISeriesApi<"Baseline"> | null>(null);
@@ -31,18 +37,18 @@ export function SessionReplay() {
   const [speed, setSpeed] = useState<number>(10);
   const accRef = useRef(0);
 
-  // load history
+  // load history (JWT; waits for the saved pair + token)
   useEffect(() => {
+    if (!pairReady || !token) return;
     let cancelled = false;
     (async () => {
       try {
-        const [sigR, fillR] = await Promise.all([
-          fetch(`${apiBase}/api/history/signals?hours=24`),
-          fetch(`${apiBase}/api/history/fills?hours=24`),
+        const [sigs, fills] = await Promise.all([
+          getJson<SignalState>(`/api/history/signals?hours=24&max_points=3000`),
+          getJson<Fill>(`/api/history/fills?hours=24`),
         ]);
-        const sigs: SignalState[] = sigR.ok ? await sigR.json() : [];
-        const fills: Fill[] = fillR.ok ? await fillR.json() : [];
         if (cancelled) return;
+        setLoaded(true);
         const bySec = new Map<number, SignalState>();
         for (const s of sigs) bySec.set(Math.floor(new Date(s.timestamp).getTime() / 1000), s);
         const arr = Array.from(bySec.keys()).sort((a, b) => a - b).map((t) => ({ time: t, cd: bySec.get(t)!.cum_delta, sig: bySec.get(t)! }));
@@ -55,7 +61,7 @@ export function SessionReplay() {
       }
     })();
     return () => { cancelled = true; };
-  }, [apiBase]);
+  }, [apiBase, pairReady, token]);
 
   // create chart
   useEffect(() => {
@@ -125,16 +131,19 @@ export function SessionReplay() {
   );
 
   return (
-    <div className="flex flex-col h-full p-2 gap-2">
-      <div className="panel flex-1 min-h-0">
+    <div className="flex flex-col h-full min-h-[560px] p-2 gap-2">
+      <div className="panel flex-1 min-h-[360px]">
         <div className="panel-header">
           <h3 className="panel-title">Session Replay — Cumulative Delta</h3>
           <span className="font-data text-xs text-text-muted">{data.length} pts · {timeLabel}</span>
         </div>
-        <div className="panel-body p-0 relative"><div ref={containerRef} className="absolute inset-0" /></div>
+        <div className="panel-body p-0 relative">
+          <div ref={containerRef} className="absolute inset-0" />
+          {data.length === 0 && <EmptyState overlay label={loaded ? "No persisted signals in the last 24h" : "Loading session history…"} />}
+        </div>
       </div>
 
-      <div className="panel shrink-0">
+      <div className="panel shrink-0 !h-auto">
         <div className="panel-body flex flex-col gap-2 p-2">
           <div className="flex items-center gap-2">
             <Btn onClick={() => setCursor(0)}>⏮</Btn>
