@@ -11,6 +11,7 @@ pub mod market_data;
 pub mod persistence;
 pub mod quoting;
 pub mod regime;
+pub mod restore;
 pub mod risk;
 pub mod routing;
 pub mod signals;

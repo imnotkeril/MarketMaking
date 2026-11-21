@@ -12,7 +12,12 @@ use sqlx::PgPool;
 ///
 /// # Errors
 /// Returns the underlying [`sqlx::Error`] if the transaction fails.
-pub async fn insert_batch(pool: &PgPool, quotes: &[Quote], regime: Option<&RegimeState>) -> Result<(), sqlx::Error> {
+pub async fn insert_batch(
+    pool: &PgPool,
+    symbol: &str,
+    quotes: &[Quote],
+    regime: Option<&RegimeState>,
+) -> Result<(), sqlx::Error> {
     if quotes.is_empty() {
         return Ok(());
     }
@@ -22,7 +27,7 @@ pub async fn insert_batch(pool: &PgPool, quotes: &[Quote], regime: Option<&Regim
     let mut tx = pool.begin().await?;
 
     let mut qb = sqlx::QueryBuilder::new(
-        "INSERT INTO quotes_sent (venue, bid, ask, bid_size, ask_size, skew_bps, regime, ts) ",
+        "INSERT INTO quotes_sent (venue, bid, ask, bid_size, ask_size, skew_bps, regime, ts, symbol) ",
     );
     qb.push_values(quotes, |mut b, quote| {
         b.push_bind(quote.venue.as_str())
@@ -32,7 +37,8 @@ pub async fn insert_batch(pool: &PgPool, quotes: &[Quote], regime: Option<&Regim
             .push_bind(quote.ask_size)
             .push_bind(rust_decimal::Decimal::try_from(quote.skew_bps).unwrap_or_default())
             .push_bind(regime_str)
-            .push_bind(quote.timestamp);
+            .push_bind(quote.timestamp)
+            .push_bind(symbol);
     });
 
     qb.build().execute(&mut *tx).await?;
@@ -49,6 +55,7 @@ fn regime_to_str(regime: shared_core::types::Regime) -> &'static str {
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use super::*;
 

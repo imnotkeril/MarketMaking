@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use shared_core::math::{to_f64, TimeWindow};
-use shared_core::types::{Side, Trade};
+use shared_core::types::Trade;
 
 /// Tracks signed trade volume (buy = `+size`, sell = `-size`) over a
 /// rolling time window and reports the running sum.
@@ -39,8 +39,10 @@ impl CumulativeDelta {
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use super::*;
+    use shared_core::types::Side;
     use chrono::Duration;
     use rust_decimal_macros::dec;
     use shared_core::types::Venue;

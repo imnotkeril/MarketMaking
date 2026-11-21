@@ -10,6 +10,7 @@ pub mod serializers;
 pub mod state;
 pub mod ws_handler;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -18,7 +19,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use shared_core::types::{
     Alert, Fill, HealthSnapshot, Orderbook, PnLState, PositionState, Quote, RegimeState, RunMode,
-    SignalState, Trade,
+    SignalState, Trade, Venue,
 };
 use tokio::sync::{broadcast, RwLock};
 use tower_http::cors::CorsLayer;
@@ -46,6 +47,15 @@ pub struct ApiConfig {
     pub symbol: String,
 }
 
+/// Counters restored from persisted fills at startup (today, UTC) that seed the
+/// stream aggregator so the dashboard does not reset to zero after a restart.
+#[derive(Debug, Clone, Default)]
+pub struct AggSeed {
+    pub fills_today: u64,
+    pub fills_per_venue: HashMap<Venue, u64>,
+    pub fees_per_venue: HashMap<Venue, f64>,
+}
+
 /// Everything the API server needs from the engine: broadcast senders to
 /// subscribe to, shared run-state, and config. Constructed once in
 /// `bot_core::main` and shared via `Arc`.
@@ -70,6 +80,8 @@ pub struct ApiDeps {
     /// Encoded msgpack frames, aggregator → per-client WS tasks.
     pub out_tx: broadcast::Sender<Arc<Vec<u8>>>,
     pub cfg: ApiConfig,
+    /// State restored from the database at startup.
+    pub seed: AggSeed,
 }
 
 impl ApiDeps {
@@ -89,6 +101,7 @@ pub fn router(deps: Arc<ApiDeps>) -> Router {
         .route("/api/history/signals", get(history::history_signals))
         .route("/api/history/fills", get(history::history_fills))
         .route("/api/history/alerts", get(history::history_alerts))
+        .route("/api/history/pnl", get(history::history_pnl))
         .route("/api/config", get(rest_handlers::config))
         .route("/ws", get(ws_handler::ws_upgrade))
         .layer(CorsLayer::permissive())

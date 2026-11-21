@@ -218,6 +218,7 @@ async fn recv_fill(venue: Venue, rx: &mut broadcast::Receiver<Fill>) -> Result<F
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;

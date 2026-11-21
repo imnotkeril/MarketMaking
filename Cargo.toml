@@ -22,6 +22,13 @@ pedantic = { level = "deny", priority = -1 }
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
 missing_errors_doc = "allow"
+# `side`/`size`/`bid`/`bids` etc. are the domain vocabulary; the lint is noise here.
+similar_names = "allow"
+# Numeric code (timestamps, counts -> f64 stats): checked casts are verbose and the values are bounded.
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
 
 [workspace.dependencies]
 # Async runtime

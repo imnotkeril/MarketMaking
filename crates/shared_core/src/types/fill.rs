@@ -142,6 +142,7 @@ pub struct HealthSnapshot {
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use rmp_serde::{from_slice, to_vec};
 
@@ -154,7 +155,7 @@ mod tests {
             venue: Venue::Binance,
             side: Side::Buy,
             size: Decimal::new(15, 1),  // 1.5
-            price: Decimal::new(297840, 2), // 2978.40
+            price: Decimal::new(297_840, 2), // 2978.40
             fee: Decimal::ZERO,
             pnl: Some(Decimal::new(123, 2)),
             order_id: "o-1".into(),

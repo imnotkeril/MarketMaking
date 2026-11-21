@@ -44,7 +44,8 @@ pub struct ControlResponse {
 
 /// `GET /api/config` — returns the loaded `config.yaml` as raw YAML text for the
 /// read-only Configuration View (§9 Page 8). Secrets live in env, not this file.
-pub async fn config() -> Result<String, StatusCode> {
+pub async fn config(State(deps): State<Arc<ApiDeps>>, headers: HeaderMap) -> Result<String, StatusCode> {
+    require_jwt(&deps, &headers)?;
     let path = std::env::var("CONFIG_PATH").unwrap_or_else(|_| "config/config.yaml".to_string());
     std::fs::read_to_string(&path).map_err(|_| StatusCode::NOT_FOUND)
 }
@@ -85,6 +86,14 @@ pub async fn health(State(deps): State<Arc<ApiDeps>>) -> Json<serde_json::Value>
     }))
 }
 
+/// Validates the `Authorization: Bearer <jwt>` header (401 otherwise).
+pub(crate) fn require_jwt(deps: &ApiDeps, headers: &HeaderMap) -> Result<(), StatusCode> {
+    let token = bearer_token(headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    auth::validate_token(token, &deps.cfg.jwt_secret)
+        .map(|_| ())
+        .map_err(|_| StatusCode::UNAUTHORIZED)
+}
+
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(axum::http::header::AUTHORIZATION)?
@@ -102,8 +111,7 @@ pub async fn control(
     headers: HeaderMap,
     Json(req): Json<ControlRequest>,
 ) -> Result<Json<ControlResponse>, StatusCode> {
-    let token = bearer_token(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    auth::validate_token(token, &deps.cfg.jwt_secret).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    require_jwt(&deps, &headers)?;
 
     if !auth::pin_matches(&req.pin, &deps.cfg.control_pin) {
         let mode = *deps.mode.read().await;

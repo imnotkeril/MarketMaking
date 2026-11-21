@@ -103,6 +103,7 @@ impl Default for PnLAccount {
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;

@@ -1,6 +1,6 @@
 //! Regime Classifier (§5.3, ADR-006): one `trait Classifier` with two
 //! implementations — [`rules::RuleClassifier`] (MVP default, rule-based
-//! fallback per §5.3) and [`classifier::GmmClassifier`] (PyO3 GMM, behind
+//! fallback per §5.3) and [`classifier::GmmClassifier`] (`PyO3` GMM, behind
 //! the `ml` feature).
 
 pub mod features;
@@ -57,6 +57,7 @@ pub fn build_classifier(
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use super::*;
     use crate::config::{RegimeMultiplier, RegimeMultipliers};

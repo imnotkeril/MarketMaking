@@ -12,7 +12,11 @@ use sqlx::PgPool;
 ///
 /// # Errors
 /// Returns the underlying [`sqlx::Error`] if the transaction fails.
-pub async fn insert_batch(pool: &PgPool, rows: &[(SignalState, Option<RegimeState>)]) -> Result<(), sqlx::Error> {
+pub async fn insert_batch(
+    pool: &PgPool,
+    symbol: &str,
+    rows: &[(SignalState, Option<RegimeState>)],
+) -> Result<(), sqlx::Error> {
     if rows.is_empty() {
         return Ok(());
     }
@@ -20,7 +24,7 @@ pub async fn insert_batch(pool: &PgPool, rows: &[(SignalState, Option<RegimeStat
     let mut tx = pool.begin().await?;
 
     let mut qb = sqlx::QueryBuilder::new(
-        "INSERT INTO signals (cum_delta, ofi, momentum, vol_accel, spread_bps, regime, confidence, ts) ",
+        "INSERT INTO signals (cum_delta, ofi, momentum, vol_accel, spread_bps, regime, confidence, ts, symbol) ",
     );
     qb.push_values(rows, |mut b, (signal, regime)| {
         let regime_str: Option<&str> = regime.as_ref().map(|r| regime_to_str(r.regime));
@@ -33,7 +37,8 @@ pub async fn insert_batch(pool: &PgPool, rows: &[(SignalState, Option<RegimeStat
             .push_bind(f64_to_decimal(signal.spread_bps))
             .push_bind(regime_str)
             .push_bind(confidence)
-            .push_bind(signal.timestamp);
+            .push_bind(signal.timestamp)
+            .push_bind(symbol);
     });
 
     qb.build().execute(&mut *tx).await?;
@@ -56,6 +61,7 @@ fn regime_to_str(regime: shared_core::types::Regime) -> &'static str {
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use super::*;
 

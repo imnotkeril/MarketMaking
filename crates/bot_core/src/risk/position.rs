@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
-use shared_core::types::{Fill, PositionState, Side};
+use shared_core::types::{Fill, PositionState};
 
 /// A single open inventory lot (FIFO queue entry).
 #[derive(Debug, Clone, Copy)]
@@ -164,10 +164,11 @@ fn same_sign(a: Decimal, b: Decimal) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
-    use shared_core::types::Venue;
+    use shared_core::types::{Side, Venue};
 
     fn fill(side: Side, size: Decimal, price: Decimal, fee: Decimal) -> Fill {
         Fill {

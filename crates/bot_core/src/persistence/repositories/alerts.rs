@@ -8,20 +8,21 @@ use sqlx::PgPool;
 ///
 /// # Errors
 /// Returns the underlying [`sqlx::Error`] if the transaction fails.
-pub async fn insert_batch(pool: &PgPool, alerts: &[Alert]) -> Result<(), sqlx::Error> {
+pub async fn insert_batch(pool: &PgPool, symbol: &str, alerts: &[Alert]) -> Result<(), sqlx::Error> {
     if alerts.is_empty() {
         return Ok(());
     }
 
     let mut tx = pool.begin().await?;
 
-    let mut qb = sqlx::QueryBuilder::new("INSERT INTO alerts (severity, kind, venue, message, ts) ");
+    let mut qb = sqlx::QueryBuilder::new("INSERT INTO alerts (severity, kind, venue, message, ts, symbol) ");
     qb.push_values(alerts, |mut b, alert| {
         b.push_bind(severity_to_str(alert.severity))
             .push_bind(kind_to_str(alert.kind))
             .push_bind(alert.venue.map(shared_core::types::Venue::as_str))
             .push_bind(&alert.message)
-            .push_bind(alert.timestamp);
+            .push_bind(alert.timestamp)
+            .push_bind(symbol);
     });
 
     qb.build().execute(&mut *tx).await?;
@@ -49,6 +50,7 @@ fn kind_to_str(kind: AlertKind) -> &'static str {
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use super::*;
 

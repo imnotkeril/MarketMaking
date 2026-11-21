@@ -3,6 +3,7 @@
 
 pub mod alerts;
 pub mod fills;
+pub mod pnl_snapshots;
 pub mod quotes;
 pub mod signals;
 pub mod venue_health;

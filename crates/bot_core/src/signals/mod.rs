@@ -34,6 +34,7 @@ impl SignalEngine {
     /// Builds a new engine from the configured window sizes (§3.4
     /// `signals` section).
     #[must_use]
+    #[allow(clippy::too_many_arguments)] // one positional arg per `signals` config key
     pub fn new(
         cum_delta_window_secs: u64,
         ofi_levels: usize,
@@ -81,8 +82,7 @@ impl SignalEngine {
     pub fn compute(&mut self, orderbook: &Orderbook, now: chrono::DateTime<chrono::Utc>) -> SignalState {
         let spread_bps = orderbook
             .spread_bps()
-            .map(shared_core::math::to_f64)
-            .unwrap_or(0.0);
+            .map_or(0.0, shared_core::math::to_f64);
 
         SignalState {
             cum_delta: self.cum_delta.value(now),

@@ -13,12 +13,14 @@
 
 use std::time::Duration;
 
-use shared_core::types::{Alert, Fill, HealthSnapshot, Quote, RegimeState, SignalState};
+use chrono::Utc;
+use shared_core::types::{Alert, Fill, HealthSnapshot, PnLState, PositionState, Quote, RegimeState, SignalState};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use tracing::{debug, error, info, warn};
 
-use super::repositories::{alerts, fills, quotes, signals, venue_health};
+use super::repositories::pnl_snapshots::PnlSnapshotRow;
+use super::repositories::{alerts, fills, pnl_snapshots, quotes, signals, venue_health};
 use crate::bus::{Bus, FillPersistReceiver};
 use crate::config::PersistenceConfig;
 
@@ -47,6 +49,12 @@ pub async fn migrate(pool: &PgPool) -> Result<(), shared_core::types::BotError> 
         .map_err(|e| shared_core::types::BotError::DatabaseError(e.to_string()))
 }
 
+/// Cadence at which the latest signal is persisted (1 Hz; the engine and
+/// the dashboard still receive every signal).
+const SIGNAL_PERSIST_INTERVAL: Duration = Duration::from_secs(1);
+/// Cadence of `pnl_snapshots` sampling.
+const PNL_PERSIST_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Buffered batch writer (ADR-005). One task per process, started from
 /// `main`.
 pub struct PersistenceWriter {
@@ -58,13 +66,22 @@ pub struct PersistenceWriter {
     regime_rx: tokio::sync::broadcast::Receiver<RegimeState>,
     alert_rx: tokio::sync::broadcast::Receiver<Alert>,
     health_rx: tokio::sync::broadcast::Receiver<HealthSnapshot>,
+    pnl_rx: tokio::sync::broadcast::Receiver<PnLState>,
+    position_rx: tokio::sync::broadcast::Receiver<PositionState>,
     cfg: PersistenceConfig,
+    /// Trading pair stamped on every row (instances share one database).
+    symbol: String,
 
     fill_buf: Vec<Fill>,
     quote_buf: Vec<Quote>,
     signal_buf: Vec<(SignalState, Option<RegimeState>)>,
     alert_buf: Vec<Alert>,
     health_buf: Vec<HealthSnapshot>,
+    pnl_buf: Vec<PnlSnapshotRow>,
+    /// Latest signal, written on the 1 s tick (then cleared).
+    latest_signal: Option<SignalState>,
+    latest_pnl: Option<PnLState>,
+    latest_position: Option<PositionState>,
     /// Latest regime, attached to each buffered signal row (the `signals`
     /// table has a `regime` column but `SignalState` itself does not carry
     /// regime — ARCHITECTURE §4).
@@ -73,12 +90,20 @@ pub struct PersistenceWriter {
 
 impl PersistenceWriter {
     #[must_use]
-    pub fn new(pool: PgPool, bus: Bus, fill_persist_rx: FillPersistReceiver, cfg: PersistenceConfig) -> Self {
+    pub fn new(
+        pool: PgPool,
+        bus: Bus,
+        fill_persist_rx: FillPersistReceiver,
+        cfg: PersistenceConfig,
+        symbol: String,
+    ) -> Self {
         let quote_rx = bus.subscribe_quotes();
         let signal_rx = bus.subscribe_signals();
         let regime_rx = bus.subscribe_regime();
         let alert_rx = bus.subscribe_alerts();
         let health_rx = bus.subscribe_health();
+        let pnl_rx = bus.subscribe_pnl();
+        let position_rx = bus.subscribe_positions();
 
         Self {
             pool,
@@ -89,12 +114,19 @@ impl PersistenceWriter {
             regime_rx,
             alert_rx,
             health_rx,
+            pnl_rx,
+            position_rx,
             cfg,
+            symbol,
             fill_buf: Vec::new(),
             quote_buf: Vec::new(),
             signal_buf: Vec::new(),
             alert_buf: Vec::new(),
             health_buf: Vec::new(),
+            pnl_buf: Vec::new(),
+            latest_signal: None,
+            latest_pnl: None,
+            latest_position: None,
             latest_regime: None,
         }
     }
@@ -103,6 +135,10 @@ impl PersistenceWriter {
     pub async fn run(mut self) {
         let mut ticker = tokio::time::interval(Duration::from_millis(self.cfg.flush_interval_ms));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut signal_ticker = tokio::time::interval(SIGNAL_PERSIST_INTERVAL);
+        signal_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut pnl_ticker = tokio::time::interval(PNL_PERSIST_INTERVAL);
+        pnl_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         info!("persistence writer started");
 
@@ -128,9 +164,34 @@ impl PersistenceWriter {
                     }
                 }
                 Ok(signal) = self.signal_rx.recv() => {
-                    self.signal_buf.push((signal, self.latest_regime.clone()));
-                    if self.signal_buf.len() >= self.cfg.flush_max_rows {
-                        self.flush_signals().await;
+                    // Keep only the newest; persisted at 1 Hz below.
+                    self.latest_signal = Some(signal);
+                }
+                _ = signal_ticker.tick() => {
+                    if let Some(signal) = self.latest_signal.take() {
+                        self.signal_buf.push((signal, self.latest_regime.clone()));
+                        if self.signal_buf.len() >= self.cfg.flush_max_rows {
+                            self.flush_signals().await;
+                        }
+                    }
+                }
+                Ok(pnl) = self.pnl_rx.recv() => {
+                    self.latest_pnl = Some(pnl);
+                }
+                Ok(position) = self.position_rx.recv() => {
+                    self.latest_position = Some(position);
+                }
+                _ = pnl_ticker.tick() => {
+                    if let Some(pnl) = &self.latest_pnl {
+                        self.pnl_buf.push(PnlSnapshotRow {
+                            ts: Utc::now(),
+                            realized: pnl.realized,
+                            unrealized: pnl.unrealized_mid,
+                            fees: pnl.fees_paid,
+                            net: pnl.net,
+                            position: self.latest_position.as_ref().map_or_else(Default::default, |p| p.net_eth),
+                        });
+                        self.flush_pnl().await;
                     }
                 }
                 Ok(regime) = self.regime_rx.recv() => {
@@ -166,6 +227,7 @@ impl PersistenceWriter {
         self.flush_signals().await;
         self.flush_alerts().await;
         self.flush_health().await;
+        self.flush_pnl().await;
     }
 
     async fn flush_fills(&mut self) {
@@ -174,7 +236,7 @@ impl PersistenceWriter {
         }
         let batch = std::mem::take(&mut self.fill_buf);
         let n = batch.len();
-        if let Err(e) = fills::insert_batch(&self.pool, &batch).await {
+        if let Err(e) = fills::insert_batch(&self.pool, &self.symbol, &batch).await {
             error!(error = %e, n, "failed to flush fills batch");
             // Per ADR-005, fills must never be dropped: put them back for
             // the next flush attempt.
@@ -190,7 +252,7 @@ impl PersistenceWriter {
         }
         let batch = std::mem::take(&mut self.quote_buf);
         let n = batch.len();
-        if let Err(e) = quotes::insert_batch(&self.pool, &batch, self.latest_regime.as_ref()).await {
+        if let Err(e) = quotes::insert_batch(&self.pool, &self.symbol, &batch, self.latest_regime.as_ref()).await {
             warn!(error = %e, n, "failed to flush quotes batch (dropped)");
         } else {
             debug!(n, "flushed quotes batch");
@@ -203,7 +265,7 @@ impl PersistenceWriter {
         }
         let batch = std::mem::take(&mut self.signal_buf);
         let n = batch.len();
-        if let Err(e) = signals::insert_batch(&self.pool, &batch).await {
+        if let Err(e) = signals::insert_batch(&self.pool, &self.symbol, &batch).await {
             warn!(error = %e, n, "failed to flush signals batch (dropped)");
         } else {
             debug!(n, "flushed signals batch");
@@ -216,7 +278,7 @@ impl PersistenceWriter {
         }
         let batch = std::mem::take(&mut self.alert_buf);
         let n = batch.len();
-        if let Err(e) = alerts::insert_batch(&self.pool, &batch).await {
+        if let Err(e) = alerts::insert_batch(&self.pool, &self.symbol, &batch).await {
             warn!(error = %e, n, "failed to flush alerts batch (dropped)");
         } else {
             debug!(n, "flushed alerts batch");
@@ -229,10 +291,23 @@ impl PersistenceWriter {
         }
         let batch = std::mem::take(&mut self.health_buf);
         let n = batch.len();
-        if let Err(e) = venue_health::insert_batch(&self.pool, &batch).await {
+        if let Err(e) = venue_health::insert_batch(&self.pool, &self.symbol, &batch).await {
             warn!(error = %e, n, "failed to flush venue_health batch (dropped)");
         } else {
             debug!(n, "flushed venue_health batch");
+        }
+    }
+
+    async fn flush_pnl(&mut self) {
+        if self.pnl_buf.is_empty() {
+            return;
+        }
+        let batch = std::mem::take(&mut self.pnl_buf);
+        let n = batch.len();
+        if let Err(e) = pnl_snapshots::insert_batch(&self.pool, &self.symbol, &batch).await {
+            warn!(error = %e, n, "failed to flush pnl_snapshots batch (dropped)");
+        } else {
+            debug!(n, "flushed pnl_snapshots batch");
         }
     }
 }

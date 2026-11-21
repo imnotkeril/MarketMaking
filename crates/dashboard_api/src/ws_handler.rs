@@ -66,9 +66,8 @@ async fn client_task(mut socket: WebSocket, mut rx: broadcast::Receiver<Arc<Vec<
                 match incoming {
                     // Client messages are ignored (dashboard is read-only,
                     // S-05); `None` / `Close` ends the task.
-                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                     Some(Ok(_)) => {}
-                    Some(Err(_)) => break,
                 }
             }
         }

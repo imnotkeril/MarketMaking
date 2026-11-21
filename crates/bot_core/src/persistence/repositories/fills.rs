@@ -9,7 +9,7 @@ use sqlx::PgPool;
 ///
 /// # Errors
 /// Returns the underlying [`sqlx::Error`] if the transaction fails.
-pub async fn insert_batch(pool: &PgPool, fills: &[Fill]) -> Result<(), sqlx::Error> {
+pub async fn insert_batch(pool: &PgPool, symbol: &str, fills: &[Fill]) -> Result<(), sqlx::Error> {
     if fills.is_empty() {
         return Ok(());
     }
@@ -17,7 +17,7 @@ pub async fn insert_batch(pool: &PgPool, fills: &[Fill]) -> Result<(), sqlx::Err
     let mut tx = pool.begin().await?;
 
     let mut qb = sqlx::QueryBuilder::new(
-        "INSERT INTO fills (fill_id, venue, side, size, price, fee, pnl, order_id, ts) ",
+        "INSERT INTO fills (fill_id, venue, side, size, price, fee, pnl, order_id, ts, symbol) ",
     );
     qb.push_values(fills, |mut b, fill| {
         let venue: &str = fill.venue.as_str();
@@ -31,7 +31,8 @@ pub async fn insert_batch(pool: &PgPool, fills: &[Fill]) -> Result<(), sqlx::Err
             .push_bind(fill.fee)
             .push_bind(pnl)
             .push_bind(&fill.order_id)
-            .push_bind(fill.timestamp);
+            .push_bind(fill.timestamp)
+            .push_bind(symbol);
     });
 
     qb.build().execute(&mut *tx).await?;
@@ -47,6 +48,7 @@ fn side_to_str(side: shared_core::types::Side) -> &'static str {
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use super::*;
 

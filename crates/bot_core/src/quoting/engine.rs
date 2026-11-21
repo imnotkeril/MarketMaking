@@ -140,25 +140,14 @@ impl QuotingEngine {
         regime_rx: &mut tokio::sync::broadcast::Receiver<RegimeState>,
         position_rx: &mut tokio::sync::broadcast::Receiver<shared_core::types::PositionState>,
     ) {
-        loop {
-            match orderbook_rx.try_recv() {
-                Ok(ob) => {
-                    self.orderbooks.insert(ob.venue, ob);
-                }
-                Err(_) => break,
-            }
+        while let Ok(ob) = orderbook_rx.try_recv() {
+            self.orderbooks.insert(ob.venue, ob);
         }
-        loop {
-            match regime_rx.try_recv() {
-                Ok(regime) => self.regime = regime,
-                Err(_) => break,
-            }
+        while let Ok(regime) = regime_rx.try_recv() {
+            self.regime = regime;
         }
-        loop {
-            match position_rx.try_recv() {
-                Ok(position) => self.net_eth = position.net_eth,
-                Err(_) => break,
-            }
+        while let Ok(position) = position_rx.try_recv() {
+            self.net_eth = position.net_eth;
         }
     }
 
@@ -248,6 +237,7 @@ impl QuotingEngine {
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;

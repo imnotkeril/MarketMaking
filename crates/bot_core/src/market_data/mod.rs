@@ -87,6 +87,7 @@ pub fn alert_on_reconnect_attempt(bus: &Bus, venue: Venue, attempt: u32, cfg: &R
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use super::*;
 
@@ -112,7 +113,7 @@ mod tests {
     #[test]
     fn backoff_caps_at_max() {
         let c = cfg();
-        assert_eq!(backoff_delay(10, &c), Duration::from_secs(60));
-        assert_eq!(backoff_delay(20, &c), Duration::from_secs(60));
+        assert_eq!(backoff_delay(10, &c), Duration::from_mins(1));
+        assert_eq!(backoff_delay(20, &c), Duration::from_mins(1));
     }
 }

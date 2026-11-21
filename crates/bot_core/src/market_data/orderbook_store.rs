@@ -108,9 +108,9 @@ fn apply_side_deltas(side: &mut Vec<Level>, deltas: &[Level], descending: bool, 
     }
 
     if descending {
-        side.sort_by(|a, b| b.price.cmp(&a.price));
+        side.sort_by_key(|l| std::cmp::Reverse(l.price));
     } else {
-        side.sort_by(|a, b| a.price.cmp(&b.price));
+        side.sort_by_key(|l| l.price);
     }
 
     if side.len() > depth {
@@ -119,6 +119,7 @@ fn apply_side_deltas(side: &mut Vec<Level>, deltas: &[Level], descending: bool, 
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;

@@ -198,7 +198,17 @@ async fn run_once(bus: &Bus, symbol: &str) -> Result<(), String> {
             continue;
         }
 
-        if !synced {
+        if synced {
+            if raw.first_update_id != expected_next {
+                return Err(format!(
+                    "sequence gap: expected U={expected_next}, got U={}",
+                    raw.first_update_id
+                ));
+            }
+            book.apply(&raw);
+            expected_next = raw.final_update_id + 1;
+            let _ = bus.orderbook_tx.send(book.to_orderbook());
+        } else {
             // First event to apply must straddle snapshot.lastUpdateId + 1.
             if raw.first_update_id <= book.last_update_id + 1 {
                 book.apply(&raw);
@@ -212,16 +222,6 @@ async fn run_once(bus: &Bus, symbol: &str) -> Result<(), String> {
                     book.last_update_id + 1
                 ));
             }
-        } else {
-            if raw.first_update_id != expected_next {
-                return Err(format!(
-                    "sequence gap: expected U={expected_next}, got U={}",
-                    raw.first_update_id
-                ));
-            }
-            book.apply(&raw);
-            expected_next = raw.final_update_id + 1;
-            let _ = bus.orderbook_tx.send(book.to_orderbook());
         }
     }
 
@@ -297,6 +297,7 @@ struct RestSnapshot {
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use rust_decimal_macros::dec;
 
@@ -316,7 +317,7 @@ mod tests {
         assert_eq!(side.get(&dec!(100.0)), Some(&dec!(2.0)));
         // zero size removes the level
         apply_level(&mut side, &pair("100.0", "0"));
-        assert!(side.get(&dec!(100.0)).is_none());
+        assert!(!side.contains_key(&dec!(100.0)));
     }
 
     #[test]

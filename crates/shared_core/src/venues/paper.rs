@@ -518,18 +518,19 @@ impl VenueClient for PaperVenueClient {
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use rust_decimal_macros::dec;
     use tokio::sync::broadcast;
 
     use super::*;
 
-    fn make_trade(venue: Venue, side: Side, price: Decimal, size: Decimal) -> Trade {
+    fn make_trade(venue: Venue, side: Side, price: Decimal, qty: Decimal) -> Trade {
         Trade {
             trade_id: Uuid::new_v4().to_string(),
             venue,
             side,
-            size,
+            size: qty,
             price,
             timestamp: Utc::now(),
             is_our_fill: false,

@@ -210,8 +210,8 @@ fn apply_l2_updates(book: &mut Orderbook, updates: &[L2Update], depth: usize) {
         }
     }
 
-    book.bids.sort_by(|a, b| b.price.cmp(&a.price));
-    book.asks.sort_by(|a, b| a.price.cmp(&b.price));
+    book.bids.sort_by_key(|l| std::cmp::Reverse(l.price));
+    book.asks.sort_by_key(|l| l.price);
     book.bids.truncate(depth);
     book.asks.truncate(depth);
 }
@@ -263,6 +263,7 @@ struct L2Update {
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use rust_decimal_macros::dec;
 

@@ -90,7 +90,7 @@ pub struct RegimeConfig {
     pub multipliers: RegimeMultipliers,
     /// Optional path to a trained GMM model file (joblib, produced by
     /// `python/train_regime.py`). When set AND the `ml` feature is compiled
-    /// in AND the file exists, the PyO3 [`crate::regime::classifier::GmmClassifier`]
+    /// in AND the file exists, the `PyO3` [`crate::regime::classifier::GmmClassifier`]
     /// is used; otherwise the rule-based fallback (§5.3). Defaults to `None`.
     #[serde(default)]
     pub model_path: Option<String>,
@@ -404,6 +404,7 @@ impl AppConfig {
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use std::fs;
     use std::io::Write;

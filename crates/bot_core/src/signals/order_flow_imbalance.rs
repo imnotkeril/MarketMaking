@@ -53,10 +53,10 @@ impl OrderFlowImbalance {
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use super::*;
     use chrono::Utc;
-    use rust_decimal_macros::dec;
     use shared_core::types::{Level, Venue};
 
     fn book(bids: Vec<(f64, f64)>, asks: Vec<(f64, f64)>) -> Orderbook {

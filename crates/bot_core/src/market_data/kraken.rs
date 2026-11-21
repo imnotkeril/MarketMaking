@@ -203,8 +203,8 @@ fn handle_book(bus: &Bus, envelope: &ChannelEnvelope, book: &mut Orderbook, dept
                 };
                 book.bids = raw.bids.iter().map(|l| Level::new(l.price, l.qty)).collect();
                 book.asks = raw.asks.iter().map(|l| Level::new(l.price, l.qty)).collect();
-                book.bids.sort_by(|a, b| b.price.cmp(&a.price));
-                book.asks.sort_by(|a, b| a.price.cmp(&b.price));
+                book.bids.sort_by_key(|l| std::cmp::Reverse(l.price));
+                book.asks.sort_by_key(|l| l.price);
                 book.bids.truncate(depth);
                 book.asks.truncate(depth);
             }
@@ -240,8 +240,8 @@ fn apply_book_deltas(book: &mut Orderbook, bid_deltas: &[RawLevel], ask_deltas: 
             book.asks.push(Level::new(delta.price, delta.qty));
         }
     }
-    book.bids.sort_by(|a, b| b.price.cmp(&a.price));
-    book.asks.sort_by(|a, b| a.price.cmp(&b.price));
+    book.bids.sort_by_key(|l| std::cmp::Reverse(l.price));
+    book.asks.sort_by_key(|l| l.price);
     book.bids.truncate(depth);
     book.asks.truncate(depth);
 }
@@ -302,6 +302,7 @@ struct RawBookUpdate {
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use rust_decimal_macros::dec;
 

@@ -15,6 +15,7 @@ pub fn quote_size(quote_size_eth: Decimal, size_mult: f64) -> Decimal {
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;

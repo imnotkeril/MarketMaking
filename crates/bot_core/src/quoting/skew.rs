@@ -45,6 +45,7 @@ pub fn skewed_quotes(mid: Decimal, half_spread: Decimal, skew_bps: Decimal) -> (
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;

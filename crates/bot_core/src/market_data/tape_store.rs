@@ -76,6 +76,7 @@ impl TapeStore {
 }
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use rust_decimal_macros::dec;
     use shared_core::types::{Side, Venue};

@@ -15,6 +15,7 @@ use bot_core::config::AppConfig;
 use bot_core::market_data;
 use bot_core::persistence::db;
 use bot_core::persistence::PersistenceWriter;
+use bot_core::restore;
 use bot_core::quoting::{QuotingEngine, QuotingEngineConfig};
 use bot_core::regime::features::SignalFeatures;
 use bot_core::regime::{build_classifier, Classifier};
@@ -25,7 +26,7 @@ use chrono::Utc;
 use rust_decimal::Decimal;
 use shared_core::math::decimal::to_f64;
 use shared_core::types::{
-    Alert, AlertKind, AlertSeverity, HealthSnapshot, RunMode, Venue, VenueStatus,
+    Alert, AlertKind, AlertSeverity, Fill, HealthSnapshot, RunMode, Venue, VenueStatus,
 };
 use shared_core::venues::{FeeConfig, LatencyConfig, PaperVenueClient, VenueClient};
 use tracing::{error, info, warn};
@@ -69,14 +70,28 @@ async fn main() -> anyhow::Result<()> {
     // 3. Persistence (§16.1): degrade gracefully if DB is unreachable so
     //    paper trading works without docker-compose up (deviation from
     //    §16.2 noted in SPEC review — a CRITICAL alert is raised).
-    let db_connected = Arc::new(AtomicBool::new(false));
-    spawn_persistence(
-        &cfg,
-        &secrets.database_url,
-        bus.clone(),
-        fill_persist_rx,
-        Arc::clone(&db_connected),
+    let pool = connect_database(&secrets.database_url, &bus).await;
+    let db_connected = Arc::new(AtomicBool::new(pool.is_some()));
+
+    // 3b. Restore today's fills for this symbol (start from zero if the DB is
+    //     down) so position / P&L / fees survive restarts.
+    let restored_fills = match &pool {
+        Some(pool) => match restore::load_todays_fills(pool, &cfg.trading.symbol).await {
+            Ok(fills) => fills,
+            Err(err) => {
+                warn!(error = %err, "could not load today's fills; starting from zero");
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
+    info!(
+        symbol = %cfg.trading.symbol,
+        fills = restored_fills.len(),
+        "restored today's fills (position / PnL / fees replayed)"
     );
+
+    spawn_persistence(&cfg, pool.clone(), bus.clone(), fill_persist_rx);
 
     // 4. Venue clients — paper (SPEC §2) or live (§7), per execution.mode.
     let clients = build_venue_clients(&cfg, &bus);
@@ -101,7 +116,7 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // 8. Risk + router (§8.1/§5.5)
-    spawn_router(&cfg, &bus, order_cmd_rx, &clients);
+    spawn_router(&cfg, &bus, order_cmd_rx, &clients, &restored_fills);
 
     // 9. Reconciler (§5.5)
     tokio::spawn(
@@ -115,13 +130,13 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // 10. Position / P&L publisher + risk kill triggers (§5.6/§8.3)
-    spawn_risk_publisher(&cfg, &bus);
+    spawn_risk_publisher(&cfg, &bus, &restored_fills);
 
     // 11. Venue health sampler (Page 6)
     spawn_health_sampler(&cfg, &bus, &clients);
 
     // 12. Dashboard API (§10, ADR-002)
-    spawn_dashboard_api(&cfg, &secrets, &bus, Arc::clone(&db_connected), &secrets.database_url);
+    spawn_dashboard_api(&cfg, &secrets, &bus, Arc::clone(&db_connected), pool, &restored_fills);
 
     // 13. Kill-switch self-test (§16.2e)
     kill_switch_self_test();
@@ -454,13 +469,10 @@ fn spawn_signal_and_regime(cfg: &AppConfig, bus: &Bus, classifier: Box<dyn Class
     });
 }
 
-fn spawn_router(
-    cfg: &AppConfig,
-    bus: &Bus,
-    order_cmd_rx: OrderCmdReceiver,
-    clients: &HashMap<Venue, Arc<dyn VenueClient>>,
-) {
-    let risk = RiskManager::new(
+/// Builds a [`RiskManager`] and replays the restored fills through it, so the
+/// router's and the publisher's instances start from the same state.
+fn build_risk_manager(cfg: &AppConfig, bus: &Bus, restored_fills: &[Fill]) -> RiskManager {
+    let mut risk = RiskManager::new(
         RiskLimitsConfig {
             max_position_eth: cfg.risk.max_position_eth,
             daily_loss_limit_usd: cfg.risk.daily_loss_limit_usd,
@@ -469,6 +481,18 @@ fn spawn_router(
         },
         KillSwitch::new(Arc::clone(&bus.kill_switch)),
     );
+    restore::replay_fills(&mut risk, restored_fills);
+    risk
+}
+
+fn spawn_router(
+    cfg: &AppConfig,
+    bus: &Bus,
+    order_cmd_rx: OrderCmdReceiver,
+    clients: &HashMap<Venue, Arc<dyn VenueClient>>,
+    restored_fills: &[Fill],
+) {
+    let risk = build_risk_manager(cfg, bus, restored_fills);
     tokio::spawn(
         Router::new(
             bus.clone(),
@@ -485,16 +509,8 @@ fn spawn_router(
 /// publish `position_tx` / `pnl_tx` snapshots every second and enforce the
 /// daily-loss / max-drawdown kill triggers (§8.3). State matches the
 /// router's instance because both consume the same fills.
-fn spawn_risk_publisher(cfg: &AppConfig, bus: &Bus) {
-    let mut risk = RiskManager::new(
-        RiskLimitsConfig {
-            max_position_eth: cfg.risk.max_position_eth,
-            daily_loss_limit_usd: cfg.risk.daily_loss_limit_usd,
-            max_drawdown_pct: cfg.risk.max_drawdown_pct,
-            stale_threshold_ms: cfg.market_data.stale_threshold_ms,
-        },
-        KillSwitch::new(Arc::clone(&bus.kill_switch)),
-    );
+fn spawn_risk_publisher(cfg: &AppConfig, bus: &Bus, restored_fills: &[Fill]) {
+    let mut risk = build_risk_manager(cfg, bus, restored_fills);
     let daily_loss_limit = cfg.risk.daily_loss_limit_usd;
     let max_drawdown = cfg.risk.max_drawdown_pct;
     let bus = bus.clone();
@@ -619,39 +635,54 @@ fn spawn_health_sampler(cfg: &AppConfig, bus: &Bus, clients: &HashMap<Venue, Arc
     });
 }
 
+/// Connects to `TimescaleDB` and runs migrations. `None` (with a CRITICAL
+/// alert) if the database is unreachable or migrations fail: the bot then runs
+/// without persistence / history.
+async fn connect_database(database_url: &str, bus: &Bus) -> Option<sqlx::PgPool> {
+    let connect = tokio::time::timeout(Duration::from_secs(10), db::connect(database_url)).await;
+    match connect {
+        Ok(Ok(pool)) => {
+            if let Err(err) = db::migrate(&pool).await {
+                error!(error = %err, "migrations failed; persistence disabled");
+                return None;
+            }
+            info!("database connected, migrations applied");
+            Some(pool)
+        }
+        Ok(Err(err)) => {
+            warn!(error = %err, "TimescaleDB unreachable — running WITHOUT persistence (start docker-compose for storage)");
+            let _ = bus.alert_tx.send(Alert {
+                severity: AlertSeverity::Critical,
+                kind: AlertKind::System,
+                venue: None,
+                message: "TimescaleDB unreachable: persistence disabled".to_string(),
+                timestamp: Utc::now(),
+            });
+            None
+        }
+        Err(_) => {
+            warn!("TimescaleDB connect timed out — running WITHOUT persistence");
+            None
+        }
+    }
+}
+
 fn spawn_persistence(
     cfg: &AppConfig,
-    database_url: &str,
+    pool: Option<sqlx::PgPool>,
     bus: Bus,
     fill_persist_rx: FillPersistReceiver,
-    db_connected: Arc<AtomicBool>,
 ) {
+    let Some(pool) = pool else {
+        return;
+    };
     let persistence_cfg = cfg.persistence.clone();
-    let database_url = database_url.to_string();
+    let symbol = cfg.trading.symbol.clone();
     tokio::spawn(async move {
-        match db::connect(&database_url).await {
-            Ok(pool) => {
-                if let Err(err) = db::migrate(&pool).await {
-                    error!(error = %err, "migrations failed; persistence disabled");
-                    return;
-                }
-                db_connected.store(true, Ordering::Release);
-                info!("persistence connected, writer started");
-                PersistenceWriter::new(pool, bus, fill_persist_rx, persistence_cfg)
-                    .run()
-                    .await;
-            }
-            Err(err) => {
-                warn!(error = %err, "TimescaleDB unreachable — running WITHOUT persistence (start docker-compose for storage)");
-                let _ = bus.alert_tx.send(Alert {
-                    severity: AlertSeverity::Critical,
-                    kind: AlertKind::System,
-                    venue: None,
-                    message: "TimescaleDB unreachable: persistence disabled".to_string(),
-                    timestamp: Utc::now(),
-                });
-            }
-        }
+        info!(%symbol, "persistence writer started");
+        PersistenceWriter::new(pool, bus, fill_persist_rx, persistence_cfg, symbol)
+            .run()
+            .await;
     });
 }
 
@@ -660,7 +691,8 @@ fn spawn_dashboard_api(
     secrets: &bot_core::config::SecretsConfig,
     bus: &Bus,
     db_connected: Arc<AtomicBool>,
-    database_url: &str,
+    db: Option<sqlx::PgPool>,
+    restored_fills: &[Fill],
 ) {
     // Owned clones so the construction can move into the async task, where a
     // read-only history pool is connected (graceful: None if DB is down).
@@ -688,19 +720,14 @@ fn spawn_dashboard_api(
         stale_threshold_ms: cfg.market_data.stale_threshold_ms,
         symbol: cfg.trading.symbol.clone(),
     };
-    let database_url = database_url.to_string();
+    let totals = restore::summarize_fills(restored_fills);
+    let seed = dashboard_api::AggSeed {
+        fills_today: totals.fills_today,
+        fills_per_venue: totals.fills_per_venue,
+        fees_per_venue: totals.fees_per_venue.into_iter().map(|(v, d)| (v, to_f64(d))).collect(),
+    };
 
     tokio::spawn(async move {
-        let db = match db::connect(&database_url).await {
-            Ok(pool) => {
-                info!("dashboard history pool connected");
-                Some(pool)
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "history pool unavailable; history endpoints return empty");
-                None
-            }
-        };
         let deps = Arc::new(dashboard_api::ApiDeps {
             orderbook_tx,
             trade_tx,
@@ -718,6 +745,7 @@ fn spawn_dashboard_api(
             db,
             out_tx,
             cfg: api_cfg,
+            seed,
         });
         if let Err(err) = dashboard_api::serve(deps).await {
             error!(error = %err, "dashboard api server failed");
