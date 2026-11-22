@@ -41,7 +41,10 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 
 - [x] H-B11 follow-up BTC history (2026-11-22): user chose "Перенести в архив" → 3276 BTC/USDT fills of 2026-11-22 moved to new table fills_archive (archived_at, archive_reason), bot-btc restarted clean — 3.5 min later /api/health halted:false Running, fills BUY 21 / SELL 96 in 4 min, no breach/kill lines
 
+- [x] H-V2 (2026-11-22): BTC re-run PASS after H-B11 + archive — psql 10 min BTC BUY 36/SELL 96, ETH 43/43; header RUNNING, Inventory ±0.0822 BTC ($5,000), drawdown 0.00%/20%; docs/screenshots/live-fills-btc-1600.png
+- [x] H-V1 (2026-11-22): restart keeps state PASS (ETH 5478 fills, +0.1681 ETH, realized -$60.89 restored); manual kill PASS (HALTED + "manual kill (dashboard)", fills flat 60 s, 0 orders after kill, killed-eth-1600.png); kill does NOT persist across restart (G2 fact); console only favicon 404 — docs/QA-H-V1.md; observations → H-F7
+
 ## Next (in plan.md order; step-brief before each)
-- [ ] H-V2 re-run for BTC after limits fix (H-B11) + kill state shown on dashboard
 - [ ] H-R1 adversarial review of order path + risk layer (reviewer, opus) → docs/REVIEW.md
-- [ ] H-V1 remainder kill/restart (user yes given in H-U1); then H-Q1 qa → H-D1 docs → H-P1 release-prep (paper-ready) → H-G1 repo-polish
+- [ ] H-F7 dashboard QA observations (fills feed sides, BTC pnl curve, header notional, 5000 cap)
+- [ ] then H-Q1 qa → H-D1 docs → H-P1 release-prep (paper-ready) → H-G1 repo-polish
