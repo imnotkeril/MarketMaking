@@ -1,5 +1,5 @@
 # Handoff
-status: active
+status: consumed
 date: 2026-11-22
 from-chat-tokens: 160000
 
