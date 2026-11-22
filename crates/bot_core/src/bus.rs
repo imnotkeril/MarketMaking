@@ -71,10 +71,42 @@ pub struct Bus {
     pub shutdown: Arc<AtomicBool>,
 }
 
-/// Receiving half of the order-command pipe. Held by exactly one consumer
-/// (Risk -> Router chain); not part of `Bus` itself since `mpsc::Receiver`
-/// is not `Clone`.
-pub struct OrderCmdReceiver(pub mpsc::Receiver<OrderCmd>);
+/// Shared handle on the order-command `mpsc::Receiver` (H-B16). The router
+/// task exits on a kill; `main` keeps a clone so that after a clear-kill a new
+/// router can be spawned on the same pipe. Only one router runs at a time (the
+/// old one is stopped before the new one starts), so the lock is uncontended.
+#[derive(Clone)]
+pub struct SharedCmdRx(Arc<tokio::sync::Mutex<mpsc::Receiver<OrderCmd>>>);
+
+impl SharedCmdRx {
+    fn new(rx: mpsc::Receiver<OrderCmd>) -> Self {
+        Self(Arc::new(tokio::sync::Mutex::new(rx)))
+    }
+
+    /// Receives the next order command; `None` once all senders have dropped.
+    pub async fn recv(&mut self) -> Option<OrderCmd> {
+        self.0.lock().await.recv().await
+    }
+
+    /// Non-blocking receive. A receiver currently held by a pending `recv`
+    /// reads as empty.
+    ///
+    /// # Errors
+    /// `Empty` when nothing is queued (or the receiver is busy), `Disconnected`
+    /// when all senders have dropped.
+    pub fn try_recv(&mut self) -> Result<OrderCmd, mpsc::error::TryRecvError> {
+        match self.0.try_lock() {
+            Ok(mut rx) => rx.try_recv(),
+            Err(_) => Err(mpsc::error::TryRecvError::Empty),
+        }
+    }
+}
+
+/// Receiving half of the order-command pipe. `Clone` (see [`SharedCmdRx`]); at
+/// most one consumer (Risk -> Router chain) reads it at any time. Not part of
+/// `Bus` itself.
+#[derive(Clone)]
+pub struct OrderCmdReceiver(pub SharedCmdRx);
 
 impl OrderCmdReceiver {
     /// Receives the next order command, awaiting one if the channel is empty.
@@ -87,6 +119,16 @@ impl OrderCmdReceiver {
     /// inner `mpsc::Receiver`).
     pub fn try_recv(&mut self) -> Result<OrderCmd, mpsc::error::TryRecvError> {
         self.0.try_recv()
+    }
+
+    /// Discards every queued command; returns how many (R-24). Call only
+    /// while no consumer is running.
+    pub fn drain(&mut self) -> usize {
+        let mut dropped = 0;
+        while self.try_recv().is_ok() {
+            dropped += 1;
+        }
+        dropped
     }
 }
 
@@ -133,7 +175,7 @@ impl Bus {
 
         (
             bus,
-            OrderCmdReceiver(order_cmd_rx),
+            OrderCmdReceiver(SharedCmdRx::new(order_cmd_rx)),
             FillPersistReceiver(fill_persist_rx),
         )
     }
@@ -262,6 +304,35 @@ mod tests {
         assert!(!bus.is_shutdown());
         bus.trigger_shutdown();
         assert!(bus.is_shutdown());
+    }
+
+    #[tokio::test]
+    async fn order_cmd_pipe_survives_a_consumer_clone_being_dropped() {
+        use shared_core::types::Venue;
+
+        let (bus, order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut kept = order_cmd_rx.clone();
+        let mut first_consumer = order_cmd_rx;
+        bus.order_cmd_tx.send(OrderCmd::CancelAllVenue(Venue::Binance)).await.expect("send");
+        assert!(matches!(first_consumer.try_recv(), Ok(OrderCmd::CancelAllVenue(Venue::Binance))));
+        drop(first_consumer); // the router task exiting on a kill
+
+        // a second consumer (respawned router) reads the same pipe
+        bus.order_cmd_tx.send(OrderCmd::CancelAllVenue(Venue::Kraken)).await.expect("send");
+        assert!(matches!(kept.recv().await, Some(OrderCmd::CancelAllVenue(Venue::Kraken))));
+    }
+
+    #[tokio::test]
+    async fn should_discard_every_queued_command_when_drained() {
+        use shared_core::types::Venue;
+
+        let (bus, mut order_cmd_rx, _fill_persist_rx) = Bus::new();
+        for venue in [Venue::Binance, Venue::Kraken] {
+            bus.order_cmd_tx.send(OrderCmd::CancelAllVenue(venue)).await.expect("send");
+        }
+        assert_eq!(order_cmd_rx.drain(), 2);
+        assert!(order_cmd_rx.try_recv().is_err(), "queue empty after drain");
+        assert_eq!(order_cmd_rx.drain(), 0);
     }
 
     #[tokio::test]

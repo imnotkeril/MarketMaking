@@ -315,6 +315,7 @@ fn fmt_decimal(d: Decimal) -> String {
 impl VenueClient for KrakenLiveClient {
     async fn place_limit_order(
         &self,
+        client_order_id: uuid::Uuid,
         side: Side,
         size: Decimal,
         price: Decimal,
@@ -333,11 +334,12 @@ impl VenueClient for KrakenLiveClient {
             Side::Sell => "sell",
         };
         let params = format!(
-            "pair={}&type={}&ordertype=limit&price={}&volume={}&oflags=post",
+            "pair={}&type={}&ordertype=limit&price={}&volume={}&oflags=post&cl_ord_id={}",
             self.rest_pair,
             side_str,
             fmt_decimal(price),
             fmt_decimal(size),
+            client_order_id,
         );
         let result = self.private_post("/0/private/AddOrder", &params).await?;
 

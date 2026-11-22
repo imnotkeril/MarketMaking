@@ -80,7 +80,9 @@ quoting:
   cycle_interval_ms: 500
   base_spread_bps: "10"
   max_skew_bps: "25"
-  quote_size_eth: "0.65"
+  # Quote size as a fraction of risk.capital_usd (H-B11, pair-agnostic): 0.05 of
+  # $10k = $500 per side, converted to base units from the live mid each cycle.
+  quote_notional_pct: "0.05"
   # Passive requote rule: a side follows the market once it falls this many
   # bps behind the desired price; a side the market moves toward is left
   # resting so it can be filled (pulled only if the market runs through it).
@@ -91,12 +93,21 @@ quoting:
   risk_aversion_gamma: 0.1
 
 risk:
-  max_position_eth: "2.0"
-  daily_loss_limit_usd: "200"
-  max_drawdown_pct: 0.20
-  # Paper notional capital (USD): the equity base for daily loss and drawdown
-  # (equity = capital + cash + marked inventory).
+  # Paper notional capital (USD) per pair: every limit below is a fraction of it
+  # and the equity base for daily loss and drawdown (equity = capital + cash +
+  # marked inventory). Base-unit limits are derived from the live mid each cycle.
   capital_usd: "10000"
+  # Max |net position| = capital x pct ($5,000 at 0.50).
+  max_position_pct: "0.50"
+  # Daily loss kill limit = capital x pct ($300 at 0.03).
+  daily_loss_pct: "0.03"
+  max_drawdown_pct: 0.20
+  # Pre-trade price collar: an order further than this from the venue mid is
+  # rejected (fat-finger / stale-quote guard). Quotes sit ~5-30 bps from mid.
+  price_collar_bps: "50"
+  # Auto-kill (persisted, needs clear-kill) when EVERY venue has been Down (no
+  # market data) for longer than this many seconds. Range 1..=3600.
+  all_venues_down_kill_secs: 30
 
 paper:
   fees:
@@ -121,6 +132,31 @@ dashboard:
   port: 8080
   # JWT expiry (SPEC §3 / S-04).
   jwt_expiry_secs: 3600
+  # Control-plane lock-down (H-S1, S-01). Browser origins allowed to call the API
+  # (CORS allowlist + Origin check on POST and /ws). A request without Origin
+  # (curl, health probes) is not origin-checked. Add the dashboard URL here if
+  # you change MM_DASHBOARD_PORT or serve it from another host.
+  allowed_origins:
+    - "http://localhost:3300"
+    - "http://localhost:8080"
+    - "http://localhost:8081"
+    - "http://127.0.0.1:3300"
+    - "http://127.0.0.1:8080"
+    - "http://127.0.0.1:8081"
+  # Accepted Host header values (DNS-rebinding guard); the bots are reached as
+  # bot:8080 / bot-btc:8080 on the compose network.
+  allowed_hosts:
+    - "localhost:3300"
+    - "localhost:8080"
+    - "localhost:8081"
+    - "127.0.0.1:3300"
+    - "127.0.0.1:8080"
+    - "127.0.0.1:8081"
+    - "[::1]:8080"
+    - "[::1]:8081"
+    - "bot:8080"
+    - "bot-btc:8080"
+    - "dashboard:3000"
 
 health:
   # HealthMonitor snapshot interval (Page 6).

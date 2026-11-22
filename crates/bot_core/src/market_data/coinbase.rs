@@ -138,6 +138,10 @@ fn handle_message(bus: &Bus, text: &str, book: &mut Orderbook, depth: usize) {
 
 fn handle_trades(bus: &Bus, events: &[serde_json::Value]) {
     for event in events {
+        // The channel opens with a snapshot of past trades: history, not live prints.
+        if event.get("type").and_then(serde_json::Value::as_str) == Some("snapshot") {
+            continue;
+        }
         let Ok(trades_event) = serde_json::from_value::<TradesEvent>(event.clone()) else {
             continue;
         };
@@ -319,6 +323,24 @@ mod tests {
         }];
         apply_l2_updates(&mut book, &updates, 20);
         assert!(book.bids.is_empty());
+    }
+
+    #[test]
+    fn should_not_publish_snapshot_trades_which_are_history() {
+        // The market_trades channel opens with a snapshot of past trades; they
+        // are not live prints (and would poison clock-offset / signal windows).
+        let (bus, _, _) = Bus::new();
+        let mut rx = bus.subscribe_trades();
+        let trade = serde_json::json!([
+            { "trade_id": "1", "price": "2978.40", "size": "1.5", "side": "BUY",
+              "time": "2024-01-01T00:00:00.000000Z" }
+        ]);
+        let snapshot = vec![serde_json::json!({ "type": "snapshot", "trades": trade })];
+        handle_trades(&bus, &snapshot);
+        assert!(rx.try_recv().is_err(), "snapshot trades must be skipped");
+        let update = vec![serde_json::json!({ "type": "update", "trades": trade })];
+        handle_trades(&bus, &update);
+        assert!(rx.try_recv().is_ok(), "update trades are published");
     }
 
     #[test]

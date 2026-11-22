@@ -1,3 +1,11 @@
+> **HISTORICAL / NOT CURRENT (superseded 2026-11-23).** Written before the review and QA
+> hardening. The live venue clients described here exist behind the `live` Cargo feature but
+> are **not validated for any live stage**: the gates G0, G4 (unknown outcomes), G6 (14-day
+> paper stage), G7 (venue rate limits) and G11 (backtest-live parity) are open. The project is
+> paper-ready only. Do not follow this document to enable live trading. Current sources:
+> `README.md`, `docs/RUNBOOK.md`, `docs/ROLLOUT.md` (stage ledger and what live needs),
+> `docs/STATE.md`.
+
 # Live Trading (§7) — build, configure, test
 
 Live exchange execution is implemented in `shared_core::venues::live`

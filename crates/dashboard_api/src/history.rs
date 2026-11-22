@@ -60,6 +60,18 @@ fn fopt(d: Option<Decimal>) -> Option<f64> {
     d.and_then(|v| v.to_f64())
 }
 
+/// The DB stores sides upper-case (`BUY`/`SELL`) while the live WS stream sends
+/// the `Side` Debug form (`Buy`/`Sell`, see `serializers.rs`). The dashboard
+/// compares against `"Buy"`, so history rows are normalised to the WS form
+/// (otherwise every historical BUY rendered as SELL).
+fn normalize_side(raw: &str) -> String {
+    match raw.to_ascii_uppercase().as_str() {
+        "BUY" => "Buy".to_string(),
+        "SELL" => "Sell".to_string(),
+        _ => raw.to_string(),
+    }
+}
+
 fn ts_str(r: &sqlx::postgres::PgRow) -> String {
     r.try_get::<DateTime<Utc>, _>("ts")
         .map(|t| t.to_rfc3339())
@@ -173,7 +185,7 @@ pub async fn history_fills(
         .map(|r| FillRow {
             fill_id: r.try_get("fill_id").unwrap_or_default(),
             venue: r.try_get("venue").unwrap_or_default(),
-            side: r.try_get("side").unwrap_or_default(),
+            side: normalize_side(&r.try_get::<String, _>("side").unwrap_or_default()),
             size: f(r.try_get("size").ok()),
             price: f(r.try_get("price").ok()),
             fee: f(r.try_get("fee").ok()),
@@ -183,6 +195,49 @@ pub async fn history_fills(
         })
         .collect();
     Ok(Json(out))
+}
+
+/// Today's (UTC day) fill totals for this symbol, uncapped by `FILLS_LIMIT`.
+#[derive(Debug, Serialize)]
+pub struct FillsTodayRow {
+    /// All of today's fills in the DB.
+    pub count: i64,
+    /// Today's fills that closed a position at a profit (`pnl > 0`).
+    pub wins: i64,
+    /// DB clock at query time: fills newer than this are not in `count`.
+    pub as_of: String,
+}
+
+/// `GET /api/history/fills/today` — true count for the header / Fills Feed
+/// footer; the fills list itself is capped at `FILLS_LIMIT`.
+pub async fn history_fills_today(
+    State(deps): State<Arc<ApiDeps>>,
+    headers: HeaderMap,
+) -> Result<Json<Option<FillsTodayRow>>, StatusCode> {
+    require_jwt(&deps, &headers)?;
+    let Some(pool) = deps.db.as_ref() else {
+        return Ok(Json(None));
+    };
+    let row = sqlx::query(
+        "SELECT count(*) AS n, count(*) FILTER (WHERE pnl > 0) AS wins, now() AS as_of          FROM fills WHERE symbol = $1            AND ts >= (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')",
+    )
+    .bind(&deps.cfg.symbol)
+    .fetch_one(pool)
+    .await;
+    match row {
+        Ok(r) => Ok(Json(Some(FillsTodayRow {
+            count: r.try_get("n").unwrap_or_default(),
+            wins: r.try_get("wins").unwrap_or_default(),
+            as_of: r
+                .try_get::<DateTime<Utc>, _>("as_of")
+                .map(|t| t.to_rfc3339())
+                .unwrap_or_default(),
+        }))),
+        Err(err) => {
+            tracing::warn!(error = %err, "history fills/today query failed");
+            Ok(Json(None))
+        }
+    }
 }
 
 // --- alerts ----------------------------------------------------------------
@@ -307,6 +362,15 @@ pub async fn history_pnl(
 #[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use super::*;
+
+    #[test]
+    fn side_is_normalised_to_the_ws_form() {
+        assert_eq!(normalize_side("BUY"), "Buy");
+        assert_eq!(normalize_side("SELL"), "Sell");
+        assert_eq!(normalize_side("Buy"), "Buy");
+        assert_eq!(normalize_side("sell"), "Sell");
+        assert_eq!(normalize_side("weird"), "weird");
+    }
 
     #[test]
     fn bucket_respects_max_points_and_minimum() {

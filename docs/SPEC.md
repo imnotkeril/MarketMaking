@@ -166,8 +166,8 @@ the same config shape.
 
 Per §15 (S-04, S-05), scoped to single-user:
 
-- **Login**: one username/password pair, password from `AUTH_PASSWORD` env var
-  (bcrypt/argon2 hash at rest if persisted; env var may hold the hash directly).
+- **Login**: one password, verified against the argon2 hash in the `AUTH_PASSWORD_HASH` env var
+  (generate with `cargo run -p bot_core --bin hash_password -- <password>`).
   Successful login issues a JWT, **1h expiry**, signed with `JWT_SECRET` env var.
   No refresh-token rotation in MVP (re-login after expiry) — refresh rotation is
   phase-2 per §15 S-04.
@@ -177,8 +177,10 @@ Per §15 (S-04, S-05), scoped to single-user:
   (§11.1 `ConfirmModal.tsx`), checked server-side against `CONTROL_PIN` env var.
   JWT auth is still required to reach the endpoint; PIN is a second factor for these
   two destructive actions only. No PIN = no other endpoint requires it.
-- Everything else (S-05): no mutation endpoints exist beyond PAUSE/KILL/UNPAUSE
-  (UNPAUSE uses the same PIN gate as PAUSE).
+- Everything else (S-05): no mutation endpoints exist beyond PAUSE/KILL/UNPAUSE and
+  CLEAR-KILL (same PIN gate; added with the persistent kill, H-B16).
+- **Boot checks (H-S1)**: `JWT_SECRET` shorter than 32 bytes or a known dev value, or a trivial
+  `CONTROL_PIN`, stops the boot unless `MM_DEV_INSECURE=1` (local paper only, never with live mode).
 
 ---
 
@@ -273,6 +275,15 @@ Per §15 (S-04, S-05), scoped to single-user:
       restart (data visible in dashboard after restart).
 - [ ] Prometheus successfully scrapes bot metrics (target shows UP); Grafana service
       runs and is reachable (empty dashboards acceptable).
+
+### 5.6a Hardening additions (post-MVP, implemented)
+Not part of the original acceptance list; each is covered by tests (`docs/QA.md`).
+- Kill is persistent: stored in `kill_state`, survives restart, lifted only by PIN-gated `clear-kill` (REST and dashboard button). Unreadable store at boot = start halted.
+- Automatic kills: daily loss (`risk.daily_loss_pct` of `risk.capital_usd`), drawdown (`risk.max_drawdown_pct`), all venues down (`risk.all_venues_down_kill_secs`), clock drift (`MM_MAX_CLOCK_DRIFT_MS`), startup/resume reconcile mismatch.
+- Pre-trade: position limit counts resting orders and allows reduce-only, price collar (`risk.price_collar_bps`), post-only never crosses the touch; cancels are never gated.
+- New tables: `kill_state`, `order_events`, `risk_state` (migrations 009-011), plus manual `fills_archive` / `pnl_snapshots_archive`; `pnl_snapshots` (008).
+- Behaviour note: PAUSE cancels the resting orders on all venues (engine mode `Paused` = cancel all, no quotes), which is stricter than the 5.4 wording "does not cancel".
+- Known gap: the paper fill model has no queue position, so fills and P&L are optimistic (§2.6). Live-readiness gates are not passed; the project is paper-ready.
 
 ### 5.7 Testing & NFRs (measurable in paper mode)
 - [ ] Coverage targets met per §14.3: `risk/` 100%, `signals/` 95%, `quoting/` 90%,

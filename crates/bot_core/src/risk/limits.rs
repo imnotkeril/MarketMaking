@@ -2,8 +2,8 @@
 //! pure memory reads — R-03, no `Mutex`).
 //!
 //! ```text
-//! 1. Position check:    |net_eth + order_size| <= max_position_eth
-//! 2. Daily loss check:  daily_loss_pct <= daily_loss_limit
+//! 1. Position check:    |net_base + order_size| <= max_position_usd / mid
+//! 2. Daily loss check:  daily_loss_usd <= capital * daily_loss_pct
 //! 3. Drawdown check:    current_drawdown <= max_drawdown
 //! 4. Kill switch:       kill_switch == false
 //! 5. Stale data:        last_data_update < stale_threshold
@@ -14,29 +14,72 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use shared_core::types::{BotError, Venue, VenueStatus};
 
+use crate::config::usd_to_base;
+
+/// Default max distance of an order price from the mid, in basis points,
+/// when the caller does not configure one (`risk.price_collar_bps`).
+pub const DEFAULT_PRICE_COLLAR_BPS: Decimal = Decimal::from_parts(50, 0, 0, false, 0);
+
 /// Configuration for [`RiskLimits::check`] (§3.4 `risk` + `market_data`
 /// sections).
 #[derive(Debug, Clone, Copy)]
 pub struct RiskLimitsConfig {
-    pub max_position_eth: Decimal,
-    pub daily_loss_limit_usd: Decimal,
+    /// Notional account capital (USD): the base every limit is a fraction of,
+    /// and the equity base for daily loss and drawdown. Without it equity
+    /// starts at 0 and any dip after a tiny profit reads as a >100% drawdown.
+    pub capital_usd: Decimal,
+    /// Max |net position| as a fraction of capital.
+    pub max_position_pct: Decimal,
+    /// Daily loss limit as a fraction of capital.
+    pub daily_loss_pct: Decimal,
     pub max_drawdown_pct: f64,
     pub stale_threshold_ms: u64,
-    /// Notional account capital (USD): the equity base for daily loss and
-    /// drawdown. Without it equity starts at 0 and any dip after a tiny
-    /// profit reads as a >100% drawdown.
-    pub capital_usd: Decimal,
+}
+
+impl RiskLimitsConfig {
+    /// Max |net position| in USD.
+    #[must_use]
+    pub fn max_position_usd(&self) -> Decimal {
+        self.capital_usd * self.max_position_pct
+    }
+
+    /// Daily loss limit in USD.
+    #[must_use]
+    pub fn daily_loss_limit_usd(&self) -> Decimal {
+        self.capital_usd * self.daily_loss_pct
+    }
+
+    /// Max |net position| in base units at `mid` (zero while `mid` is unknown).
+    #[must_use]
+    pub fn max_position_base(&self, mid: Decimal) -> Decimal {
+        usd_to_base(self.max_position_usd(), mid)
+    }
 }
 
 /// Inputs to a single pre-trade check, gathered from in-memory state
 /// (`PositionState`, `PnLState`, health snapshots, kill switch) — no I/O.
 #[derive(Debug, Clone, Copy)]
 pub struct PreTradeCheckInput {
-    /// Current net position (ETH), signed.
-    pub net_eth: Decimal,
+    /// Current net position (base units), signed.
+    pub net_base: Decimal,
     /// Signed size of the order being checked (positive = buy, negative =
-    /// sell), in ETH.
-    pub order_size_eth: Decimal,
+    /// sell), in base units.
+    pub order_size_base: Decimal,
+    /// Signed total remaining size of resting orders on the SAME side as the
+    /// order being checked, across all venues (positive = open buys, negative
+    /// = open sells). They are exposure that has not filled yet.
+    pub open_same_side_base: Decimal,
+    /// Limit price of the order being checked (ignored for cancels).
+    pub order_price: Decimal,
+    /// Max distance of `order_price` from `mid_price`, in basis points.
+    pub price_collar_bps: Decimal,
+    /// Post-only orders must not cross the venue's touch.
+    pub post_only: bool,
+    /// The targeted venue's `(best_bid, best_ask)`, when its book is known.
+    pub touch: Option<(Decimal, Decimal)>,
+    /// Mid price of the targeted venue, used to convert the USD position limit
+    /// to base units (`<= 0` when the book is unknown).
+    pub mid_price: Decimal,
     /// Today's realized + unrealized P&L (negative = loss).
     pub daily_pnl_usd: Decimal,
     /// Current drawdown from peak equity, as a fraction (e.g. `0.05` = 5%).
@@ -65,22 +108,67 @@ impl RiskLimits {
     /// Runs all six pre-trade checks (§8.1) in order, returning the first
     /// failure as a typed [`BotError`], or `Ok(())` if all pass.
     pub fn check(&self, input: &PreTradeCheckInput) -> Result<(), BotError> {
-        // 1. Position check
-        let resulting_position = (input.net_eth + input.order_size_eth).abs();
-        if resulting_position > self.cfg.max_position_eth {
-            return Err(BotError::RiskLimitBreached {
-                limit: "max_position_eth".to_string(),
-                value: shared_core::math::to_f64(resulting_position),
-                max: shared_core::math::to_f64(self.cfg.max_position_eth),
-            });
+        // 1. Position check, against the base-unit limit derived from the
+        //    current mid. Only orders with a size carry a position delta; with
+        //    no valid mid the limit cannot be derived, so such an order is
+        //    refused rather than checked against a stale or zero limit.
+        if !input.order_size_base.is_zero() {
+            if input.mid_price <= Decimal::ZERO {
+                return Err(BotError::StaleData {
+                    age_ms: input.data_age_ms,
+                });
+            }
+            // Price collar: |price - mid| / mid <= collar_bps (exactly at it passes).
+            let distance = (input.order_price - input.mid_price).abs();
+            if input.order_price <= Decimal::ZERO
+                || distance * Decimal::from(10_000) > input.price_collar_bps * input.mid_price
+            {
+                return Err(BotError::RiskLimitBreached {
+                    limit: "price_collar_bps".to_string(),
+                    value: shared_core::math::to_f64(distance * Decimal::from(10_000) / input.mid_price),
+                    max: shared_core::math::to_f64(input.price_collar_bps),
+                });
+            }
+            // Post-only must rest, not cross: a real venue would reject it.
+            if input.post_only {
+                if let Some((best_bid, best_ask)) = input.touch {
+                    let (crosses, touch) = if input.order_size_base > Decimal::ZERO {
+                        (input.order_price >= best_ask, best_ask)
+                    } else {
+                        (input.order_price <= best_bid, best_bid)
+                    };
+                    if crosses {
+                        return Err(BotError::RiskLimitBreached {
+                            limit: "post_only_cross".to_string(),
+                            value: shared_core::math::to_f64(input.order_price),
+                            max: shared_core::math::to_f64(touch),
+                        });
+                    }
+                }
+            }
+            // Worst case: every resting same-side order and this one fill.
+            let resulting_position = (input.net_base + input.open_same_side_base + input.order_size_base).abs();
+            let max_position = self.cfg.max_position_base(input.mid_price);
+            // Over the limit (fills, or a mid jump shrank it) an order that
+            // still leaves less exposure than now must pass, or the bot
+            // could never work back.
+            let reduces = resulting_position < input.net_base.abs();
+            if resulting_position > max_position && !reduces {
+                return Err(BotError::RiskLimitBreached {
+                    limit: "max_position_pct".to_string(),
+                    value: shared_core::math::to_f64(resulting_position),
+                    max: shared_core::math::to_f64(max_position),
+                });
+            }
         }
 
         // 2. Daily loss check
-        if -input.daily_pnl_usd > self.cfg.daily_loss_limit_usd {
+        let daily_loss_limit = self.cfg.daily_loss_limit_usd();
+        if -input.daily_pnl_usd > daily_loss_limit {
             return Err(BotError::RiskLimitBreached {
-                limit: "daily_loss_limit_usd".to_string(),
+                limit: "daily_loss_pct".to_string(),
                 value: shared_core::math::to_f64(-input.daily_pnl_usd),
-                max: shared_core::math::to_f64(self.cfg.daily_loss_limit_usd),
+                max: shared_core::math::to_f64(daily_loss_limit),
             });
         }
 
@@ -132,18 +220,25 @@ mod tests {
 
     fn cfg() -> RiskLimitsConfig {
         RiskLimitsConfig {
-            max_position_eth: dec!(2),
-            daily_loss_limit_usd: dec!(200),
+            // 40% of $10k = $4000 = 2 base units at mid 2000; 2% = $200.
+            capital_usd: dec!(10000),
+            max_position_pct: dec!(0.40),
+            daily_loss_pct: dec!(0.02),
             max_drawdown_pct: 0.20,
             stale_threshold_ms: 500,
-            capital_usd: dec!(10000),
         }
     }
 
     fn good_input() -> PreTradeCheckInput {
         PreTradeCheckInput {
-            net_eth: dec!(0),
-            order_size_eth: dec!(0.1),
+            net_base: dec!(0),
+            order_size_base: dec!(0.1),
+            open_same_side_base: dec!(0),
+            order_price: dec!(2000),
+            price_collar_bps: dec!(50),
+            post_only: true,
+            touch: None,
+            mid_price: dec!(2000),
             daily_pnl_usd: dec!(10),
             current_drawdown_pct: 0.01,
             kill_switch_active: false,
@@ -163,19 +258,204 @@ mod tests {
     fn position_check_fails_when_exceeding_max() {
         let limits = RiskLimits::new(cfg());
         let mut input = good_input();
-        input.net_eth = dec!(1.95);
-        input.order_size_eth = dec!(0.1); // 2.05 > 2.0
+        input.net_base = dec!(1.95);
+        input.order_size_base = dec!(0.1); // 2.05 > 2.0
         let err = limits.check(&input).unwrap_err();
-        assert!(matches!(err, BotError::RiskLimitBreached { ref limit, .. } if limit == "max_position_eth"));
+        assert!(matches!(err, BotError::RiskLimitBreached { ref limit, .. } if limit == "max_position_pct"));
     }
 
     #[test]
     fn position_check_passes_at_exact_limit() {
         let limits = RiskLimits::new(cfg());
         let mut input = good_input();
-        input.net_eth = dec!(1.9);
-        input.order_size_eth = dec!(0.1); // exactly 2.0
+        input.net_base = dec!(1.9);
+        input.order_size_base = dec!(0.1); // exactly 2.0
         assert!(limits.check(&input).is_ok());
+    }
+
+    // ---- H-B15: price collar and post-only cross ----
+
+    fn collar_err(input: &PreTradeCheckInput) -> bool {
+        matches!(RiskLimits::new(cfg()).check(input), Err(BotError::RiskLimitBreached { ref limit, .. }) if limit == "price_collar_bps")
+    }
+
+    #[test]
+    fn price_far_from_mid_is_rejected_by_the_collar() {
+        let mut input = good_input();
+        input.order_price = dec!(3000); // 5000 bps off a 2000 mid
+        assert!(collar_err(&input));
+        input.order_price = dec!(1000);
+        assert!(collar_err(&input));
+        input.order_price = dec!(0);
+        assert!(collar_err(&input), "a non-positive price is never valid");
+    }
+
+    #[test]
+    fn price_exactly_at_the_collar_passes_and_one_tick_beyond_fails() {
+        let mut input = good_input(); // mid 2000, collar 50 bps = 10.0
+        input.order_price = dec!(1990);
+        assert!(RiskLimits::new(cfg()).check(&input).is_ok());
+        input.order_price = dec!(2010);
+        assert!(RiskLimits::new(cfg()).check(&input).is_ok());
+        input.order_price = dec!(2010.01);
+        assert!(collar_err(&input));
+        input.order_price = dec!(1989.99);
+        assert!(collar_err(&input));
+    }
+
+    #[test]
+    fn post_only_order_that_crosses_the_touch_is_rejected() {
+        let limits = RiskLimits::new(cfg());
+        let mut buy = good_input();
+        buy.touch = Some((dec!(1999), dec!(2001)));
+        buy.order_size_base = dec!(0.1);
+        buy.order_price = dec!(2001); // buy >= best ask
+        assert!(limits.check(&buy).is_err());
+        buy.order_price = dec!(2000.99);
+        assert!(limits.check(&buy).is_ok());
+        let mut sell = buy;
+        sell.order_size_base = dec!(-0.1);
+        sell.order_price = dec!(1999); // sell <= best bid
+        assert!(limits.check(&sell).is_err());
+        sell.order_price = dec!(1999.01);
+        assert!(limits.check(&sell).is_ok());
+        // a non post-only order may take liquidity
+        sell.order_price = dec!(1999);
+        sell.post_only = false;
+        assert!(limits.check(&sell).is_ok());
+    }
+
+    // ---- H-B13: resting orders count, reducing orders always pass ----
+
+    #[test]
+    fn resting_same_side_orders_count_toward_the_position_limit() {
+        let limits = RiskLimits::new(cfg()); // max 2.0 at mid 2000
+        let mut input = good_input();
+        input.net_base = dec!(1.8);
+        input.open_same_side_base = dec!(0.15); // resting bids
+        input.order_size_base = dec!(0.1); // 1.8 + 0.15 + 0.1 = 2.05 > 2.0
+        let err = limits.check(&input).unwrap_err();
+        assert!(matches!(err, BotError::RiskLimitBreached { ref limit, .. } if limit == "max_position_pct"));
+        input.order_size_base = dec!(0.05); // exactly 2.0
+        assert!(limits.check(&input).is_ok());
+    }
+
+    #[test]
+    fn resting_sells_count_toward_the_short_limit() {
+        let limits = RiskLimits::new(cfg());
+        let mut input = good_input();
+        input.net_base = dec!(-1.8);
+        input.open_same_side_base = dec!(-0.15);
+        input.order_size_base = dec!(-0.1); // -2.05
+        assert!(limits.check(&input).is_err());
+    }
+
+    #[test]
+    fn reducing_order_passes_when_over_the_limit() {
+        let limits = RiskLimits::new(cfg()); // max 2.0
+        let mut input = good_input();
+        input.net_base = dec!(2.9);
+        input.order_size_base = dec!(-0.25); // 2.65, still over, but smaller
+        assert!(limits.check(&input).is_ok());
+        input.order_size_base = dec!(0.25); // exposure-increasing: refused
+        assert!(limits.check(&input).is_err());
+    }
+
+    #[test]
+    fn reducing_short_order_passes_when_over_the_limit() {
+        let limits = RiskLimits::new(cfg());
+        let mut input = good_input();
+        input.net_base = dec!(-2.9);
+        input.order_size_base = dec!(0.25);
+        assert!(limits.check(&input).is_ok());
+    }
+
+    #[test]
+    fn sell_that_flips_past_the_limit_is_refused_even_though_it_starts_reducing() {
+        let limits = RiskLimits::new(cfg());
+        let mut input = good_input();
+        input.net_base = dec!(0.1);
+        input.open_same_side_base = dec!(-2.0); // resting sells already at the short limit
+        input.order_size_base = dec!(-0.2); // worst case -2.1
+        assert!(limits.check(&input).is_err());
+    }
+
+    fn capital_relative_cfg() -> RiskLimitsConfig {
+        // H-U1 defaults: $10k capital, 50% max position, 3% daily loss.
+        RiskLimitsConfig {
+            capital_usd: dec!(10000),
+            max_position_pct: dec!(0.50),
+            daily_loss_pct: dec!(0.03),
+            max_drawdown_pct: 0.20,
+            stale_threshold_ms: 500,
+        }
+    }
+
+    #[test]
+    fn derives_usd_and_base_limits_from_capital_and_mid() {
+        let cfg = capital_relative_cfg();
+        assert_eq!(cfg.max_position_usd(), dec!(5000));
+        assert_eq!(cfg.daily_loss_limit_usd(), dec!(300));
+        assert_eq!(cfg.max_position_base(dec!(60000)).round_dp(4), dec!(0.0833)); // BTC
+        assert_eq!(cfg.max_position_base(dec!(3000)).round_dp(4), dec!(1.6667)); // ETH
+        assert_eq!(cfg.max_position_base(Decimal::ZERO), Decimal::ZERO);
+    }
+
+    #[test]
+    fn position_limit_is_checked_against_the_base_limit_at_the_current_mid() {
+        let limits = RiskLimits::new(capital_relative_cfg());
+        // BTC at 60k: limit 0.0833 BTC. 0.08 + 0.005 = 0.085 > 0.0833 -> breach.
+        let mut btc = good_input();
+        btc.mid_price = dec!(60000);
+        btc.order_price = dec!(60000);
+        btc.net_base = dec!(0.08);
+        btc.order_size_base = dec!(0.005);
+        let err = limits.check(&btc).unwrap_err();
+        assert!(matches!(err, BotError::RiskLimitBreached { ref limit, .. } if limit == "max_position_pct"));
+        // The same base position is fine on ETH at 3k (limit 1.6667 ETH).
+        let mut eth = good_input();
+        eth.mid_price = dec!(3000);
+        eth.order_price = dec!(3000);
+        eth.net_base = dec!(0.08);
+        eth.order_size_base = dec!(0.005);
+        assert!(limits.check(&eth).is_ok());
+    }
+
+    #[test]
+    fn position_limit_follows_the_mid_when_price_moves() {
+        let limits = RiskLimits::new(capital_relative_cfg());
+        let mut input = good_input();
+        input.net_base = dec!(1.5);
+        input.order_size_base = dec!(0.1); // 1.6 ETH
+        input.mid_price = dec!(3000); // limit 1.6667 -> ok
+        input.order_price = dec!(3000);
+        assert!(limits.check(&input).is_ok());
+        input.mid_price = dec!(3300); // limit 1.5152 -> breach
+        input.order_price = dec!(3300);
+        assert!(limits.check(&input).is_err());
+    }
+
+    #[test]
+    fn order_without_a_mid_is_refused_but_cancels_pass() {
+        let limits = RiskLimits::new(capital_relative_cfg());
+        let mut place = good_input();
+        place.mid_price = Decimal::ZERO;
+        assert!(matches!(limits.check(&place).unwrap_err(), BotError::StaleData { .. }));
+        let mut cancel = good_input();
+        cancel.mid_price = Decimal::ZERO;
+        cancel.order_size_base = Decimal::ZERO;
+        assert!(limits.check(&cancel).is_ok());
+    }
+
+    #[test]
+    fn daily_loss_limit_is_a_fraction_of_capital() {
+        let limits = RiskLimits::new(capital_relative_cfg());
+        let mut input = good_input();
+        input.daily_pnl_usd = dec!(-299);
+        assert!(limits.check(&input).is_ok());
+        input.daily_pnl_usd = dec!(-301);
+        let err = limits.check(&input).unwrap_err();
+        assert!(matches!(err, BotError::RiskLimitBreached { ref limit, max, .. } if limit == "daily_loss_pct" && (max - 300.0).abs() < 1e-9));
     }
 
     #[test]
@@ -184,7 +464,7 @@ mod tests {
         let mut input = good_input();
         input.daily_pnl_usd = dec!(-201);
         let err = limits.check(&input).unwrap_err();
-        assert!(matches!(err, BotError::RiskLimitBreached { ref limit, .. } if limit == "daily_loss_limit_usd"));
+        assert!(matches!(err, BotError::RiskLimitBreached { ref limit, .. } if limit == "daily_loss_pct"));
     }
 
     #[test]

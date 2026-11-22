@@ -36,8 +36,14 @@ impl LargePrintDetector {
     /// Records a trade; if it qualifies as a "large print" it is added to
     /// the trailing window used for tail detection.
     pub fn on_trade(&mut self, trade: &Trade) {
+        self.on_trade_at(trade, Utc::now());
+    }
+
+    /// Like [`Self::on_trade`], stamping the entry with `received_at` (local
+    /// receive time, R-17) so a skewed host clock cannot stretch the window.
+    pub fn on_trade_at(&mut self, trade: &Trade, received_at: DateTime<Utc>) {
         if trade.size > self.threshold {
-            self.tail_window.push(trade.timestamp, 1.0);
+            self.tail_window.push(received_at, 1.0);
         }
     }
 
@@ -79,6 +85,21 @@ mod tests {
         }
     }
 
+    fn feed(lp: &mut LargePrintDetector, t: &Trade) {
+        let ts = t.timestamp;
+        lp.on_trade_at(t, ts);
+    }
+
+    #[test]
+    fn should_window_large_prints_by_receive_time_when_exchange_clock_is_ahead() {
+        let received = Utc::now();
+        let exchange_ts = received + chrono::Duration::seconds(8);
+        let mut lp = LargePrintDetector::new(dec!(10), 60, 0);
+        lp.on_trade_at(&trade(dec!(15), exchange_ts), received);
+        assert!(lp.tail_active(received + chrono::Duration::seconds(59)));
+        assert!(!lp.tail_active(received + chrono::Duration::seconds(61)));
+    }
+
     #[test]
     fn small_trade_is_not_large_print() {
         let lp = LargePrintDetector::new(dec!(10), 60, 3);
@@ -101,9 +122,9 @@ mod tests {
     fn tail_inactive_below_threshold_count() {
         let now = Utc::now();
         let mut lp = LargePrintDetector::new(dec!(10), 60, 3);
-        lp.on_trade(&trade(dec!(15), now));
-        lp.on_trade(&trade(dec!(20), now));
-        lp.on_trade(&trade(dec!(25), now));
+        feed(&mut lp, &trade(dec!(15), now));
+        feed(&mut lp, &trade(dec!(20), now));
+        feed(&mut lp, &trade(dec!(25), now));
         // 3 large prints, threshold 3 -> need STRICTLY greater than 3
         assert!(!lp.tail_active(now));
     }
@@ -113,7 +134,7 @@ mod tests {
         let now = Utc::now();
         let mut lp = LargePrintDetector::new(dec!(10), 60, 3);
         for _ in 0..4 {
-            lp.on_trade(&trade(dec!(15), now));
+            feed(&mut lp, &trade(dec!(15), now));
         }
         assert!(lp.tail_active(now));
     }
@@ -123,7 +144,7 @@ mod tests {
         let now = Utc::now();
         let old = now - chrono::Duration::seconds(120);
         let mut lp = LargePrintDetector::new(dec!(10), 60, 0);
-        lp.on_trade(&trade(dec!(15), old));
+        feed(&mut lp, &trade(dec!(15), old));
         // old print outside the 60s window -> count 0, not > 0
         assert!(!lp.tail_active(now));
     }

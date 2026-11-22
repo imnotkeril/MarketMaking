@@ -48,17 +48,17 @@ impl PnLAccount {
 
     /// Builds the current [`PnLState`] snapshot.
     ///
-    /// `net_eth` and `avg_entry` come from the position tracker; `mid_price`
+    /// `net_base` and `avg_entry` come from the position tracker; `mid_price`
     /// is the latest mid price across venues.
     #[must_use]
     pub fn snapshot(
         &self,
-        net_eth: Decimal,
+        net_base: Decimal,
         avg_entry: Decimal,
         mid_price: Decimal,
         timestamp: DateTime<Utc>,
     ) -> PnLState {
-        let unrealized_mid = net_eth * (mid_price - avg_entry);
+        let unrealized_mid = net_base * (mid_price - avg_entry);
         let net = self.realized + unrealized_mid - self.fees_paid;
 
         // Inventory risk = unrealized P&L attributable to position drift
@@ -166,7 +166,7 @@ mod tests {
     #[test]
     fn unrealized_pnl_from_position_and_mid() {
         let acct = PnLAccount::new();
-        // net_eth = 1, avg_entry = 2000, mid = 2100 -> unrealized = 100
+        // net_base = 1, avg_entry = 2000, mid = 2100 -> unrealized = 100
         let snap = acct.snapshot(dec!(1), dec!(2000), dec!(2100), Utc::now());
         assert_eq!(snap.unrealized_mid, dec!(100));
         assert_eq!(snap.inventory_risk, dec!(100));

@@ -1,0 +1,62 @@
+# Changelog
+
+All notable changes to this project are documented here. Format: [Keep a Changelog 1.1](https://keepachangelog.com/en/1.1.0/); versioning: Semantic Versioning. Newest first. Everything below is paper trading only; releases are tagged on `main`, nothing is deployed.
+
+## [Unreleased]
+
+## [0.2.0] - 2026-11-23
+
+Hardening sprint and review fixes (2026-11-22 to 2026-11-23). State at the end: paper-ready, not live-ready (no testnet run, no 14-day paper stage, no backtest-live parity; paper fills are optimistic because there is no queue position). QA verdict paper-ready, CONDITIONAL (R-09 waiver pending); 377 tests passed at release-prep: `cargo test --workspace` 377 passed, clippy `-D warnings`, dashboard `tsc` / `next lint` / `next build` clean (`docs/QA.md`).
+
+### Repository
+- MIT licence (`LICENSE`, `Cargo.toml`, `dashboard/package.json`); Rust toolchain pinned to 1.96.0 in `rust-toolchain.toml` and CI.
+- GitHub polish: README with banner, badges, highlights, architecture diagram and screenshot grid (`docs/img/`); `CONTRIBUTING.md`, `SECURITY.md`, issue and pull request templates, Dependabot config, CI workflow (`.github/`), gitleaks pre-commit hook.
+- Release-prep audit: `cargo audit` (21 advisories recorded, G-2), restore drill, Lighthouse baseline (`docs/RELEASE.md`); `docs/PROPOSALS.md` with next steps.
+
+### Added
+- Migration `20260101000012_archive_tables`: `fills_archive` and `pnl_snapshots_archive` (created by hand on 2026-11-22 during the BTC paper-day cleanup) are now part of the schema; idempotent, a no-op on the existing database. Records of the cleanups in `docs/ops/`.
+- `MM_MAX_CLOCK_DRIFT_MS` is passed through by `docker-compose.yml` to both bots; `.env.example` lists the optional `MM_TSDB_PORT`, `MM_REDIS_PORT`, `MM_DASHBOARD_PORT`, `MM_SYMBOL`, `MM_MAX_CLOCK_DRIFT_MS`.
+- Release-prep paper-ready: `docs/RELEASE.md` checklist with evidence (gitleaks clean, kill-switch dry-run, alert route test) and `docs/ROLLOUT.md` stage ledger.
+- Operator runbook `docs/RUNBOOK.md`: first start, start/stop, every kill path, halted-state recovery, restart behaviour, secret rotation, what the bot does unattended. README gained Credentials, Configuration and Paper simplifications sections.
+- Persistent kill switch (H-B16): a kill is written to the new `kill_state` table, survives restarts and is lifted only by `clear-kill` (`POST /api/control/clear-kill`, JWT + PIN; dashboard **Clear kill** button with PIN modal, H-F8). If the kill store cannot be read at boot, the bot starts halted (fail closed).
+- Automatic kill triggers: all venues without market data for more than `risk.all_venues_down_kill_secs` (default 30 s) and clock drift above `MM_MAX_CLOCK_DRIFT_MS` (default 30000 ms) (H-B16, H-B19). Kill repeats cancel-all until every venue reports no open orders.
+- Startup reconciliation: the bot refuses to quote while a venue holds an unknown open order, and re-checks on every resume (H-B17).
+- Pre-trade price collar `risk.price_collar_bps` (default 50) and post-only cross protection (H-B15).
+- Order event log `order_events` (`CREATED` before the venue call, then `ACK` / `REJECT` with reason / `CANCEL`) and venue-level client order ids with duplicate rejection (H-B18).
+- Persisted risk baselines `risk_state` (day-start and peak equity) so daily loss and drawdown continue across restarts (H-B21).
+- Capital-relative, pair-agnostic limits (H-B11): `risk.capital_usd`, `quoting.quote_notional_pct`, `risk.max_position_pct`, `risk.daily_loss_pct`, `risk.max_drawdown_pct`; sizes are derived from the live mid each cycle; `/api/config` appends a derived USD and base-unit block.
+- Dashboard shows a risk-triggered halt with its reason and time (H-B12), current drawdown (H-B8), per-symbol history, P&L history endpoint `GET /api/history/pnl` and `GET /api/history/fills/today` (H-B1..H-B6, H-F7).
+- Dashboard terminal rebuilt against the reference look (H-F1..H-F6): shared auth state, connection badge, print chart with fills and quote lines, Inventory / Regime / Quotes / P&L blocks, working Replay and Config pages, empty states.
+- Integration tests of the order path (`crates/bot_core/tests/order_path_fault_injection.rs`, 8 tests) and a supervisor test suite (H-B22, H-Q1).
+
+### Changed
+- KILL no longer exits the process: feeds, API, P&L and persistence keep running so the dashboard shows the halted book (H-B0). SIGTERM stops gracefully without leaving a persisted kill.
+- Pre-trade position check counts resting orders across venues and still allows the reducing side (H-B13); cancels are never gated by pre-trade checks (H-B14).
+- Restore on restart carries inventory across UTC days and re-bases daily loss at UTC midnight; dead-venue mids drop out of the mark; signal windows use receive time (H-B17, H-B19).
+- Kill path never waits on the database and never drops fills; kill/resume lifecycle moved into `bot_core::supervisor` with tests (H-B20, H-B22).
+- Config keys: `quote_size_eth`, `max_position_eth`, `daily_loss_limit_usd` replaced by the capital-relative keys above; the old keys are rejected at startup with a clear error. Config also gained `risk.price_collar_bps`, `risk.all_venues_down_kill_secs`, `dashboard.allowed_origins`, `dashboard.allowed_hosts`.
+- Compose publishes every host port on `127.0.0.1` only; Postgres, Redis and Grafana passwords are required (no defaults) and Redis runs with `requirepass` (H-S2).
+- Header P&L / fill counters and TopBar layout fixes (H-F7, H-F9).
+
+### Fixed
+- Zero paper fills: the quoting engine never placed orders (H-B7); steady-state fills after the Coinbase trade-side error and constant re-centring were fixed (H-B7b).
+- Spurious risk kills from zero-capital drawdown and mid=0 equity on startup (H-B9).
+- Inventory skew sign: a long position now moves both quotes down; quotes are clamped to the touch (H-B10).
+- BUY history rows rendered as SELL (side case mismatch); P&L waterfall sign and double-counted fees; BTC P&L curve polluted by an earlier run (archived) (H-F7, H-F9).
+- False clock-drift halt caused by snapshot trades from Coinbase and Kraken (H-B19 follow-up).
+- Login redirect loop and empty panels on the first dashboard builds (H-F1..H-F3).
+- Modal focus trap and return focus (H-F9).
+
+### Security
+- Control plane locked down (H-S1): CORS origin allowlist, `Host` / `Origin` guard (403 for foreign hosts and origins on every route incl. `/ws`), boot-time rejection of a weak `JWT_SECRET` or `CONTROL_PIN` unless `MM_DEV_INSECURE=1` (never allowed with live mode), secrets moved from compose to the git-ignored `.env`, flag-first manual kill.
+- Loopback-only ports and no default infrastructure credentials (H-S2); database, Redis and Grafana passwords rotated.
+- Known: dev credentials (dashboard password, PIN, `MM_DEV_INSECURE=1`) may still be active locally until the owner rotates them (review item R-37).
+
+### Known issues
+- R-09 (P2): the router can see a Place before the venue's first book and reject it as stale (about 0.8 % of orders); a missing quote, no exposure.
+- The bot API does not serve `/llms.txt` (the API is documented in `docs/RUNBOOK.md` section 12 instead); adding the endpoint needs a code task.
+- No outbound alerts and no outside heartbeat; Prometheus has no bot metrics endpoint yet.
+- Paper fills are optimistic (no queue position); no testnet run; live rollout gates open.
+- Open P2/P3 review backlog: `docs/REVIEW.md` round 2 verification.
+
+[Unreleased]: https://github.com/imnotkeril/MarketMaking/commits/develop

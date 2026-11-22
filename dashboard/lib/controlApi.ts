@@ -1,5 +1,5 @@
 /**
- * Control API client — PAUSE / UNPAUSE / KILL (SPEC §3, ADR-008).
+ * Control API client — PAUSE / UNPAUSE / KILL / CLEAR-KILL (SPEC §3, ADR-008).
  * Each requires JWT (Bearer) + PIN (body, server-checked against CONTROL_PIN).
  * In mock mode, any non-empty PIN succeeds and flips local uiStore state.
  */
@@ -10,12 +10,13 @@ import { useAuthStore } from "@/stores/authStore";
 
 const DATA_MODE = process.env.NEXT_PUBLIC_DATA_MODE ?? "mock";
 
-type ControlAction = "pause" | "unpause" | "kill";
+type ControlAction = "pause" | "unpause" | "kill" | "clear-kill";
 
 const MOCK_TARGET_MODE: Record<ControlAction, RunMode> = {
   pause: "Paused",
   unpause: "Running",
   kill: "Killed",
+  "clear-kill": "Running",
 };
 
 export async function postControl(action: ControlAction, pin: string, token: string | null): Promise<ControlResponse> {
@@ -50,7 +51,9 @@ export async function postControl(action: ControlAction, pin: string, token: str
       return { ok: false, mode: useUiStore.getState().mode, message: "Incorrect PIN or request failed" };
     }
     const data = (await res.json()) as ControlResponse;
-    if (data.ok) useUiStore.getState().setMode(data.mode);
+    // clear-kill also resyncs the local mode when the server says the kill was
+    // not active (stale "Killed" in this browser); other actions only on success.
+    if (data.ok || (action === "clear-kill" && data.mode !== "Killed")) useUiStore.getState().setMode(data.mode);
     return data;
   } catch {
     return { ok: false, mode: useUiStore.getState().mode, message: "Network error" };

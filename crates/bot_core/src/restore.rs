@@ -11,6 +11,8 @@ use rust_decimal::Decimal;
 use shared_core::types::{Fill, Side, Venue};
 use sqlx::{PgPool, Row};
 
+use crate::persistence::repositories::risk_state;
+use crate::risk::manager::RiskBaselines;
 use crate::risk::RiskManager;
 
 /// Per-venue counters derived from the restored fills (seeds the dashboard
@@ -29,6 +31,35 @@ pub fn replay_fills(risk: &mut RiskManager, fills: &[Fill]) {
     for fill in fills {
         risk.on_fill(fill, fill.price);
     }
+}
+
+/// Persisted fills split at the UTC day boundary (R-10): everything before
+/// midnight only seeds position/lots, today's fills also drive the daily
+/// P&L window.
+#[derive(Debug, Clone, Default)]
+pub struct RestoredState {
+    pub carryover: Vec<Fill>,
+    pub today: Vec<Fill>,
+    /// Persisted day-start / peak equity (R-22), if any.
+    pub baselines: Option<RiskBaselines>,
+}
+
+impl RestoredState {
+    /// Splits `all` (oldest first) at `midnight`.
+    #[must_use]
+    pub fn from_fills(all: Vec<Fill>, midnight: DateTime<Utc>) -> Self {
+        let (carryover, today) = all.into_iter().partition(|f| f.timestamp < midnight);
+        Self { carryover, today, baselines: None }
+    }
+}
+
+/// Rebuilds `risk` from `state`: carried-over fills seed position and lots
+/// only, the persisted baselines (R-22) restore the day start and peak, then
+/// today's fills are replayed through the live accounting.
+pub fn replay_state(risk: &mut RiskManager, state: &RestoredState) {
+    risk.seed_carryover(&state.carryover);
+    risk.restore_baselines(state.baselines.as_ref());
+    replay_fills(risk, &state.today);
 }
 
 /// Counts fills and sums fees per venue.
@@ -66,19 +97,17 @@ fn parse_side(s: &str) -> Option<Side> {
     }
 }
 
-/// Loads this symbol's fills since UTC midnight, oldest first. Rows with an
-/// unknown venue/side are skipped.
+/// Loads this symbol's persisted fills (all days, oldest first) and splits
+/// them at today's UTC midnight (R-10). Rows with an unknown venue/side are
+/// skipped.
 ///
 /// # Errors
 /// Returns the underlying [`sqlx::Error`] if the query fails.
-pub async fn load_todays_fills(pool: &PgPool, symbol: &str) -> Result<Vec<Fill>, sqlx::Error> {
-    let since = utc_midnight(Utc::now());
+pub async fn load_restored_state(pool: &PgPool, symbol: &str) -> Result<RestoredState, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT fill_id, venue, side, size, price, fee, pnl, order_id, ts \
-         FROM fills WHERE symbol = $1 AND ts >= $2 ORDER BY ts ASC",
+        "SELECT fill_id, venue, side, size, price, fee, pnl, order_id, ts          FROM fills WHERE symbol = $1 ORDER BY ts ASC",
     )
     .bind(symbol)
-    .bind(since)
     .fetch_all(pool)
     .await?;
 
@@ -101,7 +130,9 @@ pub async fn load_todays_fills(pool: &PgPool, symbol: &str) -> Result<Vec<Fill>,
             timestamp: r.try_get("ts")?,
         });
     }
-    Ok(out)
+    let mut state = RestoredState::from_fills(out, utc_midnight(Utc::now()));
+    state.baselines = risk_state::load(pool, symbol).await?;
+    Ok(state)
 }
 
 #[cfg(test)]
@@ -110,6 +141,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
+    use chrono::Duration;
     use rust_decimal_macros::dec;
 
     use super::*;
@@ -118,11 +150,11 @@ mod tests {
     fn manager() -> RiskManager {
         RiskManager::new(
             RiskLimitsConfig {
-                max_position_eth: dec!(10),
-                daily_loss_limit_usd: dec!(1000),
+                capital_usd: dec!(10000),
+                max_position_pct: dec!(1.0),
+                daily_loss_pct: dec!(0.10),
                 max_drawdown_pct: 0.5,
                 stale_threshold_ms: 500,
-                capital_usd: dec!(10000),
             },
             KillSwitch::new(Arc::new(AtomicBool::new(false))),
         )
@@ -206,5 +238,94 @@ mod tests {
     fn utc_midnight_truncates_time() {
         let now = DateTime::parse_from_rfc3339("2026-11-20T13:45:10Z").unwrap().with_timezone(&Utc);
         assert_eq!(utc_midnight(now).to_rfc3339(), "2026-11-20T00:00:00+00:00");
+    }
+
+    fn fill_at(id: &str, side: Side, size: Decimal, price: Decimal, ts: DateTime<Utc>) -> Fill {
+        Fill {
+            timestamp: ts,
+            ..fill(id, Venue::Binance, side, size, price, Decimal::ZERO)
+        }
+    }
+
+    #[test]
+    fn should_split_fills_at_midnight_when_building_state() {
+        let midnight = utc_midnight(Utc::now());
+        let all = vec![
+            fill_at("old", Side::Buy, dec!(1), dec!(100), midnight - Duration::hours(3)),
+            fill_at("edge", Side::Buy, dec!(1), dec!(100), midnight),
+            fill_at("new", Side::Sell, dec!(1), dec!(100), midnight + Duration::hours(1)),
+        ];
+        let state = RestoredState::from_fills(all, midnight);
+        assert_eq!(state.carryover.len(), 1);
+        assert_eq!(state.carryover[0].fill_id, "old");
+        assert_eq!(state.today.len(), 2);
+        assert_eq!(state.today[0].fill_id, "edge");
+    }
+
+    #[test]
+    fn should_restore_full_position_when_fills_span_midnight() {
+        let midnight = utc_midnight(Utc::now());
+        let all = vec![
+            fill_at("a", Side::Buy, dec!(2), dec!(2000), midnight - Duration::hours(5)),
+            fill_at("b", Side::Buy, dec!(1), dec!(2000), midnight + Duration::hours(1)),
+        ];
+        let mut risk = manager();
+        replay_state(&mut risk, &RestoredState::from_fills(all, midnight));
+        assert_eq!(risk.position_snapshot().net_eth, dec!(3));
+    }
+
+    #[test]
+    fn should_keep_carryover_out_of_daily_pnl_window() {
+        let midnight = utc_midnight(Utc::now());
+        // Yesterday: bought 2 @ 2000 (fee 1) and sold 1 @ 2100 (realized +100).
+        let all = vec![
+            Fill {
+                fee: dec!(1),
+                ..fill_at("a", Side::Buy, dec!(2), dec!(2000), midnight - Duration::hours(5))
+            },
+            fill_at("b", Side::Sell, dec!(1), dec!(2100), midnight - Duration::hours(4)),
+        ];
+        let mut risk = manager();
+        replay_state(&mut risk, &RestoredState::from_fills(all, midnight));
+        let pnl = risk.pnl_snapshot(dec!(2000));
+        assert_eq!(pnl.realized, Decimal::ZERO);
+        assert_eq!(pnl.fees_paid, Decimal::ZERO);
+        assert_eq!(risk.position_snapshot().net_eth, dec!(1));
+        // Equity baseline is reset: carrying inventory marked at its cost is not a daily loss.
+        assert_eq!(risk.equity(Decimal::ZERO), risk.equity(dec!(2000)));
+    }
+
+    #[test]
+    fn should_count_realized_pnl_today_when_today_closes_a_carried_lot() {
+        let midnight = utc_midnight(Utc::now());
+        let all = vec![
+            fill_at("a", Side::Buy, dec!(1), dec!(2000), midnight - Duration::hours(2)),
+            fill_at("b", Side::Sell, dec!(1), dec!(2050), midnight + Duration::hours(1)),
+        ];
+        let mut risk = manager();
+        replay_state(&mut risk, &RestoredState::from_fills(all, midnight));
+        assert_eq!(risk.position_snapshot().net_eth, Decimal::ZERO);
+        assert_eq!(risk.pnl_snapshot(dec!(2050)).realized, dec!(50));
+    }
+
+    /// R-22: the stored day start (carry at the midnight mark) is used, not
+    /// the carry's cost; today's fills still count on top of it.
+    #[test]
+    fn should_use_the_stored_day_start_when_restoring_state() {
+        let midnight = utc_midnight(Utc::now());
+        // Carry 1 @ 2000; midnight mark 1900 -> day start 10000 - 2000 + 1900.
+        let mut state = RestoredState::from_fills(
+            vec![fill_at("a", Side::Buy, dec!(1), dec!(2000), midnight - Duration::hours(2))],
+            midnight,
+        );
+        state.baselines = Some(RiskBaselines {
+            day: Utc::now().date_naive(),
+            day_start_equity: dec!(9900),
+            peak_equity: dec!(10000),
+            capital_usd: dec!(10000),
+        });
+        let mut risk = manager();
+        replay_state(&mut risk, &state);
+        assert_eq!(risk.daily_pnl(dec!(1890)), dec!(-10), "only today's move from the 1900 mark");
     }
 }

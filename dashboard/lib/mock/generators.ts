@@ -454,6 +454,7 @@ export class MockEngine {
       avg_entry: round2(this.avgEntry),
       max_allowed_eth: this.maxEth,
       utilization_pct: round2(utilization),
+      drawdown_pct: 0.012,
       inventory_skew_bps: round2(this.inventorySkewBps()),
       side,
       delta_1pct: round2(this.netEth * this.mid * 0.01),

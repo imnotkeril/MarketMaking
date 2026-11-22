@@ -7,17 +7,20 @@
  *
  * Status dot: green=RUNNING, yellow=PAUSED, red=KILLED.
  * PnL: green if >0, red if <0. Position bar color per ProgressBar thresholds.
- * PAUSE/KILL require PIN confirmation modal (SPEC §3).
+ * CLEAR KILL (shown only while halted) lifts the kill switch.
+ * PAUSE/KILL/CLEAR KILL require PIN confirmation modal (SPEC §3).
  */
 "use client";
 
 import { useEffect, useState } from "react";
-import { useUiStore } from "@/stores/uiStore";
+import { useHalt } from "@/stores/uiStore";
 import { useRegimeStore } from "@/stores/regimeStore";
 import { usePnlStore } from "@/stores/pnlStore";
 import { usePositionStore } from "@/stores/positionStore";
 import { useFillStore } from "@/stores/fillStore";
 import { useConnectionStore } from "@/stores/connectionStore";
+import { useMarketStore } from "@/stores/marketStore";
+import { useThrottledStore } from "@/hooks/useThrottled";
 import { useHealthStore } from "@/stores/healthStore";
 import { usePairStore } from "@/stores/pairStore";
 import { useBaseAsset } from "@/hooks/usePair";
@@ -68,7 +71,7 @@ function ConnectionBadge() {
     cls = "text-sell border-sell/40 bg-sell/10";
   }
   return (
-    <span className="flex items-center gap-1.5">
+    <span className="flex items-center gap-1.5 whitespace-nowrap">
       <span
         title={`Bot WebSocket: ${status}`}
         className={cn("font-ui text-xs font-semibold uppercase tracking-wide border rounded-sm px-1.5 py-0.5", cls)}
@@ -85,7 +88,7 @@ export function TopBar() {
   // PAUSE/KILL control calls.
   const { token } = useAuth();
 
-  const mode = useUiStore((s) => s.mode);
+  const { mode, halted, reason: haltReason, at: haltAt } = useHalt();
   const regime = useRegimeStore((s) => s.current);
   const pnl = usePnlStore((s) => s.current);
   const position = usePositionStore((s) => s.current);
@@ -96,7 +99,7 @@ export function TopBar() {
   const setPair = usePairStore((s) => s.setSelected);
   const base = useBaseAsset();
 
-  const [modal, setModal] = useState<"pause" | "kill" | null>(null);
+  const [modal, setModal] = useState<"pause" | "kill" | "clear" | null>(null);
 
   const netPnl = pnl?.net ?? 0;
   const symbol = health?.symbol ?? "—";
@@ -104,7 +107,10 @@ export function TopBar() {
   const positionPct = position?.utilization_pct ?? 0;
   const positionSide = position?.side ?? "FLAT";
   const netEth = position?.net_eth ?? 0;
-  const netUsd = position?.net_usd ?? 0;
+  // Same mark as the Inventory panel (live mid x |net|). position.net_usd is only
+  // refreshed when the bot publishes a position, so it goes stale between fills.
+  const liveMid = useThrottledStore(() => useMarketStore.getState().lastTick?.mid ?? 0, 1000);
+  const netUsd = liveMid > 0 ? Math.abs(netEth) * liveMid : (position?.net_usd ?? 0);
   const hedgeRatio = position?.hedge_ratio ?? 0;
 
   const handlePauseConfirm = async (pin: string) => {
@@ -118,10 +124,24 @@ export function TopBar() {
     return { ok: res.ok, message: res.message };
   };
 
+  const handleClearKillConfirm = async (pin: string) => {
+    const res = await postControl("clear-kill", pin, token);
+    return { ok: res.ok, message: res.message };
+  };
+
   return (
     <>
-      <header className="flex items-center gap-4 px-3 h-9 bg-bg-secondary border-b border-bg-border font-data text-sm shrink-0 overflow-x-auto whitespace-nowrap">
-        <StatusDot status={MODE_STATUS[mode]} pulse={mode !== "Running"} label={mode.toUpperCase()} />
+      <header className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1 min-h-9 bg-bg-secondary border-b border-bg-border font-data text-sm shrink-0">
+        <StatusDot status={MODE_STATUS[mode]} pulse={mode !== "Running"} label={halted ? "HALTED" : mode.toUpperCase()} />
+        {halted && (
+          <span
+            title={haltReason ?? "Trading halted by the kill switch"}
+            className="font-ui text-xs font-semibold text-sell border border-sell/40 bg-sell/10 rounded-sm px-1.5 py-0.5 max-w-full break-words"
+          >
+            KILL SWITCH ON{haltReason ? `: ${haltReason}` : ""}
+            {haltAt ? ` (${haltAt.slice(11, 19)} UTC)` : ""}
+          </span>
+        )}
         {PAPER_MODE && (
           <span className="font-ui text-xs uppercase tracking-wide text-info border border-info/40 bg-info/10 rounded-sm px-1.5 py-0.5">
             PAPER
@@ -130,12 +150,12 @@ export function TopBar() {
 
         <ConnectionBadge />
 
-        <Divider />
         {pairs.length > 1 ? (
           <select
             value={selectedPair.symbol}
             onChange={(e) => setPair(e.target.value)}
             title="Switch trading pair"
+            aria-label="Trading pair"
             className="bg-bg-tertiary border border-bg-border rounded-sm px-1.5 py-0.5 font-data text-sm text-text-primary focus:outline-none focus:border-info cursor-pointer"
           >
             {pairs.map((p) => (
@@ -148,46 +168,52 @@ export function TopBar() {
           <span className="text-text-secondary">{symbol}</span>
         )}
 
-        <Divider />
-        <span className="text-text-muted font-ui text-xs uppercase">Regime:</span>
-        <span className={cn("font-semibold", regime ? REGIME_LABEL_CLASS[regime.regime] : "text-text-secondary")}>
-          {regime ? regime.regime.toUpperCase() : "—"}
-          {regime && ` (${Math.round(regime.confidence * 100)}%)`}
-        </span>
-
-        <Divider />
-        <span className="text-text-muted font-ui text-xs uppercase">Uptime:</span>
-        <span className="text-text-secondary">{fmtUptime(uptimeS)}</span>
-
-        <Divider />
-        <span className="text-text-muted font-ui text-xs uppercase">Fills:</span>
-        <span className="text-text-secondary">{fillsTotal}</span>
-
-        <Divider />
-        <span className="text-text-muted font-ui text-xs uppercase">Net PnL:</span>
-        <span className={cn("font-semibold", netPnl > 0 ? "text-buy" : netPnl < 0 ? "text-sell" : "text-text-secondary")}>
-          {fmtUsd(netPnl)}
-        </span>
-
-        <Divider />
-        <span className="text-text-muted font-ui text-xs uppercase">Position:</span>
-        <span className="text-text-secondary">
-          {netEth >= 0 ? "+" : ""}
-          {netEth.toFixed(3)} {base} (${Math.abs(netUsd).toFixed(0)})
-        </span>
-        {positionSide !== "FLAT" && (
-          <span className={cn("font-ui text-xs font-semibold uppercase", positionSide === "SHORT" ? "text-sell" : "text-buy")}>
-            {positionSide} {Math.round(positionPct)}%
+        {/* Secondary stats drop first on narrow screens; Net PnL, Position and the controls never do. */}
+        <Stat label="Regime" className="hidden md:inline-flex">
+          <span className={cn("font-semibold", regime ? REGIME_LABEL_CLASS[regime.regime] : "text-text-secondary")}>
+            {regime ? regime.regime.toUpperCase() : "—"}
+            {regime && ` (${Math.round(regime.confidence * 100)}%)`}
           </span>
-        )}
+        </Stat>
+        <Stat label="Uptime" className="hidden 2xl:inline-flex">
+          <span className="text-text-secondary">{fmtUptime(uptimeS)}</span>
+        </Stat>
+        <Stat label="Fills" className="hidden lg:inline-flex">
+          <span className="text-text-secondary">{fillsTotal}</span>
+        </Stat>
 
-        <Divider />
-        <span className="text-text-muted font-ui text-xs uppercase">Hedge Δ:</span>
-        <span className="text-text-secondary">{hedgeRatio.toFixed(2)}</span>
+        <Stat label="Net PnL">
+          <span className={cn("font-semibold", netPnl > 0 ? "text-buy" : netPnl < 0 ? "text-sell" : "text-text-secondary")}>
+            {fmtUsd(netPnl)}
+          </span>
+        </Stat>
 
-        <div className="flex-1" />
+        <Stat label="Position">
+          <span className="text-text-secondary">
+            {netEth >= 0 ? "+" : ""}
+            {netEth.toFixed(3)} {base} (${Math.abs(netUsd).toFixed(0)})
+          </span>
+          {positionSide !== "FLAT" && (
+            <span className={cn("font-ui text-xs font-semibold uppercase", positionSide === "SHORT" ? "text-sell" : "text-buy")}>
+              {positionSide} {Math.round(positionPct)}%
+            </span>
+          )}
+        </Stat>
 
-        <div className="flex items-center gap-2">
+        <Stat label="Hedge Δ" className="hidden 2xl:inline-flex">
+          <span className="text-text-secondary">{hedgeRatio.toFixed(2)}</span>
+        </Stat>
+
+        <div className="flex items-center gap-2 ml-auto shrink-0">
+          {halted && (
+            <button
+              onClick={() => setModal("clear")}
+              title="Lift the kill switch and resume trading (PIN required)"
+              className="font-ui text-xs uppercase tracking-wide font-semibold px-3 py-1 rounded-sm border border-info text-info bg-info/10 hover:bg-info/20 transition-colors whitespace-nowrap"
+            >
+              Clear kill
+            </button>
+          )}
           <button
             onClick={() => setModal("pause")}
             disabled={mode === "Killed"}
@@ -226,10 +252,23 @@ export function TopBar() {
         onConfirm={handleKillConfirm}
         onClose={() => setModal(null)}
       />
+      <ConfirmModal
+        open={modal === "clear"}
+        title="Confirm Clear Kill"
+        description="Lifts the kill switch and resumes quoting. If a risk limit (e.g. daily loss) is still breached, the bot halts again within about a second. Enter PIN to confirm."
+        confirmLabel="Clear kill"
+        onConfirm={handleClearKillConfirm}
+        onClose={() => setModal(null)}
+      />
     </>
   );
 }
 
-function Divider() {
-  return <span className="text-bg-border select-none">|</span>;
+function Stat({ label, className, children }: { label: string; className?: string; children: React.ReactNode }) {
+  return (
+    <span className={cn("inline-flex items-center gap-1.5 whitespace-nowrap", className)}>
+      <span className="text-text-muted font-ui text-xs uppercase">{label}:</span>
+      {children}
+    </span>
+  );
 }

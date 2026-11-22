@@ -36,20 +36,47 @@ export async function getJson<T>(path: string): Promise<T[]> {
   }
 }
 
+interface FillsToday {
+  count: number;
+  wins: number;
+  as_of: string;
+}
+
+/** GET today's true fill totals (null when the bot has no DB or the call fails). */
+async function getFillsToday(): Promise<FillsToday | null> {
+  const { token } = useAuthStore.getState();
+  if (!token) return null;
+  try {
+    const base = usePairStore.getState().selected.api;
+    const r = await fetch(`${base}/api/history/fills/today`, { headers: { Authorization: `Bearer ${token}` } });
+    if (r.status === 401) {
+      useAuthStore.getState().logout();
+      return null;
+    }
+    if (!r.ok) return null;
+    const j = (await r.json()) as FillsToday | null;
+    return j && typeof j.count === "number" ? j : null;
+  } catch {
+    return null;
+  }
+}
+
 let inFlight: Promise<void> | null = null;
 
 export function backfillStores(hours = 24): Promise<void> {
   if (inFlight) return inFlight;
   inFlight = (async () => {
     const h = Math.max(1, Math.min(168, Math.ceil(hours)));
-    const [signals, fills, alerts, pnl] = await Promise.all([
+    const [signals, fills, alerts, pnl, today] = await Promise.all([
       getJson<SignalState>(`/api/history/signals?hours=${h}&max_points=3000`),
       getJson<Fill>(`/api/history/fills?hours=${h}`),
       getJson<AlertData>(`/api/history/alerts?hours=${h}`),
       getJson<PnlHistoryRow>(`/api/history/pnl?hours=${h}&max_points=3000`),
+      getFillsToday(),
     ]);
     useSignalStore.getState().mergeHistory(signals);
     useFillStore.getState().mergeFills(fills);
+    if (today) useFillStore.getState().setTodayTotals(today.count, today.wins, today.as_of);
     useAlertStore.getState().mergeAlerts(alerts);
     const equity: EquityPoint[] = pnl
       .filter((r) => typeof r.time === "number" && typeof r.net === "number")

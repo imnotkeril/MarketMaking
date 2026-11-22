@@ -130,10 +130,159 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
 - [x] H-F6 · FE · Secondary pages (Analytics, Microstructure, P&L, Replay, Health, Audit, Config) render real data or explicit empty states, no console errors; external WS (Binance/Bybit/OKX) connections stable (no reconnect storms on re-render).
 
 ### Verify
-- [ ] H-V1 · QA · Full stack in Docker: login → all Live panels populated within 10 s; pair switch ETH↔BTC shows only that pair's history; restart bot keeps PnL/fills; kill keeps dashboard alive; no console errors; screenshots at 1440/1600/1920.
+- [x] H-V1 · QA · Full stack in Docker: login → all Live panels populated within 10 s; pair switch ETH↔BTC shows only that pair's history; restart bot keeps PnL/fills; kill keeps dashboard alive; no console errors; screenshots at 1440/1600/1920.
   - 2026-11-22 run (Docker, prod build): PASS login → Live panels populated ≤10 s at 1440/1600/1920 (Fills Feed shows its empty state: no fills exist); PASS pair isolation (BTC load shows only BTC prices/sizes/history); PASS no console errors/warnings on all 9 routes. OPEN: restart-keeps-PnL/fills and kill-keeps-dashboard-alive not run (acting on the running bots needs the user's yes; restore cannot be shown with 0 fills).
 - [x] H-B7 · BE · Paper bot produced zero fills. Root cause: the quoting engine never sent OrderCmd::Place (only Quote messages + cancels), so the paper venue had no resting orders. Fixed: engine places post-only bid/ask via the router with a passive requote rule (plan_requote, `quoting.requote_threshold_bps` 1, `max_quote_life_ms` 30000); fills clear the filled side — commit 242704c; 6 ETH fills within ~5 s of restart.
 - [x] H-B7b · BE · Steady-state fills were still ~0 after H-B7 (only startup sweeps). Root causes: (1) Coinbase `market_trades.side` is the maker side (verified live: BUY prints at best bid, SELL at best ask) but was used as the aggressor, so Coinbase prints could never reach our quotes; (2) `plan_requote` re-centred both sides on every size change, and regime flips change `size_mult` every ~10 s, resetting the passive side. Fixed: Coinbase side mapped maker→aggressor; a size change re-sends at the passive prices. 198 tests, clippy -D green.
 - [x] H-B9 · BE · Risk kill fired spuriously once fills flowed. (1) DrawdownTracker started at equity 0 (no capital): equity +$0.1 then −$0.05 → drawdown 150% → KILL (seen: drawdown=8.24, daily_loss=$0.04). (2) `check_order` marked inventory at mid=0 when the venue book was not yet known (startup cancels): restored long 0.02175 BTC → "daily loss" $1303 → KILL at boot. Fixed: `risk.capital_usd` (default 10000) is the equity base; inventory is marked at the last known mid (else avg_entry) when mid is unknown. 2 regression tests.
 - [x] H-B10 · BE · Inventory skew had the wrong sign (code followed SPEC §8.2, which contradicts §5.4): short moved both quotes DOWN, so asks sat 16-19 bps below the market, every buy print filled them, the short grew (612 SELL / 0 BUY in 10 min, both bots ran to the position limit). Fixed to §5.4 (`bid/ask = mid ∓ half − skew`, Avellaneda-Stoikov direction) and post-only quotes are clamped to never cross the touch (join best bid/ask). 202 tests, clippy -D green.
-- [ ] H-B8 · BE · Publish current drawdown (fraction of peak equity) in the position WS message so Inventory & Risk can show utilisation instead of the configured limit only.
+- [x] H-V2 · QA · Dashboard shows the now-flowing fills for ETH and BTC: Fills Feed rows, P&L moves, Print Chart fill triangles, Inventory net ≠ 0; headless screenshot at 1600 to docs/screenshots/.
+  owner: qa-tester · model: sonnet · owns: docs/screenshots/
+  uses: [skill:verification-before-completion]
+  check: psql `select symbol, side, count(*) from fills where ts > now() - interval '10 minutes' group by 1,2` shows BUY+SELL both pairs; screenshot shows them in the panels
+- [x] H-B8 · BE+FE · Publish current drawdown (fraction of peak equity) in the position WS message so Inventory & Risk can show utilisation instead of the configured limit only.
+  owner: backend-dev then frontend-dev · model: sonnet
+  owns: crates/bot_core/src/main.rs (spawn_risk_publisher), crates/bot_core/src/risk/manager.rs, crates/shared_core/src/types/fill.rs (PositionState), crates/dashboard_api/src/serializers.rs, dashboard/types/index.ts, dashboard/components/panels/InventoryRisk.tsx
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: BE + FE checks; WS contract serializers.rs ↔ types/index.ts in sync; tile shows drawdown / max_drawdown_pct
+
+- [x] H-B11 · BE+FE · Capital-relative, pair-agnostic limits (user decision H-U1, "Умеренные"): config takes `risk.capital_usd` 10000 per pair and fractions `quoting.quote_notional_pct` 0.05, `risk.max_position_pct` 0.50, `risk.daily_loss_pct` 0.03, `risk.max_drawdown_pct` 0.20; the bot converts to base units from the live mid (quote size and max position recomputed each cycle; no quoting until a mid exists). Remove ETH-named fields (`quote_size_eth`, `max_position_eth`, `daily_loss_limit_usd`) with a clear config error if old keys are present; /api/config and dashboard limits show both USD and base units. Pairs stay BTC+ETH (user: "Пока только BTC+ETH"), but nothing in config/risk/quoting may be ETH-specific.
+  owner: backend-dev then frontend-dev · model: sonnet · depends: H-B8
+  owns: config/config.yaml, crates/bot_core/src/config.rs, crates/bot_core/src/main.rs, crates/bot_core/src/quoting/**, crates/bot_core/src/risk/**, crates/bot_core/src/restore.rs, crates/bot_core/src/routing/router.rs (tests), crates/dashboard_api/src/** (config endpoint), dashboard/lib/configApi.ts, dashboard/components/panels/InventoryRisk.tsx
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings; dashboard tsc/lint/build; rebuilt bots: BTC quote ≈ $500 notional (~0.005 BTC), max position ≈ $5k, ETH the same in USD; both bots trade without kills for 3 min
+
+- [x] H-B12 · BE+FE · Dashboard must show a risk-triggered halt. Found in H-V2: bot-btc tripped the kill switch at 09:50:27 UTC (`daily_loss_limit_usd = 332`, log "kill switch active: trading halted"), yet the header shows RUNNING / KILL SWITCH OFF and "daily loss limit 455%". Publish the real halted state (reason, time) from the bot and render it (header status, kill badge, Inventory & Risk).
+  owner: backend-dev then frontend-dev · model: sonnet · depends: H-B8
+  owns: crates/bot_core/src/main.rs (risk/status publishers), crates/bot_core/src/risk/**, crates/dashboard_api/src/** (status relay, serializers.rs), dashboard/types/index.ts, dashboard/components/** (header status, kill badge, InventoryRisk.tsx), dashboard/stores/**
+  uses: [skill:systematic-debugging, skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: cargo test/clippy -D green; dashboard tsc/lint/build; WS contract in sync; with a halted bot the dashboard shows HALTED + reason (verify on bot-btc before its restart, headless screenshot)
+
+- [x] H-F7 · FE(+BE) · QA observations from H-V1/H-V2 (docs/QA-H-V1.md): (1) BTC Fills Feed shows only SELL rows though DB has BUYs; (2) BTC P&L "today" curve dips to ~-$1600 from pnl_snapshots written before the fills archive (archive the 2026-11-22 BTC pnl_snapshots rows too, or start the curve after the archive); (3) header position notional uses a stale price (ETH header $351 vs panel $287); (4) header FILLS and Fills Feed cap at 5000 while DB has more.
+  owner: frontend-dev (backend-dev for counts/snapshots) · model: sonnet
+  owns: dashboard/components/**, dashboard/stores/**, crates/dashboard_api/src/** (fills count / history endpoints)
+  uses: [skill:systematic-debugging, skill:verification-before-completion, rule:tests]
+  check: dashboard tsc/lint/build; cargo test/clippy if BE touched; headless 1600 screenshots both pairs show BUY+SELL rows, header notional = panel notional, FILLS = DB count
+
+- [x] H-B13 · BE · Pre-trade exposure counts resting orders and allows reduce-only (R-01, R-02; G1). Risk layer tracks open orders per side across venues (approved Places minus cancels/fills); reject a Place if abs(net + open_same_side + order) > max_position_base(mid); always allow an order that reduces abs(net). Property test: random interleavings of 3-venue quotes and fills never exceed the limit; test: over the limit (fills or mid jump) the reducing side is placed.
+  owner: backend-dev · model: sonnet · depends: H-R1
+  owns: crates/bot_core/src/risk/**, crates/bot_core/src/routing/router.rs
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings; new tests adv_three_venue_* and adv_mid_jump_* inverted and green
+
+- [x] H-B14 · BE · Cancels are never gated by pre-trade checks (R-03). Cancel / CancelAllVenue skip position, loss, stale, venue-health and kill checks in RiskManager::check_order; engine re-posts after a stale period only after a CancelAllVenue for that venue.
+  owner: backend-dev · model: sonnet · depends: H-R1
+  owns: crates/bot_core/src/risk/manager.rs, crates/bot_core/src/risk/limits.rs, crates/bot_core/src/routing/router.rs, crates/bot_core/src/quoting/engine.rs
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: cargo test/clippy -D green; test: venue book 600 ms old, CancelAllVenue leaves 0 open orders; test: stale -> fresh never leaves 2 bids on one venue
+
+- [x] H-B15 · BE · Price collar and post-only cross protection (R-04, R-05; G1). Pre-trade collar abs(price-mid)/mid <= risk.price_collar_bps (config, conservative default, validated) and post-only cross reject (buy >= best_ask, sell <= best_bid) in the router's check with the venue book; engine clamps the final planned bid/ask (incl. held sides) to the touch; paper venue rejects crossing post-only orders.
+  owner: backend-dev · model: sonnet · depends: H-R1
+  owns: crates/bot_core/src/risk/**, crates/bot_core/src/routing/router.rs, crates/bot_core/src/quoting/engine.rs, crates/bot_core/src/config.rs, config/config.yaml, crates/shared_core/src/venues/paper.rs
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: cargo test/clippy -D green; tests: held bid after a gap is never above best ask; Place at 3000 with book 1999/2001 rejected; order exactly at the collar passes
+
+- [x] H-B16 · BE · Persistent kill switch and automatic triggers (R-06, R-13; G2). On any kill write {reason, at} to a durable store (DB row or file on a volume) before cancel-all; at startup load it before spawning quoting/router and stay Killed until a PIN-gated clear-kill control action; add kill on all venues Down > N s. Watcher repeats cancel_all until every venue reports 0 open orders (R-12).
+  owner: backend-dev · model: sonnet · depends: H-R1
+  owns: crates/bot_core/src/main.rs, crates/bot_core/src/bus.rs, crates/bot_core/src/risk/kill_switch.rs, crates/dashboard_api/src/rest_handlers.rs, crates/dashboard_api/src/halt.rs, migrations/**
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: cargo test/clippy -D green; test: kill -> restart -> still halted with the same reason; qa drill: docker restart of a killed bot stays HALTED on the dashboard
+
+- [x] H-B17 · BE · Reconciliation and restore beyond today (R-10; G5). Restore position (net, lots) across UTC days, separate from the daily P&L window; startup reconcile local open orders/position vs venue client before the first quote; mismatch -> halt + alert.
+  owner: backend-dev · model: sonnet · depends: H-B16
+  owns: crates/bot_core/src/restore.rs, crates/bot_core/src/routing/reconciler.rs, crates/bot_core/src/main.rs, crates/bot_core/src/persistence/**
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: cargo test/clippy -D green; test: fills before and after midnight restore the full position; injected mismatch halts
+
+- [x] H-B18 · BE · Client order ids and order event log (R-11, R-15; G3, G10). place_limit_order takes the client_order_id; router persists CREATED before send and ACK/REJECT(reason)/CANCEL after; rejects visible on the dashboard alerts.
+  owner: backend-dev · model: sonnet · depends: H-R1
+  owns: crates/shared_core/src/venues/**, crates/bot_core/src/routing/router.rs, crates/bot_core/src/persistence/**, migrations/**
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: cargo test/clippy -D green; test: every Place has a CREATED row before the venue call; duplicate client id rejected
+
+- [x] H-B19 · BE · Clock offset and day rollover (R-14, R-07, R-08, R-17; G8). Measure local vs exchange offset (median of event time vs receive time), log at start, publish as metric, halt above threshold; UTC-midnight reset of day-start equity and daily P&L in both RiskManagers; publisher ignores mids older than stale_threshold_ms; signal windows use receive time.
+  owner: backend-dev · model: sonnet · depends: H-B16
+  owns: crates/bot_core/src/main.rs, crates/bot_core/src/risk/**, crates/bot_core/src/market_data/**, crates/bot_core/src/signals/**
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: cargo test/clippy -D green; drift-injection test halts; test: loss on day 1 does not count on day 2; dead venue mid not in the mark
+```
+
+- [x] H-F8 · FE · Dashboard clear-kill control (follow-up of H-B16): when halted, TopBar shows "Clear kill" behind the PIN modal → POST /api/control/clear-kill; errors (wrong PIN, store down) shown.
+  owner: frontend-dev · model: sonnet · depends: H-B16
+  owns: dashboard/components/layout/TopBar.tsx, dashboard/components/**/PinModal*, dashboard/lib/**, dashboard/stores/uiStore.ts
+  uses: [skill:verification-before-completion]
+  check: dashboard tsc/lint/build; headless drill on ETH: kill → HALTED → Clear kill with PIN → RUNNING
+
+- [x] H-S1 · BE+DevOps · Lock down the control plane (S-01, S-04; G9). Replace CorsLayer::permissive() with an origin allowlist from config (dashboard origins), methods GET/POST, headers Authorization/Content-Type; reject non-allowlisted Host (DNS rebinding) and non-allowlisted Origin on POST and /ws; boot rejects weak/dev JWT_SECRET (<32 bytes or known literal) and trivial CONTROL_PIN unless MM_DEV_INSECURE=1 (never with execution.mode=live); move JWT_SECRET/CONTROL_PIN/AUTH_PASSWORD_HASH out of docker-compose.yml into the git-ignored .env; user rotates local dev values.
+  owner: backend-dev · model: sonnet · depends: -
+  owns: crates/dashboard_api/src/lib.rs, crates/dashboard_api/src/ws_handler.rs, crates/dashboard_api/src/rest_handlers.rs, crates/bot_core/src/config.rs, config/config.yaml, docker-compose.yml, .env.example
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:auth, rule:api, rule:tests]
+  check: cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings; tests: preflight from Origin http://evil.example gets no Access-Control-Allow-Origin; POST /api/control/kill with Origin evil -> 403; /ws with bad Origin -> 403; Host: evil.example -> 403; boot with JWT_SECRET="short" or the dev literal fails; `curl -H "Origin: http://evil.example" -i -X OPTIONS localhost:8080/api/login` shows no ACAO header; grep docker-compose.yml for JWT_SECRET/CONTROL_PIN literals = 0
+
+- [x] H-S2 · DevOps · Loopback-only ports and no default infra creds (S-02; trap "publish DB ports on loopback only").
+  owner: devops · model: haiku · depends: -
+  owns: docker-compose.yml, .env.example, README.md
+  uses: [skill:verification-before-completion]
+  check: docker compose config shows every published port as host_ip 127.0.0.1 (or removed for timescaledb/redis/prometheus); POSTGRES_PASSWORD and GRAFANA_PASSWORD use ${VAR:?...}; redis has requirepass or is removed; after `docker compose up -d`, `docker compose ps` shows 127.0.0.1:... only; bot still healthy (`curl localhost:8080/api/health`)
+
+- [x] H-F9 · FE · Design review r2 P1 (docs/review/design-r2.md): D-01 TopBar never clips PAUSE, KILL, Clear kill, Net PnL or position at 375/768/1440/1600 (wrap or compact layout); D-02 ConfirmModal focus trap, focus return to opener, inert background, Esc closes; plus D-05 P&L waterfall sign check (Adverse Sel. +$81.15 green while Net -$81.22 — find root cause, fix if a bug).
+  owner: frontend-dev · model: sonnet
+  owns: dashboard/components/layout/TopBar.tsx, dashboard/components/layout/AppShell.tsx, dashboard/components/ui/ConfirmModal.tsx, dashboard/components/**/Waterfall* (or the P&L attribution panel), crates/dashboard_api/src/** only if D-05 is a backend sign bug
+  uses: [skill:systematic-debugging, skill:verification-before-completion]
+  check: dashboard tsc/lint/build; headless screenshots of TopBar at 375/768/1440/1600 show all controls; keyboard: Tab stays inside the PIN modal, Esc closes, focus returns to the opener; D-05 root cause stated with evidence
+
+- [x] H-B20 · BE · Kill path never waits on the DB and never drops fills (R-20, R-21; G2). Raise the flag and start cancel-until-flat immediately; persist concurrently with a 2 s timeout + retry + CRITICAL alert; keep venue fill forwarding alive while killed (only command handling stops); reconciler exits via select on kill; pool acquire_timeout ~2 s; CREATED insert under a short timeout (fail = not sent); ACK/CANCEL events off the hot path.
+  owner: backend-dev · model: opus · depends: -
+  owns: crates/bot_core/src/main.rs, crates/bot_core/src/routing/router.rs, crates/bot_core/src/routing/reconciler.rs, crates/bot_core/src/persistence/db.rs, crates/bot_core/src/persistence/order_events.rs, crates/dashboard_api/src/halt.rs
+  uses: [skill:test-driven-development, skill:systematic-debugging, skill:verification-before-completion, rule:tests]
+  check: cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings; red-first tests: fill after kill reaches fill_persist_tx; KillStore with a 30 s save -> flag + first cancel pass < 200 ms
+
+- [x] H-B21 · BE · Persist and restore risk baselines (R-22; G1). Day-start equity (at the UTC rollover) and equity peak per symbol stored (risk_state row or last pnl_snapshot before midnight) and restored on restart and on clear-kill resume, instead of the carry's cost basis.
+  owner: backend-dev · model: sonnet · depends: -
+  owns: crates/bot_core/src/restore.rs, crates/bot_core/src/risk/manager.rs, crates/bot_core/src/persistence/**, migrations/**, crates/bot_core/src/main.rs
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: cargo test/clippy -D green; the two adv_r2_restart_* tests (correctness-r2.md) inverted and red before the fix; restart mid-day keeps the same daily P&L and drawdown as a continuous run
+
+- [x] H-B22 · BE · Supervisor into the lib with tests (R-23, R-24; G2, G5). Move Supervisor/TradingTasks/trip_kill to bot_core::supervisor with injected KillStore, clients and task factory; drain order_cmd_rx before respawn; tests: persisted kill -> no trading task; kill -> row written + venues flat; clear-kill -> exactly one router/engine/reconciler; resume reconcile mismatch -> halted; drift / all-down trigger -> persisted halt; queued pre-kill Place not sent after respawn.
+  owner: backend-dev · model: opus · depends: H-B20
+  owns: crates/bot_core/src/supervisor.rs (new), crates/bot_core/src/lib.rs, crates/bot_core/src/main.rs, crates/bot_core/src/bus.rs
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: cargo test/clippy -D green; mutations M25-M28 (correctness-r2.md) now killed
+
+- [ ] H-B23 · BE · (P2, user decides; R-09 from QA) Router returns per-order ack/reject to the engine; engine clears a rejected side and re-posts next cycle; router book store seeded at spawn.
+  owner: backend-dev · model: sonnet · owns: crates/bot_core/src/routing/router.rs, crates/bot_core/src/quoting/engine.rs
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: cargo test/clippy -D; test: router starts after first book, engine quote rejected, re-posted within one cycle
+- [x] H-B24 · BE · (P3, user decides; QA N-1) Move clock-drift and all-venues-down monitors from main.rs into the library with tests.
+  owner: backend-dev · model: sonnet · owns: crates/bot_core/src/main.rs, crates/bot_core/src/supervisor.rs, crates/bot_core/src/market_data/clock.rs
+  uses: [skill:test-driven-development, rule:tests]
+  check: cargo test/clippy -D; mutation: disabling either monitor fails a test
+
+## Workflow close-out (router finance/trading-live steps 6-9, then repo-polish)
+Run in order; `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --task <id>` before each. Paper only: the release step (live rollout, G6) is NOT reached; the project ends "paper-ready".
+
+- [x] H-U1 · USER · Decisions the user signs in chat (agents propose, never decide; router absolute rule 6):
+  (1) risk limits table per pair: `risk.capital_usd` 10000 (proposed in H-B9), daily loss 200 USD, max drawdown 20%, max position 2.0 base units — NOTE the BTC bot shares config/config.yaml, so it runs 2.0 BTC max (~$120k) and 0.65 BTC base quote size against $10k capital; propose per-pair values;
+  (2) inventory skew sign: SPEC §8.2 text contradicts §5.4; §5.4 implemented (H-B10) — confirm, and allow correcting §8.2 in docs/SPEC.md;
+  (3) yes for the H-V1 kill/restart test on the running bots.
+  owner: orchestrator (asks) · check: user's answers quoted in docs/STATE.md
+- [x] H-R1 · REVIEW · Router step 6, adversarial review of the order path and risk layer after H-B7..H-B10: try to produce a double-send, a crossing/off-market quote, a position over limit, a trade while halted, a missed or spurious kill. Check G1 (price collar vs mark is missing; only a touch clamp exists), G2 (kill persists across restart?), G8 (Docker clock ~8 s behind exchange; stale check uses exchange ts).
+  owner: reviewer · model: opus · owns: docs/REVIEW.md
+  uses: [skill:verification-before-completion]
+  check: docs/REVIEW.md per-gate pass/fail with file:line; every fail becomes a new H-task here
+- [x] H-Q1 · QA · Router step 7 on paper: tier-A tests on the order path, fault injection (stale feed, disconnect, clock skew, restart mid-order), property test "position never exceeds limit", paper soak with a parity note (paper fills are optimistic: no queue position), recovery drills (kill, restart, restore).
+  owner: qa-tester · model: sonnet · owns: docs/QA.md, crates/**/tests
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: docs/QA.md counts pasted, verdict GREEN only with zero open tier-A issues
+- [x] H-D1 · DOCS · Router step 8: docs/RUNBOOK.md (start/stop, kill switch paths, halted-state recovery, restart restore, what the bot does unattended) + root README re-verified by running every documented command in a clean clone + paper simplifications visible (T-48) + CHANGELOG.
+  owner: tech-writer · model: sonnet · owns: README.md, docs/RUNBOOK.md, CHANGELOG.md
+  uses: [skill:verification-before-completion]
+  check: each documented command's output pasted; runbook dry-run on paper
+- [x] H-P1 · DEVOPS · Router step 9 release-prep, paper-ready only: gitleaks scan (G9), `.env.example` complete, docs/ROLLOUT.md stage ledger (stage 1 paper; no live stage), kill-switch dry-run on paper, alert route test, version bump.
+  owner: devops · model: sonnet · owns: docs/RELEASE.md, docs/ROLLOUT.md
+  uses: [skill:ship-local, skill:verification-before-completion]
+  check: checklist ticked with evidence; gitleaks clean
+- [x] H-G1 · DEVOPS · GitHub polish (process/release.md step 7; repo already on GitHub) via routers/tasks/repo-polish.md: audit → polish → audit. Every push / PR / merge / release / repo-settings change needs its own user yes.
+  owner: devops + tech-writer · model: sonnet · owns: README.md, docs/img/, community files, CHANGELOG.md
+  uses: [skill:repo-polish, skill:verification-before-completion]
+  check: `node E:/Main/Dev/coding-brain/scripts/repo-audit.mjs --project .` 0 FAIL

@@ -392,10 +392,13 @@ async fn run(deps: Arc<ApiDeps>, out_tx: broadcast::Sender<Arc<Vec<u8>>>) {
                 send(&out_tx, &WsOut::Fill(FillDto::from(&fill)));
             }
             Ok(position) = position_rx.recv() => {
+                let halted = deps.kill_switch.load(std::sync::atomic::Ordering::Acquire);
                 let dto = position_dto(
                     &position,
                     state.avg_skew_bps(),
                     state.vol_1h.current() * 100.0,
+                    halted,
+                    deps.halt.get().as_ref(),
                 );
                 send(&out_tx, &WsOut::Position(dto));
                 state.position = Some(position);

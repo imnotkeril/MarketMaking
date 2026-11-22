@@ -101,7 +101,9 @@ pub struct QuotingConfig {
     pub cycle_interval_ms: u64,
     pub base_spread_bps: Decimal,
     pub max_skew_bps: Decimal,
-    pub quote_size_eth: Decimal,
+    /// Quote size as a fraction of `risk.capital_usd` (H-B11). The bot converts
+    /// it to base units from the live mid each cycle, so it is pair-agnostic.
+    pub quote_notional_pct: Decimal,
     pub risk_aversion_gamma: f64,
     /// A resting side is moved toward the market once the desired price is
     /// this many bps more aggressive than the resting one (see
@@ -114,6 +116,26 @@ pub struct QuotingConfig {
     pub max_quote_life_ms: u64,
 }
 
+impl QuotingConfig {
+    /// Quote notional in USD for the given capital (`capital × quote_notional_pct`).
+    #[must_use]
+    pub fn quote_notional_usd(&self, capital_usd: Decimal) -> Decimal {
+        capital_usd * self.quote_notional_pct
+    }
+}
+
+/// Converts a USD amount to base-asset units at `mid`. Returns zero when `mid`
+/// is not a valid positive price (no book yet), so callers never size or limit
+/// an order from a missing price.
+#[must_use]
+pub fn usd_to_base(usd: Decimal, mid: Decimal) -> Decimal {
+    if mid > Decimal::ZERO {
+        usd / mid
+    } else {
+        Decimal::ZERO
+    }
+}
+
 fn default_requote_threshold_bps() -> Decimal {
     Decimal::ONE
 }
@@ -124,12 +146,65 @@ const fn default_max_quote_life_ms() -> u64 {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RiskConfig {
-    pub max_position_eth: Decimal,
-    pub daily_loss_limit_usd: Decimal,
-    pub max_drawdown_pct: f64,
-    /// Paper notional capital (USD): equity base for daily loss / drawdown.
+    /// Paper notional capital (USD) per pair: the base every limit is a
+    /// fraction of, and the equity base for daily loss / drawdown.
     #[serde(default = "default_capital_usd")]
     pub capital_usd: Decimal,
+    /// Max |net position| as a fraction of capital (converted to base units at
+    /// the live mid).
+    pub max_position_pct: Decimal,
+    /// Daily loss kill limit as a fraction of capital.
+    pub daily_loss_pct: Decimal,
+    pub max_drawdown_pct: f64,
+    /// Pre-trade price collar: max `|price - mid| / mid` of an order, in basis
+    /// points. Must be > 0.
+    #[serde(default = "default_price_collar_bps")]
+    pub price_collar_bps: Decimal,
+    /// Kill when every venue has been `Down` (no market data) for longer than
+    /// this many seconds (R-13). Must be in 1..=3600.
+    #[serde(default = "default_all_venues_down_kill_secs")]
+    pub all_venues_down_kill_secs: u64,
+}
+
+impl RiskConfig {
+    /// Max |net position| in USD (`capital × max_position_pct`).
+    #[must_use]
+    pub fn max_position_usd(&self) -> Decimal {
+        self.capital_usd * self.max_position_pct
+    }
+
+    /// Daily loss kill limit in USD (`capital × daily_loss_pct`).
+    #[must_use]
+    pub fn daily_loss_limit_usd(&self) -> Decimal {
+        self.capital_usd * self.daily_loss_pct
+    }
+}
+
+/// Config keys removed by H-B11 (ETH-named, absolute limits) and what replaces
+/// them. A config that still has one is rejected instead of silently ignored.
+const REMOVED_KEYS: [(&str, &str); 3] = [
+    ("risk.max_position_eth", "risk.max_position_pct (fraction of risk.capital_usd, e.g. 0.50)"),
+    ("risk.daily_loss_limit_usd", "risk.daily_loss_pct (fraction of risk.capital_usd, e.g. 0.03)"),
+    ("quoting.quote_size_eth", "quoting.quote_notional_pct (fraction of risk.capital_usd, e.g. 0.05)"),
+];
+
+fn reject_removed_keys(raw: &Config) -> Result<(), BotError> {
+    for (old, new) in REMOVED_KEYS {
+        if raw.get::<config::Value>(old).is_ok() {
+            return Err(BotError::ConfigError(format!(
+                "config key `{old}` was removed: limits are now capital-relative; use `{new}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+const fn default_all_venues_down_kill_secs() -> u64 {
+    30
+}
+
+fn default_price_collar_bps() -> Decimal {
+    Decimal::from(50)
 }
 
 fn default_capital_usd() -> Decimal {
@@ -170,6 +245,31 @@ pub struct DashboardConfig {
     pub host: String,
     pub port: u16,
     pub jwt_expiry_secs: u64,
+    /// Browser origins allowed to call the control plane (CORS + `Origin`
+    /// check on POST and `/ws`).
+    #[serde(default = "default_allowed_origins")]
+    pub allowed_origins: Vec<String>,
+    /// Accepted `Host` header values (DNS-rebinding guard).
+    #[serde(default = "default_allowed_hosts")]
+    pub allowed_hosts: Vec<String>,
+}
+
+fn loopback_variants(scheme: &str, ports: &[u16]) -> Vec<String> {
+    ["localhost", "127.0.0.1"]
+        .iter()
+        .flat_map(|h| ports.iter().map(move |p| format!("{scheme}{h}:{p}")))
+        .collect()
+}
+
+fn default_allowed_origins() -> Vec<String> {
+    loopback_variants("http://", &[3300, 8080, 8081])
+}
+
+fn default_allowed_hosts() -> Vec<String> {
+    let mut hosts = loopback_variants("", &[3300, 8080, 8081]);
+    hosts.extend(["[::1]:8080".to_string(), "[::1]:8081".to_string()]);
+    hosts.extend(["bot:8080", "bot-btc:8080", "dashboard:3000"].map(String::from));
+    hosts
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -234,6 +334,64 @@ pub struct SecretsConfig {
     pub live_keys: LiveApiKeys,
 }
 
+/// Boot-time strength check of the control-plane secrets (S-04). Returns the
+/// weaknesses tolerated under `MM_DEV_INSECURE=1` (to be logged loudly), or an
+/// error. `dev_insecure` is refused outright with `execution.mode: live`.
+///
+/// # Errors
+/// [`BotError::ConfigError`] for a weak secret without `dev_insecure`, or any
+/// `dev_insecure` use in live mode.
+pub fn check_secrets(
+    jwt_secret: &str,
+    control_pin: &str,
+    mode: ExecutionMode,
+    dev_insecure: bool,
+) -> Result<Vec<String>, BotError> {
+    if dev_insecure && mode == ExecutionMode::Live {
+        return Err(BotError::ConfigError(
+            "MM_DEV_INSECURE=1 is never allowed with execution.mode: live".to_string(),
+        ));
+    }
+    let mut weak = Vec::new();
+    if let Some(why) = weak_jwt_secret(jwt_secret) {
+        weak.push(format!("JWT_SECRET is weak: {why}"));
+    }
+    if let Some(why) = weak_control_pin(control_pin) {
+        weak.push(format!("CONTROL_PIN is weak: {why}"));
+    }
+    if weak.is_empty() || dev_insecure {
+        return Ok(weak);
+    }
+    Err(BotError::ConfigError(format!(
+        "{}; set real values in .env (or MM_DEV_INSECURE=1 for local paper dev only)",
+        weak.join("; ")
+    )))
+}
+
+fn weak_jwt_secret(secret: &str) -> Option<&'static str> {
+    let lower = secret.to_ascii_lowercase();
+    if secret.len() < 32 {
+        Some("shorter than 32 bytes")
+    } else if lower.contains("change-me") || lower.contains("changeme") || lower.starts_with("dev-") {
+        Some("a known dev/placeholder value")
+    } else {
+        None
+    }
+}
+
+fn weak_control_pin(pin: &str) -> Option<&'static str> {
+    let digits: Vec<u8> = pin.bytes().collect();
+    if digits.len() < 6 {
+        Some("shorter than 6 characters")
+    } else if digits.iter().all(|d| *d == digits[0]) {
+        Some("one repeated character")
+    } else if matches!(pin, "123456" | "654321" | "012345" | "123123" | "121212") {
+        Some("a trivial sequence")
+    } else {
+        None
+    }
+}
+
 /// Top-level application configuration (ТЗ §3.4).
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
@@ -280,6 +438,8 @@ impl AppConfig {
             .build()
             .map_err(|e| BotError::ConfigError(format!("failed to load {}: {e}", path.display())))?;
 
+        reject_removed_keys(&raw)?;
+
         let mut cfg: Self = raw
             .try_deserialize()
             .map_err(|e| BotError::ConfigError(format!("failed to parse config: {e}")))?;
@@ -291,7 +451,12 @@ impl AppConfig {
             cfg.apply_symbol(&symbol)?;
         }
 
-        cfg.secrets = Some(Self::load_secrets()?);
+        let secrets = Self::load_secrets()?;
+        let dev_insecure = std::env::var("MM_DEV_INSECURE").is_ok_and(|v| v == "1");
+        for warning in check_secrets(&secrets.jwt_secret, &secrets.control_pin, cfg.execution.mode, dev_insecure)? {
+            tracing::warn!("MM_DEV_INSECURE=1: {warning}. NEVER use this outside local paper development");
+        }
+        cfg.secrets = Some(secrets);
         cfg.validate()?;
         Ok(cfg)
     }
@@ -377,15 +542,28 @@ impl AppConfig {
     }
 
     /// Validates cross-field invariants not expressible via `serde`.
+    /// (secrets strength is checked in `load_from` via [`check_secrets`])
     fn validate(&self) -> Result<(), BotError> {
-        if self.risk.max_position_eth <= Decimal::ZERO {
+        let in_unit = |v: Decimal| v > Decimal::ZERO && v <= Decimal::ONE;
+        if self.risk.capital_usd <= Decimal::ZERO {
+            return Err(BotError::ConfigError("risk.capital_usd must be > 0".to_string()));
+        }
+        if !in_unit(self.risk.max_position_pct) {
             return Err(BotError::ConfigError(
-                "risk.max_position_eth must be > 0".to_string(),
+                "risk.max_position_pct must be in (0, 1]".to_string(),
             ));
         }
-        if self.risk.daily_loss_limit_usd <= Decimal::ZERO {
+        if !in_unit(self.risk.daily_loss_pct) {
             return Err(BotError::ConfigError(
-                "risk.daily_loss_limit_usd must be > 0".to_string(),
+                "risk.daily_loss_pct must be in (0, 1]".to_string(),
+            ));
+        }
+        if self.risk.price_collar_bps <= Decimal::ZERO {
+            return Err(BotError::ConfigError("risk.price_collar_bps must be > 0".to_string()));
+        }
+        if !(1..=3600).contains(&self.risk.all_venues_down_kill_secs) {
+            return Err(BotError::ConfigError(
+                "risk.all_venues_down_kill_secs must be in 1..=3600".to_string(),
             ));
         }
         if !(0.0..=1.0).contains(&self.risk.max_drawdown_pct) {
@@ -398,9 +576,15 @@ impl AppConfig {
                 "quoting.cycle_interval_ms must be > 0".to_string(),
             ));
         }
-        if self.quoting.quote_size_eth <= Decimal::ZERO {
+        if !in_unit(self.quoting.quote_notional_pct) {
             return Err(BotError::ConfigError(
-                "quoting.quote_size_eth must be > 0".to_string(),
+                "quoting.quote_notional_pct must be in (0, 1]".to_string(),
+            ));
+        }
+        if self.quoting.quote_notional_pct > self.risk.max_position_pct {
+            return Err(BotError::ConfigError(
+                "quoting.quote_notional_pct must be <= risk.max_position_pct (one quote would exceed the position limit)"
+                    .to_string(),
             ));
         }
         if self.market_data.orderbook_depth == 0 {
@@ -497,11 +681,12 @@ quoting:
   cycle_interval_ms: 500
   base_spread_bps: "10"
   max_skew_bps: "25"
-  quote_size_eth: "0.65"
+  quote_notional_pct: "0.05"
   risk_aversion_gamma: 0.1
 risk:
-  max_position_eth: "2.0"
-  daily_loss_limit_usd: "200"
+  capital_usd: "10000"
+  max_position_pct: "0.50"
+  daily_loss_pct: "0.03"
   max_drawdown_pct: 0.2
 paper:
   fees:
@@ -534,30 +719,168 @@ reconciler:
         std::env::set_var("DATABASE_URL", "postgres://test");
         std::env::set_var("REDIS_URL", "redis://test");
         std::env::set_var("AUTH_PASSWORD_HASH", "hash");
-        std::env::set_var("JWT_SECRET", "0123456789abcdef");
-        std::env::set_var("CONTROL_PIN", "123456");
+        std::env::set_var("JWT_SECRET", "qZ7mK2vX9pL4wR8nT1bY6cH3dF5gJ0sA");
+        std::env::set_var("CONTROL_PIN", "482916");
 
         let file = TempFile::new(VALID_YAML);
         let cfg = AppConfig::load_from(&file.path).expect("load config");
 
         assert_eq!(cfg.trading.symbol, "ETH/USDC");
         assert_eq!(cfg.trading.symbols.for_venue(Venue::Binance), "ETHUSDC");
-        assert_eq!(cfg.risk.max_position_eth, Decimal::new(20, 1));
+        // H-B11: limits are fractions of capital, in USD first.
+        assert_eq!(cfg.risk.capital_usd, Decimal::from(10_000));
+        assert_eq!(cfg.risk.max_position_usd(), Decimal::from(5_000));
+        assert_eq!(cfg.risk.daily_loss_limit_usd(), Decimal::from(300));
+        assert_eq!(cfg.quoting.quote_notional_usd(cfg.risk.capital_usd), Decimal::from(500));
         assert!(cfg.secrets().is_ok());
     }
 
-    #[test]
-    fn rejects_invalid_max_position() {
+    fn set_env() {
         std::env::set_var("DATABASE_URL", "postgres://test");
         std::env::set_var("REDIS_URL", "redis://test");
         std::env::set_var("AUTH_PASSWORD_HASH", "hash");
-        std::env::set_var("JWT_SECRET", "0123456789abcdef");
-        std::env::set_var("CONTROL_PIN", "123456");
+        std::env::set_var("JWT_SECRET", "qZ7mK2vX9pL4wR8nT1bY6cH3dF5gJ0sA");
+        std::env::set_var("CONTROL_PIN", "482916");
+    }
 
-        let bad_yaml = VALID_YAML.replace("max_position_eth: \"2.0\"", "max_position_eth: \"0\"");
-        let file = TempFile::new(&bad_yaml);
-        let result = AppConfig::load_from(&file.path);
-        assert!(result.is_err());
+    fn load_err(yaml: &str) -> String {
+        set_env();
+        let file = TempFile::new(yaml);
+        match AppConfig::load_from(&file.path) {
+            Ok(_) => panic!("config unexpectedly loaded"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn rejects_non_positive_or_oversized_fractions() {
+        for (from, to) in [
+            ("max_position_pct: \"0.50\"", "max_position_pct: \"0\""),
+            ("max_position_pct: \"0.50\"", "max_position_pct: \"1.5\""),
+            ("daily_loss_pct: \"0.03\"", "daily_loss_pct: \"0\""),
+            ("daily_loss_pct: \"0.03\"", "daily_loss_pct: \"1.2\""),
+            ("quote_notional_pct: \"0.05\"", "quote_notional_pct: \"0\""),
+            ("capital_usd: \"10000\"", "capital_usd: \"0\""),
+        ] {
+            let err = load_err(&VALID_YAML.replace(from, to));
+            assert!(err.contains("must be"), "{to}: {err}");
+        }
+    }
+
+    #[test]
+    fn price_collar_defaults_to_50_bps_and_must_be_positive() {
+        set_env();
+        let file = TempFile::new(VALID_YAML);
+        let cfg = AppConfig::load_from(&file.path).expect("load config");
+        assert_eq!(cfg.risk.price_collar_bps, Decimal::from(50));
+
+        let with = |v: &str| VALID_YAML.replace("max_drawdown_pct: 0.2
+", &format!("max_drawdown_pct: 0.2
+  price_collar_bps: \"{v}\"
+"));
+        let file = TempFile::new(&with("25"));
+        assert_eq!(AppConfig::load_from(&file.path).expect("load").risk.price_collar_bps, Decimal::from(25));
+        for bad in ["0", "-5"] {
+            let err = load_err(&with(bad));
+            assert!(err.contains("price_collar_bps must be > 0"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn all_venues_down_kill_defaults_to_30s_and_must_be_in_range() {
+        set_env();
+        let file = TempFile::new(VALID_YAML);
+        let cfg = AppConfig::load_from(&file.path).expect("load config");
+        assert_eq!(cfg.risk.all_venues_down_kill_secs, 30);
+
+        let with = |v: &str| VALID_YAML.replace("max_drawdown_pct: 0.2\n", &format!("max_drawdown_pct: 0.2\n  all_venues_down_kill_secs: {v}\n"));
+        let file = TempFile::new(&with("90"));
+        assert_eq!(AppConfig::load_from(&file.path).expect("load").risk.all_venues_down_kill_secs, 90);
+        for bad in ["0", "3601"] {
+            let err = load_err(&with(bad));
+            assert!(err.contains("all_venues_down_kill_secs must be in 1..=3600"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn rejects_quote_larger_than_max_position() {
+        let err = load_err(&VALID_YAML.replace("quote_notional_pct: \"0.05\"", "quote_notional_pct: \"0.6\""));
+        assert!(err.contains("quote_notional_pct"), "{err}");
+    }
+
+    #[test]
+    fn removed_eth_named_keys_give_a_clear_error() {
+        // H-B11: the old ETH-named keys must not be silently ignored.
+        for (section_line, old_key, new_key) in [
+            ("risk:\n", "max_position_eth: \"2.0\"", "risk.max_position_pct"),
+            ("risk:\n", "daily_loss_limit_usd: \"200\"", "risk.daily_loss_pct"),
+            ("quoting:\n", "quote_size_eth: \"0.65\"", "quoting.quote_notional_pct"),
+        ] {
+            let yaml = VALID_YAML.replace(section_line, &format!("{section_line}  {old_key}\n"));
+            let err = load_err(&yaml);
+            let key_name = old_key.split(':').next().unwrap();
+            assert!(err.contains(key_name), "{err}");
+            assert!(err.contains("removed"), "{err}");
+            assert!(err.contains(new_key), "{err}");
+        }
+    }
+
+    #[test]
+    fn usd_to_base_converts_at_the_live_mid_for_any_pair() {
+        // BTC-ish mid: $500 quote ~ 0.00833 BTC, $5000 max position ~ 0.0833 BTC
+        let btc_mid = Decimal::from(60_000);
+        assert_eq!(usd_to_base(Decimal::from(500), btc_mid).round_dp(5), Decimal::new(833, 5));
+        assert_eq!(usd_to_base(Decimal::from(5_000), btc_mid).round_dp(4), Decimal::new(833, 4));
+        // ETH-ish mid: $500 ~ 0.1667 ETH, $5000 ~ 1.6667 ETH
+        let eth_mid = Decimal::from(3_000);
+        assert_eq!(usd_to_base(Decimal::from(500), eth_mid).round_dp(4), Decimal::new(1667, 4));
+        assert_eq!(usd_to_base(Decimal::from(5_000), eth_mid).round_dp(4), Decimal::new(16667, 4));
+    }
+
+    #[test]
+    fn usd_to_base_is_zero_without_a_valid_mid() {
+        assert_eq!(usd_to_base(Decimal::from(500), Decimal::ZERO), Decimal::ZERO);
+        assert_eq!(usd_to_base(Decimal::from(500), Decimal::from(-1)), Decimal::ZERO);
+    }
+
+    const STRONG_JWT: &str = "qZ7mK2vX9pL4wR8nT1bY6cH3dF5gJ0sA";
+
+    #[test]
+    fn weak_secrets_are_rejected_by_default() {
+        for jwt in [
+            "short",
+            "0123456789abcdef",
+            // The committed dev literal (55 bytes) and the .env.example placeholder.
+            "dev-only-change-me-3f9a1c7e5b2d8460a1f4c9e2b7d6051983ac",
+            "change-me-to-a-long-random-string",
+        ] {
+            let err = check_secrets(jwt, "482916", ExecutionMode::Paper, false).expect_err(jwt);
+            assert!(err.to_string().contains("JWT_SECRET"), "{jwt}: {err}");
+        }
+        for pin in ["000000", "111111", "12345", "123456", "654321", ""] {
+            let err = check_secrets(STRONG_JWT, pin, ExecutionMode::Paper, false).expect_err(pin);
+            assert!(err.to_string().contains("CONTROL_PIN"), "{pin}: {err}");
+        }
+    }
+
+    #[test]
+    fn strong_secrets_pass_in_both_modes() {
+        assert_eq!(check_secrets(STRONG_JWT, "482916", ExecutionMode::Paper, false).expect("ok"), Vec::<String>::new());
+        assert!(check_secrets(STRONG_JWT, "482916", ExecutionMode::Live, false).is_ok());
+    }
+
+    #[test]
+    fn dev_insecure_allows_weak_secrets_in_paper_with_warnings() {
+        let warnings = check_secrets("short", "000000", ExecutionMode::Paper, true).expect("allowed");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+    }
+
+    #[test]
+    fn dev_insecure_is_never_allowed_with_live_mode() {
+        for (jwt, pin) in [("short", "000000"), (STRONG_JWT, "482916")] {
+            let err = check_secrets(jwt, pin, ExecutionMode::Live, true).expect_err("live + dev insecure");
+            assert!(err.to_string().contains("MM_DEV_INSECURE"), "{err}");
+        }
     }
 
     #[test]

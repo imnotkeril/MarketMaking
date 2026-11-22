@@ -138,6 +138,7 @@ export interface PositionState {
   avg_entry: number;
   max_allowed_eth: number;
   utilization_pct: number; // [0, 100+]
+  drawdown_pct: number; // fraction of peak equity (0.05 = 5%)
   inventory_skew_bps: number;
   side: "LONG" | "SHORT" | "FLAT";
   delta_1pct: number;
@@ -146,6 +147,12 @@ export interface PositionState {
   theta_1d: number;
   hedge_ratio: number;
   realized_vol_1h: number; // %
+  /** Kill switch active (risk-triggered or manual): trading is halted. Optional so mock data stays valid. */
+  halted?: boolean;
+  /** Why trading halted, e.g. "daily_loss_limit_usd: loss 1511.00 > limit 332.00". */
+  halt_reason?: string | null;
+  /** RFC3339 time the halt was recorded. */
+  halted_at?: string | null;
   timestamp: string;
 }
 

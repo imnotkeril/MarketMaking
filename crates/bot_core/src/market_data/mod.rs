@@ -19,7 +19,9 @@
 
 pub mod aggregator;
 pub mod binance;
+pub mod clock;
 pub mod coinbase;
+pub mod fresh_mids;
 pub mod kraken;
 pub mod orderbook_store;
 pub mod tape_store;
@@ -34,6 +36,8 @@ use crate::bus::Bus;
 use crate::config::ReconnectConfig;
 
 pub use aggregator::{aggregate_orderbooks, AggregatedLevel, AggregatedOrderbook};
+pub use clock::ClockOffsetEstimator;
+pub use fresh_mids::FreshMids;
 pub use orderbook_store::OrderbookStore;
 pub use tape_store::TapeStore;
 

@@ -345,6 +345,7 @@ fn fmt_decimal(d: Decimal) -> String {
 impl VenueClient for BinanceLiveClient {
     async fn place_limit_order(
         &self,
+        client_order_id: uuid::Uuid,
         side: Side,
         size: Decimal,
         price: Decimal,
@@ -364,11 +365,12 @@ impl VenueClient for BinanceLiveClient {
         };
         // LIMIT_MAKER = post-only limit (no timeInForce field required).
         let params = format!(
-            "symbol={}&side={}&type=LIMIT_MAKER&quantity={}&price={}",
+            "symbol={}&side={}&type=LIMIT_MAKER&quantity={}&price={}&newClientOrderId={}",
             self.symbol,
             side_str,
             fmt_decimal(size),
             fmt_decimal(price),
+            client_order_id,
         );
         let value = self
             .signed_request(reqwest::Method::POST, "/api/v3/order", self.signed_query(&params))
