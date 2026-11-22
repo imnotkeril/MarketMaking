@@ -15,7 +15,7 @@ Quotes ETH/USDT and BTC/USDT against live Binance, Coinbase and Kraken data, fil
 <p align="center">
   <a href="https://github.com/imnotkeril/MarketMaking/actions/workflows/ci.yml"><img src="https://github.com/imnotkeril/MarketMaking/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/version-0.2.0-blue" alt="version 0.2.0">
-  <img src="https://img.shields.io/badge/tests-364%20passing-brightgreen" alt="364 tests">
+  <img src="https://img.shields.io/badge/tests-377%20passing-brightgreen" alt="377 tests">
   <img src="https://img.shields.io/badge/License-Proprietary-lightgrey" alt="License: Proprietary">
   <img src="https://img.shields.io/badge/Rust-stable-orange?logo=rust&logoColor=white" alt="Rust">
   <img src="https://img.shields.io/badge/Next.js-14-black?logo=nextdotjs&logoColor=white" alt="Next.js 14">
@@ -138,7 +138,7 @@ docker compose up -d --build --no-deps dashboard
 
 ## Testing
 
-Last full run: `cargo test --workspace` 364 passed, clippy `-D warnings` clean, dashboard `tsc` / `next lint` / `next build` clean (see [`docs/QA.md`](docs/QA.md)). CI runs the same commands (`.github/workflows/ci.yml`).
+Last full run: `cargo test --workspace` 377 passed, clippy `-D warnings` clean, dashboard `tsc` / `next lint` / `next build` clean (see [`docs/QA.md`](docs/QA.md)). CI runs the same commands (`.github/workflows/ci.yml`).
 
 ```bash
 # Rust workspace

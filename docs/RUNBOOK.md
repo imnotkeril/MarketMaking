@@ -166,7 +166,16 @@ Q "SELECT severity, kind, left(message,60), ts FROM alerts ORDER BY ts DESC LIMI
 
 Tables: `fills`, `quotes_sent`, `signals`, `daily_pnl`, `alerts`, `venue_health`, `pnl_snapshots`, `kill_state`, `order_events`, `risk_state` (created by migrations at start). `fills_archive` and `pnl_snapshots_archive` are **not** migrations: they hold paper history moved aside by hand (`docs/ops/archive-btc-pnl-snapshots-2026-11-22.sql` and the BTC fills move of 2026-11-22). The bot never reads them.
 
-Back up: `docker compose exec -T timescaledb sh -c 'pg_dump -U "$POSTGRES_USER" -Fc "$POSTGRES_DB" -f /tmp/mm.dump'` then `docker compose cp timescaledb:/tmp/mm.dump ./mm.dump` (dump inside the container; redirecting binary output through PowerShell corrupts it). Not run in this dry-run.
+Back up: `docker compose exec -T timescaledb sh -c 'pg_dump -U "$POSTGRES_USER" -Fc "$POSTGRES_DB" -f /tmp/mm.dump'` then `docker compose cp timescaledb:/tmp/mm.dump ./mm.dump` (dump inside the container; redirecting binary output through PowerShell corrupts it). Delete `/tmp/mm.dump` in the container afterwards.
+
+Restore (drilled 2026-11-23 into a throwaway container, see `docs/RELEASE.md` section 9). Never restore over the live database; test into a scratch one:
+1. `docker run -d --name mm-restore-test -e POSTGRES_USER=mm_bot -e POSTGRES_PASSWORD=<throwaway> -e POSTGRES_DB=mm_bot timescale/timescaledb:latest-pg16` (same image as compose, no volume, no published port); wait for `docker exec mm-restore-test pg_isready -U mm_bot`.
+2. `docker cp ./mm.dump mm-restore-test:/tmp/mm.dump`. In Git Bash on Windows prefix the commands with `MSYS_NO_PATHCONV=1`, otherwise `/tmp/...` is rewritten to a Windows path.
+3. `docker exec mm-restore-test psql -U mm_bot -d mm_bot -c "SELECT timescaledb_pre_restore();"`, then `docker exec mm-restore-test pg_restore -U mm_bot -d mm_bot --no-owner /tmp/mm.dump`, then `... -c "SELECT timescaledb_post_restore();"`. The `pg_dump` warning about circular foreign keys on `continuous_agg` is harmless with this sequence.
+4. Compare row counts of `fills`, `order_events`, `pnl_snapshots`, `alerts`, `fills_archive`, `_sqlx_migrations` with the source (rows written after the dump will differ).
+5. `docker rm -f mm-restore-test`.
+
+To recover the real stack from a dump: stop the bots (`docker compose stop bot bot-btc`), restore into an empty `tsdb_data` volume with the same steps (pre_restore, pg_restore, post_restore), start the stack, then clear-kill if a kill row was restored. This last step is not drilled.
 
 ## 9. Common problems
 

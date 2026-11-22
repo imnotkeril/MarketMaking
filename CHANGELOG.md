@@ -9,7 +9,7 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [0.2.0] - 2026-11-23
 
-Hardening sprint and review fixes (2026-11-22 to 2026-11-23). State at the end: paper-ready, not live-ready (no testnet run, no 14-day paper stage, no backtest-live parity; paper fills are optimistic because there is no queue position). QA verdict GREEN for paper scope: `cargo test --workspace` 364 passed, clippy `-D warnings`, dashboard `tsc` / `next lint` / `next build` clean (`docs/QA.md`).
+Hardening sprint and review fixes (2026-11-22 to 2026-11-23). State at the end: paper-ready, not live-ready (no testnet run, no 14-day paper stage, no backtest-live parity; paper fills are optimistic because there is no queue position). QA verdict paper-ready, CONDITIONAL (R-09 waiver pending); 377 tests passed at release-prep: `cargo test --workspace` 377 passed, clippy `-D warnings`, dashboard `tsc` / `next lint` / `next build` clean (`docs/QA.md`).
 
 ### Added
 - Migration `20260101000012_archive_tables`: `fills_archive` and `pnl_snapshots_archive` (created by hand on 2026-11-22 during the BTC paper-day cleanup) are now part of the schema; idempotent, a no-op on the existing database. Records of the cleanups in `docs/ops/`.
@@ -26,7 +26,6 @@ Hardening sprint and review fixes (2026-11-22 to 2026-11-23). State at the end: 
 - Dashboard shows a risk-triggered halt with its reason and time (H-B12), current drawdown (H-B8), per-symbol history, P&L history endpoint `GET /api/history/pnl` and `GET /api/history/fills/today` (H-B1..H-B6, H-F7).
 - Dashboard terminal rebuilt against the reference look (H-F1..H-F6): shared auth state, connection badge, print chart with fills and quote lines, Inventory / Regime / Quotes / P&L blocks, working Replay and Config pages, empty states.
 - Integration tests of the order path (`crates/bot_core/tests/order_path_fault_injection.rs`, 8 tests) and a supervisor test suite (H-B22, H-Q1).
-- Tables `fills_archive` and `pnl_snapshots_archive` for paper history moved aside by hand (not part of the migrations).
 
 ### Changed
 - KILL no longer exits the process: feeds, API, P&L and persistence keep running so the dashboard shows the halted book (H-B0). SIGTERM stops gracefully without leaving a persisted kill.
