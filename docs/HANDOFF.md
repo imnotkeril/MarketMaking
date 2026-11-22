@@ -1,38 +1,40 @@
 # Handoff
-status: consumed
+status: active
 date: 2026-11-22
-from-chat-tokens: 395000
+from-chat-tokens: 245000
 
 ## Goal
 Hardening sprint of the MM bot (Rust paper market maker + Next.js terminal): make it work, look like docs/reference, and actually trade on paper. Paper only, never live.
 
 ## State
-- Done: H-F4 canvas Print Chart, H-F5 ref-2 visual pass + layout + real limits + pair hydration, H-F6 secondary pages (JWT clients, empty states), root README, H-B7 (engine now places paper orders; fills flow).
-- Done (partial): H-V1 QA: Live populated in 10 s at 1440/1600/1920, pair isolation, 0 console errors on 9 routes.
-- Running: nothing. Docker engine was found stopped at the end of the chat.
-- Branch/commit: develop @ aed526f, tree clean, nothing pushed.
+- Done this chat: H-B7b (steady-state fills: Coinbase maker-side parse + no re-centre on size change), H-B9 (spurious risk kills: capital base + last-known-mid marking), H-B10 (skew sign per SPEC 5.4 + never cross the touch). Bots now quote two-sided around the market; positions converged to ~+0.2 on both pairs.
+- Running: full Docker stack (`docker compose up -d`), both bots Up and trading on paper, dashboard on http://localhost:3300.
+- Branch/commit: develop @ see `git log -1`, tree clean, nothing pushed.
 
 ## Decisions
-- Passive requote rule (plan_requote in quoting/engine.rs) - re-centring both sides every cycle made fills impossible; a side the market moves toward now keeps its price.
-- Inventory drawdown tile shows the config limit only - backend does not publish current drawdown (H-B8).
-- Large-print threshold is USD notional, shared by Print Chart and Tape (uiStore) - same meaning for ETH and BTC.
-- Live grid id bumped to live-trading-v2 so old saved layouts do not hide the new default.
+- Inventory skew is SUBTRACTED (SPEC 5.4, Avellaneda-Stoikov). SPEC 8.2 text says the opposite and is economically wrong; the ТЗ file was not edited - tell the user.
+- Post-only quotes are clamped to the touch (bid <= best bid, ask >= best ask) because |skew| can exceed the half-spread.
+- `risk.capital_usd` = 10000 (paper notional, serde default) is the equity base for daily loss and drawdown. With it, max_drawdown 20% ($2000) binds far later than daily loss $200 - user may want to tune.
+- A regime size change re-sends at the passive prices; only max_quote_life_ms (30 s) re-centres.
 
 ## Next
-1. Start Docker Desktop, `docker compose up -d`, then check fills for both pairs: `docker compose exec -T timescaledb psql -U mm_bot -d mm_bot -c "select symbol, side, count(*) from fills group by 1,2"`; open http://localhost:3300 and confirm Fills Feed, P&L, Print Chart triangles show them.
-2. Ask the user for a yes on the H-V1 remainder (KILL via PIN on bot-btc, then restart it, confirm P&L/fills restored) and for pushing develop.
-3. H-B8: publish current drawdown fraction in the position WS message (serializers.rs <-> dashboard/types/index.ts) and show utilisation in Inventory & Risk.
+1. Open http://localhost:3300 (password admin, PIN 000000) and confirm Fills Feed, P&L, Print Chart triangles and Inventory show the flowing fills for ETH and BTC; fix any panel that stays empty.
+2. H-B8: add current drawdown fraction to the position WS message (crates/dashboard_api/src/serializers.rs PositionDto <-> dashboard/types/index.ts), source it from the risk publisher (main.rs spawn_risk_publisher already computes `drawdown` each second), show utilisation (drawdown / max_drawdown_pct) in the Max Drawdown tile of dashboard/components/panels/InventoryRisk.tsx.
+3. Ask the user: yes for the H-V1 kill/restart test on running bots, and for pushing develop to GitHub.
 
 ## Open questions
-- User yes needed: kill/restart test on running bots; push develop to GitHub.
+- User yes needed: kill/restart test on running bots; push develop.
+- Tell user: SPEC 8.2 skew text contradicts 5.4 (implemented 5.4); capital_usd 10000 default OK?
 
 ## Traps
-- Built-in browser pane is hidden and crops screenshots: use headless Chrome CDP script (rebuild like scratchpad shot.mjs: login via POST /api/login, seed localStorage mm_bot_jwt / mm_bot_pair, Page.captureScreenshot).
-- `next dev` caches tailwind.config: restart the dev server after token changes. Dev server must run from dashboard/ (launch.json uses cmd /c cd dashboard).
+- Paper fill model has no queue position: a bid joined at the touch fills on every sell print (1635 BTC prints while buying back a short). Optimistic; known limitation.
+- Docker VM clock ~8 s behind exchange timestamps; quoting stale check uses exchange ts so age clamps to 0.
+- Regime flips TRENDING/CHAOTIC/RANGING about every 10 s (no hysteresis) - not fixed.
+- PowerShell `git commit -F -` with a here-string does not pipe; write the message to a scratch file and pass its path.
+- Built-in browser pane is hidden and crops screenshots: use a headless Chrome CDP script (login via POST /api/login, seed localStorage mm_bot_jwt / mm_bot_pair).
 - Do not run `npm run build` while `next dev` uses the same .next.
-- Auto-mode classifier blocks acting on the running bots (kill API) without an explicit user yes.
-- Bash heredocs with nested quotes broke once; write Python patch scripts to a file instead.
+- Auto-mode blocks acting on running bots (kill API) without an explicit user yes.
 
 ## Verify
-- `cargo test --workspace` (197 pass) and `cargo clippy --workspace --all-targets -- -D warnings`
-- `cd dashboard && npx tsc --noEmit && npx next lint && npm run build`
+- `cargo test --workspace` (202 pass) and `cargo clippy --workspace --all-targets -- -D warnings`
+- `docker compose exec -T timescaledb psql -U mm_bot -d mm_bot -c "select symbol, side, count(*) from fills where ts > now() - interval '10 minutes' group by 1,2"` shows BUY and SELL for both pairs

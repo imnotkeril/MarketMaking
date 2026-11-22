@@ -19,11 +19,12 @@ On a rate-limit cut or new session: read this file, then `docs/plan.md` (section
 - [~] H-V1 QA (2026-11-22): Docker prod build, headless Chrome (scratchpad shot.mjs): Live populated ≤10 s at 1440/1600/1920, pair isolation OK, 0 console errors on 9 routes; kill/restart checks NOT run (need user's yes); found zero paper fills → H-B7; root README + docs/screenshots/live-1600.png
 
 - [x] H-B7 zero fills (2026-11-22): root cause = quoting engine never placed orders (only Quote msgs + cancels); now places post-only bid/ask with passive requote rule, fills clear the side — commit 242704c; cargo build/test (197)/clippy -D green; bots rebuilt: 6 ETH paper fills within ~5 s (was 0 ever)
-
-## Next
 - [x] H-B7b steady-state fills (2026-11-22): after H-B7 only startup sweeps filled (1 order in a whole run). Root causes: Coinbase trade side is the maker side (verified live, parser used it as aggressor) + plan_requote re-centred on every regime size change. Fixed both; 198 tests / clippy -D green; rebuilt bots: ETH ask swept and filled 0.455 within 40 s
 - [x] H-B9 spurious risk kills (2026-11-22): zero-capital drawdown (ETH killed at drawdown=8.24 with $0.04 loss) + mid=0 equity on startup cancels (BTC killed at boot, "daily loss" $1303). Fixed: `risk.capital_usd` 10000 equity base + last-known-mid marking; bots ran 3 min without a kill
 - [x] H-B10 skew sign (2026-11-22): code followed SPEC §8.2 (contradicts §5.4) → short pushed quotes down, asks 16-19 bps under the market, runaway selling to the position limit. Fixed to §5.4 + never-cross-the-touch clamp; 202 tests / clippy -D green. SPEC §8.2 text is wrong (user's ТЗ, not edited)
 - note: docker VM clock ~8 s behind exchange timestamps (kill logged 09:35:14, fill exchange-ts 09:35:22); quoting stale check uses exchange ts → age clamps to 0
+
+## Next
+- [ ] Confirm dashboard http://localhost:3300 shows the now-flowing fills: Fills Feed, P&L, Print Chart triangles, Inventory (positions ~+0.2 both pairs)
+- [ ] H-B8 drawdown fraction in position WS message + utilisation tile (now meaningful: capital base from H-B9)
 - [ ] User decisions: (1) allow kill + restart test on the running bots (H-V1 remainder, now meaningful with fills); (2) push develop to GitHub
-- [ ] H-B8 drawdown in position message
