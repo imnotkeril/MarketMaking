@@ -19,7 +19,7 @@ use bot_core::restore;
 use bot_core::quoting::{QuotingEngine, QuotingEngineConfig};
 use bot_core::regime::features::SignalFeatures;
 use bot_core::regime::{build_classifier, Classifier};
-use bot_core::risk::{KillSwitch, RiskLimitsConfig, RiskManager};
+use bot_core::risk::{breach_reason, KillSwitch, RiskLimitsConfig, RiskManager};
 use bot_core::routing::{Reconciler, Router};
 use bot_core::signals::SignalEngine;
 use chrono::Utc;
@@ -43,6 +43,7 @@ const REGIME_INTERVAL_MS: u64 = 1000;
 const KILL_POLL_INTERVAL_MS: u64 = 100;
 
 #[tokio::main]
+#[allow(clippy::too_many_lines)] // linear startup sequence
 async fn main() -> anyhow::Result<()> {
     load_dotenv();
     tracing_subscriber::fmt()
@@ -129,14 +130,16 @@ async fn main() -> anyhow::Result<()> {
         .run(),
     );
 
+    let halt = dashboard_api::halt::HaltState::new();
+
     // 10. Position / P&L publisher + risk kill triggers (§5.6/§8.3)
-    spawn_risk_publisher(&cfg, &bus, &restored_fills);
+    spawn_risk_publisher(&cfg, &bus, &restored_fills, halt.clone());
 
     // 11. Venue health sampler (Page 6)
     spawn_health_sampler(&cfg, &bus, &clients);
 
     // 12. Dashboard API (§10, ADR-002)
-    spawn_dashboard_api(&cfg, &secrets, &bus, Arc::clone(&db_connected), pool, &restored_fills);
+    spawn_dashboard_api(&cfg, &secrets, &bus, Arc::clone(&db_connected), pool, &restored_fills, halt);
 
     // 13. Kill-switch self-test (§16.2e)
     kill_switch_self_test();
@@ -510,7 +513,12 @@ fn spawn_router(
 /// publish `position_tx` / `pnl_tx` snapshots every second and enforce the
 /// daily-loss / max-drawdown kill triggers (§8.3). State matches the
 /// router's instance because both consume the same fills.
-fn spawn_risk_publisher(cfg: &AppConfig, bus: &Bus, restored_fills: &[Fill]) {
+fn spawn_risk_publisher(
+    cfg: &AppConfig,
+    bus: &Bus,
+    restored_fills: &[Fill],
+    halt: dashboard_api::halt::HaltState,
+) {
     let mut risk = build_risk_manager(cfg, bus, restored_fills);
     let daily_loss_limit = cfg.risk.daily_loss_limit_usd;
     let max_drawdown = cfg.risk.max_drawdown_pct;
@@ -561,8 +569,17 @@ fn spawn_risk_publisher(cfg: &AppConfig, bus: &Bus, restored_fills: &[Fill]) {
                     let _ = bus.position_tx.send(risk.position_snapshot());
                     let _ = bus.pnl_tx.send(pnl);
 
-                    let breach = (daily_loss > to_f64(daily_loss_limit)) || (drawdown > max_drawdown);
-                    if breach && !kill_alerted {
+                    let reason = breach_reason(daily_loss, to_f64(daily_loss_limit), drawdown, max_drawdown);
+                    // Record the halt reason for the dashboard (first-wins: a
+                    // manual kill keeps "manual"). A kill raised elsewhere
+                    // (pre-trade check) with no breach seen here gets a
+                    // generic reason so the UI still shows HALTED.
+                    if let Some(r) = &reason {
+                        halt.record(r.clone());
+                    } else if bus.is_killed() {
+                        halt.record("kill switch triggered");
+                    }
+                    if reason.is_some() && !kill_alerted {
                         kill_alerted = true;
                         error!(daily_loss, drawdown, "risk limit breached, triggering kill switch");
                         bus.trigger_kill_switch();
@@ -695,6 +712,7 @@ fn spawn_dashboard_api(
     db_connected: Arc<AtomicBool>,
     db: Option<sqlx::PgPool>,
     restored_fills: &[Fill],
+    halt: dashboard_api::halt::HaltState,
 ) {
     // Owned clones so the construction can move into the async task, where a
     // read-only history pool is connected (graceful: None if DB is down).
@@ -742,6 +760,7 @@ fn spawn_dashboard_api(
             alert_tx,
             health_tx,
             kill_switch,
+            halt,
             mode,
             db_connected,
             db,

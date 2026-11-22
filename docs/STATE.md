@@ -33,9 +33,10 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 
 - [x] H-B8 drawdown_pct (fraction of peak equity) in position WS message + Inventory tile — 160+34+10 tests green incl. 2 new, clippy clean, tsc/lint/build ok; live ETH tile shows "MAX DRAWDOWN 0.60% / 20%"
 
+- [x] H-B12 dashboard shows risk-triggered halt — root cause: header/Kill tile read local uiStore.mode, set only by this browser's control POST, never by the bot; fix: HaltState (reason, time) in dashboard_api, halted/halt_reason/halted_at on position WS msg + /api/health, TopBar HALTED + reason badge, Inventory tile ON + alert line; cargo test 163+15+34 green (run in rust:1 container: host bot_core test exe is blocked 'Permission denied', build+clippy fine), clippy -D clean, tsc/lint/build ok; live: bot-btc re-tripped after restart (loss 957.94 > 200.00), header HALTED + reason, ETH RUNNING (docs/screenshots/halted-btc-1600.png). Observation: kill is NOT persisted, it re-trips from restored fills; 'daily loss 455%' = -pnl.net/limit, arithmetic matches backend, wrong only because of limit values (H-B11)
+
 ## Next (in plan.md order; step-brief before each)
 - [ ] H-V2 re-run for BTC after limits fix (H-B11) + kill state shown on dashboard
-- [ ] H-B12 dashboard shows risk-triggered halt (found in H-V2; verify on halted bot-btc before restart)
 - [ ] H-B11 capital-relative pair-agnostic limits (backend-dev → frontend-dev)
 - [ ] H-R1 adversarial review of order path + risk layer (reviewer, opus) → docs/REVIEW.md
 - [ ] H-V1 remainder kill/restart (user yes given in H-U1); then H-Q1 qa → H-D1 docs → H-P1 release-prep (paper-ready) → H-G1 repo-polish

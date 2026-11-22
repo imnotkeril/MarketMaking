@@ -12,7 +12,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { useUiStore } from "@/stores/uiStore";
+import { useHalt } from "@/stores/uiStore";
 import { useRegimeStore } from "@/stores/regimeStore";
 import { usePnlStore } from "@/stores/pnlStore";
 import { usePositionStore } from "@/stores/positionStore";
@@ -85,7 +85,7 @@ export function TopBar() {
   // PAUSE/KILL control calls.
   const { token } = useAuth();
 
-  const mode = useUiStore((s) => s.mode);
+  const { mode, halted, reason: haltReason, at: haltAt } = useHalt();
   const regime = useRegimeStore((s) => s.current);
   const pnl = usePnlStore((s) => s.current);
   const position = usePositionStore((s) => s.current);
@@ -121,7 +121,16 @@ export function TopBar() {
   return (
     <>
       <header className="flex items-center gap-4 px-3 h-9 bg-bg-secondary border-b border-bg-border font-data text-sm shrink-0 overflow-x-auto whitespace-nowrap">
-        <StatusDot status={MODE_STATUS[mode]} pulse={mode !== "Running"} label={mode.toUpperCase()} />
+        <StatusDot status={MODE_STATUS[mode]} pulse={mode !== "Running"} label={halted ? "HALTED" : mode.toUpperCase()} />
+        {halted && (
+          <span
+            title={haltReason ?? "Trading halted by the kill switch"}
+            className="font-ui text-xs font-semibold text-sell border border-sell/40 bg-sell/10 rounded-sm px-1.5 py-0.5 shrink-0"
+          >
+            KILL SWITCH ON{haltReason ? `: ${haltReason}` : ""}
+            {haltAt ? ` (${haltAt.slice(11, 19)} UTC)` : ""}
+          </span>
+        )}
         {PAPER_MODE && (
           <span className="font-ui text-xs uppercase tracking-wide text-info border border-info/40 bg-info/10 rounded-sm px-1.5 py-0.5">
             PAPER

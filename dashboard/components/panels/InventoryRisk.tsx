@@ -11,7 +11,7 @@
 import { usePositionStore } from "@/stores/positionStore";
 import { usePnlStore } from "@/stores/pnlStore";
 import { useMarketStore } from "@/stores/marketStore";
-import { useUiStore } from "@/stores/uiStore";
+import { useHalt } from "@/stores/uiStore";
 import { useBaseAsset } from "@/hooks/usePair";
 import { useThrottledStore } from "@/hooks/useThrottled";
 import { useRiskLimits } from "@/lib/configApi";
@@ -25,7 +25,7 @@ const fmtDrawdown = (frac: number) => `${(frac * 100).toFixed(frac > 0 && frac <
 export function InventoryRisk() {
   const position = usePositionStore((s) => s.current);
   const pnl = usePnlStore((s) => s.current);
-  const mode = useUiStore((s) => s.mode);
+  const { halted: killed, reason: haltReason, at: haltAt } = useHalt();
   const base = useBaseAsset();
   const limits = useRiskLimits();
   const mid = useThrottledStore(() => useMarketStore.getState().lastTick?.mid ?? 0, 1000);
@@ -44,7 +44,6 @@ export function InventoryRisk() {
   const exposurePct = exposureLimit > 0 ? (exposure / exposureLimit) * 100 : 0;
   const lossLimit = limits?.dailyLossLimitUsd ?? null;
   const dailyLossPct = lossLimit && pnl ? Math.max(0, (-pnl.net / lossLimit) * 100) : null;
-  const killed = mode === "Killed";
   const sideColor = side === "SHORT" ? "text-sell" : side === "LONG" ? "text-buy" : "text-text-secondary";
   const utilC = usageColor(util);
 
@@ -121,6 +120,13 @@ export function InventoryRisk() {
             <span className={cn("text-sm font-semibold", killed ? "text-sell" : "text-buy")}>{killed ? "ON" : "OFF"}</span>
           </Tile>
         </div>
+        {killed && (
+          <div className="text-sell border border-sell/40 bg-sell/10 rounded-sm px-2 py-1" role="alert">
+            <span className="font-semibold uppercase">Trading halted</span>
+            {haltReason ? `: ${haltReason}` : ""}
+            {haltAt ? ` (${haltAt.slice(11, 19)} UTC)` : ""}
+          </div>
+        )}
       </div>
     </div>
   );

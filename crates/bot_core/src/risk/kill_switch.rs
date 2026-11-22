@@ -45,10 +45,47 @@ impl KillSwitch {
     }
 }
 
+/// Human-readable reason when a risk limit is breached (daily loss takes
+/// precedence over drawdown), or `None` if neither is. Published to the
+/// dashboard as the halt reason.
+#[must_use]
+pub fn breach_reason(daily_loss_usd: f64, daily_loss_limit_usd: f64, drawdown: f64, max_drawdown: f64) -> Option<String> {
+    if daily_loss_usd > daily_loss_limit_usd {
+        Some(format!(
+            "daily_loss_limit_usd: loss {daily_loss_usd:.2} > limit {daily_loss_limit_usd:.2}"
+        ))
+    } else if drawdown > max_drawdown {
+        Some(format!(
+            "max_drawdown_pct: drawdown {:.2}% > limit {:.2}%",
+            drawdown * 100.0,
+            max_drawdown * 100.0
+        ))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use super::*;
+
+    #[test]
+    fn breach_reason_names_daily_loss_with_values() {
+        let r = breach_reason(1511.0, 332.0, 0.0, 0.1).expect("breach");
+        assert!(r.contains("daily_loss_limit_usd") && r.contains("1511.00") && r.contains("332.00"), "{r}");
+    }
+
+    #[test]
+    fn breach_reason_names_drawdown_when_loss_ok() {
+        let r = breach_reason(10.0, 332.0, 0.12, 0.1).expect("breach");
+        assert!(r.contains("max_drawdown_pct") && r.contains("12.00%") && r.contains("10.00%"), "{r}");
+    }
+
+    #[test]
+    fn breach_reason_none_within_limits() {
+        assert!(breach_reason(10.0, 332.0, 0.01, 0.1).is_none());
+    }
 
     #[test]
     fn starts_untriggered() {

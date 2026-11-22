@@ -7,7 +7,7 @@ pub mod manager;
 pub mod pnl;
 pub mod position;
 
-pub use kill_switch::KillSwitch;
+pub use kill_switch::{breach_reason, KillSwitch};
 pub use limits::{PreTradeCheckInput, RiskLimits, RiskLimitsConfig};
 pub use manager::RiskManager;
 pub use pnl::PnLAccount;

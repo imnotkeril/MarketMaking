@@ -78,9 +78,14 @@ pub async fn login(
 /// `GET /api/health` — unauthenticated liveness probe.
 pub async fn health(State(deps): State<Arc<ApiDeps>>) -> Json<serde_json::Value> {
     let mode = *deps.mode.read().await;
+    let halted = deps.kill_switch.load(std::sync::atomic::Ordering::Acquire);
+    let halt = deps.halt.get();
     Json(serde_json::json!({
         "status": "ok",
         "mode": mode_str(mode),
+        "halted": halted,
+        "halt_reason": halt.as_ref().map(|h| h.reason.clone()),
+        "halted_at": halt.as_ref().map(|h| h.at.to_rfc3339()),
         "paper_mode": true,
         "timestamp": Utc::now().to_rfc3339(),
     }))
@@ -130,6 +135,9 @@ pub async fn control(
     };
 
     if target == RunMode::Killed {
+        // Record the reason first (first-wins) so the dashboard never sees a
+        // halt without one.
+        deps.halt.record("manual kill (dashboard)");
         deps.kill_switch.store(true, std::sync::atomic::Ordering::Release);
     } else if deps.kill_switch.load(std::sync::atomic::Ordering::Acquire) {
         // Kill switch is one-way (§8.3): no resume after KILL.

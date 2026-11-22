@@ -4,6 +4,7 @@
 //! task inside the same tokio runtime (single binary, no Redis hop).
 
 pub mod auth;
+pub mod halt;
 pub mod history;
 pub mod rest_handlers;
 pub mod serializers;
@@ -71,6 +72,8 @@ pub struct ApiDeps {
     pub alert_tx: broadcast::Sender<Alert>,
     pub health_tx: broadcast::Sender<HealthSnapshot>,
     pub kill_switch: Arc<AtomicBool>,
+    /// Why/when the kill switch halted trading (H-B12), surfaced to the UI.
+    pub halt: halt::HaltState,
     pub mode: Arc<RwLock<RunMode>>,
     /// Set by the persistence writer; surfaced on the Health page.
     pub db_connected: Arc<AtomicBool>,

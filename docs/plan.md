@@ -152,7 +152,7 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings; dashboard tsc/lint/build; rebuilt bots: BTC quote ≈ $500 notional (~0.005 BTC), max position ≈ $5k, ETH the same in USD; both bots trade without kills for 3 min
 
-- [ ] H-B12 · BE+FE · Dashboard must show a risk-triggered halt. Found in H-V2: bot-btc tripped the kill switch at 09:50:27 UTC (`daily_loss_limit_usd = 332`, log "kill switch active: trading halted"), yet the header shows RUNNING / KILL SWITCH OFF and "daily loss limit 455%". Publish the real halted state (reason, time) from the bot and render it (header status, kill badge, Inventory & Risk).
+- [x] H-B12 · BE+FE · Dashboard must show a risk-triggered halt. Found in H-V2: bot-btc tripped the kill switch at 09:50:27 UTC (`daily_loss_limit_usd = 332`, log "kill switch active: trading halted"), yet the header shows RUNNING / KILL SWITCH OFF and "daily loss limit 455%". Publish the real halted state (reason, time) from the bot and render it (header status, kill badge, Inventory & Risk).
   owner: backend-dev then frontend-dev · model: sonnet · depends: H-B8
   owns: crates/bot_core/src/main.rs (risk/status publishers), crates/bot_core/src/risk/**, crates/dashboard_api/src/** (status relay, serializers.rs), dashboard/types/index.ts, dashboard/components/** (header status, kill badge, InventoryRisk.tsx), dashboard/stores/**
   uses: [skill:systematic-debugging, skill:test-driven-development, skill:verification-before-completion, rule:tests]

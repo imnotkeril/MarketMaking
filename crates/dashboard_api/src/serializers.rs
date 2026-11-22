@@ -6,6 +6,7 @@
 //! arrays would not match `msgpack-lite`'s object decode).
 
 use serde::Serialize;
+use crate::halt::HaltInfo;
 use shared_core::math::decimal::to_f64;
 use shared_core::types::{
     Alert, AlertSeverity, Fill, PnLState, PositionState, Regime, RegimeState, SignalState, Venue,
@@ -125,6 +126,12 @@ pub struct PositionDto {
     pub theta_1d: f64,
     pub hedge_ratio: f64,
     pub realized_vol_1h: f64,
+    /// Kill switch active: trading is halted (risk-triggered or manual).
+    pub halted: bool,
+    /// Why trading halted (e.g. daily loss limit); `None` while running.
+    pub halt_reason: Option<String>,
+    /// RFC3339 time the halt was recorded; `None` while running.
+    pub halted_at: Option<String>,
     pub timestamp: String,
 }
 
@@ -373,6 +380,8 @@ pub fn position_dto(
     state: &PositionState,
     inventory_skew_bps: f64,
     realized_vol_1h_pct: f64,
+    halted: bool,
+    halt: Option<&HaltInfo>,
 ) -> PositionDto {
     let net_eth = to_f64(state.net_eth);
     let net_usd = to_f64(state.net_usd);
@@ -400,6 +409,9 @@ pub fn position_dto(
         theta_1d: 0.0,
         hedge_ratio,
         realized_vol_1h: realized_vol_1h_pct,
+        halted,
+        halt_reason: halted.then(|| halt.map_or_else(|| "kill switch triggered".to_string(), |h| h.reason.clone())),
+        halted_at: halt.filter(|_| halted).map(|h| h.at.to_rfc3339()),
         timestamp: state.timestamp.to_rfc3339(),
     }
 }
@@ -455,11 +467,44 @@ mod tests {
             drawdown_pct: 0.0123,
             ..PositionState::default()
         };
-        let dto = position_dto(&state, 0.0, 0.0);
+        let dto = position_dto(&state, 0.0, 0.0, false, None);
         assert_eq!(dto.drawdown_pct, 0.0123);
         let bytes = rmp_serde::to_vec_named(&WsOut::Position(dto)).expect("encode");
         let v: serde_json::Value = rmp_serde::from_slice(&bytes).expect("decode");
         assert_eq!(v["data"]["drawdown_pct"], 0.0123);
+    }
+
+    #[test]
+    fn position_dto_publishes_halt_reason_and_time() {
+        let info = HaltInfo {
+            reason: "daily loss limit".to_string(),
+            at: chrono::Utc::now(),
+        };
+        let dto = position_dto(&PositionState::default(), 0.0, 0.0, true, Some(&info));
+        let bytes = rmp_serde::to_vec_named(&WsOut::Position(dto)).expect("encode");
+        let v: serde_json::Value = rmp_serde::from_slice(&bytes).expect("decode");
+        assert_eq!(v["data"]["halted"], true);
+        assert_eq!(v["data"]["halt_reason"], "daily loss limit");
+        assert_eq!(v["data"]["halted_at"], info.at.to_rfc3339());
+    }
+
+    #[test]
+    fn position_dto_halted_without_recorded_reason_has_fallback() {
+        let dto = position_dto(&PositionState::default(), 0.0, 0.0, true, None);
+        assert!(dto.halted);
+        assert_eq!(dto.halt_reason.as_deref(), Some("kill switch triggered"));
+        assert!(dto.halted_at.is_none());
+    }
+
+    #[test]
+    fn position_dto_running_has_no_halt_fields() {
+        let info = HaltInfo {
+            reason: "stale".to_string(),
+            at: chrono::Utc::now(),
+        };
+        let dto = position_dto(&PositionState::default(), 0.0, 0.0, false, Some(&info));
+        assert!(!dto.halted);
+        assert!(dto.halt_reason.is_none() && dto.halted_at.is_none());
     }
 
     #[test]
