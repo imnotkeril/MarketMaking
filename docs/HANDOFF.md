@@ -9,7 +9,7 @@ Hardening sprint of the MM bot (Rust paper market maker + Next.js terminal): mak
 ## State
 - Done this chat: H-B7b (steady-state fills: Coinbase maker-side parse + no re-centre on size change), H-B9 (spurious risk kills: capital base + last-known-mid marking), H-B10 (skew sign per SPEC 5.4 + never cross the touch). Bots now quote two-sided around the market; positions converged to ~+0.2 on both pairs.
 - Running: full Docker stack (`docker compose up -d`), both bots Up and trading on paper, dashboard on http://localhost:3300.
-- Branch/commit: develop @ see `git log -1`, tree clean, nothing pushed.
+- Branch/commit: develop @ see `git log -1`, tree clean; pushed to origin up to 136f4f0 (user yes), later commits local.
 
 ## Decisions
 - Inventory skew is SUBTRACTED (SPEC 5.4, Avellaneda-Stoikov). SPEC 8.2 text says the opposite and is economically wrong; the ТЗ file was not edited - tell the user.
@@ -20,10 +20,10 @@ Hardening sprint of the MM bot (Rust paper market maker + Next.js terminal): mak
 ## Next
 1. Open http://localhost:3300 (password admin, PIN 000000) and confirm Fills Feed, P&L, Print Chart triangles and Inventory show the flowing fills for ETH and BTC; fix any panel that stays empty.
 2. H-B8: add current drawdown fraction to the position WS message (crates/dashboard_api/src/serializers.rs PositionDto <-> dashboard/types/index.ts), source it from the risk publisher (main.rs spawn_risk_publisher already computes `drawdown` each second), show utilisation (drawdown / max_drawdown_pct) in the Max Drawdown tile of dashboard/components/panels/InventoryRisk.tsx.
-3. Ask the user: yes for the H-V1 kill/restart test on running bots, and for pushing develop to GitHub.
+3. Ask the user: yes for the H-V1 kill/restart test on running bots (KILL via PIN on bot-btc, restart, confirm P&L/fills restored).
 
 ## Open questions
-- User yes needed: kill/restart test on running bots; push develop.
+- User yes needed: kill/restart test on running bots. Each further push needs its own yes.
 - Tell user: SPEC 8.2 skew text contradicts 5.4 (implemented 5.4); capital_usd 10000 default OK?
 
 ## Traps

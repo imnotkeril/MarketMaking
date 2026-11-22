@@ -27,4 +27,4 @@ On a rate-limit cut or new session: read this file, then `docs/plan.md` (section
 ## Next
 - [ ] Confirm dashboard http://localhost:3300 shows the now-flowing fills: Fills Feed, P&L, Print Chart triangles, Inventory (positions ~+0.2 both pairs)
 - [ ] H-B8 drawdown fraction in position WS message + utilisation tile (now meaningful: capital base from H-B9)
-- [ ] User decisions: (1) allow kill + restart test on the running bots (H-V1 remainder, now meaningful with fills); (2) push develop to GitHub
+- [ ] User decision: allow kill + restart test on the running bots (H-V1 remainder, now meaningful with fills). develop pushed to origin 2026-11-22 (user yes) @ 136f4f0
