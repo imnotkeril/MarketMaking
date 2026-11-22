@@ -796,6 +796,8 @@ fn spawn_dashboard_api(
         quote_interval_ms: cfg.quoting.cycle_interval_ms,
         stale_threshold_ms: cfg.market_data.stale_threshold_ms,
         symbol: cfg.trading.symbol.clone(),
+        allowed_origins: cfg.dashboard.allowed_origins.clone(),
+        allowed_hosts: cfg.dashboard.allowed_hosts.clone(),
         limits: dashboard_api::LimitsInfo {
             capital_usd: to_f64(cfg.risk.capital_usd),
             quote_notional_pct: to_f64(cfg.quoting.quote_notional_pct),

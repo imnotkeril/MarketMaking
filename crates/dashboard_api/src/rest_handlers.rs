@@ -204,16 +204,12 @@ pub async fn control(
     };
 
     if target == RunMode::Killed {
-        // Record the reason first (first-wins) so the dashboard never sees a
-        // halt without one.
+        // Flag first (R-21): record the reason (first-wins) and raise the flag
+        // at once, so a slow or hung database never delays the halt; the
+        // durable row is written on a background task with retry.
         deps.halt.record("manual kill (dashboard)");
-        // Durable BEFORE the flag (and so before the watcher's cancel-all). If
-        // the store is down the kill still takes effect, it just would not
-        // survive a restart; the error is logged.
-        if let Err(err) = deps.halt.persist().await {
-            tracing::error!(error = %err, "manual kill NOT persisted");
-        }
         deps.kill_switch.store(true, std::sync::atomic::Ordering::Release);
+        persist_kill_in_background(&deps);
     } else if deps.kill_switch.load(std::sync::atomic::Ordering::Acquire) {
         // Kill switch is one-way (§8.3): no resume after KILL.
         return Ok(Json(ControlResponse {
@@ -238,6 +234,46 @@ pub async fn control(
         mode: mode_str(target),
         message: None,
     }))
+}
+
+/// Per-attempt bound on the kill-store write.
+const PERSIST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Failed attempts before the CRITICAL "not persisted" alert.
+const PERSIST_ALERT_AFTER: u32 = 3;
+const PERSIST_RETRY: Duration = Duration::from_secs(2);
+
+/// Writes the halt to the kill store on a background task: each attempt is
+/// bounded by [`PERSIST_TIMEOUT`] and retried while the kill is active; a
+/// CRITICAL alert is raised after [`PERSIST_ALERT_AFTER`] failures. Stops once
+/// stored, or when the kill is cleared or there is no store.
+fn persist_kill_in_background(deps: &Arc<ApiDeps>) {
+    let deps = Arc::clone(deps);
+    tokio::spawn(async move {
+        let mut attempt = 0_u32;
+        loop {
+            attempt += 1;
+            let result = match tokio::time::timeout(PERSIST_TIMEOUT, deps.halt.persist()).await {
+                Ok(result) => result,
+                Err(_) => Err(format!("kill store write timed out after {} ms", PERSIST_TIMEOUT.as_millis())),
+            };
+            let Err(err) = result else { return };
+            tracing::error!(attempt, error = %err, "manual kill NOT persisted yet: it would not survive a restart");
+            if attempt == PERSIST_ALERT_AFTER || !deps.halt.is_durable() {
+                let _ = deps.alert_tx.send(Alert {
+                    severity: AlertSeverity::Critical,
+                    kind: AlertKind::System,
+                    venue: None,
+                    message: format!("KILL NOT PERSISTED ({err}): trading is halted, but a restart would not stay halted"),
+                    timestamp: Utc::now(),
+                });
+            }
+            let active = deps.kill_switch.load(std::sync::atomic::Ordering::Acquire) && deps.halt.get().is_some();
+            if !deps.halt.is_durable() || !active {
+                return;
+            }
+            tokio::time::sleep(PERSIST_RETRY).await;
+        }
+    });
 }
 
 /// `clear-kill`: deletes the persisted kill, lowers the flag and wakes the bot
@@ -314,6 +350,53 @@ mod tests {
         assert_eq!(value(&eth, "quote_size_base"), Some("0.16666667"));
         assert_eq!(value(&eth, "max_position_base"), Some("1.66666667"));
         assert_eq!(value(&eth, "mid_price"), Some("3000"));
+    }
+
+    /// A kill store whose writes never finish (hung database).
+    #[derive(Debug)]
+    struct HangingStore;
+
+    #[async_trait::async_trait]
+    impl crate::halt::KillStore for HangingStore {
+        async fn load(&self, _: &str) -> Result<Option<crate::halt::HaltInfo>, String> {
+            std::future::pending().await
+        }
+        async fn save(&self, _: &str, _: &crate::halt::HaltInfo) -> Result<(), String> {
+            std::future::pending().await
+        }
+        async fn clear(&self, _: &str) -> Result<(), String> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_kill_raises_the_flag_even_when_the_kill_store_hangs() {
+        use axum::body::Body;
+        use axum::http::{header, Method, Request};
+        use tower::ServiceExt;
+
+        let store: Arc<dyn crate::halt::KillStore> = Arc::new(HangingStore);
+        let halt = crate::halt::HaltState::with_store(Some(store), "ETH/USDT");
+        let deps = crate::test_support::deps_with(halt);
+        let (token, _) = auth::issue_token(crate::test_support::SECRET, 60).expect("token");
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/control/kill")
+            .header(header::HOST, "localhost:8080")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!("{{\"pin\":\"{}\"}}", crate::test_support::PIN)))
+            .expect("request");
+
+        let resp = tokio::time::timeout(Duration::from_millis(200), crate::router(Arc::clone(&deps)).oneshot(req))
+            .await
+            .expect("kill handler must not wait on the kill store")
+            .expect("infallible");
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(deps.kill_switch.load(std::sync::atomic::Ordering::Acquire), "flag raised");
+        assert_eq!(deps.halt.get().expect("reason recorded").reason, "manual kill (dashboard)");
+        assert_eq!(*deps.mode.read().await, RunMode::Killed);
     }
 
     #[test]

@@ -75,6 +75,8 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 
 - [x] build/H-B22 Supervisor into the lib with tests (R-23, R-24): bot_core::supervisor holds start_trading (startup gate), Supervisor (injected TradingFactory + StateLoader), trip_kill / trip_on_trigger / persist retry, build_risk_manager; OrderCmdReceiver::drain drops pre-kill commands at the kill and before respawn - 11 supervisor tests, drain tests red then green; cargo test (docker) 277/31/36 ok, clippy -D clean; scratch mutations M25 M26 M27 M28 KILLED (+ M37-M47 for H-B20/21 guards, 15/16 killed; M37b redundant kill-time drain survives)
 
+- [x] review-fixes/H-S1 control plane locked down (S-01, S-04): CORS origin allowlist + Host/Origin guard (403 on foreign Host, foreign Origin on POST and /ws), boot rejects weak JWT_SECRET/CONTROL_PIN unless MM_DEV_INSECURE=1 (never with live), secrets moved from compose to git-ignored .env, manual kill now flag-first with background persist — cargo test --workspace green (281+39+36), clippy -D clean, live: evil Origin/Host 403, no ACAO, LIVE badge, both pairs filling, halted:false. main.rs touched (2 lines wiring ApiConfig, outside owns). Dev PIN 000000 still active under MM_DEV_INSECURE=1 (user to rotate)
+
 ## Next (in plan.md order; step-brief before each)
 - [ ] H-S1 (+ manual kill flag-first in rest_handlers.rs, follow-up of H-B20); then re-verify the P1s (reviewer) and decide P2s with the user
 - [ ] then H-Q1 qa → H-D1 docs → H-P1 release-prep (paper-ready) → H-G1 repo-polish

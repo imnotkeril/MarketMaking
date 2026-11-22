@@ -132,6 +132,31 @@ dashboard:
   port: 8080
   # JWT expiry (SPEC §3 / S-04).
   jwt_expiry_secs: 3600
+  # Control-plane lock-down (H-S1, S-01). Browser origins allowed to call the API
+  # (CORS allowlist + Origin check on POST and /ws). A request without Origin
+  # (curl, health probes) is not origin-checked. Add the dashboard URL here if
+  # you change MM_DASHBOARD_PORT or serve it from another host.
+  allowed_origins:
+    - "http://localhost:3300"
+    - "http://localhost:8080"
+    - "http://localhost:8081"
+    - "http://127.0.0.1:3300"
+    - "http://127.0.0.1:8080"
+    - "http://127.0.0.1:8081"
+  # Accepted Host header values (DNS-rebinding guard); the bots are reached as
+  # bot:8080 / bot-btc:8080 on the compose network.
+  allowed_hosts:
+    - "localhost:3300"
+    - "localhost:8080"
+    - "localhost:8081"
+    - "127.0.0.1:3300"
+    - "127.0.0.1:8080"
+    - "127.0.0.1:8081"
+    - "[::1]:8080"
+    - "[::1]:8081"
+    - "bot:8080"
+    - "bot-btc:8080"
+    - "dashboard:3000"
 
 health:
   # HealthMonitor snapshot interval (Page 6).

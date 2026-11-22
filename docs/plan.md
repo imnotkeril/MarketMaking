@@ -213,7 +213,7 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   uses: [skill:verification-before-completion]
   check: dashboard tsc/lint/build; headless drill on ETH: kill → HALTED → Clear kill with PIN → RUNNING
 
-- [ ] H-S1 · BE+DevOps · Lock down the control plane (S-01, S-04; G9). Replace CorsLayer::permissive() with an origin allowlist from config (dashboard origins), methods GET/POST, headers Authorization/Content-Type; reject non-allowlisted Host (DNS rebinding) and non-allowlisted Origin on POST and /ws; boot rejects weak/dev JWT_SECRET (<32 bytes or known literal) and trivial CONTROL_PIN unless MM_DEV_INSECURE=1 (never with execution.mode=live); move JWT_SECRET/CONTROL_PIN/AUTH_PASSWORD_HASH out of docker-compose.yml into the git-ignored .env; user rotates local dev values.
+- [x] H-S1 · BE+DevOps · Lock down the control plane (S-01, S-04; G9). Replace CorsLayer::permissive() with an origin allowlist from config (dashboard origins), methods GET/POST, headers Authorization/Content-Type; reject non-allowlisted Host (DNS rebinding) and non-allowlisted Origin on POST and /ws; boot rejects weak/dev JWT_SECRET (<32 bytes or known literal) and trivial CONTROL_PIN unless MM_DEV_INSECURE=1 (never with execution.mode=live); move JWT_SECRET/CONTROL_PIN/AUTH_PASSWORD_HASH out of docker-compose.yml into the git-ignored .env; user rotates local dev values.
   owner: backend-dev · model: sonnet · depends: -
   owns: crates/dashboard_api/src/lib.rs, crates/dashboard_api/src/ws_handler.rs, crates/dashboard_api/src/rest_handlers.rs, crates/bot_core/src/config.rs, config/config.yaml, docker-compose.yml, .env.example
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:auth, rule:api, rule:tests]

@@ -245,6 +245,31 @@ pub struct DashboardConfig {
     pub host: String,
     pub port: u16,
     pub jwt_expiry_secs: u64,
+    /// Browser origins allowed to call the control plane (CORS + `Origin`
+    /// check on POST and `/ws`).
+    #[serde(default = "default_allowed_origins")]
+    pub allowed_origins: Vec<String>,
+    /// Accepted `Host` header values (DNS-rebinding guard).
+    #[serde(default = "default_allowed_hosts")]
+    pub allowed_hosts: Vec<String>,
+}
+
+fn loopback_variants(scheme: &str, ports: &[u16]) -> Vec<String> {
+    ["localhost", "127.0.0.1"]
+        .iter()
+        .flat_map(|h| ports.iter().map(move |p| format!("{scheme}{h}:{p}")))
+        .collect()
+}
+
+fn default_allowed_origins() -> Vec<String> {
+    loopback_variants("http://", &[3300, 8080, 8081])
+}
+
+fn default_allowed_hosts() -> Vec<String> {
+    let mut hosts = loopback_variants("", &[3300, 8080, 8081]);
+    hosts.extend(["[::1]:8080".to_string(), "[::1]:8081".to_string()]);
+    hosts.extend(["bot:8080", "bot-btc:8080", "dashboard:3000"].map(String::from));
+    hosts
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -309,6 +334,64 @@ pub struct SecretsConfig {
     pub live_keys: LiveApiKeys,
 }
 
+/// Boot-time strength check of the control-plane secrets (S-04). Returns the
+/// weaknesses tolerated under `MM_DEV_INSECURE=1` (to be logged loudly), or an
+/// error. `dev_insecure` is refused outright with `execution.mode: live`.
+///
+/// # Errors
+/// [`BotError::ConfigError`] for a weak secret without `dev_insecure`, or any
+/// `dev_insecure` use in live mode.
+pub fn check_secrets(
+    jwt_secret: &str,
+    control_pin: &str,
+    mode: ExecutionMode,
+    dev_insecure: bool,
+) -> Result<Vec<String>, BotError> {
+    if dev_insecure && mode == ExecutionMode::Live {
+        return Err(BotError::ConfigError(
+            "MM_DEV_INSECURE=1 is never allowed with execution.mode: live".to_string(),
+        ));
+    }
+    let mut weak = Vec::new();
+    if let Some(why) = weak_jwt_secret(jwt_secret) {
+        weak.push(format!("JWT_SECRET is weak: {why}"));
+    }
+    if let Some(why) = weak_control_pin(control_pin) {
+        weak.push(format!("CONTROL_PIN is weak: {why}"));
+    }
+    if weak.is_empty() || dev_insecure {
+        return Ok(weak);
+    }
+    Err(BotError::ConfigError(format!(
+        "{}; set real values in .env (or MM_DEV_INSECURE=1 for local paper dev only)",
+        weak.join("; ")
+    )))
+}
+
+fn weak_jwt_secret(secret: &str) -> Option<&'static str> {
+    let lower = secret.to_ascii_lowercase();
+    if secret.len() < 32 {
+        Some("shorter than 32 bytes")
+    } else if lower.contains("change-me") || lower.contains("changeme") || lower.starts_with("dev-") {
+        Some("a known dev/placeholder value")
+    } else {
+        None
+    }
+}
+
+fn weak_control_pin(pin: &str) -> Option<&'static str> {
+    let digits: Vec<u8> = pin.bytes().collect();
+    if digits.len() < 6 {
+        Some("shorter than 6 characters")
+    } else if digits.iter().all(|d| *d == digits[0]) {
+        Some("one repeated character")
+    } else if matches!(pin, "123456" | "654321" | "012345" | "123123" | "121212") {
+        Some("a trivial sequence")
+    } else {
+        None
+    }
+}
+
 /// Top-level application configuration (ТЗ §3.4).
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
@@ -368,7 +451,12 @@ impl AppConfig {
             cfg.apply_symbol(&symbol)?;
         }
 
-        cfg.secrets = Some(Self::load_secrets()?);
+        let secrets = Self::load_secrets()?;
+        let dev_insecure = std::env::var("MM_DEV_INSECURE").is_ok_and(|v| v == "1");
+        for warning in check_secrets(&secrets.jwt_secret, &secrets.control_pin, cfg.execution.mode, dev_insecure)? {
+            tracing::warn!("MM_DEV_INSECURE=1: {warning}. NEVER use this outside local paper development");
+        }
+        cfg.secrets = Some(secrets);
         cfg.validate()?;
         Ok(cfg)
     }
@@ -454,6 +542,7 @@ impl AppConfig {
     }
 
     /// Validates cross-field invariants not expressible via `serde`.
+    /// (secrets strength is checked in `load_from` via [`check_secrets`])
     fn validate(&self) -> Result<(), BotError> {
         let in_unit = |v: Decimal| v > Decimal::ZERO && v <= Decimal::ONE;
         if self.risk.capital_usd <= Decimal::ZERO {
@@ -630,8 +719,8 @@ reconciler:
         std::env::set_var("DATABASE_URL", "postgres://test");
         std::env::set_var("REDIS_URL", "redis://test");
         std::env::set_var("AUTH_PASSWORD_HASH", "hash");
-        std::env::set_var("JWT_SECRET", "0123456789abcdef");
-        std::env::set_var("CONTROL_PIN", "123456");
+        std::env::set_var("JWT_SECRET", "qZ7mK2vX9pL4wR8nT1bY6cH3dF5gJ0sA");
+        std::env::set_var("CONTROL_PIN", "482916");
 
         let file = TempFile::new(VALID_YAML);
         let cfg = AppConfig::load_from(&file.path).expect("load config");
@@ -650,8 +739,8 @@ reconciler:
         std::env::set_var("DATABASE_URL", "postgres://test");
         std::env::set_var("REDIS_URL", "redis://test");
         std::env::set_var("AUTH_PASSWORD_HASH", "hash");
-        std::env::set_var("JWT_SECRET", "0123456789abcdef");
-        std::env::set_var("CONTROL_PIN", "123456");
+        std::env::set_var("JWT_SECRET", "qZ7mK2vX9pL4wR8nT1bY6cH3dF5gJ0sA");
+        std::env::set_var("CONTROL_PIN", "482916");
     }
 
     fn load_err(yaml: &str) -> String {
@@ -752,6 +841,46 @@ reconciler:
     fn usd_to_base_is_zero_without_a_valid_mid() {
         assert_eq!(usd_to_base(Decimal::from(500), Decimal::ZERO), Decimal::ZERO);
         assert_eq!(usd_to_base(Decimal::from(500), Decimal::from(-1)), Decimal::ZERO);
+    }
+
+    const STRONG_JWT: &str = "qZ7mK2vX9pL4wR8nT1bY6cH3dF5gJ0sA";
+
+    #[test]
+    fn weak_secrets_are_rejected_by_default() {
+        for jwt in [
+            "short",
+            "0123456789abcdef",
+            // The committed dev literal (55 bytes) and the .env.example placeholder.
+            "dev-only-change-me-3f9a1c7e5b2d8460a1f4c9e2b7d6051983ac",
+            "change-me-to-a-long-random-string",
+        ] {
+            let err = check_secrets(jwt, "482916", ExecutionMode::Paper, false).expect_err(jwt);
+            assert!(err.to_string().contains("JWT_SECRET"), "{jwt}: {err}");
+        }
+        for pin in ["000000", "111111", "12345", "123456", "654321", ""] {
+            let err = check_secrets(STRONG_JWT, pin, ExecutionMode::Paper, false).expect_err(pin);
+            assert!(err.to_string().contains("CONTROL_PIN"), "{pin}: {err}");
+        }
+    }
+
+    #[test]
+    fn strong_secrets_pass_in_both_modes() {
+        assert_eq!(check_secrets(STRONG_JWT, "482916", ExecutionMode::Paper, false).expect("ok"), Vec::<String>::new());
+        assert!(check_secrets(STRONG_JWT, "482916", ExecutionMode::Live, false).is_ok());
+    }
+
+    #[test]
+    fn dev_insecure_allows_weak_secrets_in_paper_with_warnings() {
+        let warnings = check_secrets("short", "000000", ExecutionMode::Paper, true).expect("allowed");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+    }
+
+    #[test]
+    fn dev_insecure_is_never_allowed_with_live_mode() {
+        for (jwt, pin) in [("short", "000000"), (STRONG_JWT, "482916")] {
+            let err = check_secrets(jwt, pin, ExecutionMode::Live, true).expect_err("live + dev insecure");
+            assert!(err.to_string().contains("MM_DEV_INSECURE"), "{err}");
+        }
     }
 
     #[test]

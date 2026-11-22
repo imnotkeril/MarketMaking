@@ -1,6 +1,6 @@
 # MM Bot — full stack (ТЗ §16.1). One command brings up everything:
 #   docker compose up --build
-# Then open http://localhost:3300 (dashboard; override with MM_DASHBOARD_PORT). Login password "admin", PIN 000000.
+# Then open http://localhost:3300 (dashboard; override with MM_DASHBOARD_PORT). Login credentials come from .env (AUTH_PASSWORD_HASH, CONTROL_PIN).
 # Backend API/WS: http://localhost:8080. Paper trading by default.
 # Every host port is published on 127.0.0.1 only; infra passwords come from .env (no defaults).
 
@@ -39,16 +39,18 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.bot
-    # Env is set explicitly (not via env_file) because the Argon2 hash contains
-    # `$`, which Compose would interpolate. Literal `$` is written as `$$`.
-    # Password = "admin", PIN = 000000 (dev defaults — change for real use).
+    # Secrets come from the git-ignored .env, never literals here. The Argon2
+    # hash contains `$`: put it in .env inside single quotes (taken literally).
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@timescaledb:5432/${POSTGRES_DB:-mm_bot}
       REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis:6379
       RUST_LOG: ${RUST_LOG:-info}
-      AUTH_PASSWORD_HASH: '$$argon2id$$v=19$$m=19456,t=2,p=1$$/C13m7+f0hrmS0txYN5Puw$$gYR66GUBFCmFIUX9cSNCUsZyPaNGaXfTTYp/+4ru+PA'
-      JWT_SECRET: dev-only-change-me-3f9a1c7e5b2d8460a1f4c9e2b7d6051983ac
-      CONTROL_PIN: "000000"
+      AUTH_PASSWORD_HASH: ${AUTH_PASSWORD_HASH:?set AUTH_PASSWORD_HASH in .env (README Credentials)}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env (>= 32 random bytes)}
+      CONTROL_PIN: ${CONTROL_PIN:?set CONTROL_PIN in .env (6+ digits, not trivial)}
+      # Local paper dev only: MM_DEV_INSECURE=1 in .env boots with weak secrets
+      # (loud WARN). Rejected with execution.mode: live. Never commit it.
+      MM_DEV_INSECURE: ${MM_DEV_INSECURE:-}
     # Mount config read-only so pair/threshold changes only need a restart
     # (not an image rebuild).
     volumes:
@@ -72,9 +74,12 @@ services:
       DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@timescaledb:5432/${POSTGRES_DB:-mm_bot}
       REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis:6379
       RUST_LOG: ${RUST_LOG:-info}
-      AUTH_PASSWORD_HASH: '$$argon2id$$v=19$$m=19456,t=2,p=1$$/C13m7+f0hrmS0txYN5Puw$$gYR66GUBFCmFIUX9cSNCUsZyPaNGaXfTTYp/+4ru+PA'
-      JWT_SECRET: dev-only-change-me-3f9a1c7e5b2d8460a1f4c9e2b7d6051983ac
-      CONTROL_PIN: "000000"
+      AUTH_PASSWORD_HASH: ${AUTH_PASSWORD_HASH:?set AUTH_PASSWORD_HASH in .env (README Credentials)}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env (>= 32 random bytes)}
+      CONTROL_PIN: ${CONTROL_PIN:?set CONTROL_PIN in .env (6+ digits, not trivial)}
+      # Local paper dev only: MM_DEV_INSECURE=1 in .env boots with weak secrets
+      # (loud WARN). Rejected with execution.mode: live. Never commit it.
+      MM_DEV_INSECURE: ${MM_DEV_INSECURE:-}
       # Per-instance pair override (derives venue spellings).
       MM_SYMBOL: "BTC/USDT"
     volumes:
