@@ -546,6 +546,7 @@ fn spawn_risk_publisher(cfg: &AppConfig, bus: &Bus, restored_fills: &[Fill]) {
                 Ok(fill) = fill_rx.recv() => {
                     let mid = mids.get(&fill.venue).copied().unwrap_or(fill.price);
                     risk.on_fill(&fill, mid);
+                    let _ = risk.update_drawdown(agg_mid(&mids).max(mid));
                     let _ = bus.position_tx.send(risk.position_snapshot());
                 }
                 _ = timer.tick() => {

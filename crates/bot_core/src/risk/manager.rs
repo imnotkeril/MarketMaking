@@ -26,6 +26,8 @@ pub struct DrawdownTracker {
     day_start_equity: Decimal,
     /// Peak equity observed so far (for drawdown %).
     peak_equity: Decimal,
+    /// Drawdown fraction from the latest [`Self::update`] (for publishing).
+    current: f64,
 }
 
 impl DrawdownTracker {
@@ -34,6 +36,7 @@ impl DrawdownTracker {
         Self {
             day_start_equity: starting_equity,
             peak_equity: starting_equity,
+            current: 0.0,
         }
     }
 
@@ -43,11 +46,19 @@ impl DrawdownTracker {
         if current_equity > self.peak_equity {
             self.peak_equity = current_equity;
         }
-        if self.peak_equity.is_zero() {
-            return 0.0;
-        }
-        let drawdown = (self.peak_equity - current_equity) / self.peak_equity;
-        shared_core::math::to_f64(drawdown.max(Decimal::ZERO))
+        self.current = if self.peak_equity.is_zero() {
+            0.0
+        } else {
+            let drawdown = (self.peak_equity - current_equity) / self.peak_equity;
+            shared_core::math::to_f64(drawdown.max(Decimal::ZERO))
+        };
+        self.current
+    }
+
+    /// Drawdown fraction computed by the latest [`Self::update`].
+    #[must_use]
+    pub fn current(&self) -> f64 {
+        self.current
     }
 
     /// Returns `current_equity - day_start_equity` (daily P&L in USD).
@@ -121,7 +132,10 @@ impl RiskManager {
     /// Builds the current [`PositionState`] snapshot.
     #[must_use]
     pub fn position_snapshot(&self) -> PositionState {
-        self.position.snapshot(Utc::now())
+        PositionState {
+            drawdown_pct: self.drawdown.current(),
+            ..self.position.snapshot(Utc::now())
+        }
     }
 
     /// Builds the current [`shared_core::types::PnLState`] snapshot given
@@ -264,6 +278,21 @@ mod tests {
         let cancel = OrderCmd::CancelAllVenue(Venue::Binance);
         let _ = mgr.check_order(&cancel, Decimal::ZERO, u64::MAX, VenueStatus::Down);
         assert!(!mgr.kill_switch.is_triggered());
+    }
+
+    #[test]
+    fn position_snapshot_carries_current_drawdown() {
+        let mut mgr = manager();
+        assert_eq!(mgr.position_snapshot().drawdown_pct, 0.0);
+        // Short 1 ETH at 2000: mark 2000 -> equity 10000 (peak); mark 2100 -> equity 9900.
+        mgr.on_fill(&fill_at(Side::Sell, dec!(1), dec!(2000)), dec!(2000));
+        let _ = mgr.update_drawdown(dec!(2000));
+        let dd = mgr.update_drawdown(dec!(2100));
+        assert!((dd - 0.01).abs() < 1e-9, "dd {dd}");
+        assert!((mgr.position_snapshot().drawdown_pct - dd).abs() < 1e-12);
+        // Recovery above peak -> back to 0.
+        let _ = mgr.update_drawdown(dec!(1900));
+        assert_eq!(mgr.position_snapshot().drawdown_pct, 0.0);
     }
 
     fn manager() -> RiskManager {

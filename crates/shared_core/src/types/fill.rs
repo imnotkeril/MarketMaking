@@ -53,6 +53,9 @@ pub struct PositionState {
     pub max_allowed_eth: Decimal,
     /// `|net_eth| / max_allowed_eth`, as a percentage in `[0, 100+]`.
     pub utilization_pct: f64,
+    /// Current drawdown from peak equity as a fraction (`0.05` = 5%).
+    /// Filled in by the risk manager (the position tracker alone reports 0).
+    pub drawdown_pct: f64,
     pub timestamp: DateTime<Utc>,
 }
 
@@ -64,6 +67,7 @@ impl Default for PositionState {
             avg_entry: Decimal::ZERO,
             max_allowed_eth: Decimal::ZERO,
             utilization_pct: 0.0,
+            drawdown_pct: 0.0,
             timestamp: DateTime::<Utc>::UNIX_EPOCH,
         }
     }

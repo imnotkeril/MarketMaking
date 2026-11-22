@@ -138,6 +138,7 @@ export interface PositionState {
   avg_entry: number;
   max_allowed_eth: number;
   utilization_pct: number; // [0, 100+]
+  drawdown_pct: number; // fraction of peak equity (0.05 = 5%)
   inventory_skew_bps: number;
   side: "LONG" | "SHORT" | "FLAT";
   delta_1pct: number;

@@ -115,6 +115,8 @@ pub struct PositionDto {
     pub avg_entry: f64,
     pub max_allowed_eth: f64,
     pub utilization_pct: f64,
+    /// Fraction of peak equity (`0.05` = 5%), compare with `max_drawdown_pct`.
+    pub drawdown_pct: f64,
     pub inventory_skew_bps: f64,
     pub side: String,
     pub delta_1pct: f64,
@@ -389,6 +391,7 @@ pub fn position_dto(
         avg_entry: to_f64(state.avg_entry),
         max_allowed_eth: max_eth,
         utilization_pct: state.utilization_pct,
+        drawdown_pct: state.drawdown_pct,
         inventory_skew_bps,
         side: side.to_string(),
         delta_1pct: net_usd * 0.01,
@@ -444,6 +447,19 @@ mod tests {
             Err(e) => e,
         };
         panic!("decode failed: {value}");
+    }
+
+    #[test]
+    fn position_dto_carries_drawdown() {
+        let state = PositionState {
+            drawdown_pct: 0.0123,
+            ..PositionState::default()
+        };
+        let dto = position_dto(&state, 0.0, 0.0);
+        assert_eq!(dto.drawdown_pct, 0.0123);
+        let bytes = rmp_serde::to_vec_named(&WsOut::Position(dto)).expect("encode");
+        let v: serde_json::Value = rmp_serde::from_slice(&bytes).expect("decode");
+        assert_eq!(v["data"]["drawdown_pct"], 0.0123);
     }
 
     #[test]

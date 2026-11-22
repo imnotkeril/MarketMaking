@@ -140,7 +140,7 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   owner: qa-tester · model: sonnet · owns: docs/screenshots/
   uses: [skill:verification-before-completion]
   check: psql `select symbol, side, count(*) from fills where ts > now() - interval '10 minutes' group by 1,2` shows BUY+SELL both pairs; screenshot shows them in the panels
-- [ ] H-B8 · BE+FE · Publish current drawdown (fraction of peak equity) in the position WS message so Inventory & Risk can show utilisation instead of the configured limit only.
+- [x] H-B8 · BE+FE · Publish current drawdown (fraction of peak equity) in the position WS message so Inventory & Risk can show utilisation instead of the configured limit only.
   owner: backend-dev then frontend-dev · model: sonnet
   owns: crates/bot_core/src/main.rs (spawn_risk_publisher), crates/bot_core/src/risk/manager.rs, crates/shared_core/src/types/fill.rs (PositionState), crates/dashboard_api/src/serializers.rs, dashboard/types/index.ts, dashboard/components/panels/InventoryRisk.tsx
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]

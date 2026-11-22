@@ -31,9 +31,10 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 
 - [~] H-V2 PARTIAL (2026-11-22): ETH PASS (psql 10 min: BUY 1401 / SELL 921; dashboard Fills Feed/P&L/Print Chart triangles/Inventory net -0.013 ETH all live; screenshot docs/screenshots/live-fills-eth-1600.png). BTC FAIL: 0 fills in last 10 min (last 09:50:35 UTC); bot-btc risk manager tripped kill switch at 09:50:27 (daily_loss 332 > max 200 on old limits, 'restart to resume') yet dashboard shows RUNNING / KILL SWITCH OFF / DAILY LOSS 455%, position -1.543 BTC ($93k) frozen; screenshot docs/screenshots/live-fills-btc-1600.png shows only stale fills. Needs fix task (BTC limits via H-B11 + kill state in WS)
 
+- [x] H-B8 drawdown_pct (fraction of peak equity) in position WS message + Inventory tile — 160+34+10 tests green incl. 2 new, clippy clean, tsc/lint/build ok; live ETH tile shows "MAX DRAWDOWN 0.60% / 20%"
+
 ## Next (in plan.md order; step-brief before each)
 - [ ] H-V2 re-run for BTC after limits fix (H-B11) + kill state shown on dashboard
-- [ ] H-B8 drawdown in position WS message + Inventory tile (backend-dev → frontend-dev)
 - [ ] H-B12 dashboard shows risk-triggered halt (found in H-V2; verify on halted bot-btc before restart)
 - [ ] H-B11 capital-relative pair-agnostic limits (backend-dev → frontend-dev)
 - [ ] H-R1 adversarial review of order path + risk layer (reviewer, opus) → docs/REVIEW.md

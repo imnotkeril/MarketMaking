@@ -3,8 +3,8 @@
  * Position (net, max allowed, segmented utilisation bar, inventory skew),
  * exposure in USD vs the limit (max position × mid), greeks, and four limit
  * tiles. Limits come from the bot's config (`/api/config` risk section), never
- * from hardcoded numbers; drawdown is not published by the backend, so its tile
- * shows the configured limit only.
+ * from hardcoded numbers; the drawdown tile shows the live drawdown (fraction
+ * of peak equity, from the position message) against the configured limit.
  */
 "use client";
 
@@ -20,6 +20,8 @@ import { cn, fmtBps, fmtUsd, pnlColor } from "@/lib/utils";
 
 const usd0 = (v: number) => `$${Math.abs(v).toLocaleString("en-US", { maximumFractionDigits: 0 })}`;
 
+const fmtDrawdown = (frac: number) => `${(frac * 100).toFixed(frac > 0 && frac < 0.1 ? 2 : 1)}%`;
+
 export function InventoryRisk() {
   const position = usePositionStore((s) => s.current);
   const pnl = usePnlStore((s) => s.current);
@@ -34,6 +36,9 @@ export function InventoryRisk() {
   const maxPos = position.max_allowed_eth > 0 ? position.max_allowed_eth : (limits?.maxPosition ?? 0);
   const util = position.utilization_pct;
   const side = position.side;
+  const ddFrac = position.drawdown_pct ?? 0;
+  const ddUsage = limits?.maxDrawdownPct ? (ddFrac / limits.maxDrawdownPct) * 100 : null;
+  const ddColor = ddUsage === null ? "text-text-secondary" : usageColor(ddUsage).text;
   const exposure = Math.abs(net) * mid;
   const exposureLimit = maxPos * mid;
   const exposurePct = exposureLimit > 0 ? (exposure / exposureLimit) * 100 : 0;
@@ -102,8 +107,9 @@ export function InventoryRisk() {
             <span className={cn("text-sm font-semibold", utilC.text)}>{Math.round(util)}%</span>
           </Tile>
           <Tile label="Max Drawdown">
-            <span className="text-sm font-semibold text-text-secondary" title="current drawdown is not published by the bot">
-              {limits?.maxDrawdownPct != null ? `≤${Math.round(limits.maxDrawdownPct * 100)}%` : "—"}
+            <span className={cn("text-sm font-semibold", ddColor)} title="current drawdown from peak equity / configured limit">
+              {fmtDrawdown(position.drawdown_pct)}
+              {limits?.maxDrawdownPct != null ? ` / ${Math.round(limits.maxDrawdownPct * 100)}%` : ""}
             </span>
           </Tile>
           <Tile label="Daily Loss Limit">

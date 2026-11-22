@@ -154,6 +154,7 @@ impl PositionTracker {
             avg_entry: self.avg_entry(),
             max_allowed_eth: self.max_allowed_eth,
             utilization_pct: self.utilization_pct(),
+            drawdown_pct: 0.0,
             timestamp,
         }
     }
