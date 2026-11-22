@@ -16,7 +16,7 @@ Quotes ETH/USDT and BTC/USDT against live Binance, Coinbase and Kraken data, fil
   <a href="https://github.com/imnotkeril/MarketMaking/actions/workflows/ci.yml"><img src="https://github.com/imnotkeril/MarketMaking/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/version-0.2.0-blue" alt="version 0.2.0">
   <img src="https://img.shields.io/badge/tests-377%20passing-brightgreen" alt="377 tests">
-  <img src="https://img.shields.io/badge/License-Proprietary-lightgrey" alt="License: Proprietary">
+  <img src="https://img.shields.io/badge/License-MIT-yellow" alt="License: MIT">
   <img src="https://img.shields.io/badge/Rust-stable-orange?logo=rust&logoColor=white" alt="Rust">
   <img src="https://img.shields.io/badge/Next.js-14-black?logo=nextdotjs&logoColor=white" alt="Next.js 14">
   <img src="https://img.shields.io/badge/mode-paper%20only-yellow" alt="paper only">
@@ -236,4 +236,4 @@ Paper only, no exchange keys, all host ports bound to `127.0.0.1`, no secrets in
 Notes for changes and pull requests: [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## License
-Proprietary, all rights reserved (`license = "Proprietary"` in `Cargo.toml`). No open-source license file is included.
+MIT, see [LICENSE](LICENSE).

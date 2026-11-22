@@ -1,15 +1,17 @@
 # Changelog
 
-All notable changes to this project are documented here. Format: [Keep a Changelog 1.1](https://keepachangelog.com/en/1.1.0/); versioning: Semantic Versioning. Newest first. Everything below is paper trading only; releases are local on `develop` (no push, no deploy).
+All notable changes to this project are documented here. Format: [Keep a Changelog 1.1](https://keepachangelog.com/en/1.1.0/); versioning: Semantic Versioning. Newest first. Everything below is paper trading only; releases are tagged on `main`, nothing is deployed.
 
 ## [Unreleased]
-
-### Added
-- GitHub polish: README with banner, badges, highlights, architecture diagram and screenshot grid (`docs/img/`); `CONTRIBUTING.md`, `SECURITY.md`, issue and pull request templates, Dependabot config, CI workflow (`.github/`).
 
 ## [0.2.0] - 2026-11-23
 
 Hardening sprint and review fixes (2026-11-22 to 2026-11-23). State at the end: paper-ready, not live-ready (no testnet run, no 14-day paper stage, no backtest-live parity; paper fills are optimistic because there is no queue position). QA verdict paper-ready, CONDITIONAL (R-09 waiver pending); 377 tests passed at release-prep: `cargo test --workspace` 377 passed, clippy `-D warnings`, dashboard `tsc` / `next lint` / `next build` clean (`docs/QA.md`).
+
+### Repository
+- MIT licence (`LICENSE`, `Cargo.toml`, `dashboard/package.json`); Rust toolchain pinned to 1.96.0 in `rust-toolchain.toml` and CI.
+- GitHub polish: README with banner, badges, highlights, architecture diagram and screenshot grid (`docs/img/`); `CONTRIBUTING.md`, `SECURITY.md`, issue and pull request templates, Dependabot config, CI workflow (`.github/`), gitleaks pre-commit hook.
+- Release-prep audit: `cargo audit` (21 advisories recorded, G-2), restore drill, Lighthouse baseline (`docs/RELEASE.md`); `docs/PROPOSALS.md` with next steps.
 
 ### Added
 - Migration `20260101000012_archive_tables`: `fills_archive` and `pnl_snapshots_archive` (created by hand on 2026-11-22 during the BTC paper-day cleanup) are now part of the schema; idempotent, a no-op on the existing database. Records of the cleanups in `docs/ops/`.
