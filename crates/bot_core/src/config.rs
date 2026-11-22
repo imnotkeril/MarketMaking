@@ -156,6 +156,10 @@ pub struct RiskConfig {
     /// Daily loss kill limit as a fraction of capital.
     pub daily_loss_pct: Decimal,
     pub max_drawdown_pct: f64,
+    /// Pre-trade price collar: max `|price - mid| / mid` of an order, in basis
+    /// points. Must be > 0.
+    #[serde(default = "default_price_collar_bps")]
+    pub price_collar_bps: Decimal,
 }
 
 impl RiskConfig {
@@ -189,6 +193,10 @@ fn reject_removed_keys(raw: &Config) -> Result<(), BotError> {
         }
     }
     Ok(())
+}
+
+fn default_price_collar_bps() -> Decimal {
+    Decimal::from(50)
 }
 
 fn default_capital_usd() -> Decimal {
@@ -453,6 +461,9 @@ impl AppConfig {
                 "risk.daily_loss_pct must be in (0, 1]".to_string(),
             ));
         }
+        if self.risk.price_collar_bps <= Decimal::ZERO {
+            return Err(BotError::ConfigError("risk.price_collar_bps must be > 0".to_string()));
+        }
         if !(0.0..=1.0).contains(&self.risk.max_drawdown_pct) {
             return Err(BotError::ConfigError(
                 "risk.max_drawdown_pct must be in [0.0, 1.0]".to_string(),
@@ -651,6 +662,25 @@ reconciler:
         ] {
             let err = load_err(&VALID_YAML.replace(from, to));
             assert!(err.contains("must be"), "{to}: {err}");
+        }
+    }
+
+    #[test]
+    fn price_collar_defaults_to_50_bps_and_must_be_positive() {
+        set_env();
+        let file = TempFile::new(VALID_YAML);
+        let cfg = AppConfig::load_from(&file.path).expect("load config");
+        assert_eq!(cfg.risk.price_collar_bps, Decimal::from(50));
+
+        let with = |v: &str| VALID_YAML.replace("max_drawdown_pct: 0.2
+", &format!("max_drawdown_pct: 0.2
+  price_collar_bps: \"{v}\"
+"));
+        let file = TempFile::new(&with("25"));
+        assert_eq!(AppConfig::load_from(&file.path).expect("load").risk.price_collar_bps, Decimal::from(25));
+        for bad in ["0", "-5"] {
+            let err = load_err(&with(bad));
+            assert!(err.contains("price_collar_bps must be > 0"), "{bad}: {err}");
         }
     }
 

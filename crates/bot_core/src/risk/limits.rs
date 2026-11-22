@@ -16,6 +16,10 @@ use shared_core::types::{BotError, Venue, VenueStatus};
 
 use crate::config::usd_to_base;
 
+/// Default max distance of an order price from the mid, in basis points,
+/// when the caller does not configure one (`risk.price_collar_bps`).
+pub const DEFAULT_PRICE_COLLAR_BPS: Decimal = Decimal::from_parts(50, 0, 0, false, 0);
+
 /// Configuration for [`RiskLimits::check`] (§3.4 `risk` + `market_data`
 /// sections).
 #[derive(Debug, Clone, Copy)]
@@ -65,6 +69,14 @@ pub struct PreTradeCheckInput {
     /// order being checked, across all venues (positive = open buys, negative
     /// = open sells). They are exposure that has not filled yet.
     pub open_same_side_base: Decimal,
+    /// Limit price of the order being checked (ignored for cancels).
+    pub order_price: Decimal,
+    /// Max distance of `order_price` from `mid_price`, in basis points.
+    pub price_collar_bps: Decimal,
+    /// Post-only orders must not cross the venue's touch.
+    pub post_only: bool,
+    /// The targeted venue's `(best_bid, best_ask)`, when its book is known.
+    pub touch: Option<(Decimal, Decimal)>,
     /// Mid price of the targeted venue, used to convert the USD position limit
     /// to base units (`<= 0` when the book is unknown).
     pub mid_price: Decimal,
@@ -105,6 +117,34 @@ impl RiskLimits {
                 return Err(BotError::StaleData {
                     age_ms: input.data_age_ms,
                 });
+            }
+            // Price collar: |price - mid| / mid <= collar_bps (exactly at it passes).
+            let distance = (input.order_price - input.mid_price).abs();
+            if input.order_price <= Decimal::ZERO
+                || distance * Decimal::from(10_000) > input.price_collar_bps * input.mid_price
+            {
+                return Err(BotError::RiskLimitBreached {
+                    limit: "price_collar_bps".to_string(),
+                    value: shared_core::math::to_f64(distance * Decimal::from(10_000) / input.mid_price),
+                    max: shared_core::math::to_f64(input.price_collar_bps),
+                });
+            }
+            // Post-only must rest, not cross: a real venue would reject it.
+            if input.post_only {
+                if let Some((best_bid, best_ask)) = input.touch {
+                    let (crosses, touch) = if input.order_size_base > Decimal::ZERO {
+                        (input.order_price >= best_ask, best_ask)
+                    } else {
+                        (input.order_price <= best_bid, best_bid)
+                    };
+                    if crosses {
+                        return Err(BotError::RiskLimitBreached {
+                            limit: "post_only_cross".to_string(),
+                            value: shared_core::math::to_f64(input.order_price),
+                            max: shared_core::math::to_f64(touch),
+                        });
+                    }
+                }
             }
             // Worst case: every resting same-side order and this one fill.
             let resulting_position = (input.net_base + input.open_same_side_base + input.order_size_base).abs();
@@ -194,6 +234,10 @@ mod tests {
             net_base: dec!(0),
             order_size_base: dec!(0.1),
             open_same_side_base: dec!(0),
+            order_price: dec!(2000),
+            price_collar_bps: dec!(50),
+            post_only: true,
+            touch: None,
             mid_price: dec!(2000),
             daily_pnl_usd: dec!(10),
             current_drawdown_pct: 0.01,
@@ -227,6 +271,58 @@ mod tests {
         input.net_base = dec!(1.9);
         input.order_size_base = dec!(0.1); // exactly 2.0
         assert!(limits.check(&input).is_ok());
+    }
+
+    // ---- H-B15: price collar and post-only cross ----
+
+    fn collar_err(input: &PreTradeCheckInput) -> bool {
+        matches!(RiskLimits::new(cfg()).check(input), Err(BotError::RiskLimitBreached { ref limit, .. }) if limit == "price_collar_bps")
+    }
+
+    #[test]
+    fn price_far_from_mid_is_rejected_by_the_collar() {
+        let mut input = good_input();
+        input.order_price = dec!(3000); // 5000 bps off a 2000 mid
+        assert!(collar_err(&input));
+        input.order_price = dec!(1000);
+        assert!(collar_err(&input));
+        input.order_price = dec!(0);
+        assert!(collar_err(&input), "a non-positive price is never valid");
+    }
+
+    #[test]
+    fn price_exactly_at_the_collar_passes_and_one_tick_beyond_fails() {
+        let mut input = good_input(); // mid 2000, collar 50 bps = 10.0
+        input.order_price = dec!(1990);
+        assert!(RiskLimits::new(cfg()).check(&input).is_ok());
+        input.order_price = dec!(2010);
+        assert!(RiskLimits::new(cfg()).check(&input).is_ok());
+        input.order_price = dec!(2010.01);
+        assert!(collar_err(&input));
+        input.order_price = dec!(1989.99);
+        assert!(collar_err(&input));
+    }
+
+    #[test]
+    fn post_only_order_that_crosses_the_touch_is_rejected() {
+        let limits = RiskLimits::new(cfg());
+        let mut buy = good_input();
+        buy.touch = Some((dec!(1999), dec!(2001)));
+        buy.order_size_base = dec!(0.1);
+        buy.order_price = dec!(2001); // buy >= best ask
+        assert!(limits.check(&buy).is_err());
+        buy.order_price = dec!(2000.99);
+        assert!(limits.check(&buy).is_ok());
+        let mut sell = buy;
+        sell.order_size_base = dec!(-0.1);
+        sell.order_price = dec!(1999); // sell <= best bid
+        assert!(limits.check(&sell).is_err());
+        sell.order_price = dec!(1999.01);
+        assert!(limits.check(&sell).is_ok());
+        // a non post-only order may take liquidity
+        sell.order_price = dec!(1999);
+        sell.post_only = false;
+        assert!(limits.check(&sell).is_ok());
     }
 
     // ---- H-B13: resting orders count, reducing orders always pass ----
@@ -311,6 +407,7 @@ mod tests {
         // BTC at 60k: limit 0.0833 BTC. 0.08 + 0.005 = 0.085 > 0.0833 -> breach.
         let mut btc = good_input();
         btc.mid_price = dec!(60000);
+        btc.order_price = dec!(60000);
         btc.net_base = dec!(0.08);
         btc.order_size_base = dec!(0.005);
         let err = limits.check(&btc).unwrap_err();
@@ -318,6 +415,7 @@ mod tests {
         // The same base position is fine on ETH at 3k (limit 1.6667 ETH).
         let mut eth = good_input();
         eth.mid_price = dec!(3000);
+        eth.order_price = dec!(3000);
         eth.net_base = dec!(0.08);
         eth.order_size_base = dec!(0.005);
         assert!(limits.check(&eth).is_ok());
@@ -330,8 +428,10 @@ mod tests {
         input.net_base = dec!(1.5);
         input.order_size_base = dec!(0.1); // 1.6 ETH
         input.mid_price = dec!(3000); // limit 1.6667 -> ok
+        input.order_price = dec!(3000);
         assert!(limits.check(&input).is_ok());
         input.mid_price = dec!(3300); // limit 1.5152 -> breach
+        input.order_price = dec!(3300);
         assert!(limits.check(&input).is_err());
     }
 

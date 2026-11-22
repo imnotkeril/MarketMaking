@@ -163,6 +163,17 @@ pub fn plan_requote(input: &RequoteInput, resting: Option<&RestingQuote>) -> Opt
     }
 }
 
+/// Keeps a post-only pair off the other side's touch: a bid at or above the
+/// best ask joins the best bid, an ask at or below the best bid joins the best
+/// ask. Sides that rest inside the spread are left alone (a passive quote the
+/// market is moving toward is the point of the strategy).
+#[must_use]
+pub fn clamp_to_touch(bid: Decimal, ask: Decimal, best_bid: Decimal, best_ask: Decimal) -> (Decimal, Decimal) {
+    let bid = if bid >= best_ask { best_bid } else { bid };
+    let ask = if ask <= best_bid { best_ask } else { ask };
+    (bid, ask)
+}
+
 /// Quoting Engine task (§5.4). Maintains the latest per-venue [`Orderbook`],
 /// [`RegimeState`], and net position from the bus, and on each cycle
 /// produces a [`Quote`] per venue (or cancels on stale data / non-running
@@ -331,7 +342,19 @@ impl QuotingEngine {
             now,
         };
         // Publish what actually rests in the (paper) book, not the target.
-        let (bid, ask) = if let Some((bid, ask)) = plan_requote(&input, self.resting.get(&venue)) {
+        let resting = self.resting.get(&venue).copied();
+        let mut plan = plan_requote(&input, resting.as_ref());
+        // A held side keeps its old price; after a gap that price can sit at or
+        // through the new touch and `plan_requote` still says "keep". Re-post.
+        if let (None, Some(r)) = (plan, resting.as_ref()) {
+            let crossing = r.bid.is_some_and(|b| b >= best_ask.price) || r.ask.is_some_and(|a| a <= best_bid.price);
+            if crossing {
+                plan = Some((r.bid.unwrap_or(desired_bid), r.ask.unwrap_or(desired_ask)));
+            }
+        }
+        let (bid, ask) = if let Some((bid, ask)) = plan {
+            // Final clamp on what is actually sent (held sides included).
+            let (bid, ask) = clamp_to_touch(bid, ask, best_bid.price, best_ask.price);
             self.place_quote(venue, bid, ask, size, now).await;
             (bid, ask)
         } else {
@@ -751,6 +774,73 @@ mod tests {
         // same market next cycle: nothing re-sent
         engine.quote_venue(Venue::Binance, now).await;
         assert!(order_cmd_rx.try_recv().is_err());
+    }
+
+    fn book(bid: Decimal, ask: Decimal, timestamp: chrono::DateTime<Utc>) -> Orderbook {
+        Orderbook {
+            venue: Venue::Binance,
+            bids: vec![Level::new(bid, dec!(1))],
+            asks: vec![Level::new(ask, dec!(1))],
+            timestamp,
+            sequence: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn adv_held_bid_after_a_gap_is_never_above_the_best_ask() {
+        // H-R1 R-04: short at the limit, bid joined 1999.5, book gaps to
+        // 1998.7 / 1998.8; the held bid used to be re-sent through the ask.
+        let (bus, mut order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg());
+        let now = Utc::now();
+        engine.net_base = dec!(-2);
+        engine.orderbooks.insert(Venue::Binance, book(dec!(1999.5), dec!(2000.5), now));
+        engine.quote_venue(Venue::Binance, now).await;
+        while order_cmd_rx.try_recv().is_ok() {}
+
+        engine.orderbooks.insert(Venue::Binance, book(dec!(1998.7), dec!(1998.8), now));
+        engine.quote_venue(Venue::Binance, now).await;
+        let mut bid = None;
+        let mut ask = None;
+        while let Ok(cmd) = order_cmd_rx.try_recv() {
+            if let OrderCmd::Place(p) = cmd {
+                match p.side {
+                    Side::Buy => bid = Some(p.price),
+                    Side::Sell => ask = Some(p.price),
+                }
+            }
+        }
+        let (bid, ask) = (bid.expect("bid re-posted"), ask.expect("ask re-posted"));
+        assert!(bid < dec!(1998.8), "bid {bid} crosses best ask 1998.8");
+        assert!(ask > dec!(1998.7), "ask {ask} crosses best bid 1998.7");
+    }
+
+    #[tokio::test]
+    async fn held_quote_that_the_market_ran_through_without_requote_trigger_is_pulled() {
+        // Plan says "keep" (desired within the hold band) but the resting bid
+        // now sits at or above the best ask: it must be re-posted.
+        let (bus, mut order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg());
+        let now = Utc::now();
+        engine.orderbooks.insert(Venue::Binance, book(dec!(1999.5), dec!(2000.5), now));
+        engine.resting.insert(
+            Venue::Binance,
+            RestingQuote { bid: Some(dec!(1999.5)), ask: Some(dec!(2001)), size: dec!(0.1), placed_at: now },
+        );
+        // gap down: desired bid ~1998.2 is within a half-spread (1.0) of the held 1999.5? no -
+        // make the gap small enough that the plan holds: best ask 1999.4 < held bid 1999.5
+        engine.orderbooks.insert(Venue::Binance, book(dec!(1999.3), dec!(1999.4), now));
+        engine.quote_venue(Venue::Binance, now).await;
+        let mut bids = Vec::new();
+        while let Ok(cmd) = order_cmd_rx.try_recv() {
+            if let OrderCmd::Place(p) = cmd {
+                if p.side == Side::Buy {
+                    bids.push(p.price);
+                }
+            }
+        }
+        assert_eq!(bids.len(), 1, "crossing held bid must be re-posted");
+        assert!(bids[0] < dec!(1999.4));
     }
 
     #[tokio::test]

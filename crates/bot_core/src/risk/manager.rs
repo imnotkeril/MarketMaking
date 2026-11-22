@@ -15,7 +15,7 @@ use shared_core::types::{BotError, Fill, OrderCmd, PositionState, Side, Venue, V
 use tracing::{error, warn};
 
 use super::kill_switch::KillSwitch;
-use super::limits::{PreTradeCheckInput, RiskLimits, RiskLimitsConfig};
+use super::limits::{DEFAULT_PRICE_COLLAR_BPS, PreTradeCheckInput, RiskLimits, RiskLimitsConfig};
 use super::pnl::PnLAccount;
 use super::position::PositionTracker;
 
@@ -90,6 +90,8 @@ pub struct RiskManager {
     /// Resting orders the router placed and the venue acknowledged, across
     /// all venues: exposure that has not filled yet (H-B13).
     open_orders: Vec<OpenExposure>,
+    /// Max distance of an order price from the mid, in basis points (H-B15).
+    price_collar_bps: Decimal,
 }
 
 /// One resting order's remaining size, tracked for the position check.
@@ -115,7 +117,15 @@ impl RiskManager {
             capital_usd: limits_cfg.capital_usd,
             last_mid: Decimal::ZERO,
             open_orders: Vec::new(),
+            price_collar_bps: DEFAULT_PRICE_COLLAR_BPS,
         }
+    }
+
+    /// Sets the pre-trade price collar (`risk.price_collar_bps`).
+    #[must_use]
+    pub fn with_price_collar_bps(mut self, bps: Decimal) -> Self {
+        self.price_collar_bps = bps;
+        self
     }
 
     /// Price used to mark inventory: `mid` if known, else the last known
@@ -235,6 +245,20 @@ impl RiskManager {
         data_age_ms: u64,
         venue_status: VenueStatus,
     ) -> Result<(), BotError> {
+        self.check_order_with_book(cmd, mid_price, data_age_ms, venue_status, None)
+    }
+
+    /// Like [`Self::check_order`], with the targeted venue's
+    /// `(best_bid, best_ask)` so post-only orders that would cross the touch
+    /// are rejected.
+    pub fn check_order_with_book(
+        &mut self,
+        cmd: &OrderCmd,
+        mid_price: Decimal,
+        data_age_ms: u64,
+        venue_status: VenueStatus,
+        touch: Option<(Decimal, Decimal)>,
+    ) -> Result<(), BotError> {
         // Cancels reduce risk: never gate them (R-03). A stale or down venue is
         // exactly when resting orders must be pulled.
         let OrderCmd::Place(place) = cmd else {
@@ -249,6 +273,10 @@ impl RiskManager {
             net_base: self.position.net_base(),
             order_size_base,
             open_same_side_base: self.open_signed(place.side),
+            order_price: place.price,
+            price_collar_bps: self.price_collar_bps,
+            post_only: place.post_only,
+            touch,
             mid_price,
             daily_pnl_usd,
             current_drawdown_pct: drawdown_pct,
@@ -326,7 +354,7 @@ mod tests {
         assert!(mgr.update_drawdown(dec!(1690.20)) < 0.001); // small profit: new peak
         let dd = mgr.update_drawdown(dec!(1690.80)); // small loss vs that peak
         assert!(dd < 0.001, "drawdown {dd} must be a fraction of capital, not of a $0.1 peak");
-        let cmd = place_cmd(Side::Buy, dec!(0.1));
+        let cmd = place_cmd_at(Side::Buy, dec!(0.1), dec!(1690.80));
         assert!(mgr.check_order(&cmd, dec!(1690.80), 100, VenueStatus::Connected).is_ok());
         assert!(!mgr.kill_switch.is_triggered());
     }
@@ -395,11 +423,15 @@ mod tests {
     }
 
     fn place_cmd(side: Side, size: Decimal) -> OrderCmd {
+        place_cmd_at(side, size, dec!(2000))
+    }
+
+    fn place_cmd_at(side: Side, size: Decimal, price: Decimal) -> OrderCmd {
         OrderCmd::Place(PlaceOrderCmd {
             client_order_id: Uuid::new_v4(),
             venue: Venue::Binance,
             side,
-            price: dec!(2000),
+            price,
             size,
             post_only: true,
         })
@@ -519,12 +551,12 @@ mod tests {
             )
         }
 
-        fn place(venue: Venue, side: Side, size: Decimal) -> (OrderCmd, PlaceOrderCmd) {
+        fn place(venue: Venue, side: Side, size: Decimal, price: Decimal) -> (OrderCmd, PlaceOrderCmd) {
             let p = PlaceOrderCmd {
                 client_order_id: Uuid::new_v4(),
                 venue,
                 side,
-                price: dec!(2000),
+                price,
                 size,
                 post_only: true,
             };
@@ -533,7 +565,7 @@ mod tests {
 
         /// Check a Place and, if approved, register it as resting (what the router does).
         fn submit(mgr: &mut RiskManager, venue: Venue, side: Side, size: Decimal, mid: Decimal, id: &str) -> bool {
-            let (cmd, p) = place(venue, side, size);
+            let (cmd, p) = place(venue, side, size, mid);
             if mgr.check_order(&cmd, mid, 100, VenueStatus::Connected).is_ok() {
                 mgr.track_open(p.venue, p.side, p.size, id);
                 true
@@ -695,7 +727,7 @@ mod tests {
         mgr.on_fill(&buy, dec!(2000));
         // net_usd = -2000, net_base = 1. At mid=1000, equity = 10000 - 2000 + 1000 = 9000
         // daily_pnl = equity - day_start_equity(10000) = -1000, breaches -200 limit.
-        let cmd = place_cmd(Side::Buy, dec!(0.01));
+        let cmd = place_cmd_at(Side::Buy, dec!(0.01), dec!(1000));
         let result = mgr.check_order(&cmd, dec!(1000), 100, VenueStatus::Connected);
         assert!(result.is_err());
         assert!(mgr.kill_switch.is_triggered());

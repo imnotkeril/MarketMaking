@@ -176,7 +176,7 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: cargo test/clippy -D green; test: venue book 600 ms old, CancelAllVenue leaves 0 open orders; test: stale -> fresh never leaves 2 bids on one venue
 
-- [ ] H-B15 · BE · Price collar and post-only cross protection (R-04, R-05; G1). Pre-trade collar abs(price-mid)/mid <= risk.price_collar_bps (config, conservative default, validated) and post-only cross reject (buy >= best_ask, sell <= best_bid) in the router's check with the venue book; engine clamps the final planned bid/ask (incl. held sides) to the touch; paper venue rejects crossing post-only orders.
+- [x] H-B15 · BE · Price collar and post-only cross protection (R-04, R-05; G1). Pre-trade collar abs(price-mid)/mid <= risk.price_collar_bps (config, conservative default, validated) and post-only cross reject (buy >= best_ask, sell <= best_bid) in the router's check with the venue book; engine clamps the final planned bid/ask (incl. held sides) to the touch; paper venue rejects crossing post-only orders.
   owner: backend-dev · model: sonnet · depends: H-R1
   owns: crates/bot_core/src/risk/**, crates/bot_core/src/routing/router.rs, crates/bot_core/src/quoting/engine.rs, crates/bot_core/src/config.rs, config/config.yaml, crates/shared_core/src/venues/paper.rs
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]

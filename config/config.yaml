@@ -102,6 +102,9 @@ risk:
   # Daily loss kill limit = capital x pct ($300 at 0.03).
   daily_loss_pct: "0.03"
   max_drawdown_pct: 0.20
+  # Pre-trade price collar: an order further than this from the venue mid is
+  # rejected (fat-finger / stale-quote guard). Quotes sit ~5-30 bps from mid.
+  price_collar_bps: "50"
 
 paper:
   fees:

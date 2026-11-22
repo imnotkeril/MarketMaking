@@ -165,7 +165,14 @@ impl Router {
             VenueStatus::Connected
         };
 
-        if let Err(err) = self.risk.check_order(&cmd, mid_price, data_age_ms, venue_status) {
+        let touch = self
+            .books
+            .get(venue)
+            .and_then(|b| Some((b.best_bid()?.price, b.best_ask()?.price)));
+        if let Err(err) = self
+            .risk
+            .check_order_with_book(&cmd, mid_price, data_age_ms, venue_status, touch)
+        {
             warn!(venue = %venue, error = %err, "order command rejected by pre-trade check");
             return;
         }
@@ -444,6 +451,47 @@ mod tests {
         let open = router.clients[&Venue::Kraken].get_open_orders().await.expect("open");
         assert_eq!(open.iter().filter(|o| o.side == Side::Buy).count(), 1);
         assert_eq!(open.iter().filter(|o| o.side == Side::Sell).count(), 1);
+    }
+
+    fn paper_router(venue: Venue) -> Router {
+        let (bus, order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let orderbook_rx = bus.subscribe_orderbook();
+        let mut clients: HashMap<Venue, Arc<dyn VenueClient>> = HashMap::new();
+        clients.insert(
+            venue,
+            Arc::new(PaperVenueClient::new(venue, &orderbook_rx, bus.subscribe_trades())),
+        );
+        make_router(bus, order_cmd_rx, clients)
+    }
+
+    #[tokio::test]
+    async fn adv_off_market_price_is_rejected_end_to_end() {
+        let mut router = paper_router(Venue::Binance);
+        seed_book(&mut router, Venue::Binance, dec!(1999), dec!(2001));
+        router.handle_cmd(place_cmd(Venue::Binance, Side::Buy, dec!(3000), dec!(0.1))).await;
+        router.handle_cmd(place_cmd(Venue::Binance, Side::Sell, dec!(1000), dec!(0.1))).await;
+        assert_eq!(open_count(&router, Venue::Binance).await, 0, "3000 / 1000 vs mid 2000 is far outside the collar");
+    }
+
+    #[tokio::test]
+    async fn order_exactly_at_the_collar_passes() {
+        // default collar 50 bps of mid 2000 = 10.0; book 1999/2001
+        let mut router = paper_router(Venue::Binance);
+        seed_book(&mut router, Venue::Binance, dec!(1999), dec!(2001));
+        router.handle_cmd(place_cmd(Venue::Binance, Side::Buy, dec!(1990), dec!(0.1))).await;
+        router.handle_cmd(place_cmd(Venue::Binance, Side::Sell, dec!(2010), dec!(0.1))).await;
+        assert_eq!(open_count(&router, Venue::Binance).await, 2);
+        router.handle_cmd(place_cmd(Venue::Binance, Side::Buy, dec!(1989.99), dec!(0.1))).await;
+        assert_eq!(open_count(&router, Venue::Binance).await, 2, "one cent beyond the collar");
+    }
+
+    #[tokio::test]
+    async fn post_only_that_would_cross_the_touch_is_rejected_by_the_router() {
+        let mut router = paper_router(Venue::Binance);
+        seed_book(&mut router, Venue::Binance, dec!(1999), dec!(2001));
+        router.handle_cmd(place_cmd(Venue::Binance, Side::Buy, dec!(2001), dec!(0.1))).await;
+        router.handle_cmd(place_cmd(Venue::Binance, Side::Sell, dec!(1999), dec!(0.1))).await;
+        assert_eq!(open_count(&router, Venue::Binance).await, 0);
     }
 
     #[tokio::test]

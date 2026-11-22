@@ -155,6 +155,10 @@ pub struct PaperVenueClient {
     orderbook_rx_template: broadcast::Receiver<Orderbook>,
     trade_rx_template: broadcast::Receiver<Trade>,
     latency_tracker: Arc<LatencyTracker>,
+    /// Latest `(best_bid, best_ask)` of this venue's book, kept current by a
+    /// background task; `None` until the first book arrives. Used to reject
+    /// post-only orders that would cross, as a real venue does.
+    touch: Arc<std::sync::Mutex<Option<(Decimal, Decimal)>>>,
 }
 
 impl PaperVenueClient {
@@ -201,9 +205,11 @@ impl PaperVenueClient {
             orderbook_rx_template: orderbook_rx.resubscribe(),
             trade_rx_template: trade_rx.resubscribe(),
             latency_tracker: Arc::new(LatencyTracker::default()),
+            touch: Arc::new(std::sync::Mutex::new(None)),
         };
 
         client.spawn_fill_matcher(trade_rx);
+        client.spawn_touch_tracker(orderbook_rx.resubscribe());
         client
     }
 
@@ -239,6 +245,27 @@ impl PaperVenueClient {
                         debug!(venue = %venue, "trade broadcast closed; fill matcher exiting");
                         break;
                     }
+                }
+            }
+        });
+    }
+
+    /// Spawns the task that keeps `touch` equal to this venue's latest
+    /// best bid / best ask.
+    fn spawn_touch_tracker(&self, mut orderbook_rx: broadcast::Receiver<Orderbook>) {
+        let venue = self.venue;
+        let touch = Arc::clone(&self.touch);
+        tokio::spawn(async move {
+            loop {
+                match orderbook_rx.recv().await {
+                    Ok(book) if book.venue == venue => {
+                        let best = book.best_bid().zip(book.best_ask()).map(|(b, a)| (b.price, a.price));
+                        if let Ok(mut guard) = touch.lock() {
+                            *guard = best;
+                        }
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
@@ -377,6 +404,22 @@ impl VenueClient for PaperVenueClient {
                 venue: self.venue,
                 message: format!("invalid order: size={size}, price={price}"),
             });
+        }
+
+        // A post-only order that would take liquidity is rejected, as on a
+        // real venue (R-05). Unknown book: nothing to compare against.
+        let touch = self.touch.lock().ok().and_then(|g| *g);
+        if let Some((best_bid, best_ask)) = touch {
+            let crosses = match side {
+                Side::Buy => price >= best_ask,
+                Side::Sell => price <= best_bid,
+            };
+            if crosses {
+                return Err(BotError::VenueError {
+                    venue: self.venue,
+                    message: format!("post-only {side:?} at {price} would cross the book {best_bid}/{best_ask}"),
+                });
+            }
         }
 
         let order_id = Uuid::new_v4().to_string();
@@ -542,6 +585,39 @@ mod tests {
         let (trade_tx, trade_rx) = broadcast::channel(16);
         let client = PaperVenueClient::new(venue, &ob_rx, trade_rx);
         (client, ob_tx, trade_tx)
+    }
+
+    fn make_book(venue: Venue, bid: Decimal, ask: Decimal) -> Orderbook {
+        Orderbook {
+            venue,
+            bids: vec![crate::types::Level::new(bid, dec!(1))],
+            asks: vec![crate::types::Level::new(ask, dec!(1))],
+            timestamp: Utc::now(),
+            sequence: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn crossing_post_only_orders_are_rejected_like_a_real_venue() {
+        let (client, ob_tx, _trade_tx) = make_client(Venue::Binance);
+        ob_tx.send(make_book(Venue::Binance, dec!(1999), dec!(2001))).unwrap();
+        // another venue's book must not matter
+        ob_tx.send(make_book(Venue::Kraken, dec!(1), dec!(2))).unwrap();
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+
+        // buy at/through the best ask and sell at/through the best bid cross
+        assert!(client.place_limit_order(Side::Buy, dec!(1), dec!(2001), true).await.is_err());
+        assert!(client.place_limit_order(Side::Buy, dec!(1), dec!(2005), true).await.is_err());
+        assert!(client.place_limit_order(Side::Sell, dec!(1), dec!(1999), true).await.is_err());
+        assert!(client.place_limit_order(Side::Sell, dec!(1), dec!(1990), true).await.is_err());
+        assert!(client.get_open_orders().await.unwrap().is_empty());
+
+        // resting orders just inside the touch are accepted
+        assert!(client.place_limit_order(Side::Buy, dec!(1), dec!(2000.99), true).await.is_ok());
+        assert!(client.place_limit_order(Side::Sell, dec!(1), dec!(1999.01), true).await.is_ok());
+        assert_eq!(client.get_open_orders().await.unwrap().len(), 2);
     }
 
     #[tokio::test]

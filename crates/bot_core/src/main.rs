@@ -485,7 +485,8 @@ fn build_risk_manager(cfg: &AppConfig, bus: &Bus, restored_fills: &[Fill]) -> Ri
             stale_threshold_ms: cfg.market_data.stale_threshold_ms,
         },
         KillSwitch::new(Arc::clone(&bus.kill_switch)),
-    );
+    )
+    .with_price_collar_bps(cfg.risk.price_collar_bps);
     restore::replay_fills(&mut risk, restored_fills);
     risk
 }
