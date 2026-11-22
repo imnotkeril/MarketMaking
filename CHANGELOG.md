@@ -4,6 +4,9 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+### Added
+- GitHub polish: README with banner, badges, highlights, architecture diagram and screenshot grid (`docs/img/`); `CONTRIBUTING.md`, `SECURITY.md`, issue and pull request templates, Dependabot config, CI workflow (`.github/`).
+
 ## [0.2.0] - 2026-11-23
 
 Hardening sprint and review fixes (2026-11-22 to 2026-11-23). State at the end: paper-ready, not live-ready (no testnet run, no 14-day paper stage, no backtest-live parity; paper fills are optimistic because there is no queue position). QA verdict GREEN for paper scope: `cargo test --workspace` 364 passed, clippy `-D warnings`, dashboard `tsc` / `next lint` / `next build` clean (`docs/QA.md`).

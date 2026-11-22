@@ -282,7 +282,7 @@ Run in order; `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . 
   owner: devops · model: sonnet · owns: docs/RELEASE.md, docs/ROLLOUT.md
   uses: [skill:ship-local, skill:verification-before-completion]
   check: checklist ticked with evidence; gitleaks clean
-- [ ] H-G1 · DEVOPS · GitHub polish (process/release.md step 7; repo already on GitHub) via routers/tasks/repo-polish.md: audit → polish → audit. Every push / PR / merge / release / repo-settings change needs its own user yes.
+- [x] H-G1 · DEVOPS · GitHub polish (process/release.md step 7; repo already on GitHub) via routers/tasks/repo-polish.md: audit → polish → audit. Every push / PR / merge / release / repo-settings change needs its own user yes.
   owner: devops + tech-writer · model: sonnet · owns: README.md, docs/img/, community files, CHANGELOG.md
   uses: [skill:repo-polish, skill:verification-before-completion]
   check: `node E:/Main/Dev/coding-brain/scripts/repo-audit.mjs --project .` 0 FAIL
