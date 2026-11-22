@@ -53,7 +53,6 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 - [x] H-B15 (2026-11-22) price collar + post-only cross protection (R-04, R-05) - new config risk.price_collar_bps (default 50, validated > 0, in config/config.yaml; RiskManager::with_price_collar_bps wired in main.rs build_risk_manager); RiskLimits rejects Place with |price-mid|/mid > collar (exactly at it passes, price <= 0 rejected) and post-only buy >= best ask / sell <= best bid, router passes the venue touch via check_order_with_book; engine clamp_to_touch on the final planned pair (held sides included) and re-posts a held side that the market gapped through; paper venue tracks its book and rejects crossing post-only orders; tests: limits collar/cross, router adv_off_market_price_is_rejected_end_to_end (3000 vs 1999/2001), order_exactly_at_the_collar_passes, engine adv_held_bid_after_a_gap_is_never_above_the_best_ask (fails without the clamp), paper crossing_post_only_orders_are_rejected, config default/validation; cargo test bot_core 205 / dashboard_api 18 / shared_core 35 green, clippy -D clean. Note: main.rs (one line) edited outside owns, needed to wire the config key.
 
 ## Next (in plan.md order; step-brief before each)
-- [ ] H-B13 H-B14 H-B15 P1 fixes (resting exposure + reduce-only, ungated cancels, price collar)
 - [ ] H-B16 persistent kill + auto triggers (P1)
 - [ ] H-B17..H-B19 (P2, user decides)
 - [ ] H-F7 dashboard QA observations (fills feed sides, BTC pnl curve, header notional, 5000 cap)
