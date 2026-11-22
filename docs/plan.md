@@ -231,6 +231,24 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   uses: [skill:systematic-debugging, skill:verification-before-completion]
   check: dashboard tsc/lint/build; headless screenshots of TopBar at 375/768/1440/1600 show all controls; keyboard: Tab stays inside the PIN modal, Esc closes, focus returns to the opener; D-05 root cause stated with evidence
 
+- [ ] H-B20 · BE · Kill path never waits on the DB and never drops fills (R-20, R-21; G2). Raise the flag and start cancel-until-flat immediately; persist concurrently with a 2 s timeout + retry + CRITICAL alert; keep venue fill forwarding alive while killed (only command handling stops); reconciler exits via select on kill; pool acquire_timeout ~2 s; CREATED insert under a short timeout (fail = not sent); ACK/CANCEL events off the hot path.
+  owner: backend-dev · model: opus · depends: -
+  owns: crates/bot_core/src/main.rs, crates/bot_core/src/routing/router.rs, crates/bot_core/src/routing/reconciler.rs, crates/bot_core/src/persistence/db.rs, crates/bot_core/src/persistence/order_events.rs, crates/dashboard_api/src/halt.rs
+  uses: [skill:test-driven-development, skill:systematic-debugging, skill:verification-before-completion, rule:tests]
+  check: cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings; red-first tests: fill after kill reaches fill_persist_tx; KillStore with a 30 s save -> flag + first cancel pass < 200 ms
+
+- [ ] H-B21 · BE · Persist and restore risk baselines (R-22; G1). Day-start equity (at the UTC rollover) and equity peak per symbol stored (risk_state row or last pnl_snapshot before midnight) and restored on restart and on clear-kill resume, instead of the carry's cost basis.
+  owner: backend-dev · model: sonnet · depends: -
+  owns: crates/bot_core/src/restore.rs, crates/bot_core/src/risk/manager.rs, crates/bot_core/src/persistence/**, migrations/**, crates/bot_core/src/main.rs
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: cargo test/clippy -D green; the two adv_r2_restart_* tests (correctness-r2.md) inverted and red before the fix; restart mid-day keeps the same daily P&L and drawdown as a continuous run
+
+- [ ] H-B22 · BE · Supervisor into the lib with tests (R-23, R-24; G2, G5). Move Supervisor/TradingTasks/trip_kill to bot_core::supervisor with injected KillStore, clients and task factory; drain order_cmd_rx before respawn; tests: persisted kill -> no trading task; kill -> row written + venues flat; clear-kill -> exactly one router/engine/reconciler; resume reconcile mismatch -> halted; drift / all-down trigger -> persisted halt; queued pre-kill Place not sent after respawn.
+  owner: backend-dev · model: opus · depends: H-B20
+  owns: crates/bot_core/src/supervisor.rs (new), crates/bot_core/src/lib.rs, crates/bot_core/src/main.rs, crates/bot_core/src/bus.rs
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: cargo test/clippy -D green; mutations M25-M28 (correctness-r2.md) now killed
+
 ## Workflow close-out (router finance/trading-live steps 6-9, then repo-polish)
 Run in order; `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --task <id>` before each. Paper only: the release step (live rollout, G6) is NOT reached; the project ends "paper-ready".
 

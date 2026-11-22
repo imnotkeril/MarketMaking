@@ -153,3 +153,11 @@ P2/P3 not covered above (R-09, R-16, R-18, R-19): fold into H-B13/H-B16 if cheap
 - **Risk checks on cancels**: running the full pre-trade check (stale data, venue health, kill) on Cancel/CancelAll refuses the cancel exactly when the venue goes stale, leaving orders resting; if the engine then forgets them and re-posts, two pairs rest = double send. Cancels must bypass every gate. (2026-11-22, MarketMaking H-R1)
 - **Per-order position check ignores resting orders**: `abs(net + order) <= max` per order lets N venues x held passive sides fill past the limit; and once over, the same formula refuses the reducing side. Count open same-side orders and always allow reduce-only. (2026-11-22, H-R1)
 - **Touch clamp on desired prices does not cover held sides**: a passive requote that keeps an old price can re-post it through the touch after a gap; clamp the final order prices, not the targets. (2026-11-22, H-R1)
+
+
+## Round 2 (2026-11-23) — merged summary
+Three independent reviewers on HEAD after H-B13..H-F7: `docs/review/correctness-r2.md` (reviewer, opus), `docs/review/security-r2.md` (security-reviewer, opus), `docs/review/design-r2.md` (design-reviewer, sonnet).
+- Correctness: P0 0 / P1 4 (R-20 fills lost during kill, R-21 kill waits on DB, R-22 daily-loss baseline after restart, R-23 kill/resume wiring untested) / P2 7 / P3 6; round-1 closed 14, partial 2, open 3; mutation check 25/36 guards caught. Tasks H-B20, H-B21, H-B22.
+- Security: P0 0 / P1 2 (S-01 permissive CORS + committed JWT secret + PIN 000000 → any website controls the bots; S-02 all ports on 0.0.0.0 with default creds) / P2 5 / P3 3. Tasks H-S1, H-S2 (S-02 fixed in 868b2cb).
+- Design: P0 0 / P1 2 (D-01 TopBar clipped, D-02 modal focus) / P2 11 / P3 4. Task H-F9 (fixed in 43b046d, incl. D-05 waterfall sign bug).
+Gate table (paper scope): G1 PARTIAL, G2 FAIL, G3 PASS(paper), G5 PARTIAL, G8 PASS(paper), G9 FAIL until H-S1, G10 PARTIAL; G0 G4 G6 G7 G11 N/A. Exit (P0 = P1 = 0) not yet met: open H-B20, H-B21, H-B22, H-S1.

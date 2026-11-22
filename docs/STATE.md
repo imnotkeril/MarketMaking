@@ -67,6 +67,8 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 - [x] build/H-F9 Design r2 P1: TopBar wraps (no clipping at 375/768/1440/1600, Net PnL/Position/PAUSE/KILL/Clear kill pinned), ConfirmModal portal + inert background + Tab trap + focus return + Esc, P&L waterfall sign fix (frontend negated already-signed backend values and double-counted fees; backend verified correct: net = spread+inventory+adverse) - tsc/lint/build green, Playwright rects in viewport, keyboard trap verified, waterfall rows sum to Net (ETH -84.87, BTC -6.59)
 - [x] build/H-S2 Loopback-only ports and no default infra creds (S-02): every published port now 127.0.0.1 (docker compose config + ps), POSTGRES_PASSWORD/GRAFANA_PASSWORD/REDIS_PASSWORD required via ${VAR:?}, redis requirepass (REDIS_URL carries it, no Rust change), new random values in gitignored .env and applied in place (ALTER USER, grafana cli reset; volumes kept) - both /api/health halted:false, new fills ETH 6746->6774 and BTC 1374->1435, dashboard 200, grafana new pw 200 / admin:admin 401
 
+- [x] brief/review - 9 items read; review r2 (2026-11-23): correctness P1 4 / security P1 2 / design P1 2, merged in docs/REVIEW.md 'Round 2'; H-F9 (43b046d) and H-S2 (868b2cb) fixed 3 of the P1s; Postgres/Grafana/Redis passwords rotated into local .env
+
 ## Next (in plan.md order; step-brief before each)
-- [ ] review re-run (step review): reviewer + security-reviewer + design-reviewer in parallel → docs/REVIEW.md round 2
+- [ ] review r2 P1 fixes in order: H-B20 (opus) → H-B21 → H-B22 (opus) → H-S1; then re-verify the P1s (reviewer) and decide P2s with the user
 - [ ] then H-Q1 qa → H-D1 docs → H-P1 release-prep (paper-ready) → H-G1 repo-polish
