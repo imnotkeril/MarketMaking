@@ -104,7 +104,9 @@ pub struct RequoteInput {
 ///   (market moved away; tighten back to the target spread),
 /// - the market ran through it without a fill: desired is less aggressive by
 ///   more than a full half-spread,
-/// - the size changed or the quote is older than `max_life_ms`.
+/// - the quote is older than `max_life_ms` (both sides re-centred).
+///
+/// A size change alone re-sends both sides at the prices chosen above.
 ///
 /// Re-centring both sides every cycle keeps the quotes a constant
 /// half-spread from mid, so a print could only reach them on a move larger
@@ -116,7 +118,7 @@ pub fn plan_requote(input: &RequoteInput, resting: Option<&RestingQuote>) -> Opt
         return Some(desired);
     };
     let age_ms = (input.now - r.placed_at).num_milliseconds();
-    if r.size != input.size || age_ms > i64::try_from(input.max_life_ms).unwrap_or(i64::MAX) {
+    if age_ms > i64::try_from(input.max_life_ms).unwrap_or(i64::MAX) {
         return Some(desired);
     }
     let bid = match r.bid {
@@ -130,7 +132,9 @@ pub fn plan_requote(input: &RequoteInput, resting: Option<&RestingQuote>) -> Opt
     if bid >= ask {
         return Some(desired);
     }
-    if r.bid == Some(bid) && r.ask == Some(ask) {
+    // A size change (regime flip) re-sends at the passive prices: re-centring
+    // here would reset the side the market is moving toward every few seconds.
+    if r.size == input.size && r.bid == Some(bid) && r.ask == Some(ask) {
         None
     } else {
         Some((bid, ask))
@@ -571,6 +575,21 @@ mod tests {
             plan_requote(&input(dec!(1999), dec!(2001), now), Some(&r)),
             Some((dec!(1999), dec!(2001)))
         );
+    }
+
+    #[test]
+    fn requote_size_change_keeps_passive_prices() {
+        // Regime flips change size_mult every few seconds; re-centring on a
+        // size change would throw away the passive side's progress (H-B7b).
+        let now = Utc::now();
+        let r = resting(dec!(1999), dec!(2001), now);
+        let mut inp = input(dec!(1998.5), dec!(2000.5), now);
+        inp.size = dec!(0.05);
+        assert_eq!(plan_requote(&inp, Some(&r)), Some((dec!(1999), dec!(2000.5))));
+        // unchanged prices still re-send so the new size reaches the book
+        let mut same = input(dec!(1999), dec!(2001), now);
+        same.size = dec!(0.05);
+        assert_eq!(plan_requote(&same, Some(&r)), Some((dec!(1999), dec!(2001))));
     }
 
     #[test]

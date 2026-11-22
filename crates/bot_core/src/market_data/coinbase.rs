@@ -142,9 +142,10 @@ fn handle_trades(bus: &Bus, events: &[serde_json::Value]) {
             continue;
         };
         for raw in trades_event.trades {
+            // `side` is the maker's side; Trade.side is the aggressor's.
             let side = match raw.side.as_str() {
-                "BUY" => Side::Buy,
-                "SELL" => Side::Sell,
+                "BUY" => Side::Sell,
+                "SELL" => Side::Buy,
                 _ => continue,
             };
             let Ok(price) = raw.price.parse::<Decimal>() else { continue };
@@ -321,21 +322,25 @@ mod tests {
     }
 
     #[test]
-    fn handle_trades_parses_buy_and_sell() {
+    fn handle_trades_maps_maker_side_to_aggressor() {
+        // Coinbase `market_trades.side` is the MAKER side (verified live:
+        // BUY prints at the best bid, SELL at the best ask). Trade.side is the
+        // aggressor, so BUY -> Sell and SELL -> Buy.
         let (bus, _, _) = Bus::new();
         let mut rx = bus.subscribe_trades();
         let events = vec![serde_json::json!({
-            "trades": [{
-                "trade_id": "123",
-                "price": "2978.40",
-                "size": "1.5",
-                "side": "BUY",
-                "time": "2024-01-01T00:00:00.000000Z"
-            }]
+            "trades": [
+                { "trade_id": "123", "price": "2978.40", "size": "1.5", "side": "BUY",
+                  "time": "2024-01-01T00:00:00.000000Z" },
+                { "trade_id": "124", "price": "2978.50", "size": "0.2", "side": "SELL",
+                  "time": "2024-01-01T00:00:00.000000Z" }
+            ]
         })];
         handle_trades(&bus, &events);
-        let trade = rx.try_recv().expect("trade sent");
-        assert_eq!(trade.side, Side::Buy);
-        assert_eq!(trade.price, dec!(2978.40));
+        let hit_bid = rx.try_recv().expect("trade sent");
+        assert_eq!(hit_bid.side, Side::Sell);
+        assert_eq!(hit_bid.price, dec!(2978.40));
+        let lifted_ask = rx.try_recv().expect("trade sent");
+        assert_eq!(lifted_ask.side, Side::Buy);
     }
 }

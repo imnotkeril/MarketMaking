@@ -21,6 +21,8 @@ On a rate-limit cut or new session: read this file, then `docs/plan.md` (section
 - [x] H-B7 zero fills (2026-11-22): root cause = quoting engine never placed orders (only Quote msgs + cancels); now places post-only bid/ask with passive requote rule, fills clear the side — commit 242704c; cargo build/test (197)/clippy -D green; bots rebuilt: 6 ETH paper fills within ~5 s (was 0 ever)
 
 ## Next
-- [ ] Docker engine was found stopped after H-B7 verify: start Docker Desktop, `docker compose up -d`, check fills for both pairs (`select symbol, side, count(*) from fills group by 1,2`), watch P&L/Fills panels fill in
+- [x] H-B7b steady-state fills (2026-11-22): after H-B7 only startup sweeps filled (1 order in a whole run). Root causes: Coinbase trade side is the maker side (verified live, parser used it as aggressor) + plan_requote re-centred on every regime size change. Fixed both; 198 tests / clippy -D green; rebuilt bots: ETH ask swept and filled 0.455 within 40 s
+- [ ] H-B9 risk kill fires spuriously once fills flow: zero-capital drawdown (ETH killed at drawdown=8.24 with $0.04 loss) + mid=0 equity on startup cancels (BTC killed at boot, "daily loss" $1303 from restored long). Both bots are KILLED now (paper)
+- note: docker VM clock ~8 s behind exchange timestamps (kill logged 09:35:14, fill exchange-ts 09:35:22); quoting stale check uses exchange ts → age clamps to 0
 - [ ] User decisions: (1) allow kill + restart test on the running bots (H-V1 remainder, now meaningful with fills); (2) push develop to GitHub
 - [ ] H-B8 drawdown in position message
