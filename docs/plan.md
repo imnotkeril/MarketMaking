@@ -200,7 +200,7 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: cargo test/clippy -D green; test: every Place has a CREATED row before the venue call; duplicate client id rejected
 
-- [ ] H-B19 · BE · Clock offset and day rollover (R-14, R-07, R-08, R-17; G8). Measure local vs exchange offset (median of event time vs receive time), log at start, publish as metric, halt above threshold; UTC-midnight reset of day-start equity and daily P&L in both RiskManagers; publisher ignores mids older than stale_threshold_ms; signal windows use receive time.
+- [x] H-B19 · BE · Clock offset and day rollover (R-14, R-07, R-08, R-17; G8). Measure local vs exchange offset (median of event time vs receive time), log at start, publish as metric, halt above threshold; UTC-midnight reset of day-start equity and daily P&L in both RiskManagers; publisher ignores mids older than stale_threshold_ms; signal windows use receive time.
   owner: backend-dev · model: sonnet · depends: H-B16
   owns: crates/bot_core/src/main.rs, crates/bot_core/src/risk/**, crates/bot_core/src/market_data/**, crates/bot_core/src/signals/**
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]

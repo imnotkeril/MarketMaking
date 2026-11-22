@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use bot_core::bus::{Bus, FillPersistReceiver, OrderCmdReceiver};
 use bot_core::config::AppConfig;
-use bot_core::market_data;
+use bot_core::market_data::{self, ClockOffsetEstimator, FreshMids};
 use bot_core::persistence::db;
 use bot_core::persistence::order_events::{OrderEventSink, PgOrderEventSink};
 use bot_core::persistence::PersistenceWriter;
@@ -45,6 +45,13 @@ const CUM_DELTA_NORMALIZATION: f64 = 10_000.0;
 const RECONCILER_MAX_ORDER_AGE_SECS: i64 = 60;
 /// Cadence for the regime classification task (§2.2: 1s interval).
 const REGIME_INTERVAL_MS: u64 = 1000;
+/// Clock drift (|local - exchange| median, ms) above which trading halts (G8).
+/// Override with `MM_MAX_CLOCK_DRIFT_MS`.
+const DEFAULT_MAX_CLOCK_DRIFT_MS: i64 = 30_000;
+/// How often the clock monitor evaluates the offset.
+const CLOCK_CHECK_INTERVAL_SECS: u64 = 5;
+/// How often the measured offset is logged after the first measurement.
+const CLOCK_LOG_INTERVAL_SECS: u64 = 60;
 /// How often the kill watcher polls the kill flag.
 const KILL_POLL_INTERVAL_MS: u64 = 100;
 /// How long the supervisor waits for quoting/router/reconciler to exit on their
@@ -150,6 +157,9 @@ async fn main() -> anyhow::Result<()> {
 
     // 10. Position / P&L publisher + risk kill triggers (§5.6/§8.3)
     spawn_risk_publisher(&cfg, &bus, &restored, halt.clone());
+
+    // 10b. Clock offset monitor (G8, R-14): measure, log, halt on drift.
+    spawn_clock_monitor(&bus, halt.clone());
 
     // 11. Venue health sampler (Page 6) + all-venues-down kill (R-13)
     spawn_health_sampler(&cfg, &bus, &clients, halt.clone());
@@ -711,21 +721,16 @@ fn spawn_risk_publisher(
         capital_usd: to_f64(cfg.risk.capital_usd),
     };
     let max_drawdown = cfg.risk.max_drawdown_pct;
+    let stale_ms = cfg.market_data.stale_threshold_ms;
     let bus = bus.clone();
 
     tokio::spawn(async move {
         let mut fill_rx = bus.subscribe_fills();
         let mut orderbook_rx = bus.subscribe_orderbook();
         let mut timer = tokio::time::interval(Duration::from_secs(1));
-        let mut mids: HashMap<Venue, Decimal> = HashMap::new();
-
-        let agg_mid = |mids: &HashMap<Venue, Decimal>| -> Decimal {
-            if mids.is_empty() {
-                return Decimal::ZERO;
-            }
-            let sum: Decimal = mids.values().copied().sum();
-            sum / Decimal::from(mids.len())
-        };
+        // Mids carry their local receive time: a venue whose feed died stops
+        // counting after `stale_threshold_ms` instead of skewing the mark (R-08).
+        let mut mids = FreshMids::new();
 
         loop {
             // Keep publishing position/P&L after a kill so the dashboard shows
@@ -736,23 +741,25 @@ fn spawn_risk_publisher(
             tokio::select! {
                 Ok(orderbook) = orderbook_rx.recv() => {
                     if let Some(mid) = orderbook.mid_price() {
-                        mids.insert(orderbook.venue, mid);
+                        mids.update(orderbook.venue, mid, Utc::now());
                     }
                 }
                 Ok(fill) = fill_rx.recv() => {
-                    let mid = mids.get(&fill.venue).copied().unwrap_or(fill.price);
+                    let now = Utc::now();
+                    let mid = mids.fresh_mid(fill.venue, now, stale_ms).unwrap_or(fill.price);
                     risk.on_fill(&fill, mid);
-                    let _ = risk.update_drawdown(agg_mid(&mids).max(mid));
+                    let _ = risk.update_drawdown(mids.aggregate(now, stale_ms).max(mid));
                     let _ = bus.position_tx.send(risk.position_snapshot());
                 }
                 _ = timer.tick() => {
-                    let mid = agg_mid(&mids);
+                    let mid = mids.aggregate(Utc::now(), stale_ms);
                     if mid <= Decimal::ZERO {
                         continue;
                     }
                     let drawdown = risk.update_drawdown(mid);
                     let pnl = risk.pnl_snapshot(mid);
-                    let daily_loss = -to_f64(pnl.net);
+                    // Equity-based and re-based at UTC midnight (R-07).
+                    let daily_loss = -to_f64(risk.daily_pnl(mid));
 
                     let _ = bus.position_tx.send(risk.position_snapshot());
                     let _ = bus.pnl_tx.send(pnl);
@@ -786,6 +793,62 @@ fn spawn_risk_publisher(
             }
         }
         info!("risk publisher stopped");
+    });
+}
+
+/// Estimates the local-vs-exchange clock offset from trade timestamps (G8,
+/// R-14): logs it once measured and then every minute, announces it as an
+/// Info alert, and halts (persisted) when it exceeds the drift limit.
+fn spawn_clock_monitor(bus: &Bus, halt: HaltState) {
+    let max_drift_ms = std::env::var("MM_MAX_CLOCK_DRIFT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(DEFAULT_MAX_CLOCK_DRIFT_MS);
+    let bus = bus.clone();
+
+    tokio::spawn(async move {
+        info!(max_drift_ms, "clock monitor started");
+        let mut trade_rx = bus.subscribe_trades();
+        let mut timer = tokio::time::interval(Duration::from_secs(CLOCK_CHECK_INTERVAL_SECS));
+        let mut estimator = ClockOffsetEstimator::new();
+        let mut announced = false;
+        let mut last_log = std::time::Instant::now();
+
+        loop {
+            if bus.is_shutdown() {
+                break;
+            }
+            tokio::select! {
+                Ok(trade) = trade_rx.recv() => {
+                    estimator.observe(trade.venue, trade.timestamp, Utc::now());
+                }
+                _ = timer.tick() => {
+                    let Some(offset) = estimator.offset_ms() else { continue };
+                    if !announced {
+                        announced = true;
+                        info!(offset_ms = offset, "clock offset measured (local minus exchange)");
+                        let _ = bus.alert_tx.send(Alert {
+                            severity: AlertSeverity::Info,
+                            kind: AlertKind::System,
+                            venue: None,
+                            message: format!("clock offset vs exchange: {offset} ms (halt above {max_drift_ms} ms)"),
+                            timestamp: Utc::now(),
+                        });
+                    } else if last_log.elapsed() >= Duration::from_secs(CLOCK_LOG_INTERVAL_SECS) {
+                        last_log = std::time::Instant::now();
+                        info!(offset_ms = offset, "clock offset (local minus exchange)");
+                    }
+                    if let Some(reason) = estimator.drift_breach(max_drift_ms) {
+                        if !bus.is_killed() && !bus.is_shutdown() {
+                            error!(%reason, "clock drift above limit, triggering kill switch");
+                            trip_kill(&bus, &halt, reason, "Clock drift above limit - KILL").await;
+                        }
+                    }
+                }
+            }
+        }
+        info!("clock monitor stopped");
     });
 }
 

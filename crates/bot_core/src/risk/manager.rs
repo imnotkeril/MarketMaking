@@ -9,7 +9,9 @@
 //! and publishes [`PositionState`]/[`PnLState`] on their broadcast
 //! channels.
 
-use chrono::Utc;
+use std::sync::Arc;
+
+use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use shared_core::types::{BotError, Fill, OrderCmd, PositionState, Side, Venue, VenueStatus};
 use tracing::{error, warn};
@@ -92,7 +94,13 @@ pub struct RiskManager {
     open_orders: Vec<OpenExposure>,
     /// Max distance of an order price from the mid, in basis points (H-B15).
     price_collar_bps: Decimal,
+    /// UTC clock (injectable for tests) and the UTC day the daily window belongs to.
+    clock: Clock,
+    day: NaiveDate,
 }
+
+/// Source of the current UTC time.
+pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 
 /// One resting order's remaining size, tracked for the position check.
 struct OpenExposure {
@@ -118,7 +126,37 @@ impl RiskManager {
             last_mid: Decimal::ZERO,
             open_orders: Vec::new(),
             price_collar_bps: DEFAULT_PRICE_COLLAR_BPS,
+            clock: Arc::new(Utc::now),
+            day: Utc::now().date_naive(),
         }
+    }
+
+    /// Replaces the UTC clock used for the day rollover (tests).
+    #[must_use]
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.day = clock().date_naive();
+        self.clock = clock;
+        self
+    }
+
+    /// UTC-midnight rollover (R-07): on the first event of a new UTC day the
+    /// P&L account restarts and the day-start equity becomes the current
+    /// equity, so yesterday's loss no longer counts against today's limit.
+    /// Inventory carries over; the drawdown peak is not a daily figure.
+    fn roll_day_if_needed(&mut self, mid: Decimal) {
+        let today = (self.clock)().date_naive();
+        if today != self.day {
+            self.day = today;
+            self.pnl = PnLAccount::new();
+            let equity = self.equity(mid);
+            self.drawdown.reset_day(equity);
+        }
+    }
+
+    /// Daily P&L in USD against the day-start equity, marked at `mid`.
+    #[must_use]
+    pub fn daily_pnl(&self, mid: Decimal) -> Decimal {
+        self.drawdown.daily_pnl(self.equity(mid))
     }
 
     /// Sets the pre-trade price collar (`risk.price_collar_bps`).
@@ -193,6 +231,7 @@ impl RiskManager {
     /// (for spread-capture attribution, §5.6).
     pub fn on_fill(&mut self, fill: &Fill, mid_at_fill: Decimal) {
         self.observe_mid(mid_at_fill);
+        self.roll_day_if_needed(mid_at_fill);
         self.apply_fill_to_open(fill);
         let match_result = self.position.apply_fill(fill);
         self.pnl.on_fill(fill, match_result.realized_pnl, mid_at_fill);
@@ -238,6 +277,7 @@ impl RiskManager {
     /// fraction.
     pub fn update_drawdown(&mut self, mid_price: Decimal) -> f64 {
         self.observe_mid(mid_price);
+        self.roll_day_if_needed(mid_price);
         self.drawdown.update(self.equity(mid_price))
     }
 
@@ -430,6 +470,82 @@ mod tests {
 
     fn manager() -> RiskManager {
         RiskManager::new(limits_cfg(), KillSwitch::new(Arc::new(AtomicBool::new(false))))
+    }
+
+    // ---- H-B19: UTC-midnight rollover of the daily window (R-07) ----
+
+    type TestClock = Arc<std::sync::Mutex<DateTime<Utc>>>;
+
+    fn manager_with_clock() -> (RiskManager, TestClock) {
+        let start = DateTime::parse_from_rfc3339("2026-11-20T23:30:00Z").unwrap().with_timezone(&Utc);
+        let now: TestClock = Arc::new(std::sync::Mutex::new(start));
+        let handle = Arc::clone(&now);
+        let mgr = manager().with_clock(Arc::new(move || *handle.lock().unwrap()));
+        (mgr, now)
+    }
+
+    fn advance(now: &TestClock, hours: i64) {
+        let mut g = now.lock().unwrap();
+        *g += chrono::Duration::hours(hours);
+    }
+
+    #[test]
+    fn should_not_count_day_one_loss_on_day_two() {
+        // Limit: 2% of 10k = $200. Day 1: long 1 @ 2000 marked at 1850 = -150.
+        let (mut mgr, now) = manager_with_clock();
+        mgr.on_fill(&fill_at(Side::Buy, dec!(1), dec!(2000)), dec!(2000));
+        let _ = mgr.update_drawdown(dec!(1850));
+        assert_eq!(mgr.daily_pnl(dec!(1850)), dec!(-150));
+
+        // Next UTC day: first tick re-bases the window at 1850, then -100 more.
+        advance(&now, 2);
+        let _ = mgr.update_drawdown(dec!(1850));
+        assert_eq!(mgr.daily_pnl(dec!(1850)), Decimal::ZERO);
+        let cmd = place_cmd_at(Side::Sell, dec!(0.1), dec!(1750));
+        assert!(
+            mgr.check_order(&cmd, dec!(1750), 100, VenueStatus::Connected).is_ok(),
+            "day-2 loss of 100 is under the 200 limit"
+        );
+        assert_eq!(mgr.daily_pnl(dec!(1750)), dec!(-100));
+    }
+
+    #[test]
+    fn should_still_reject_cumulative_loss_within_the_same_day() {
+        // Same moves without a day change: -150 then -100 more = -250 > 200.
+        let (mut mgr, _now) = manager_with_clock();
+        mgr.on_fill(&fill_at(Side::Buy, dec!(1), dec!(2000)), dec!(2000));
+        let _ = mgr.update_drawdown(dec!(1850));
+        let cmd = place_cmd_at(Side::Sell, dec!(0.1), dec!(1750));
+        let err = mgr.check_order(&cmd, dec!(1750), 100, VenueStatus::Connected).unwrap_err();
+        assert!(matches!(err, BotError::RiskLimitBreached { ref limit, .. } if limit == "daily_loss_pct"));
+    }
+
+    #[test]
+    fn should_reset_published_pnl_window_at_rollover() {
+        let (mut mgr, now) = manager_with_clock();
+        mgr.on_fill(&Fill { fee: dec!(2), ..fill_at(Side::Buy, dec!(1), dec!(2000)) }, dec!(2000));
+        mgr.on_fill(&fill_at(Side::Sell, dec!(1), dec!(1990)), dec!(1990));
+        assert_eq!(mgr.pnl_snapshot(dec!(1990)).realized, dec!(-10));
+        advance(&now, 2);
+        let _ = mgr.update_drawdown(dec!(1990));
+        let pnl = mgr.pnl_snapshot(dec!(1990));
+        assert_eq!(pnl.realized, Decimal::ZERO);
+        assert_eq!(pnl.fees_paid, Decimal::ZERO);
+        // Position survives the rollover.
+        mgr.on_fill(&fill_at(Side::Buy, dec!(1), dec!(1990)), dec!(1990));
+        assert_eq!(mgr.position_snapshot().net_eth, dec!(1));
+    }
+
+    #[test]
+    fn should_attribute_the_fill_that_crosses_midnight_to_the_new_day() {
+        let (mut mgr, now) = manager_with_clock();
+        mgr.on_fill(&fill_at(Side::Buy, dec!(2), dec!(2000)), dec!(2000));
+        mgr.on_fill(&fill_at(Side::Sell, dec!(1), dec!(1950)), dec!(1950)); // day 1: -50
+        assert_eq!(mgr.pnl_snapshot(dec!(1950)).realized, dec!(-50));
+        advance(&now, 2);
+        // First event of day 2 closes the other lot at a loss of 30.
+        mgr.on_fill(&fill_at(Side::Sell, dec!(1), dec!(1970)), dec!(1970));
+        assert_eq!(mgr.pnl_snapshot(dec!(1970)).realized, dec!(-30));
     }
 
     fn place_cmd(side: Side, size: Decimal) -> OrderCmd {
