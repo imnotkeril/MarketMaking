@@ -278,7 +278,7 @@ Run in order; `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . 
   owner: tech-writer · model: sonnet · owns: README.md, docs/RUNBOOK.md, CHANGELOG.md
   uses: [skill:verification-before-completion]
   check: each documented command's output pasted; runbook dry-run on paper
-- [ ] H-P1 · DEVOPS · Router step 9 release-prep, paper-ready only: gitleaks scan (G9), `.env.example` complete, docs/ROLLOUT.md stage ledger (stage 1 paper; no live stage), kill-switch dry-run on paper, alert route test, version bump.
+- [x] H-P1 · DEVOPS · Router step 9 release-prep, paper-ready only: gitleaks scan (G9), `.env.example` complete, docs/ROLLOUT.md stage ledger (stage 1 paper; no live stage), kill-switch dry-run on paper, alert route test, version bump.
   owner: devops · model: sonnet · owns: docs/RELEASE.md, docs/ROLLOUT.md
   uses: [skill:ship-local, skill:verification-before-completion]
   check: checklist ticked with evidence; gitleaks clean

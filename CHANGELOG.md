@@ -1,12 +1,17 @@
 # Changelog
 
-All notable changes to this project are documented here. Format: [Keep a Changelog 1.1](https://keepachangelog.com/en/1.1.0/); versioning: Semantic Versioning. Newest first. No release has been tagged: everything below is on `develop`, paper trading only.
+All notable changes to this project are documented here. Format: [Keep a Changelog 1.1](https://keepachangelog.com/en/1.1.0/); versioning: Semantic Versioning. Newest first. Everything below is paper trading only; releases are local on `develop` (no push, no deploy).
 
 ## [Unreleased]
+
+## [0.2.0] - 2026-11-23
 
 Hardening sprint and review fixes (2026-11-22 to 2026-11-23). State at the end: paper-ready, not live-ready (no testnet run, no 14-day paper stage, no backtest-live parity; paper fills are optimistic because there is no queue position). QA verdict GREEN for paper scope: `cargo test --workspace` 364 passed, clippy `-D warnings`, dashboard `tsc` / `next lint` / `next build` clean (`docs/QA.md`).
 
 ### Added
+- Migration `20260101000012_archive_tables`: `fills_archive` and `pnl_snapshots_archive` (created by hand on 2026-11-22 during the BTC paper-day cleanup) are now part of the schema; idempotent, a no-op on the existing database. Records of the cleanups in `docs/ops/`.
+- `MM_MAX_CLOCK_DRIFT_MS` is passed through by `docker-compose.yml` to both bots; `.env.example` lists the optional `MM_TSDB_PORT`, `MM_REDIS_PORT`, `MM_DASHBOARD_PORT`, `MM_SYMBOL`, `MM_MAX_CLOCK_DRIFT_MS`.
+- Release-prep paper-ready: `docs/RELEASE.md` checklist with evidence (gitleaks clean, kill-switch dry-run, alert route test) and `docs/ROLLOUT.md` stage ledger.
 - Operator runbook `docs/RUNBOOK.md`: first start, start/stop, every kill path, halted-state recovery, restart behaviour, secret rotation, what the bot does unattended. README gained Credentials, Configuration and Paper simplifications sections.
 - Persistent kill switch (H-B16): a kill is written to the new `kill_state` table, survives restarts and is lifted only by `clear-kill` (`POST /api/control/clear-kill`, JWT + PIN; dashboard **Clear kill** button with PIN modal, H-F8). If the kill store cannot be read at boot, the bot starts halted (fail closed).
 - Automatic kill triggers: all venues without market data for more than `risk.all_venues_down_kill_secs` (default 30 s) and clock drift above `MM_MAX_CLOCK_DRIFT_MS` (default 30000 ms) (H-B16, H-B19). Kill repeats cancel-all until every venue reports no open orders.

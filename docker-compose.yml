@@ -51,6 +51,8 @@ services:
       # Local paper dev only: MM_DEV_INSECURE=1 in .env boots with weak secrets
       # (loud WARN). Rejected with execution.mode: live. Never commit it.
       MM_DEV_INSECURE: ${MM_DEV_INSECURE:-}
+      # Clock-drift kill threshold in ms; empty = bot default (30000).
+      MM_MAX_CLOCK_DRIFT_MS: ${MM_MAX_CLOCK_DRIFT_MS:-}
     # Mount config read-only so pair/threshold changes only need a restart
     # (not an image rebuild).
     volumes:
@@ -80,6 +82,8 @@ services:
       # Local paper dev only: MM_DEV_INSECURE=1 in .env boots with weak secrets
       # (loud WARN). Rejected with execution.mode: live. Never commit it.
       MM_DEV_INSECURE: ${MM_DEV_INSECURE:-}
+      # Clock-drift kill threshold in ms; empty = bot default (30000).
+      MM_MAX_CLOCK_DRIFT_MS: ${MM_MAX_CLOCK_DRIFT_MS:-}
       # Per-instance pair override (derives venue spellings).
       MM_SYMBOL: "BTC/USDT"
     volumes:
