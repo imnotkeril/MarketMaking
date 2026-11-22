@@ -27,7 +27,8 @@ both share one TimescaleDB, every row carries its `symbol`.
 ## Run it (Docker, Windows 11 / macOS / Linux)
 
 ```bash
-cp .env.example .env          # then fill AUTH_PASSWORD_HASH, JWT_SECRET, CONTROL_PIN
+cp .env.example .env          # then fill AUTH_PASSWORD_HASH, JWT_SECRET, CONTROL_PIN,
+                              # POSTGRES_PASSWORD, REDIS_PASSWORD, GRAFANA_PASSWORD (openssl rand -hex 24)
 docker compose up -d --build
 ```
 
@@ -36,9 +37,20 @@ docker compose up -d --build
 | Dashboard | http://localhost:3300 (`MM_DASHBOARD_PORT`) |
 | ETH bot API / WS | http://localhost:8080 · ws://localhost:8080/ws |
 | BTC bot API / WS | http://localhost:8081 · ws://localhost:8081/ws |
-| TimescaleDB | localhost:5434 (`MM_TSDB_PORT`) |
-| Redis | localhost:6380 (`MM_REDIS_PORT`) |
+| TimescaleDB | 127.0.0.1:5434 (`MM_TSDB_PORT`) |
+| Redis | 127.0.0.1:6380 (`MM_REDIS_PORT`, requires `REDIS_PASSWORD`) |
 | Prometheus / Grafana | http://localhost:9090 · http://localhost:3001 |
+
+**Credentials.** Every host port is published on `127.0.0.1` only. Compose has no
+default infra passwords: `POSTGRES_PASSWORD`, `REDIS_PASSWORD` and `GRAFANA_PASSWORD` must be set
+in `.env` or `docker compose` refuses to start. Postgres and Grafana apply their password only on
+first init of an empty volume, so on an existing stack change it in place and keep `.env` in step:
+
+```bash
+docker compose exec -T -e NEWPW="<new>" timescaledb sh -c \
+  'echo "ALTER USER :\"u\" PASSWORD :'"'"'pw'"'"';" | psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v u="$POSTGRES_USER" -v pw="$NEWPW"'
+docker compose exec -T -e NEWGF="<new>" grafana sh -c 'grafana cli admin reset-admin-password "$NEWGF"'
+```
 
 Dashboard password: generate the argon2 hash for `.env` with
 

@@ -65,6 +65,7 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 - note H-F7 (2026-11-23): agent edited dashboard/lib/historyApi.ts and added docs/ops/archive-btc-pnl-snapshots-2026-11-22.sql outside owns - accepted (needed for the 5000-cap fix / archive record)
 
 - [x] build/H-F9 Design r2 P1: TopBar wraps (no clipping at 375/768/1440/1600, Net PnL/Position/PAUSE/KILL/Clear kill pinned), ConfirmModal portal + inert background + Tab trap + focus return + Esc, P&L waterfall sign fix (frontend negated already-signed backend values and double-counted fees; backend verified correct: net = spread+inventory+adverse) - tsc/lint/build green, Playwright rects in viewport, keyboard trap verified, waterfall rows sum to Net (ETH -84.87, BTC -6.59)
+- [x] build/H-S2 Loopback-only ports and no default infra creds (S-02): every published port now 127.0.0.1 (docker compose config + ps), POSTGRES_PASSWORD/GRAFANA_PASSWORD/REDIS_PASSWORD required via ${VAR:?}, redis requirepass (REDIS_URL carries it, no Rust change), new random values in gitignored .env and applied in place (ALTER USER, grafana cli reset; volumes kept) - both /api/health halted:false, new fills ETH 6746->6774 and BTC 1374->1435, dashboard 200, grafana new pw 200 / admin:admin 401
 
 ## Next (in plan.md order; step-brief before each)
 - [ ] review re-run (step review): reviewer + security-reviewer + design-reviewer in parallel → docs/REVIEW.md round 2

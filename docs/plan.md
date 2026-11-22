@@ -219,7 +219,7 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:auth, rule:api, rule:tests]
   check: cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings; tests: preflight from Origin http://evil.example gets no Access-Control-Allow-Origin; POST /api/control/kill with Origin evil -> 403; /ws with bad Origin -> 403; Host: evil.example -> 403; boot with JWT_SECRET="short" or the dev literal fails; `curl -H "Origin: http://evil.example" -i -X OPTIONS localhost:8080/api/login` shows no ACAO header; grep docker-compose.yml for JWT_SECRET/CONTROL_PIN literals = 0
 
-- [ ] H-S2 · DevOps · Loopback-only ports and no default infra creds (S-02; trap "publish DB ports on loopback only").
+- [x] H-S2 · DevOps · Loopback-only ports and no default infra creds (S-02; trap "publish DB ports on loopback only").
   owner: devops · model: haiku · depends: -
   owns: docker-compose.yml, .env.example, README.md
   uses: [skill:verification-before-completion]
