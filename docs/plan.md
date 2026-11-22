@@ -249,6 +249,15 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: cargo test/clippy -D green; mutations M25-M28 (correctness-r2.md) now killed
 
+- [ ] H-B23 · BE · (P2, user decides; R-09 from QA) Router returns per-order ack/reject to the engine; engine clears a rejected side and re-posts next cycle; router book store seeded at spawn.
+  owner: backend-dev · model: sonnet · owns: crates/bot_core/src/routing/router.rs, crates/bot_core/src/quoting/engine.rs
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: cargo test/clippy -D; test: router starts after first book, engine quote rejected, re-posted within one cycle
+- [ ] H-B24 · BE · (P3, user decides; QA N-1) Move clock-drift and all-venues-down monitors from main.rs into the library with tests.
+  owner: backend-dev · model: sonnet · owns: crates/bot_core/src/main.rs, crates/bot_core/src/supervisor.rs, crates/bot_core/src/market_data/clock.rs
+  uses: [skill:test-driven-development, rule:tests]
+  check: cargo test/clippy -D; mutation: disabling either monitor fails a test
+
 ## Workflow close-out (router finance/trading-live steps 6-9, then repo-polish)
 Run in order; `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --task <id>` before each. Paper only: the release step (live rollout, G6) is NOT reached; the project ends "paper-ready".
 

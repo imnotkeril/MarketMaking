@@ -84,5 +84,5 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 - [x] qa/H-Q1 (2026-11-22) - GREEN (paper-ready, scope-limited): cargo test --workspace 364 passed / 0 failed / 0 skipped (281 bot_core + 8 new integration order_path_fault_injection + 39 dashboard_api + 36 shared_core), clippy -D, tsc/lint/next build clean; mutations M1-M6 killed; drills: ETH kill->restart->still halted->clear-kill->trades PASS, BTC restart mid-trading state restored PASS; soak 16m52s both bots 0 spurious kills, CREATED=ACK+REJECT exact; R-09 re-confirmed (P2, 0.8% stale rejects), parity note: paper fills optimistic; 14-day stage-1 + G11 open - docs/QA.md
 
 ## Next (in plan.md order; step-brief before each)
-- [ ] H-Q1 qa (qa-tester) → H-D1 docs (tech-writer) → H-P1 release-prep paper-ready (devops) → H-G1 repo-polish (local only); P2/P3 backlog (docs/REVIEW.md round 2 verification) waits for the user
+- [ ] H-D1 docs (tech-writer) → H-P1 release-prep paper-ready (devops) → H-G1 repo-polish (local only); P2/P3 backlog (docs/REVIEW.md round 2 verification) waits for the user
 - [ ] then H-Q1 qa → H-D1 docs → H-P1 release-prep (paper-ready) → H-G1 repo-polish
