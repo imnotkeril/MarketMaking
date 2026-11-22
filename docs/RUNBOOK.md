@@ -1,0 +1,243 @@
+# Runbook - MM Bot (paper)
+
+Operator guide for the Docker Compose stack. **Paper only**: `execution.mode: "paper"`, no exchange keys, no live venue calls. The project is paper-ready, not live-ready (see "Paper limits" below). Written from the code at `develop`; the read-only procedures were walked on the running stack (evidence in section 13); state-changing ones are covered by the QA drills in `docs/QA.md`.
+
+Two bot processes, one per pair: `bot` = ETH/USDT on `127.0.0.1:8080`, `bot-btc` = BTC/USDT on `127.0.0.1:8081`. Everything below applies to each independently: a kill on one does not touch the other (kill state is stored per symbol).
+
+## 1. First start
+
+1. `cp .env.example .env` (the file is git-ignored; never commit it).
+2. Fill every required variable. Compose refuses to start while one is empty (`${VAR:?}`).
+
+| Variable | What to put there | How to make it |
+|---|---|---|
+| `POSTGRES_PASSWORD` | TimescaleDB password (also embedded in the bots' `DATABASE_URL` by compose) | `openssl rand -hex 24` |
+| `REDIS_PASSWORD` | Redis `requirepass` (compose injects it into the bots' `REDIS_URL`) | `openssl rand -hex 24` |
+| `GRAFANA_PASSWORD` | Grafana admin password | `openssl rand -hex 24` |
+| `JWT_SECRET` | HS256 signing key of dashboard tokens, at least 32 bytes, not starting with `dev-`, not containing `change-me` / `changeme` | `openssl rand -hex 32` |
+| `CONTROL_PIN` | PIN for PAUSE / UNPAUSE / KILL / CLEAR-KILL, 6+ characters, not one repeated character, not `123456` `654321` `012345` `123123` `121212` | choose 6+ digits |
+| `AUTH_PASSWORD_HASH` | Argon2 hash of the dashboard login password | `cargo run -p bot_core --bin hash_password -- '<your-password>'` |
+
+`AUTH_PASSWORD_HASH` contains `$`. In `.env` wrap it in **single quotes** (`AUTH_PASSWORD_HASH='$argon2id$v=19$m=19456,...'`) or Compose interpolates it and the login breaks. `hash_password` prints the hash on stdout; the hash is not a secret you can reverse, but keep it out of chat and logs anyway.
+
+The bot refuses to boot with a weak `JWT_SECRET` / `CONTROL_PIN` (it exits with a config error naming which one).
+
+3. `docker compose up -d --build` (first build compiles the Rust workspace and the dashboard; several minutes).
+4. Check: `docker compose ps` (all services Up, `timescaledb` healthy), `curl -s localhost:8080/api/health` and `curl -s localhost:8081/api/health` both return `"status":"ok"`, dashboard at `http://localhost:3300` (override port with `MM_DASHBOARD_PORT`). Log in with the password you hashed.
+
+`MM_DEV_INSECURE=1` (optional line in `.env`): lets the bot boot with the weak values above (for example PIN `000000`) and logs a loud WARN per weakness. It exists only for local paper development. **Remove it** (and rotate to a real password, PIN and JWT secret) before anything other than your own machine can reach the stack. It is rejected outright when `execution.mode` is `live`. A stack that still has it set is running with a guessable PIN: anyone who can reach port 8080 with a valid login token can kill or clear-kill the bots. Ports are published on `127.0.0.1` only, which limits that to local users and processes, but it is not a substitute for a real PIN.
+
+Other optional variables (names only; see `.env.example`): `RUST_LOG`, `CONFIG_PATH`, `POSTGRES_USER`, `POSTGRES_DB`, `MM_TSDB_PORT`, `MM_REDIS_PORT`, `MM_DASHBOARD_PORT`. `MM_SYMBOL` is set by compose for `bot-btc`. `MM_MAX_CLOCK_DRIFT_MS` is read by the bot (default 30000) but compose does not pass it through, so changing it needs a `docker-compose.yml` edit.
+
+If you change the dashboard port or serve it from another host, add the new origin and host to `dashboard.allowed_origins` / `dashboard.allowed_hosts` in `config/config.yaml`, otherwise the API answers 403 (foreign `Host` or `Origin`). Requests without an `Origin` header (curl, health probes) are not origin-checked but still need the JWT and PIN for control actions.
+
+## 2. Start / stop
+
+| Action | Command | Effect |
+|---|---|---|
+| Start everything | `docker compose up -d --build` | Builds if needed; bots wait for a healthy database |
+| Status | `docker compose ps` | |
+| Stop everything | `docker compose stop` (keeps containers and data) or `docker compose down` (removes containers, **keeps volumes**) | Graceful: SIGTERM, bot cancels its paper orders and exits |
+| Restart one bot | `docker compose restart bot` / `bot-btc` | Graceful; see section 6 for what is restored |
+| Rebuild after a code change | `docker compose up -d --build --no-deps bot` (or `bot-btc`, `dashboard`) | `--no-deps` avoids recreating Redis/Timescale |
+| Delete all data | `docker compose down -v` | **Destroys** fills, history, kill state. Never run without deciding that on purpose |
+
+A graceful stop (SIGTERM / `docker stop`) is not a kill: the shutdown flag is raised before the kill flag, so no kill row is written and the next start trades normally.
+
+Config changes (`config/config.yaml`) need a bot restart, not a rebuild (the folder is mounted read-only into the container).
+
+## 3. Every way the bot gets halted
+
+"Halted" = kill switch active: quoting stops, all paper orders are cancelled (repeated until every venue reports zero open orders, up to 10 passes), and the halt is written to the `kill_state` table with its reason. Market data, P&L, the API and the dashboard keep running, so you can see the frozen book.
+
+| # | Trigger | Reason text shown (dashboard top bar, `/api/health`, `kill_state.reason`) | Notes |
+|---|---|---|---|
+| 1 | Dashboard KILL (PIN) | `manual kill (dashboard)` | Flag is raised first and the DB write follows in the background; a hung database never delays the halt |
+| 2 | REST `POST /api/control/kill` | `manual kill (dashboard)` | Same handler as 1 (section 4) |
+| 3 | Daily loss | `daily_loss_pct: loss 312.00 > limit 300.00 (3% of 10000)` | Limit = `risk.capital_usd` x `risk.daily_loss_pct`; equity-based, day re-bases at UTC midnight |
+| 4 | Max drawdown | `max_drawdown_pct: drawdown 20.40% > limit 20.00%` | From peak equity, `risk.max_drawdown_pct` |
+| 5 | All venues down | `all_venues_down: no market data from any venue for 31s (limit 30s)` | All of Binance/Coinbase/Kraken without book updates for more than `risk.all_venues_down_kill_secs` (default 30, range 1..3600). One or two venues down does not kill; the bot quotes on the rest |
+| 6 | Clock drift | `clock drift -45000 ms: local clock is behind the exchanges (limit 30000 ms)` | Local clock vs exchange trade timestamps, limit `MM_MAX_CLOCK_DRIFT_MS` (default 30000 ms). The known Docker VM offset (about -9 s) stays under it |
+| 7 | Startup reconcile mismatch | `startup reconciliation mismatch: <venue> holds unknown open order <id>` or `... open orders unreadable: ...` | Before the first quote the venues must hold no unknown order; a venue that cannot be queried also halts |
+| 8 | Resume failed | `resume failed: <error>` | After clear-kill the state reload or the reconcile failed; the bot re-halts instead of trading |
+| 9 | Persisted kill at boot | the stored reason | A kill row exists: the bot starts HALTED and spawns no trading tasks |
+| 10 | Kill store unreadable at boot (fail closed) | `kill store unreadable (<err>): starting halted (clear-kill after the store is back)` or `kill store unavailable (database not reachable): starting halted ...` | Database down or unreadable at start = the bot starts halted rather than guessing |
+| 11 | Daily-loss or drawdown breach seen first by the router's pre-trade check | `kill switch triggered` (generic), replaced within a second by the specific text of rows 3-4 | Same trigger as 3-4, two observers |
+
+The first recorded reason wins: a later trigger does not overwrite the root cause, except that the generic text is replaced by a specific one.
+
+The runtime reconciler (every `reconciler.interval_secs`, default 5 s) only raises Reconciliation alerts for orders older than 60 s or with an invalid remaining size; it does not halt. Mismatch halts happen at startup and at resume (rows 7, 8).
+
+PAUSE (PIN): sets mode `Paused`; the engine cancels the resting orders on all venues and posts nothing until UNPAUSE. Pause is in memory only: a restart comes back `Running`. A pause is refused while a kill is active.
+
+## 4. Kill, pause and clear-kill from the command line
+
+Needs a login token and the PIN. Replace the placeholders; do not paste real values into shared logs. Use the bot you mean: `8080` ETH, `8081` BTC.
+
+```bash
+TOKEN=$(curl -s localhost:8080/api/login -H 'Content-Type: application/json' \
+  -d '{"password":"<dashboard-password>"}' | sed -E 's/.*"token":"([^"]+)".*/\1/')
+curl -s localhost:8080/api/control/kill       -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"pin":"<PIN>"}'
+curl -s localhost:8080/api/control/pause      -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"pin":"<PIN>"}'
+curl -s localhost:8080/api/control/unpause    -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"pin":"<PIN>"}'
+curl -s localhost:8080/api/control/clear-kill -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"pin":"<PIN>"}'
+```
+
+Answers: `{"ok":true,"mode":"Killed"}`; wrong PIN `{"ok":false,...,"message":"Incorrect PIN"}` (state unchanged); `clear-kill` when nothing is killed `"Kill switch is not active"`; `unpause` during a kill `"Kill switch active - use clear-kill"`; 401 without a valid token; 403 for a foreign `Host`/`Origin`. Tokens last `dashboard.jwt_expiry_secs` (3600 s).
+
+Last-resort stop that needs no login: `docker compose stop bot bot-btc`. The paper orders are cancelled on shutdown. This is a stop, not a persisted kill: `docker compose start` trades again.
+
+## 5. What a halted bot looks like, and how to clear it
+
+Signs:
+- Dashboard top bar shows **HALTED** with the reason, a red kill indicator, and a **Clear kill** button.
+- `curl -s localhost:8080/api/health` returns `"halted":true`, `"mode":"Killed"`, `halt_reason`, `halted_at`.
+- Fills and `order_events` stop for that symbol; the other pair keeps trading.
+- Logs: `docker compose logs bot | grep -i "kill\|halt"` shows `kill: every venue reports 0 open orders` and `kill switch active: trading halted, all orders cancelled (clear-kill to resume)`. After a restart: `starting HALTED: persisted kill is active (clear-kill to resume)`.
+- Database: `SELECT symbol, reason, killed_at FROM kill_state;` (section 8).
+- If a cancel did not reach flat, a CRITICAL alert `KILL: open orders remain after N cancel passes` appears. If the database could not store the kill, a CRITICAL alert `KILL NOT PERSISTED ...` appears: trading is halted but a restart would not stay halted. Fix the database first.
+
+**Clearing a kill** = dashboard **Clear kill** (PIN modal) or `POST /api/control/clear-kill` (section 4). The bot then reloads fills and risk baselines, reconciles with the venues, and respawns quoting, router and reconciler. If the reload or the reconcile fails, it re-halts with `resume failed: ...` and the kill row stays.
+
+**Do not clear until the cause is understood.**
+
+| Reason | Check before clearing |
+|---|---|
+| manual kill | You decided to resume. Nothing else to check |
+| daily loss | Look at the P&L page and fills. A still-breached daily loss **re-kills right after clear-kill**. The limit re-bases at UTC midnight; or review whether the loss is real (paper fills are optimistic, see below) before changing any limit. Raising a limit is your decision, never a quick fix |
+| max drawdown | Drawdown is from peak equity and does not reset at midnight. Clearing with the drawdown still above the limit re-kills at once |
+| all venues down | Confirm the market-data feeds are back: Health page shows the three venues Connected; `docker compose logs bot` has no reconnect storm. Check the host network |
+| clock drift | Fix the host/VM clock first (`docker compose logs bot \| grep -i "clock offset"`), otherwise it re-kills. On Docker Desktop restart the VM or WSL to resync |
+| startup reconcile mismatch | Paper venue orders live in the bot's memory, so this normally follows a crash with orders resting; the supervisor cancels orphans (cancel-until-flat) when halted. Read `kill_state.reason`, confirm the venue shows zero open orders in the logs, then clear |
+| resume failed / store unreadable | Fix the database (`docker compose ps`, `docker compose logs timescaledb`), then clear |
+
+A clear-kill with a wrong PIN changes nothing. A clear-kill when the DB cannot delete the row fails with `Could not clear the kill: ...` and the bot stays halted.
+
+## 6. Restart and restore behaviour
+
+On every start (and on clear-kill) the bot restores state from TimescaleDB, per symbol:
+
+- **Fills across days**: all persisted fills of the symbol are loaded. Fills before today's UTC midnight only seed position and lots (inventory carries over); today's fills also drive daily P&L, fees and the dashboard counters. Log line: `restored persisted fills ... carryover_fills=N todays_fills=M`.
+- **Baselines**: day-start equity and peak equity are read from `risk_state` (written by the risk publisher), so daily loss and drawdown continue instead of resetting. Without a row for today the day starts at the first real mark. A capital change (`risk.capital_usd`) shifts both.
+- **Kill**: a row in `kill_state` keeps the bot halted across restarts until clear-kill (section 5). A graceful stop leaves no row.
+- **Not restored**: PAUSE (comes back Running), resting paper orders (the paper venue lives in the process; a restart starts with none), the in-memory chart history (re-filled from the history API).
+- **Database unreachable at start**: the bot does not trade blind. The kill store cannot be read, so it starts halted (row 10 in section 3); it also logs `running WITHOUT persistence`. Restore the database, then clear-kill.
+- First day after upgrading across the baselines change counts daily loss from the deploy time, not from midnight.
+
+Dashboard counters (header FILLS, Fills Feed) are seeded from today's fills and the history endpoints, so they survive a restart.
+
+## 7. Rotating passwords and secrets
+
+Always edit `.env` (never `docker-compose.yml`) and verify with `docker compose config -q` (prints nothing and exits 0 when valid). Do not run `docker compose config` without `-q` in a shared terminal: it prints the expanded secrets.
+
+| Secret | Procedure | Side effects |
+|---|---|---|
+| `POSTGRES_PASSWORD` | Postgres applies it only on an **empty** volume. On a live stack: run the `ALTER USER` command from README "Credentials", put the same value in `.env`, then `docker compose up -d bot bot-btc` so the bots get the new `DATABASE_URL` | Bots restart gracefully; psql helpers keep working since they read the container env |
+| `REDIS_PASSWORD` | Change `.env`, `docker compose up -d redis bot bot-btc` (Redis `requirepass` is read at start) | Redis data (AOF) kept |
+| `GRAFANA_PASSWORD` | Run the `grafana cli admin reset-admin-password` command from README, then update `.env` | |
+| `JWT_SECRET` | Change `.env`, `docker compose up -d bot bot-btc` | All dashboard sessions are signed out; log in again |
+| `CONTROL_PIN` | Change `.env`, `docker compose up -d bot bot-btc` | Takes effect after the bots restart |
+| Dashboard password | New `hash_password` output into `AUTH_PASSWORD_HASH` (single quotes), `docker compose up -d bot bot-btc` | |
+
+Recreating a bot is a graceful restart: it stays running afterwards unless a kill row exists, in which case it comes back halted.
+
+## 8. Logs and where to look
+
+| What | Where |
+|---|---|
+| Bot logs | `docker compose logs -f --tail 200 bot` / `bot-btc` (`RUST_LOG` in `.env`, default `info`) |
+| Database / Redis / dashboard logs | `docker compose logs timescaledb` / `redis` / `dashboard` |
+| Alerts | Dashboard Alert Log panel and Health page; persisted in the `alerts` table; `GET /api/history/alerts?hours=N` (JWT) |
+| Order lifecycle | `order_events` table: `CREATED` is written before the venue call, then `ACK` / `REJECT` (with reason) / `CANCEL` |
+| Venue health | Health page; `venue_health` table |
+| Halt state | `/api/health` (no login), `kill_state` table |
+| Metrics | Prometheus (`:9090`) only scrapes itself today: the bot has no metrics endpoint. Grafana (`:3001`) has no dashboards provisioned |
+
+Database shell (read-only queries; the container knows the credentials):
+
+```bash
+Q() { docker compose exec -T timescaledb sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"' sh "$1"; }
+Q "SELECT symbol, reason, killed_at FROM kill_state;"
+Q "SELECT symbol, day, day_start_equity, peak_equity, capital_usd FROM risk_state;"
+Q "SELECT symbol, count(*) FROM fills GROUP BY symbol;"
+Q "SELECT symbol, event, count(*) FROM order_events WHERE ts > now() - interval '5 minutes' GROUP BY 1,2 ORDER BY 1,2;"
+Q "SELECT severity, kind, left(message,60), ts FROM alerts ORDER BY ts DESC LIMIT 5;"
+```
+
+Tables: `fills`, `quotes_sent`, `signals`, `daily_pnl`, `alerts`, `venue_health`, `pnl_snapshots`, `kill_state`, `order_events`, `risk_state` (created by migrations at start). `fills_archive` and `pnl_snapshots_archive` are **not** migrations: they hold paper history moved aside by hand (`docs/ops/archive-btc-pnl-snapshots-2026-11-22.sql` and the BTC fills move of 2026-11-22). The bot never reads them.
+
+Back up: `docker compose exec -T timescaledb sh -c 'pg_dump -U "$POSTGRES_USER" -Fc "$POSTGRES_DB" -f /tmp/mm.dump'` then `docker compose cp timescaledb:/tmp/mm.dump ./mm.dump` (dump inside the container; redirecting binary output through PowerShell corrupts it). Not run in this dry-run.
+
+## 9. Common problems
+
+| Symptom | Cause / fix |
+|---|---|
+| `docker compose up` says `set POSTGRES_PASSWORD in .env` (or another name) | Required variable empty; fill `.env` (section 1) |
+| Bot container restarts, log says `JWT_SECRET is weak` / `CONTROL_PIN is weak` | Use real values, or for local paper dev only `MM_DEV_INSECURE=1` |
+| Login fails (401) right after setting the hash | The hash was not single-quoted in `.env`; `$` parts were eaten |
+| Dashboard loads, API calls fail with 403 | Host or origin not in `dashboard.allowed_hosts` / `allowed_origins` |
+| Changed `POSTGRES_PASSWORD`, bots cannot connect | Volume kept the old password; run the `ALTER USER` step (section 7) |
+| Host `cargo test` fails with `Permission denied (os error 5)` | Kaspersky quarantines fresh test binaries; exclude `target\` or run tests in Docker (README "Develop") |
+| Port already allocated | Another local project holds it; change `MM_TSDB_PORT` / `MM_REDIS_PORT` / `MM_DASHBOARD_PORT` in `.env` |
+| A few `Stale market data` REJECTs in `order_events` (under 1 % of orders) | Known open issue R-09 (router sees a Place before the venue's first book); a missing quote, no exposure |
+
+## 10. What the bot does while you are away
+
+Does, by itself:
+- Quotes bid and ask on three venues' paper books, requotes on market moves or after `quoting.max_quote_life_ms`, pulls quotes for a venue whose data is stale (`market_data.stale_threshold_ms`, measured on local receive time) and quotes again when the data returns.
+- Enforces pre-trade limits on every order: position (`risk.max_position_pct` of `risk.capital_usd`, counting resting orders, reduce-only when over), price collar (`risk.price_collar_bps`), post-only never crossing the touch, no new orders while killed. Cancels are never blocked.
+- Halts itself on daily loss, max drawdown, all venues down, clock drift, and persists the halt; cancels all paper orders, then waits for a human.
+- Restarts with Docker (`restart: unless-stopped`), restores state, and stays halted if it was halted.
+- Reconnects market-data feeds with exponential backoff.
+
+Does not:
+- Notify you. There is no Telegram, email or other outbound alert channel; alerts live in the dashboard, the `alerts` table and the logs. A halt can sit unnoticed. For unattended use, add an external alert before relying on it (not built).
+- Clear a kill, raise a limit or change config. Only a human does, with the PIN.
+- Trade live, hold keys, or contact any exchange except to read public market data.
+- Watch itself from outside: if the host or Docker stops, nothing reports it. There is no heartbeat monitor.
+
+Who to call: you (the owner). There is no on-call and no second operator.
+
+Incident template (copy into `docs/` when something happens): time (UTC) and symbol; halt reason from `/api/health`; `kill_state` row and the last 100 log lines of the bot (`docker compose logs --tail 100 bot`); fills and `order_events` counts around the time; whether the cause is understood; what was cleared and when; follow-up.
+
+## 11. Paper limits (read before trusting any number)
+
+- **No queue position.** The paper venue fills a resting order as soon as one real trade prints through its price, as if it were first in the queue, with no market impact. Fill rate, spread capture and P&L are optimistic by an unmeasured amount. They are not evidence of a profitable strategy and not a basis for sizing real money.
+- No testnet run, no live venue call of any kind has been made. Live order code exists behind the `live` feature but was never exercised against a venue. Unknown outcomes (timeouts, 5xx), rate limits (429/418), signed requests and venue-side cancel-on-disconnect are untested.
+- No stage-1 soak: only a 16 min 52 s paper soak plus about a day of history. The 14-day paper stage, the backtest-live parity report (G11) and every live rollout gate are open. Live needs the owner's explicit yes per stage.
+- No external alerting, no outside heartbeat (section 10).
+- Dev credentials may still be active on the owner's machine (admin / PIN 000000 / `MM_DEV_INSECURE=1`): rotate, then remove the flag (review item R-37).
+
+## 12. API routes (bot REST + WebSocket, ports 8080 / 8081)
+
+10 routes, from `crates/dashboard_api/src/lib.rs` `router()`. Every route is behind the Host/Origin guard (403 for a foreign Host or Origin). "JWT" = `Authorization: Bearer <token>` from `/api/login`. The bot does **not** serve `/llms.txt` today (see the gap note in the CHANGELOG known issues).
+
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| POST | `/api/login` | none | Body `{"password":"..."}` -> `{"token","expires_at"}`; 401 on a wrong password |
+| GET | `/api/health` | none | Liveness: `status`, `mode` (Running/Paused/Killed), `halted`, `halt_reason`, `halted_at`, `paper_mode`, `timestamp` |
+| POST | `/api/control/{action}` | JWT + PIN in body `{"pin":"..."}` | `pause`, `unpause` (alias `resume`), `kill`, `clear-kill` (alias `clear_kill`); other actions 404 |
+| GET | `/api/history/signals` | JWT | Downsampled signals; query `hours`, `max_points` (10..5000, default 2000) |
+| GET | `/api/history/fills` | JWT | Persisted fills; query `hours`, `max_points` |
+| GET | `/api/history/fills/today` | JWT | Today's (UTC) fill count and wins, uncapped |
+| GET | `/api/history/alerts` | JWT | Persisted alerts; query `hours` |
+| GET | `/api/history/pnl` | JWT | P&L curve from `pnl_snapshots`; query `hours`, `max_points` |
+| GET | `/api/config` | JWT | `config.yaml` as text plus a `derived:` block (capital-relative limits in USD and base units) |
+| GET | `/ws?token=<jwt>` | JWT in query | msgpack stream (orderbook, trades, signals, regime, quotes, fills, position, pnl, alerts, health) |
+
+## 13. Dry-run record (read-only, 2026-11-23, running stack)
+
+Walked on the running paper stack without killing or restarting anything:
+
+| Step | Command | Result |
+|---|---|---|
+| Compose valid | `docker compose config -q` | exit 0 |
+| Services | `docker compose ps` | 7 services Up, `timescaledb` healthy, every port `127.0.0.1:...` |
+| Health ETH / BTC | `curl -s localhost:8080/api/health` / `:8081` | `"status":"ok","mode":"Running","halted":false,"paper_mode":true` for both |
+| Dashboard | `curl -s -o /dev/null -w %{http_code} localhost:3300` | 200 |
+| Auth guard | `/api/config` without token; `Host: evil.example` | 401; 403 |
+| Halt state in DB | `SELECT ... FROM kill_state` | 0 rows (nothing halted) |
+| Baselines in DB | `SELECT ... FROM risk_state` | 2 rows (ETH, BTC), capital 10000 |
+| Fills / order log | fills per symbol; `order_events` last 5 min | BTC 4205 / ETH 8367 fills; `CREATED` = `ACK` + `REJECT` exactly for both symbols (ETH 1726 = 1722 + 4, BTC 1292 = 1291 + 1) |
+| Alerts | `SELECT ... FROM alerts ORDER BY ts DESC` | rows present (regime changes, stale-data warnings) |
+| Kill, pause, clear-kill, restart, password rotation | not run here | state-changing; run on paper on 2026-11-22 in the QA drills (`docs/QA.md` section 5: kill, restart still halted, wrong PIN refused, clear-kill, trades again; BTC restart restores state) |

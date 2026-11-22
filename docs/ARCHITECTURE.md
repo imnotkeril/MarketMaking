@@ -147,13 +147,13 @@ The integration-test job *does* spin up TimescaleDB (service container) and runs
 **Tradeoff:** Contributors must remember `cargo sqlx prepare`; the `--check` gate enforces it.
 
 ### ADR-008 — Auth shape (single-user, read-only + 2 PIN-gated mutations)
-**Decision:** `POST /api/login` (password from `AUTH_PASSWORD`, argon2-verified) → JWT (HS256,
-`JWT_SECRET`, 1h exp, no refresh — re-login on expiry, SPEC §3). Every REST route except
-`/api/login` and the WS upgrade requires a valid `Authorization: Bearer` JWT (axum middleware).
-WS upgrade takes the token as `?token=` query param (browser WS can't set headers). Only three
-mutating endpoints exist — `POST /api/control/pause`, `/api/control/unpause`, `/api/control/kill`
-— each additionally requires a correct `CONTROL_PIN` in the body (server-side check). All other
-endpoints are read-only (S-05).
+**Decision:** `POST /api/login` (password checked against the argon2 hash in `AUTH_PASSWORD_HASH`) → JWT (HS256,
+`JWT_SECRET`, `dashboard.jwt_expiry_secs` = 1h, no refresh — re-login on expiry, SPEC §3). `/api/login` and the
+liveness probe `/api/health` are open; history, config and control routes require a valid `Authorization: Bearer` JWT.
+WS upgrade takes the token as `?token=` query param (browser WS can't set headers). The mutating endpoints are
+`POST /api/control/{pause,unpause,kill,clear-kill}` (`resume` aliases `unpause`) — each additionally requires a correct
+`CONTROL_PIN` in the body (server-side check). All other endpoints are read-only (S-05). Since H-S1 every route sits behind a
+`Host` allowlist and an `Origin` allowlist (§8), and boot refuses a weak `JWT_SECRET` / `CONTROL_PIN` unless `MM_DEV_INSECURE=1` (paper only).
 **Why:** Matches SPEC §3 exactly; argon2 (not bcrypt) per current Rust crypto guidance.
 
 ### ADR-009 — Frontend buildable against a mock WS generator before backend exists
@@ -203,7 +203,8 @@ Risk pre-trade checks (§8.1) read `PositionState`/`AtomicBool`/cached limits fr
 ## 4. Database (TimescaleDB)
 
 §6.3 schema is used **as-is** (`fills`, `quotes_sent`, `signals`, `daily_pnl` hypertables).
-MVP additions required by the Health page (Page 6) and the Alert Log panel (1.15):
+MVP additions required by the Health page (Page 6) and the Alert Log panel (1.15) are below; the tables
+added by the hardening sprint follow after them (§4.1). Migrations live in `migrations/` and are embedded in the binary.
 
 ```sql
 -- alerts (hypertable) — backs Panel 1.15 + Page 6.5 error-rate chart + persistence of alert_tx
@@ -235,6 +236,18 @@ CREATE INDEX ON venue_health (ts DESC, venue);
   later migration — not MVP-critical, raw orderbook isn't even persisted in MVP (only signals/
   quotes/fills/alerts/health are), so storage stays bounded.
 - All queries parameterized via sqlx (S-08); `.sqlx/` cache committed (ADR-007).
+
+### 4.1 Tables added by the hardening sprint
+
+| Table | Migration | Purpose | Written by / read by |
+|---|---|---|---|
+| `pnl_snapshots` | 008 | Per-second P&L curve per symbol, served by `GET /api/history/pnl` | persistence writer / history API |
+| `kill_state` | 009 | Durable kill switch, one row per symbol (`symbol` PK, `reason`, `killed_at`); present = halted. Written before the cancel-all, read at startup before any trading task is spawned (unreadable store = start halted), deleted only by `clear-kill` | `dashboard_api::halt` (`PgKillStore`) |
+| `order_events` | 010 | Append-only order lifecycle: `CREATED` (before the venue call), `ACK`, `REJECT` (+ reason), `CANCEL`; partial unique index on `client_order_id` for `CREATED`. Plain table: a Timescale unique index must include the partition column | router (via `OrderEventSink`) |
+| `risk_state` | 011 | Daily-loss / drawdown baselines per symbol: `day`, `day_start_equity`, `peak_equity`, `capital_usd`; restored on restart and on clear-kill | risk publisher / restore |
+| `fills_archive`, `pnl_snapshots_archive` | none (manual, `docs/ops/`) | Paper history moved aside by hand with `archived_at` / `archive_reason`; never read by the bot | operator |
+
+Symbol isolation (migration 007): every row of `fills`, `signals`, `quotes_sent`, `pnl_snapshots` carries its `symbol`; ETH and BTC instances share one database.
 
 ---
 
@@ -289,12 +302,22 @@ re-render per tick" pattern the build brief asks for.
 ## 6. Process Lifecycle (§16.2 / §16.3, MVP)
 
 **Startup:** TimescaleDB ready → `sqlx migrate run` → Redis ready → bot: load+validate
-`config.yaml` → (skip PyO3 unless `ml`) → `MarketDataManager` connects 3 public WS feeds → REST
-snapshot sync → kill-switch self-test → build `Bus`, spawn engine tasks → spawn
-`dashboard_api::serve()` → enter loop. Cold start ≤5s (§17).
-**Shutdown (SIGTERM/SIGINT, Windows: ctrl-c handler):** set `kill_switch=true` → `cancel_all()`
-on all 3 `PaperVenueClient`s in parallel → log final position+P&L → force-flush persistence
-buffer → close DB/Redis → emit "stopped" alert (log, not Telegram per SPEC §1) → exit(0).
+`config.yaml` (+ secret strength check) → build `Bus` (skip PyO3 unless `ml`) → connect DB → restore persisted fills and risk baselines →
+read the persisted kill (`kill_state`, fail closed) → venue clients → `MarketDataManager` connects 3 public WS feeds →
+**startup gate** (`bot_core::supervisor::start_trading`): a persisted kill starts the bot HALTED with no trading tasks,
+otherwise venues must pass the startup reconciliation (no unknown open order) before quoting/router/reconciler are spawned →
+spawn the supervisor, risk publisher, clock monitor, health sampler and `dashboard_api::serve()` → enter loop. Cold start ≤5s (§17).
+
+**Kill / resume (H-B16, H-B20, H-B22):** any trigger (manual, daily loss, drawdown, all venues down, clock drift, startup/resume
+reconcile mismatch) raises the kill flag at once and records the reason; the durable row is written on a background task
+(timeout, retry, CRITICAL alert if it cannot be stored). The `Supervisor` cancels every venue until flat (repeated, bounded) while the
+trading tasks stop, drops order commands queued before the kill, then waits for `clear-kill`. Resume = reload fills + baselines →
+reconcile → respawn tasks; any failure re-halts. Market data, P&L publishing and the API keep running while halted. Operator view: `docs/RUNBOOK.md`.
+
+**Shutdown (SIGTERM/SIGINT, Windows: ctrl-c handler):** raise `shutdown`, then `kill_switch=true` (in that order, so the
+supervisor does not persist a graceful stop as a kill) → `cancel_all()`
+on all 3 `PaperVenueClient`s in parallel → force-flush persistence
+buffer → emit "stopped" alert (log + dashboard, not Telegram per SPEC §1) → exit(0).
 
 ---
 
@@ -314,7 +337,13 @@ buffer → close DB/Redis → emit "stopped" alert (log, not Telegram per SPEC �
 ---
 
 ## 8. Security (§15, MVP subset)
-S-04 (JWT 1h), S-05 (read-only + PIN-gated PAUSE/KILL/UNPAUSE only), S-06 (no eval/exec),
+**Control-plane guard (H-S1):** outermost middleware rejects (403) a request whose `Host` is not in `dashboard.allowed_hosts`
+(DNS rebinding) and any non-preflight request whose `Origin` is present but not in `dashboard.allowed_origins` (CSRF, covers POST and
+the `/ws` upgrade); CORS answers only allowlisted origins. A request without `Origin` (curl, probes) is not origin-checked and still
+needs JWT + PIN for control. Secrets come from the git-ignored `.env`; compose publishes all ports on `127.0.0.1` and has no default
+infrastructure passwords (H-S2).
+
+S-04 (JWT 1h), S-05 (read-only + PIN-gated PAUSE/KILL/UNPAUSE/CLEAR-KILL only), S-06 (no eval/exec),
 S-07 (serde strict parsing on all venue WS data), S-08 (sqlx parameterized), S-09 (`cargo audit`
 in CI). S-01/S-02/S-03/S-10 (exchange API keys, IP whitelist, outbound firewall) are **N/A in
 MVP** — no API keys exist anywhere (SPEC §6 non-goals); they re-enter scope in phase-2 live mode.
@@ -323,3 +352,23 @@ MVP** — no API keys exist anywhere (SPEC §6 non-goals); they re-enter scope i
 
 *MM Bot Architecture v1 (MVP) — single workspace, single process, paper execution in
 shared_core, in-process broadcast bus to an Axum-served Next.js dashboard.*
+
+---
+
+## 9. Configuration keys changed by the hardening sprint
+
+Authoritative file: `config/config.yaml`, loaded by `bot_core::config`. Limits are fractions of one capital base so the same file works for any pair; base-unit sizes are derived from the live mid each cycle (`GET /api/config` appends a `derived:` block).
+
+| Key | Default | Meaning | Replaces |
+|---|---|---|---|
+| `risk.capital_usd` | 10000 | Paper capital per pair; equity base for daily loss and drawdown | (new) |
+| `quoting.quote_notional_pct` | 0.05 | Quote size per side as a fraction of capital | `quote_size_eth` |
+| `risk.max_position_pct` | 0.50 | Max abs(net position) as a fraction of capital (resting orders counted) | `max_position_eth` |
+| `risk.daily_loss_pct` | 0.03 | Daily loss kill limit as a fraction of capital | `daily_loss_limit_usd` |
+| `risk.max_drawdown_pct` | 0.20 | Drawdown from peak equity that kills | (unchanged name, now equity-based) |
+| `risk.price_collar_bps` | 50 | Reject an order further than this from the venue mid | (new) |
+| `risk.all_venues_down_kill_secs` | 30 | All venues without data for longer than this kills (range 1..3600) | (new) |
+| `dashboard.allowed_origins` | localhost 3300/8080/8081 | CORS and Origin allowlist | (new) |
+| `dashboard.allowed_hosts` | localhost, 127.0.0.1, [::1], compose names | Host allowlist (DNS-rebinding guard) | (new) |
+
+The old keys are rejected at startup with an error naming the replacement. Environment: `MM_SYMBOL` (pair override per instance), `MM_MAX_CLOCK_DRIFT_MS` (clock-drift kill, default 30000), `MM_DEV_INSECURE` (paper dev only), `CONFIG_PATH`.

@@ -274,7 +274,7 @@ Run in order; `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . 
   owner: qa-tester · model: sonnet · owns: docs/QA.md, crates/**/tests
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: docs/QA.md counts pasted, verdict GREEN only with zero open tier-A issues
-- [ ] H-D1 · DOCS · Router step 8: docs/RUNBOOK.md (start/stop, kill switch paths, halted-state recovery, restart restore, what the bot does unattended) + root README re-verified by running every documented command in a clean clone + paper simplifications visible (T-48) + CHANGELOG.
+- [x] H-D1 · DOCS · Router step 8: docs/RUNBOOK.md (start/stop, kill switch paths, halted-state recovery, restart restore, what the bot does unattended) + root README re-verified by running every documented command in a clean clone + paper simplifications visible (T-48) + CHANGELOG.
   owner: tech-writer · model: sonnet · owns: README.md, docs/RUNBOOK.md, CHANGELOG.md
   uses: [skill:verification-before-completion]
   check: each documented command's output pasted; runbook dry-run on paper

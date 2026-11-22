@@ -83,6 +83,9 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 
 - [x] qa/H-Q1 (2026-11-22) - GREEN (paper-ready, scope-limited): cargo test --workspace 364 passed / 0 failed / 0 skipped (281 bot_core + 8 new integration order_path_fault_injection + 39 dashboard_api + 36 shared_core), clippy -D, tsc/lint/next build clean; mutations M1-M6 killed; drills: ETH kill->restart->still halted->clear-kill->trades PASS, BTC restart mid-trading state restored PASS; soak 16m52s both bots 0 spurious kills, CREATED=ACK+REJECT exact; R-09 re-confirmed (P2, 0.8% stale rejects), parity note: paper fills optimistic; 14-day stage-1 + G11 open - docs/QA.md
 
+
+- [x] docs/H-D1 - 14 commands verified (clean clone: cargo build/clippy/test 364 passed, hash_password, npm ci/tsc/lint/build; main repo: compose config -q/ps/up --no-deps dashboard, health x2): docs/RUNBOOK.md (first start, kill paths, clear-kill, restore, rotation, unattended), README (Credentials, Configuration, Paper simplifications), CHANGELOG.md, ARCHITECTURE/SPEC key names + new tables; env names README == .env.example; API: 10 routes in lib.rs router, 10 documented in RUNBOOK section 12; /llms.txt NOT served by the bot (0 of 1 required) - needs a code task
+
 ## Next (in plan.md order; step-brief before each)
 - [ ] H-D1 docs (tech-writer) → H-P1 release-prep paper-ready (devops) → H-G1 repo-polish (local only); P2/P3 backlog (docs/REVIEW.md round 2 verification) waits for the user
 - [ ] then H-Q1 qa → H-D1 docs → H-P1 release-prep (paper-ready) → H-G1 repo-polish
