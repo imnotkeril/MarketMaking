@@ -76,5 +76,5 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 - [x] build/H-B22 Supervisor into the lib with tests (R-23, R-24): bot_core::supervisor holds start_trading (startup gate), Supervisor (injected TradingFactory + StateLoader), trip_kill / trip_on_trigger / persist retry, build_risk_manager; OrderCmdReceiver::drain drops pre-kill commands at the kill and before respawn - 11 supervisor tests, drain tests red then green; cargo test (docker) 277/31/36 ok, clippy -D clean; scratch mutations M25 M26 M27 M28 KILLED (+ M37-M47 for H-B20/21 guards, 15/16 killed; M37b redundant kill-time drain survives)
 
 ## Next (in plan.md order; step-brief before each)
-- [ ] review r2 P1 fixes in order: H-B20 (opus) → H-B21 → H-B22 (opus) → H-S1; then re-verify the P1s (reviewer) and decide P2s with the user
+- [ ] H-S1 (+ manual kill flag-first in rest_handlers.rs, follow-up of H-B20); then re-verify the P1s (reviewer) and decide P2s with the user
 - [ ] then H-Q1 qa → H-D1 docs → H-P1 release-prep (paper-ready) → H-G1 repo-polish
