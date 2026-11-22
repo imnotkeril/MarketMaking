@@ -96,3 +96,5 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 ## Next (in plan.md order; step-brief before each)
 - [ ] H-D1 docs (tech-writer) → H-P1 release-prep paper-ready (devops) → H-G1 repo-polish (local only); P2/P3 backlog (docs/REVIEW.md round 2 verification) waits for the user
 - [ ] then H-Q1 qa → H-D1 docs → H-P1 release-prep (paper-ready) → H-G1 repo-polish
+- [x] audit/release-prep dispositioned (2026-11-23): A-01 cargo audit run (21 vulns + 5 warnings, recorded G-2), A-02 restore drill passed (row counts match below cutoff, RUNBOOK s8 fixed), A-03 Lighthouse /login perf 88 / a11y 96 / bp 75, A-05 CHANGELOG+README 377, A-04 lib.rs = user - 03a83d7
+- [x] docs/PROPOSALS.md (2026-11-23): design U-01..U-09, features F-01..F-11, backend B-01..B-04, ops O-01..O-05, top-10 order - 3f89d5f

@@ -34,10 +34,10 @@ Repo claims reproduce (versions 0.2.0, gitleaks 0 leaks on 68 commits, secrets-s
 ## Disposition
 | id | verdict | by | note |
 |---|---|---|---|
-| A-01 | | | |
-| A-02 | | | |
-| A-03 | | | |
-| A-04 | | | |
-| A-05 | | | |
+| A-01 | accept | orchestrator | run cargo-audit in a rust container, record result in RELEASE.md |
+| A-02 | accept | orchestrator | pg_dump -> restore into throwaway container, paste row counts; live volume untouched |
+| A-03 | accept | orchestrator | add section 6 Perf/a11y: Lighthouse on localhost:3300 or n/a with reason |
+| A-04 | defer-user | user | lib.rs fmt-only diff; agent revert refused by classifier, user commits or discards |
+| A-05 | accept | orchestrator | CHANGELOG: CONDITIONAL verdict, 377 tests, drop stale archive-tables line (N-01) |
 
 Read: E:/Main/Dev/coding-brain/rules/audit.md, E:/Main/Dev/coding-brain/process/release-prep.md, E:/Main/Dev/coding-brain/routers/projects/finance/trading-live.md, E:/Main/Dev/coding-brain/skills/library/ship-local/SKILL.md, docs/RELEASE.md, docs/ROLLOUT.md, docs/QA.md, docs/REVIEW.md, CHANGELOG.md, .env.example, docker-compose.yml, migrations/20260101000012_archive_tables.up.sql, migrations/20260101000012_archive_tables.down.sql, Cargo.toml, Cargo.lock, crates/*/Cargo.toml, dashboard/package.json, dashboard/package-lock.json, dashboard/Dockerfile, Dockerfile.bot, .gitignore, crates/bot_core/src/config.rs, crates/dashboard_api/src/lib.rs (git diff only)

@@ -16,7 +16,7 @@ Priority: **P1** do next (blocks a trustworthy 14-day paper run or is a visible 
 | 3 | B-01 Order-path hardening pack (R-09/H-B23, R-24, R-25, R-26, R-29) | Remaining G1/G5 gaps, all before live anyway | M |
 | 4 | U-01 Empty and warm-up states (D-03, D-04) | Charts show fake zeros ("WIN RATE 0.0%", "SHARPE 0.00") | S |
 | 5 | U-02 Mobile / tablet Live layout (D-07, D-11) | Live page usable only at >= 1440 px; owner checks a bot from a phone | M |
-| 6 | O-01 Pin toolchain and images, CI green (G-3, CI never ran) | Reproducibility; first push will run ci.yml | S |
+| 6 | O-01 + O-05 Pin toolchain/images, CI green, `cargo update` for 21 RustSec advisories | Reproducibility; known vulnerable TLS/QUIC crates | S |
 | 7 | S-A Security pack (S-03 login rate limit, S-04 weak-secret refusal, S-09 WS token) + rotate dev creds (G-7) | Required before any non-loopback exposure | M |
 | 8 | F-03 Daily session report | One-screen answer to "how did the bot do yesterday" | M |
 | 9 | O-02 Next.js upgrade 14 -> 15 (G-1, S-08) | 5 npm advisories incl. 1 critical | M |
@@ -71,6 +71,7 @@ Priority: **P1** do next (blocks a trustworthy 14-day paper run or is a visible 
 | O-01 | P1 | Pin `rust-toolchain.toml` to 1.96, pin image digests; fix 2 clippy lints of 1.100 so the floating tag also passes; make ci.yml pass on first push (needs a Postgres service for DB tests) | G-3 | S |
 | O-02 | P2 | Next.js 15 upgrade + `npm audit` clean | G-1, S-08 | M |
 | O-03 | P2 | Non-root containers, compose log/disk limits, gitleaks pre-commit + CI job | G-6 | S |
+| O-05 | P1 | `cargo update` pass for 21 RustSec advisories (quinn-proto x7 incl. 2 high, rustls x4, url, webpki-roots, ...), `cargo tree -i` for pyo3/rsa/rkyv/libsqlite3-sys, then re-test; add `cargo audit` to CI | G-2, A-01 | S |
 | O-04 | user | Rotate PIN/password, drop `MM_DEV_INSECURE` (RUNBOOK section 7) | G-7, R-37 | user, 5 min |
 
 ## 4. Not proposed (on purpose)
