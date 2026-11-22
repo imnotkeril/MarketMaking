@@ -62,7 +62,8 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 - [x] build/H-F8 TopBar "Clear kill" (shown while halted) + PIN modal -> POST /api/control/clear-kill; wrong PIN/not-active/store errors shown in the modal - tsc/lint/build green; headless drill on ETH: kill via UI -> HALTED, wrong PIN -> "Incorrect PIN", PIN 000000 -> RUNNING (health halted:false)
 - [x] build/H-F7 QA observations: (1) root cause: history API returned DB sides BUY/SELL, UI compares "Buy" so every historical BUY rendered SELL -> normalised in history.rs (+test); (2) 945 BTC pnl_snapshots (2026-11-22 < 10:45:45 UTC) copied to new pnl_snapshots_archive and deleted in one transaction (BTC curve min -1576 -> -6.55; docs/ops sql); (3) header notional = |net| x live mid like Inventory panel; (4) new GET /api/history/fills/today (uncapped count/wins) feeds header FILLS + feed footer - cargo test/clippy green, tsc/lint/build green, ETH header FILLS 6414 = footer = DB; BTC 1222 vs DB 1217-1222 (live), BUY rows visible both pairs
 
+- note H-F7 (2026-11-23): agent edited dashboard/lib/historyApi.ts and added docs/ops/archive-btc-pnl-snapshots-2026-11-22.sql outside owns - accepted (needed for the 5000-cap fix / archive record)
+
 ## Next (in plan.md order; step-brief before each)
-- [ ] H-F8 dashboard clear-kill button (follow-up of H-B16; REST /api/control/clear-kill exists)
-- [ ] H-F7 dashboard QA observations (fills feed sides, BTC pnl curve, header notional, 5000 cap)
+- [ ] review re-run (step review): reviewer + security-reviewer + design-reviewer in parallel → docs/REVIEW.md round 2
 - [ ] then H-Q1 qa → H-D1 docs → H-P1 release-prep (paper-ready) → H-G1 repo-polish
