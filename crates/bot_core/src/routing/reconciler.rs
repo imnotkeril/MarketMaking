@@ -54,6 +54,16 @@ pub async fn startup_reconcile(
     }
 }
 
+/// How often [`wait_killed`] re-reads the kill flag.
+const KILL_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Resolves once the kill flag is raised.
+async fn wait_killed(bus: &Bus) {
+    while !bus.is_killed() {
+        tokio::time::sleep(KILL_POLL).await;
+    }
+}
+
 /// Reconciler task state.
 pub struct Reconciler {
     bus: Bus,
@@ -79,7 +89,12 @@ impl Reconciler {
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
-            ticker.tick().await;
+            // Wake on the kill too, so a halt never waits a whole interval
+            // for this task to stop (R-20).
+            tokio::select! {
+                _ = ticker.tick() => {}
+                () = wait_killed(&self.bus) => {}
+            }
             if self.bus.is_killed() {
                 break;
             }
@@ -182,6 +197,18 @@ mod tests {
         reconciler.reconcile_once().await;
 
         assert!(alerts.try_recv().is_err());
+    }
+
+    /// R-20: the reconciler must not keep the supervisor waiting a whole
+    /// interval after a kill.
+    #[tokio::test]
+    async fn should_exit_promptly_when_killed_between_ticks() {
+        let (bus, _, _) = Bus::new();
+        let handle = tokio::spawn(Reconciler::new(bus.clone(), HashMap::new(), 5, 60).run());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await; // first tick done
+        bus.trigger_kill_switch();
+        let exited = tokio::time::timeout(std::time::Duration::from_millis(300), handle).await;
+        assert!(exited.is_ok(), "reconciler still sleeping in its 5 s tick after the kill");
     }
 
     #[tokio::test]

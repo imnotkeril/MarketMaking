@@ -25,6 +25,7 @@ use bot_core::risk::{
     RiskLimitsConfig, RiskManager,
 };
 use bot_core::routing::reconciler::startup_reconcile;
+use bot_core::routing::router::spawn_fill_forwarder;
 use bot_core::routing::{Reconciler, Router};
 use bot_core::signals::SignalEngine;
 use chrono::Utc;
@@ -53,10 +54,17 @@ const CLOCK_CHECK_INTERVAL_SECS: u64 = 5;
 /// How often the measured offset is logged after the first measurement.
 const CLOCK_LOG_INTERVAL_SECS: u64 = 60;
 /// How often the kill watcher polls the kill flag.
-const KILL_POLL_INTERVAL_MS: u64 = 100;
+const KILL_POLL_INTERVAL_MS: u64 = 20;
 /// How long the supervisor waits for quoting/router/reconciler to exit on their
-/// own after a kill before aborting them.
+/// own after a kill before aborting them (all three in parallel).
 const STOP_GRACE_MS: u64 = 500;
+/// Upper bound on one kill-store write (R-21): the kill never waits on it.
+const PERSIST_TIMEOUT: Duration = Duration::from_secs(2);
+/// Failed kill persists before the CRITICAL "not persisted" alert.
+const PERSIST_ALERT_AFTER: u32 = 3;
+/// Pause between kill persist retries (first attempts / after the alert).
+const PERSIST_RETRY_FAST: Duration = Duration::from_secs(1);
+const PERSIST_RETRY_SLOW: Duration = Duration::from_secs(5);
 
 #[tokio::main]
 #[allow(clippy::too_many_lines)] // linear startup sequence
@@ -131,6 +139,9 @@ async fn main() -> anyhow::Result<()> {
 
     // 4. Venue clients — paper (SPEC §2) or live (§7), per execution.mode.
     let clients = build_venue_clients(&cfg, &bus);
+    // 4b. Venue fills -> bus + persistence for the whole process, also while
+    //     a kill has stopped the router (R-20).
+    let _fill_forwarders = spawn_fill_forwarder(&bus, &clients);
 
     // 5. Market data feeds (§5.1)
     spawn_feeds(&cfg, &bus);
@@ -178,9 +189,10 @@ async fn main() -> anyhow::Result<()> {
         timestamp: Utc::now(),
     });
 
-    // 14. Kill supervisor (§8.3, H-B16). A kill HALTS trading — the kill is
-    //     persisted first, quoting/router stop, every open order is cancelled
-    //     (repeated until each venue reports 0) — but the process stays up so
+    // 14. Kill supervisor (§8.3, H-B16). A kill HALTS trading — every open
+    //     order is cancelled at once (repeated until each venue reports 0)
+    //     while quoting/router stop and the kill is persisted in the
+    //     background (R-20, R-21) — but the process stays up so
     //     market data, P&L, persistence and the dashboard keep working and the
     //     operator can see the halted state. The PIN-gated clear-kill action
     //     wakes the supervisor, which respawns the trading tasks.
@@ -571,14 +583,16 @@ impl TradingTasks {
         }
     }
 
-    /// Waits briefly for the tasks to notice the kill flag and exit, then
-    /// aborts any that have not, so no stale task survives to a respawn.
+    /// Waits briefly (in parallel) for the tasks to notice the kill flag and
+    /// exit, then aborts any that have not, so no stale task survives to a
+    /// respawn.
     async fn stop(self) {
-        for mut handle in self.handles {
+        futures_util::future::join_all(self.handles.into_iter().map(|mut handle| async move {
             if tokio::time::timeout(Duration::from_millis(STOP_GRACE_MS), &mut handle).await.is_err() {
                 handle.abort();
             }
-        }
+        }))
+        .await;
     }
 }
 
@@ -610,18 +624,28 @@ impl Supervisor {
                 tokio::time::sleep(Duration::from_millis(KILL_POLL_INTERVAL_MS)).await;
             }
 
-            // 1. Durable first (R-06); a specific reason may already be set.
+            // 1. Persist in the background (R-06, R-21): the flag is already
+            //    up, and cancelling never waits on the database. A specific
+            //    reason may already be set.
+            let killed_at = std::time::Instant::now();
             self.halt.record(GENERIC_REASON);
-            if let Err(err) = self.halt.persist().await {
-                error!(error = %err, "kill NOT persisted: it will not survive a restart");
-            }
+            persist_kill_in_background(&self.bus, &self.halt);
             self.bus.set_run_mode(RunMode::Killed).await;
-            // 2. Stop quoting/router/reconciler, then cancel until flat (R-12).
-            if let Some(tasks) = trading.take() {
-                tasks.stop().await;
-            }
+            // 2. Cancel until flat (R-12) right away, while quoting/router/
+            //    reconciler stop in parallel; then sweep once more, since a
+            //    Place already in flight at the kill can land after the
+            //    first pass. Venue fills keep flowing (fill forwarder, R-20).
             let targets: Vec<Arc<dyn VenueClient>> = self.clients.values().cloned().collect();
-            match cancel_until_flat(&targets, CancelPolicy::default()).await {
+            let tasks = trading.take();
+            let (first, ()) = tokio::join!(cancel_until_flat(&targets, CancelPolicy::default()), async {
+                if let Some(tasks) = tasks {
+                    tasks.stop().await;
+                }
+            });
+            info!(elapsed_ms = killed_at.elapsed().as_millis(), outcome = ?first, "kill: first cancel-until-flat done");
+            let outcome = cancel_until_flat(&targets, CancelPolicy::default()).await;
+            info!(elapsed_ms = killed_at.elapsed().as_millis(), outcome = ?outcome, "kill: post-stop cancel sweep done");
+            match outcome {
                 FlatOutcome::Flat { passes } => {
                     warn!(passes, "kill switch active: trading halted, all orders cancelled (clear-kill to resume)");
                 }
@@ -684,13 +708,13 @@ impl Supervisor {
     }
 }
 
-/// Raises the kill: records `reason` (first-wins), persists it, then sets the
-/// flag, so the durable row exists before the watcher cancels anything.
+/// Raises the kill: records `reason` (first-wins) and sets the flag at once;
+/// the durable row is written in the background (R-21) so a slow or hung
+/// database never delays the halt; a write that keeps failing raises a
+/// CRITICAL alert.
 async fn trip_kill(bus: &Bus, halt: &HaltState, reason: String, alert_message: &str) {
     halt.record(reason);
-    if let Err(err) = halt.persist().await {
-        error!(error = %err, "kill NOT persisted: it will not survive a restart");
-    }
+    persist_kill_in_background(bus, halt);
     if !bus.is_killed() {
         bus.trigger_kill_switch();
         bus.set_run_mode(RunMode::Killed).await;
@@ -701,6 +725,54 @@ async fn trip_kill(bus: &Bus, halt: &HaltState, reason: String, alert_message: &
             message: alert_message.to_string(),
             timestamp: Utc::now(),
         });
+    }
+}
+
+/// Writes the current halt to the kill store on a background task: each
+/// attempt bounded by [`PERSIST_TIMEOUT`], retried while the kill is active,
+/// CRITICAL alert after [`PERSIST_ALERT_AFTER`] failures.
+fn persist_kill_in_background(bus: &Bus, halt: &HaltState) {
+    let bus = bus.clone();
+    let halt = halt.clone();
+    tokio::spawn(async move {
+        persist_kill_with_retry(&bus, &halt).await;
+    });
+}
+
+/// `true` once the halt is stored; `false` if there is no store or the kill
+/// ended (clear-kill / shutdown) before a write succeeded.
+async fn persist_kill_with_retry(bus: &Bus, halt: &HaltState) -> bool {
+    let mut attempt = 0_u32;
+    loop {
+        attempt += 1;
+        let result = match tokio::time::timeout(PERSIST_TIMEOUT, halt.persist()).await {
+            Ok(result) => result,
+            Err(_) => Err(format!("kill store write timed out after {} ms", PERSIST_TIMEOUT.as_millis())),
+        };
+        let err = match result {
+            Ok(()) => {
+                if attempt > 1 {
+                    info!(attempt, "kill persisted after retry");
+                }
+                return true;
+            }
+            Err(err) => err,
+        };
+        error!(attempt, error = %err, "kill NOT persisted yet: it would not survive a restart");
+        if attempt == PERSIST_ALERT_AFTER || !halt.is_durable() {
+            let _ = bus.alert_tx.send(Alert {
+                severity: AlertSeverity::Critical,
+                kind: AlertKind::System,
+                venue: None,
+                message: format!("KILL NOT PERSISTED ({err}): trading is halted, but a restart would not stay halted"),
+                timestamp: Utc::now(),
+            });
+        }
+        if !halt.is_durable() || halt.get().is_none() || !bus.is_killed() || bus.is_shutdown() {
+            return false;
+        }
+        let pause = if attempt < PERSIST_ALERT_AFTER { PERSIST_RETRY_FAST } else { PERSIST_RETRY_SLOW };
+        tokio::time::sleep(pause).await;
     }
 }
 
@@ -770,24 +842,20 @@ fn spawn_risk_publisher(
                     // by a specific one). A kill raised elsewhere (pre-trade
                     // check) with no breach seen here gets a generic reason so
                     // the UI still shows HALTED. Every change is persisted
-                    // (H-B16) before the flag is raised here.
+                    // (H-B16) in the background: the flag never waits on
+                    // the database (R-21).
                     if bus.is_shutdown() {
                         break;
                     }
                     if let Some(r) = &reason {
-                        if halt.record(r.clone()) {
-                            if let Err(err) = halt.persist().await {
-                                error!(error = %err, "kill reason NOT persisted");
-                            }
-                        }
                         if !bus.is_killed() {
                             error!(daily_loss, drawdown, "risk limit breached, triggering kill switch");
                             trip_kill(&bus, &halt, r.clone(), "Daily loss / drawdown limit breached — KILL").await;
+                        } else if halt.record(r.clone()) {
+                            persist_kill_in_background(&bus, &halt);
                         }
                     } else if bus.is_killed() && halt.record(GENERIC_REASON) {
-                        if let Err(err) = halt.persist().await {
-                            error!(error = %err, "kill reason NOT persisted");
-                        }
+                        persist_kill_in_background(&bus, &halt);
                     }
                 }
             }
@@ -1078,4 +1146,113 @@ async fn shutdown_cancel_all(clients: &HashMap<Venue, Arc<dyn VenueClient>>) {
         })
         .collect();
     futures_util::future::join_all(futures).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+    use shared_core::types::Side;
+    use uuid::Uuid;
+
+    /// A kill store whose `save` hangs like a database that does not answer.
+    #[derive(Debug, Default)]
+    struct HangingStore;
+
+    #[async_trait::async_trait]
+    impl KillStore for HangingStore {
+        async fn load(&self, _symbol: &str) -> Result<Option<halt::HaltInfo>, String> {
+            Ok(None)
+        }
+        async fn save(&self, _symbol: &str, _info: &halt::HaltInfo) -> Result<(), String> {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(())
+        }
+        async fn clear(&self, _symbol: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// The shipped `config/config.yaml`, without secrets (none are needed here).
+    fn test_cfg() -> AppConfig {
+        ::config::Config::builder()
+            .add_source(::config::File::with_name(concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/config.yaml")))
+            .build()
+            .expect("config file")
+            .try_deserialize()
+            .expect("config parse")
+    }
+
+    /// R-21: a kill must raise the flag and flatten the venues without
+    /// waiting for the kill store (database) to answer.
+    #[tokio::test]
+    async fn should_raise_flag_and_cancel_within_200ms_when_kill_store_hangs() {
+        let (bus, order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let store: Arc<dyn KillStore> = Arc::new(HangingStore);
+        let halt = HaltState::with_store(Some(store), "ETH/USDT");
+        let client: Arc<dyn VenueClient> =
+            Arc::new(PaperVenueClient::new(Venue::Binance, &bus.subscribe_orderbook(), bus.subscribe_trades()));
+        client.place_limit_order(Uuid::new_v4(), Side::Buy, dec!(0.1), dec!(1999), true).await.expect("rest");
+        let mut clients = HashMap::new();
+        clients.insert(Venue::Binance, Arc::clone(&client));
+        tokio::spawn(
+            Supervisor {
+                cfg: test_cfg(),
+                bus: bus.clone(),
+                halt: halt.clone(),
+                pool: None,
+                clients,
+                order_cmd_rx,
+                events: None,
+            }
+            .run(None),
+        );
+
+        let started = std::time::Instant::now();
+        let tripped = tokio::time::timeout(
+            Duration::from_millis(200),
+            trip_kill(&bus, &halt, "test breach".to_string(), "test KILL"),
+        )
+        .await;
+        assert!(tripped.is_ok(), "trip_kill must not wait on the kill store");
+        assert_eq!(halt.get().map(|h| h.reason), Some("test breach".to_string()));
+        assert!(bus.is_killed(), "flag raised");
+        loop {
+            if client.get_open_orders().await.expect("open").is_empty() {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_millis(200), "first cancel pass within 200 ms");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// R-21: a kill write that keeps failing is retried and reported as
+    /// CRITICAL; once the store is back the row is written.
+    #[tokio::test(start_paused = true)]
+    async fn should_alert_critical_and_keep_retrying_when_kill_cannot_be_persisted() {
+        let (bus, _order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut alerts = bus.subscribe_alerts();
+        let store = Arc::new(halt::MemoryKillStore::new());
+        store.set_failing(true);
+        let dyn_store: Arc<dyn KillStore> = store.clone();
+        let halt = HaltState::with_store(Some(dyn_store), "ETH/USDT");
+        trip_kill(&bus, &halt, "test breach".to_string(), "test KILL").await;
+
+        let critical = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let alert = alerts.recv().await.expect("alert");
+                if alert.message.starts_with("KILL NOT PERSISTED") {
+                    return alert;
+                }
+            }
+        })
+        .await
+        .expect("critical alert");
+        assert_eq!(critical.severity, AlertSeverity::Critical);
+
+        store.set_failing(false);
+        tokio::time::sleep(PERSIST_RETRY_SLOW * 2).await;
+        let row = store.load("ETH/USDT").await.expect("load").expect("row written after recovery");
+        assert_eq!(row.reason, "test breach");
+    }
 }

@@ -69,6 +69,8 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 
 - [x] brief/review - 9 items read; review r2 (2026-11-23): correctness P1 4 / security P1 2 / design P1 2, merged in docs/REVIEW.md 'Round 2'; H-F9 (43b046d) and H-S2 (868b2cb) fixed 3 of the P1s; Postgres/Grafana/Redis passwords rotated into local .env
 
+- [x] build/H-B20 Kill path never waits on the DB, never drops fills (R-20, R-21): trip_kill raises the flag at once and persists in the background (2 s timeout, retry, CRITICAL alert after 3 fails); supervisor polls 20 ms, cancels until flat in parallel with stopping tasks + a post-stop sweep; fill forwarder per venue outlives the router; reconciler selects on kill; pool acquire_timeout 2 s; CREATED insert 500 ms timeout (not sent); ACK/REJECT/CANCEL via background writer - 7 red tests then green, cargo test (docker) 257/2/31/36 ok, clippy -D clean
+
 ## Next (in plan.md order; step-brief before each)
 - [ ] review r2 P1 fixes in order: H-B20 (opus) → H-B21 → H-B22 (opus) → H-S1; then re-verify the P1s (reviewer) and decide P2s with the user
 - [ ] then H-Q1 qa → H-D1 docs → H-P1 release-prep (paper-ready) → H-G1 repo-polish

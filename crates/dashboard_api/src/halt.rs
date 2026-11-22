@@ -250,8 +250,16 @@ impl HaltState {
         self.info().clone()
     }
 
-    /// Writes the current halt (if any) to the durable store. Idempotent;
-    /// call it before cancel-all on any kill.
+    /// `true` when a durable store is attached.
+    #[must_use]
+    pub fn is_durable(&self) -> bool {
+        self.store.is_some()
+    }
+
+    /// Writes the current halt (if any) to the durable store. Idempotent.
+    /// The bot calls it in the background with a timeout (R-21): raising the
+    /// flag and cancelling never wait on it. Writes are serialized; a write
+    /// that starts after a clear-kill writes nothing.
     ///
     /// # Errors
     /// The store error text, or "kill store unavailable" when there is none.
@@ -395,8 +403,21 @@ mod tests {
     #[tokio::test]
     async fn persist_without_store_errors() {
         let halt = HaltState::new();
+        assert!(!halt.is_durable());
         halt.record("x");
         assert!(halt.persist().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn should_write_nothing_when_persist_runs_after_clear_kill() {
+        let store = Arc::new(MemoryKillStore::new());
+        let halt = durable(&store, "ETH/USDT");
+        assert!(halt.is_durable());
+        let flag = AtomicBool::new(true);
+        halt.record("manual kill (dashboard)");
+        halt.clear_kill(&flag).await.expect("clear");
+        halt.persist().await.expect("persist");
+        assert!(store.load("ETH/USDT").await.expect("load").is_none(), "late retry must not resurrect the kill");
     }
 
     #[tokio::test]

@@ -3,8 +3,12 @@
 //! CANCEL) is written through an [`OrderEventSink`]. [`PgOrderEventSink`]
 //! stores them in the `order_events` table (migration 010).
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use tokio::sync::mpsc;
+use tracing::error;
 use rust_decimal::Decimal;
 use shared_core::types::{Side, Venue};
 use sqlx::PgPool;
@@ -86,6 +90,29 @@ pub trait OrderEventSink: Send + Sync {
     /// [`SinkError::Duplicate`] when a CREATED row for the same client id
     /// exists, [`SinkError::Failed`] on a storage error.
     async fn record(&self, event: &OrderEvent) -> Result<(), SinkError>;
+}
+
+/// Queue depth of the background event writer.
+const EVENT_QUEUE_CAP: usize = 4096;
+/// Upper bound on one background event write.
+const EVENT_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Writes after-the-fact events (ACK / REJECT / CANCEL) on a background task
+/// so the order path never waits on the database (R-21). Dropping every
+/// returned sender ends the task once the queue is drained.
+#[must_use]
+pub fn spawn_event_writer(sink: Arc<dyn OrderEventSink>) -> mpsc::Sender<OrderEvent> {
+    let (tx, mut rx) = mpsc::channel::<OrderEvent>(EVENT_QUEUE_CAP);
+    tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            match tokio::time::timeout(EVENT_WRITE_TIMEOUT, sink.record(&event)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => error!(error = ?err, kind = event.kind.as_str(), "order event not recorded"),
+                Err(_) => error!(kind = event.kind.as_str(), "order event write timed out; not recorded"),
+            }
+        }
+    });
+    tx
 }
 
 /// `order_events` table writer, scoped to one trading symbol.

@@ -30,11 +30,35 @@ use crate::config::PersistenceConfig;
 /// Returns [`shared_core::types::BotError::DatabaseError`] if the pool
 /// cannot be established.
 pub async fn connect(database_url: &str) -> Result<PgPool, shared_core::types::BotError> {
-    PgPoolOptions::new()
-        .max_connections(10)
-        .connect(database_url)
-        .await
-        .map_err(|e| shared_core::types::BotError::DatabaseError(e.to_string()))
+    // The short acquire timeout also bounds each connect attempt: retry a few
+    // times so a database that is still starting up is not missed.
+    let mut last_err = String::new();
+    for attempt in 1..=CONNECT_ATTEMPTS {
+        match pool_options().connect(database_url).await {
+            Ok(pool) => return Ok(pool),
+            Err(e) => {
+                warn!(attempt, error = %e, "database connect attempt failed");
+                last_err = e.to_string();
+            }
+        }
+        if attempt < CONNECT_ATTEMPTS {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    Err(shared_core::types::BotError::DatabaseError(last_err))
+}
+
+/// Upper bound on waiting for a pooled connection (R-21): a hung database
+/// fails a kill persist or an order-event insert in 2 s instead of sqlx's
+/// default 30 s.
+pub const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Connect attempts at startup (each bounded by [`ACQUIRE_TIMEOUT`]).
+const CONNECT_ATTEMPTS: u32 = 4;
+
+/// Pool settings shared by every bot connection.
+#[must_use]
+pub fn pool_options() -> PgPoolOptions {
+    PgPoolOptions::new().max_connections(10).acquire_timeout(ACQUIRE_TIMEOUT)
 }
 
 /// Runs pending migrations from the workspace `migrations/` directory.
@@ -309,5 +333,17 @@ impl PersistenceWriter {
         } else {
             debug!(n, "flushed pnl_snapshots batch");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R-21: a hung database must not hold a kill or an order command for
+    /// sqlx's default 30 s acquire timeout.
+    #[test]
+    fn should_give_up_acquiring_a_connection_within_2s() {
+        assert!(pool_options().get_acquire_timeout() <= Duration::from_secs(2));
     }
 }

@@ -231,7 +231,7 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   uses: [skill:systematic-debugging, skill:verification-before-completion]
   check: dashboard tsc/lint/build; headless screenshots of TopBar at 375/768/1440/1600 show all controls; keyboard: Tab stays inside the PIN modal, Esc closes, focus returns to the opener; D-05 root cause stated with evidence
 
-- [ ] H-B20 · BE · Kill path never waits on the DB and never drops fills (R-20, R-21; G2). Raise the flag and start cancel-until-flat immediately; persist concurrently with a 2 s timeout + retry + CRITICAL alert; keep venue fill forwarding alive while killed (only command handling stops); reconciler exits via select on kill; pool acquire_timeout ~2 s; CREATED insert under a short timeout (fail = not sent); ACK/CANCEL events off the hot path.
+- [x] H-B20 · BE · Kill path never waits on the DB and never drops fills (R-20, R-21; G2). Raise the flag and start cancel-until-flat immediately; persist concurrently with a 2 s timeout + retry + CRITICAL alert; keep venue fill forwarding alive while killed (only command handling stops); reconciler exits via select on kill; pool acquire_timeout ~2 s; CREATED insert under a short timeout (fail = not sent); ACK/CANCEL events off the hot path.
   owner: backend-dev · model: opus · depends: -
   owns: crates/bot_core/src/main.rs, crates/bot_core/src/routing/router.rs, crates/bot_core/src/routing/reconciler.rs, crates/bot_core/src/persistence/db.rs, crates/bot_core/src/persistence/order_events.rs, crates/dashboard_api/src/halt.rs
   uses: [skill:test-driven-development, skill:systematic-debugging, skill:verification-before-completion, rule:tests]
