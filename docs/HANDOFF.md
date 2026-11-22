@@ -1,40 +1,38 @@
 # Handoff
-status: consumed
+status: active
 date: 2026-11-22
-from-chat-tokens: 300000
+from-chat-tokens: 160000
 
 ## Goal
-Bring the MM bot (Rust paper market maker + Next.js terminal) through the coding-brain workflow to "paper-ready": finish the hardening sprint, then router finance/trading-live steps 6-9 (review, qa, docs, release-prep) and repo-polish. Paper only, never live.
+Bring the MM bot (Rust paper market maker + Next.js terminal) to "paper-ready" through the coding-brain workflow: finish hardening (H-B11), then router finance/trading-live steps 6-9 (review, qa, docs, release-prep) and repo-polish. Paper only, never live.
 
 ## State
-- Done: hardening sprint H-B0..H-B10 + H-F1..H-F6; bots trade two-sided on paper (fills flow, positions ~+0.2 both pairs, no spurious kills). The last three fixes (H-B7b, H-B9, H-B10) were done OUTSIDE the workflow (no debug router, step-brief, reviewer or user yes on the capital default) - that is why H-R1 and H-U1 exist.
-- Running: full Docker stack, both bots Up on paper, dashboard http://localhost:3300 (admin / PIN 000000).
-- Branch/commit: develop, tree clean; origin has develop @ 136f4f0 (user yes), later docs commits local. coding-brain repo: known-traps commit d0ffd06 local, not pushed.
+- Done this chat: H-U1 (user decisions, MM_BOT_V2.md 8.2 skew text fixed), H-V2 partial (ETH pass, BTC was halted), H-B8 drawdown in WS + tile (4973ddb), H-B12 halt state shown on dashboard (f117998).
+- Running: full Docker stack; bot (ETH) trading; bot-btc HALTED by daily-loss kill (old $200 limit, loss ~$958 from restored fills) - expected until H-B11; dashboard http://localhost:3300 (admin / PIN 000000).
+- Branch/commit: develop, tree clean after this note's commit; origin still @ 136f4f0 (no push since).
 
 ## Decisions
-- The rest of the work goes strictly through the workflow: `/dev-team` with router finance/trading-live, tasks from docs/plan.md "Workflow close-out", step-brief before each task, the owner agent and model named in the task block.
-- Skew implemented per SPEC 5.4 (H-B10); 8.2 text is wrong but user-owned - H-U1 asks.
-- `risk.capital_usd` 10000 is only a PROPOSAL until the user signs the limits table (H-U1).
+- Limits: user picked "Умеренные" - all as % of capital $10k per pair (quote 5%, max position 50%, daily loss 3%, drawdown 20%), converted to base units by live mid; pairs stay BTC+ETH. Spec in plan.md task H-B11.
+- Skew: code per 5.4 is correct; user said "делай как правильно" so MM_BOT_V2.md 8.2 was corrected.
+- Kill/restart test on paper bots: user said yes.
+- H-B12 accepted despite the agent not opening the brief's skill files (logged in STATE); H-R1 must review H-B12 too.
 
 ## Next
-1. Run `/dev-team` (it resumes from docs/STATE.md), then `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --task H-U1` and ask the user the H-U1 questions in one message (limits table per pair incl. the BTC-units problem, SPEC 8.2 vs 5.4, yes for the kill/restart test).
-2. While waiting: H-V2 (qa-tester) then H-B8 (backend-dev → frontend-dev), each with its step-brief, check, plan tick, STATE line, local commit.
-3. H-R1 adversarial review (agent reviewer, opus) of the order path and risk layer → docs/REVIEW.md; fails become new H-tasks; then H-V1 remainder → H-Q1 → H-D1 → H-P1 → H-G1 in plan order.
+1. Run `/dev-team`, then `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --task H-B11` and dispatch backend-dev (sonnet) with the brief; rebuild bot + bot-btc + dashboard; BTC must trade without a kill for 3 min.
+2. Re-run H-V2 for BTC (qa-tester), then H-V1 remainder kill/restart (yes given), recording whether kill persists across restart (it does not: G2).
+3. H-R1 adversarial review (reviewer, opus) of order path + risk layer incl. H-B8/H-B12 code → docs/REVIEW.md; then H-Q1 → H-D1 → H-P1 → H-G1.
 
 ## Open questions
-- H-U1: limits table per pair (BTC bot shares config/config.yaml: max position 2.0 BTC ≈ $120k and 0.65 BTC base quote vs $10k capital).
-- H-U1: correct SPEC 8.2 skew text? yes for kill/restart test on running bots?
-- Every further push / PR / merge / release needs its own user yes.
+- none for now; every push / PR / merge needs its own user yes.
 
 ## Traps
-- Do not work straight from this Next list without `/dev-team` + step-brief: that is exactly the trap this chat fell into (now in known-traps.md, Process).
-- Paper fill model has no queue position: a bid at the touch fills on every sell print; do not read paper PnL as proof.
-- Docker VM clock ~8 s behind exchange timestamps; stale check uses exchange ts (H-R1 checks G8).
-- PowerShell `git commit -F -` with a here-string does not pipe; write the message to a scratch file.
-- Built-in browser pane is hidden and crops screenshots: use a headless Chrome CDP script (login via POST /api/login, seed localStorage mm_bot_jwt / mm_bot_pair).
-- Auto-mode blocks acting on running bots (kill API) without an explicit user yes.
+- Kaspersky Free flags fresh `target/debug/deps/bot_core-*.exe` (VHO:Trojan.Win64.Convagent.gen, heuristic) and locks it: host `cargo test` gives "Permission denied (os error 5)". User was advised to exclude `target/`; fallback: run tests in a `rust:1-bookworm` container with `CARGO_TARGET_DIR=/t`, `MSYS_NO_PATHCONV=1`.
+- After restart a bot restores today's fills, so a daily-loss breach re-kills it within ~0.5 s; manual kills are not persisted.
+- Pause state is still browser-local (only halt comes from the bot).
+- Built-in browser pane is hidden: use scratchpad Playwright scripts (shot.py / hb8.py pattern), login admin / PIN 000000.
+- PowerShell `git commit -F -` does not pipe; write the message to a file.
 
 ## Verify
-- `cargo test --workspace` (202 pass) and `cargo clippy --workspace --all-targets -- -D warnings`
-- `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --task H-R1` prints a brief with no MISSING ids
-- `docker compose ps` shows bot and bot-btc Up
+- `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (or the container fallback)
+- `docker compose ps` shows bot and bot-btc Up; `curl -s localhost:3300` returns 200
+- `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --task H-B11` prints a brief with no MISSING
