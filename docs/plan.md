@@ -213,6 +213,24 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   uses: [skill:verification-before-completion]
   check: dashboard tsc/lint/build; headless drill on ETH: kill → HALTED → Clear kill with PIN → RUNNING
 
+- [ ] H-S1 · BE+DevOps · Lock down the control plane (S-01, S-04; G9). Replace CorsLayer::permissive() with an origin allowlist from config (dashboard origins), methods GET/POST, headers Authorization/Content-Type; reject non-allowlisted Host (DNS rebinding) and non-allowlisted Origin on POST and /ws; boot rejects weak/dev JWT_SECRET (<32 bytes or known literal) and trivial CONTROL_PIN unless MM_DEV_INSECURE=1 (never with execution.mode=live); move JWT_SECRET/CONTROL_PIN/AUTH_PASSWORD_HASH out of docker-compose.yml into the git-ignored .env; user rotates local dev values.
+  owner: backend-dev · model: sonnet · depends: -
+  owns: crates/dashboard_api/src/lib.rs, crates/dashboard_api/src/ws_handler.rs, crates/dashboard_api/src/rest_handlers.rs, crates/bot_core/src/config.rs, config/config.yaml, docker-compose.yml, .env.example
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:auth, rule:api, rule:tests]
+  check: cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings; tests: preflight from Origin http://evil.example gets no Access-Control-Allow-Origin; POST /api/control/kill with Origin evil -> 403; /ws with bad Origin -> 403; Host: evil.example -> 403; boot with JWT_SECRET="short" or the dev literal fails; `curl -H "Origin: http://evil.example" -i -X OPTIONS localhost:8080/api/login` shows no ACAO header; grep docker-compose.yml for JWT_SECRET/CONTROL_PIN literals = 0
+
+- [ ] H-S2 · DevOps · Loopback-only ports and no default infra creds (S-02; trap "publish DB ports on loopback only").
+  owner: devops · model: haiku · depends: -
+  owns: docker-compose.yml, .env.example, README.md
+  uses: [skill:verification-before-completion]
+  check: docker compose config shows every published port as host_ip 127.0.0.1 (or removed for timescaledb/redis/prometheus); POSTGRES_PASSWORD and GRAFANA_PASSWORD use ${VAR:?...}; redis has requirepass or is removed; after `docker compose up -d`, `docker compose ps` shows 127.0.0.1:... only; bot still healthy (`curl localhost:8080/api/health`)
+
+- [ ] H-F9 · FE · Design review r2 P1 (docs/review/design-r2.md): D-01 TopBar never clips PAUSE, KILL, Clear kill, Net PnL or position at 375/768/1440/1600 (wrap or compact layout); D-02 ConfirmModal focus trap, focus return to opener, inert background, Esc closes; plus D-05 P&L waterfall sign check (Adverse Sel. +$81.15 green while Net -$81.22 — find root cause, fix if a bug).
+  owner: frontend-dev · model: sonnet
+  owns: dashboard/components/layout/TopBar.tsx, dashboard/components/layout/AppShell.tsx, dashboard/components/ui/ConfirmModal.tsx, dashboard/components/**/Waterfall* (or the P&L attribution panel), crates/dashboard_api/src/** only if D-05 is a backend sign bug
+  uses: [skill:systematic-debugging, skill:verification-before-completion]
+  check: dashboard tsc/lint/build; headless screenshots of TopBar at 375/768/1440/1600 show all controls; keyboard: Tab stays inside the PIN modal, Esc closes, focus returns to the opener; D-05 root cause stated with evidence
+
 ## Workflow close-out (router finance/trading-live steps 6-9, then repo-polish)
 Run in order; `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --task <id>` before each. Paper only: the release step (live rollout, G6) is NOT reached; the project ends "paper-ready".
 
