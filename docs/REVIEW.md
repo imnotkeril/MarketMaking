@@ -161,3 +161,6 @@ Three independent reviewers on HEAD after H-B13..H-F7: `docs/review/correctness-
 - Security: P0 0 / P1 2 (S-01 permissive CORS + committed JWT secret + PIN 000000 → any website controls the bots; S-02 all ports on 0.0.0.0 with default creds) / P2 5 / P3 3. Tasks H-S1, H-S2 (S-02 fixed in 868b2cb).
 - Design: P0 0 / P1 2 (D-01 TopBar clipped, D-02 modal focus) / P2 11 / P3 4. Task H-F9 (fixed in 43b046d, incl. D-05 waterfall sign bug).
 Gate table (paper scope): G1 PARTIAL, G2 FAIL, G3 PASS(paper), G5 PARTIAL, G8 PASS(paper), G9 FAIL until H-S1, G10 PARTIAL; G0 G4 G6 G7 G11 N/A. Exit (P0 = P1 = 0) not yet met: open H-B20, H-B21, H-B22, H-S1.
+
+### Round 2 verification (2026-11-23) — `docs/review/verify-r2.md`
+All 8 round-2 P1 CLOSED (R-20..R-23, S-01, S-02, D-01, D-02) with file:line + test/live evidence; mutations M25-M28, M37 now killed; no new P0/P1. New: R-37 P2 (user: rotate PIN/password, drop MM_DEV_INSECURE), R-38..R-41 P3. **Exit P0 = P1 = 0: YES** — review step done. Open P2/P3 backlog for the user: R-09, R-24..R-30, R-37, S-03..S-08, D-03..D-13, R-31..R-41.

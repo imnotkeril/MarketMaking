@@ -79,6 +79,8 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 
 - note H-S1 (2026-11-23): one-line main.rs wiring outside owns accepted; local .env has new JWT_SECRET and MM_DEV_INSECURE=1 (PIN 000000 / password admin unchanged - user to rotate, then drop the flag)
 
+- [x] review step done (2026-11-23): verify-r2 — all 8 round-2 P1 closed, no new P0/P1, Exit P0=P1=0 YES; cargo test 281/39/36, clippy -D, dashboard tsc/lint clean
+
 ## Next (in plan.md order; step-brief before each)
-- [ ] re-verify review r2 P1s closed (reviewer, opus → docs/review/verify-r2.md); then decide P2s with the user (R-09, R-24..R-30, S-03..S-08, D-03..D-13)
+- [ ] H-Q1 qa (qa-tester) → H-D1 docs (tech-writer) → H-P1 release-prep paper-ready (devops) → H-G1 repo-polish (local only); P2/P3 backlog (docs/REVIEW.md round 2 verification) waits for the user
 - [ ] then H-Q1 qa → H-D1 docs → H-P1 release-prep (paper-ready) → H-G1 repo-polish
