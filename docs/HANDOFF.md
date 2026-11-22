@@ -17,12 +17,12 @@ Bring the MM bot (Rust paper market maker + Next.js terminal) to "paper-ready" t
 - Review step still lacks security-reviewer and design-reviewer runs (process/review.md wants all three) - run after fixes, merge into docs/REVIEW.md.
 
 ## Next
-1. Run `/dev-team`, ask the user once: do P2 H-B17..H-B19 now (recommended) or skip to H-F7/H-F8.
+1. Run `/dev-team`; user said yes to P2: check git log for H-B17..H-B19 commits (a backend-dev agent was dispatched), finish whichever is missing.
 2. Dispatch in order with step-brief each: H-F8 (frontend-dev) and H-F7 (frontend-dev/backend-dev) - same dashboard files, sequential; then H-B17..H-B19 if yes.
 3. Re-run review: reviewer (opus) re-check R-01..R-06 closed + security-reviewer + design-reviewer in parallel → update docs/REVIEW.md; then H-Q1 → H-D1 → H-P1 → H-G1.
 
 ## Open questions
-- User: P2 tasks H-B17..H-B19 yes/no. Every push / PR / merge needs its own yes.
+- Every push / PR / merge needs its own yes.
 
 ## Traps
 - Kaspersky Free may lock fresh target/debug/deps/bot_core-*.exe ("Permission denied (os error 5)"); fallback: tests in rust:1-bookworm container with CARGO_TARGET_DIR=/t, MSYS_NO_PATHCONV=1.
