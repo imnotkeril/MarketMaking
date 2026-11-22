@@ -1,4 +1,4 @@
-//! Position tracker: maintains net ETH/USD position and a FIFO inventory of
+//! Position tracker: maintains net base/USD position and a FIFO inventory of
 //! open lots for realized-P&L matching (§5.6).
 
 use std::collections::VecDeque;
@@ -23,27 +23,27 @@ pub struct MatchResult {
     pub fee: Decimal,
 }
 
-/// Tracks net position (ETH + USD) via a FIFO lot queue, per §5.6:
+/// Tracks net position (base asset + USD) via a FIFO lot queue, per §5.6:
 /// `Realized PnL = Σ closed trades (FIFO matching)`.
 pub struct PositionTracker {
     /// FIFO queue of open lots, all same sign (long-only or short-only at
     /// any given time; flips queue when position crosses zero).
     lots: VecDeque<Lot>,
-    net_eth: Decimal,
+    net_base: Decimal,
     net_usd: Decimal,
     fees_paid: Decimal,
-    max_allowed_eth: Decimal,
+    max_allowed_base: Decimal,
 }
 
 impl PositionTracker {
     #[must_use]
-    pub fn new(max_allowed_eth: Decimal) -> Self {
+    pub fn new(max_allowed_base: Decimal) -> Self {
         Self {
             lots: VecDeque::new(),
-            net_eth: Decimal::ZERO,
+            net_base: Decimal::ZERO,
             net_usd: Decimal::ZERO,
             fees_paid: Decimal::ZERO,
-            max_allowed_eth,
+            max_allowed_base,
         }
     }
 
@@ -101,7 +101,7 @@ impl PositionTracker {
             });
         }
 
-        self.net_eth += signed_size;
+        self.net_base += signed_size;
 
         MatchResult {
             realized_pnl,
@@ -121,9 +121,15 @@ impl PositionTracker {
         weighted / total_size
     }
 
+    /// Updates the base-unit position limit (re-derived from the live mid by
+    /// the risk manager).
+    pub fn set_max_allowed(&mut self, max_allowed_base: Decimal) {
+        self.max_allowed_base = max_allowed_base;
+    }
+
     #[must_use]
-    pub fn net_eth(&self) -> Decimal {
-        self.net_eth
+    pub fn net_base(&self) -> Decimal {
+        self.net_base
     }
 
     #[must_use]
@@ -136,23 +142,25 @@ impl PositionTracker {
         self.fees_paid
     }
 
-    /// `|net_eth| / max_allowed_eth` as a percentage.
+    /// `|net_base| / max_allowed_base` as a percentage.
     #[must_use]
     pub fn utilization_pct(&self) -> f64 {
-        if self.max_allowed_eth.is_zero() {
+        if self.max_allowed_base.is_zero() {
             return 0.0;
         }
-        shared_core::math::to_f64((self.net_eth.abs() / self.max_allowed_eth) * Decimal::from(100))
+        shared_core::math::to_f64((self.net_base.abs() / self.max_allowed_base) * Decimal::from(100))
     }
 
     /// Builds the current [`PositionState`] snapshot.
     #[must_use]
     pub fn snapshot(&self, timestamp: DateTime<Utc>) -> PositionState {
+        // `PositionState` keeps its wire names (`net_eth`, `max_allowed_eth`):
+        // they hold base-asset units for whatever pair this bot trades.
         PositionState {
-            net_eth: self.net_eth,
+            net_eth: self.net_base,
             net_usd: self.net_usd,
             avg_entry: self.avg_entry(),
-            max_allowed_eth: self.max_allowed_eth,
+            max_allowed_eth: self.max_allowed_base,
             utilization_pct: self.utilization_pct(),
             drawdown_pct: 0.0,
             timestamp,
@@ -188,7 +196,7 @@ mod tests {
     #[test]
     fn starts_flat() {
         let pt = PositionTracker::new(dec!(2));
-        assert_eq!(pt.net_eth(), Decimal::ZERO);
+        assert_eq!(pt.net_base(), Decimal::ZERO);
         assert_eq!(pt.avg_entry(), Decimal::ZERO);
         assert!((pt.utilization_pct() - 0.0).abs() < 1e-9);
     }
@@ -197,7 +205,7 @@ mod tests {
     fn buy_opens_long_position() {
         let mut pt = PositionTracker::new(dec!(2));
         let result = pt.apply_fill(&fill(Side::Buy, dec!(1), dec!(2000), dec!(0)));
-        assert_eq!(pt.net_eth(), dec!(1));
+        assert_eq!(pt.net_base(), dec!(1));
         assert_eq!(pt.avg_entry(), dec!(2000));
         assert_eq!(result.realized_pnl, Decimal::ZERO);
     }
@@ -209,7 +217,7 @@ mod tests {
         let result = pt.apply_fill(&fill(Side::Sell, dec!(1), dec!(2100), dec!(0)));
         // Bought at 2000, sold at 2100 -> +100 realized
         assert_eq!(result.realized_pnl, dec!(100));
-        assert_eq!(pt.net_eth(), Decimal::ZERO);
+        assert_eq!(pt.net_base(), Decimal::ZERO);
         assert_eq!(pt.avg_entry(), Decimal::ZERO);
     }
 
@@ -220,7 +228,7 @@ mod tests {
         let result = pt.apply_fill(&fill(Side::Buy, dec!(1), dec!(1900), dec!(0)));
         // Sold at 2000, bought back at 1900 -> +100 realized
         assert_eq!(result.realized_pnl, dec!(100));
-        assert_eq!(pt.net_eth(), Decimal::ZERO);
+        assert_eq!(pt.net_base(), Decimal::ZERO);
     }
 
     #[test]
@@ -231,7 +239,7 @@ mod tests {
         // Sell 1 -> closes the FIRST lot (2000), not the second
         let result = pt.apply_fill(&fill(Side::Sell, dec!(1), dec!(2100), dec!(0)));
         assert_eq!(result.realized_pnl, dec!(100)); // 2100 - 2000
-        assert_eq!(pt.net_eth(), dec!(1));
+        assert_eq!(pt.net_base(), dec!(1));
         assert_eq!(pt.avg_entry(), dec!(2200)); // remaining lot
     }
 
@@ -241,7 +249,7 @@ mod tests {
         pt.apply_fill(&fill(Side::Buy, dec!(2), dec!(2000), dec!(0)));
         let result = pt.apply_fill(&fill(Side::Sell, dec!(1), dec!(2050), dec!(0)));
         assert_eq!(result.realized_pnl, dec!(50));
-        assert_eq!(pt.net_eth(), dec!(1));
+        assert_eq!(pt.net_base(), dec!(1));
         assert_eq!(pt.avg_entry(), dec!(2000));
     }
 
@@ -252,7 +260,7 @@ mod tests {
         // Sell 2: closes the 1 long lot (realize pnl) and opens a 1 short lot
         let result = pt.apply_fill(&fill(Side::Sell, dec!(2), dec!(2100), dec!(0)));
         assert_eq!(result.realized_pnl, dec!(100));
-        assert_eq!(pt.net_eth(), dec!(-1));
+        assert_eq!(pt.net_base(), dec!(-1));
         assert_eq!(pt.avg_entry(), dec!(2100));
     }
 
@@ -273,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_max_allowed_eth_gives_zero_utilization() {
+    fn zero_max_allowed_base_gives_zero_utilization() {
         let mut pt = PositionTracker::new(Decimal::ZERO);
         pt.apply_fill(&fill(Side::Buy, dec!(1), dec!(2000), dec!(0)));
         assert!((pt.utilization_pct() - 0.0).abs() < 1e-9);

@@ -231,11 +231,12 @@ mod tests {
 
     fn limits_cfg() -> RiskLimitsConfig {
         RiskLimitsConfig {
-            max_position_eth: dec!(2),
-            daily_loss_limit_usd: dec!(200),
+            // 40% of $10k = $4000 = 2 base at mid 2000; 2% = $200.
+            capital_usd: dec!(10000),
+            max_position_pct: dec!(0.40),
+            daily_loss_pct: dec!(0.02),
             max_drawdown_pct: 0.20,
             stale_threshold_ms: 500,
-            capital_usd: dec!(10000),
         }
     }
 

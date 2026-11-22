@@ -30,6 +30,18 @@ use tracing::info;
 /// clients).
 const OUT_CAP: usize = 2048;
 
+/// Capital-relative limits (H-B11) as configured: fractions of `capital_usd`.
+/// `GET /api/config` derives the USD and base-unit values from these.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LimitsInfo {
+    pub capital_usd: f64,
+    pub quote_notional_pct: f64,
+    pub max_position_pct: f64,
+    pub daily_loss_pct: f64,
+    /// Fraction of peak equity (`0.2` = 20%).
+    pub max_drawdown_pct: f64,
+}
+
 /// Server configuration extracted from `AppConfig` + secrets by `bot_core`.
 #[derive(Debug, Clone)]
 pub struct ApiConfig {
@@ -46,6 +58,9 @@ pub struct ApiConfig {
     /// Active trading pair (e.g. `"ETH/USDT"`), surfaced in the `health`
     /// message so the dashboard shows the real pair instead of a hardcode.
     pub symbol: String,
+    /// Capital-relative limits, surfaced (in USD and base units) by
+    /// `GET /api/config`.
+    pub limits: LimitsInfo,
 }
 
 /// Counters restored from persisted fills at startup (today, UTC) that seed the

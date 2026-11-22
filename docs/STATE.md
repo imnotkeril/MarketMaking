@@ -37,8 +37,9 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 
 - note H-B12 (2026-11-22): agent did NOT open the brief's skill files (systematic-debugging, TDD, verification, rules/tests) - process deviation, accepted because checks are green and live-verified; H-R1 must review H-B12 code too. Host `cargo test` failed with "Permission denied (os error 5)" on bot_core test exe: cause = Kaspersky Free quarantining fresh bot_core-*.exe (VHO:Trojan.Win64.Convagent.gen, heuristic false positive); tests ran in rust:1-bookworm container (bot_core 163 / dashboard_api 15 / shared_core 34 pass). User advised to exclude target/ in Kaspersky. Open follow-ups: kill not persisted across restart (G2), pause state still browser-local.
 
+- [x] H-B11 capital-relative pair-agnostic limits - config: risk.capital_usd 10000 + quoting.quote_notional_pct 0.05, risk.max_position_pct 0.50, risk.daily_loss_pct 0.03, risk.max_drawdown_pct 0.20; old ETH-named keys rejected with a clear config error; quote size + max position derived from live mid each cycle (no quote without a mid); *_eth renamed *_base in quoting/risk; /api/config appends derived USD + base block, Inventory & Risk shows both; halt reason "daily_loss_pct: loss X > limit 300.00 (3% of 10000)". Evidence: cargo test 181+18+34 green (rust:1 container, host exe blocked), clippy -D clean, tsc/lint/build ok; live: BTC mid 60806 -> quote 0.00822 BTC / max 0.0822 BTC ($500/$5000), ETH mid 1711 -> 0.292 / 2.92 ETH, ETH ran 3m50s with no kill; bot-btc re-killed on restart from restored fills: "daily_loss_pct: loss 753.54 > limit 300.00 (3% of 10000)" (correct, awaiting user decision on today BTC paper history)
+
 ## Next (in plan.md order; step-brief before each)
 - [ ] H-V2 re-run for BTC after limits fix (H-B11) + kill state shown on dashboard
-- [ ] H-B11 capital-relative pair-agnostic limits (backend-dev → frontend-dev)
 - [ ] H-R1 adversarial review of order path + risk layer (reviewer, opus) → docs/REVIEW.md
 - [ ] H-V1 remainder kill/restart (user yes given in H-U1); then H-Q1 qa → H-D1 docs → H-P1 release-prep (paper-ready) → H-G1 repo-polish

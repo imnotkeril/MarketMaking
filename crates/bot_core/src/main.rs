@@ -19,7 +19,7 @@ use bot_core::restore;
 use bot_core::quoting::{QuotingEngine, QuotingEngineConfig};
 use bot_core::regime::features::SignalFeatures;
 use bot_core::regime::{build_classifier, Classifier};
-use bot_core::risk::{breach_reason, KillSwitch, RiskLimitsConfig, RiskManager};
+use bot_core::risk::{breach_reason, DailyLossLimit, KillSwitch, RiskLimitsConfig, RiskManager};
 use bot_core::routing::{Reconciler, Router};
 use bot_core::signals::SignalEngine;
 use chrono::Utc;
@@ -109,7 +109,8 @@ async fn main() -> anyhow::Result<()> {
             bus.clone(),
             QuotingEngineConfig {
                 quoting: (&cfg.quoting).into(),
-                max_position_eth: cfg.risk.max_position_eth,
+                capital_usd: cfg.risk.capital_usd,
+                max_position_pct: cfg.risk.max_position_pct,
                 stale_threshold_ms: cfg.market_data.stale_threshold_ms,
             },
         )
@@ -477,11 +478,11 @@ fn spawn_signal_and_regime(cfg: &AppConfig, bus: &Bus, classifier: Box<dyn Class
 fn build_risk_manager(cfg: &AppConfig, bus: &Bus, restored_fills: &[Fill]) -> RiskManager {
     let mut risk = RiskManager::new(
         RiskLimitsConfig {
-            max_position_eth: cfg.risk.max_position_eth,
-            daily_loss_limit_usd: cfg.risk.daily_loss_limit_usd,
+            capital_usd: cfg.risk.capital_usd,
+            max_position_pct: cfg.risk.max_position_pct,
+            daily_loss_pct: cfg.risk.daily_loss_pct,
             max_drawdown_pct: cfg.risk.max_drawdown_pct,
             stale_threshold_ms: cfg.market_data.stale_threshold_ms,
-            capital_usd: cfg.risk.capital_usd,
         },
         KillSwitch::new(Arc::clone(&bus.kill_switch)),
     );
@@ -520,7 +521,11 @@ fn spawn_risk_publisher(
     halt: dashboard_api::halt::HaltState,
 ) {
     let mut risk = build_risk_manager(cfg, bus, restored_fills);
-    let daily_loss_limit = cfg.risk.daily_loss_limit_usd;
+    let daily_loss_limit = DailyLossLimit {
+        limit_usd: to_f64(cfg.risk.daily_loss_limit_usd()),
+        pct: to_f64(cfg.risk.daily_loss_pct),
+        capital_usd: to_f64(cfg.risk.capital_usd),
+    };
     let max_drawdown = cfg.risk.max_drawdown_pct;
     let bus = bus.clone();
 
@@ -569,7 +574,7 @@ fn spawn_risk_publisher(
                     let _ = bus.position_tx.send(risk.position_snapshot());
                     let _ = bus.pnl_tx.send(pnl);
 
-                    let reason = breach_reason(daily_loss, to_f64(daily_loss_limit), drawdown, max_drawdown);
+                    let reason = breach_reason(daily_loss, daily_loss_limit, drawdown, max_drawdown);
                     // Record the halt reason for the dashboard (first-wins: a
                     // manual kill keeps "manual"). A kill raised elsewhere
                     // (pre-trade check) with no breach seen here gets a
@@ -739,6 +744,13 @@ fn spawn_dashboard_api(
         quote_interval_ms: cfg.quoting.cycle_interval_ms,
         stale_threshold_ms: cfg.market_data.stale_threshold_ms,
         symbol: cfg.trading.symbol.clone(),
+        limits: dashboard_api::LimitsInfo {
+            capital_usd: to_f64(cfg.risk.capital_usd),
+            quote_notional_pct: to_f64(cfg.quoting.quote_notional_pct),
+            max_position_pct: to_f64(cfg.risk.max_position_pct),
+            daily_loss_pct: to_f64(cfg.risk.daily_loss_pct),
+            max_drawdown_pct: cfg.risk.max_drawdown_pct,
+        },
     };
     let totals = restore::summarize_fills(restored_fills);
     let seed = dashboard_api::AggSeed {

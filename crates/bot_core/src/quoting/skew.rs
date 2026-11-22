@@ -2,7 +2,7 @@
 //! bias fills toward reducing inventory imbalance.
 //!
 //! ```text
-//! skew_bps = (net_eth / max_eth) * max_skew_bps
+//! skew_bps = (net_base / max_base) * max_skew_bps
 //!
 //! bid = mid - half_spread - skew
 //! ask = mid + half_spread - skew
@@ -23,15 +23,15 @@ use rust_decimal::Decimal;
 use shared_core::math::bps_to_fraction;
 
 /// Computes the inventory skew in basis points (§8.2):
-/// `skew_bps = (net_eth / max_eth) * max_skew_bps`.
+/// `skew_bps = (net_base / max_base) * max_skew_bps`.
 ///
-/// Returns `0` if `max_eth` is zero (avoids division by zero).
+/// Returns `0` if `max_base` is zero (avoids division by zero).
 #[must_use]
-pub fn inventory_skew_bps(net_eth: Decimal, max_eth: Decimal, max_skew_bps: Decimal) -> Decimal {
-    if max_eth.is_zero() {
+pub fn inventory_skew_bps(net_base: Decimal, max_base: Decimal, max_skew_bps: Decimal) -> Decimal {
+    if max_base.is_zero() {
         return Decimal::ZERO;
     }
-    (net_eth / max_eth) * max_skew_bps
+    (net_base / max_base) * max_skew_bps
 }
 
 /// Applies the half-spread and inventory skew to a mid price, returning
@@ -74,7 +74,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_max_eth_avoids_division_by_zero() {
+    fn zero_max_base_avoids_division_by_zero() {
         let skew = inventory_skew_bps(dec!(1.0), dec!(0), dec!(25));
         assert_eq!(skew, dec!(0));
     }

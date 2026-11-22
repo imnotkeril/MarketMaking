@@ -1,10 +1,12 @@
 /**
  * Panel 1.7 — Inventory & Risk (ref-2 block).
  * Position (net, max allowed, segmented utilisation bar, inventory skew),
- * exposure in USD vs the limit (max position × mid), greeks, and four limit
- * tiles. Limits come from the bot's config (`/api/config` risk section), never
- * from hardcoded numbers; the drawdown tile shows the live drawdown (fraction
- * of peak equity, from the position message) against the configured limit.
+ * exposure in USD vs the limit, greeks, and four limit tiles. Limits are
+ * capital-relative (H-B11): they come from the bot's config (`/api/config`,
+ * fractions of capital plus the server-derived USD / base-unit values), never
+ * from hardcoded numbers, and are shown in both USD and base units. The
+ * drawdown tile shows the live drawdown (fraction of peak equity, from the
+ * position message) against the configured limit.
  */
 "use client";
 
@@ -20,6 +22,12 @@ import { cn, fmtBps, fmtUsd, pnlColor } from "@/lib/utils";
 
 const usd0 = (v: number) => `$${Math.abs(v).toLocaleString("en-US", { maximumFractionDigits: 0 })}`;
 
+/** Base-asset quantity with enough decimals for both BTC (0.00833) and ETH (0.167). */
+const fmtBase = (v: number) => {
+  const a = Math.abs(v);
+  return v.toFixed(a >= 1 ? 3 : a >= 0.01 ? 4 : 5);
+};
+
 const fmtDrawdown = (frac: number) => `${(frac * 100).toFixed(frac > 0 && frac < 0.1 ? 2 : 1)}%`;
 
 export function InventoryRisk() {
@@ -33,16 +41,20 @@ export function InventoryRisk() {
   if (!position) return null; // gated upstream
 
   const net = position.net_eth;
-  const maxPos = position.max_allowed_eth > 0 ? position.max_allowed_eth : (limits?.maxPosition ?? 0);
+  // base-unit limit: live from the bot (recomputed from its mid each second), else the config's derived value
+  const maxPos = position.max_allowed_eth > 0 ? position.max_allowed_eth : (limits?.maxPositionBase ?? 0);
   const util = position.utilization_pct;
   const side = position.side;
   const ddFrac = position.drawdown_pct ?? 0;
   const ddUsage = limits?.maxDrawdownPct ? (ddFrac / limits.maxDrawdownPct) * 100 : null;
   const ddColor = ddUsage === null ? "text-text-secondary" : usageColor(ddUsage).text;
   const exposure = Math.abs(net) * mid;
-  const exposureLimit = maxPos * mid;
+  // USD limit = capital x max_position_pct (config); fall back to base limit x mid
+  const exposureLimit = limits?.maxPositionUsd ?? maxPos * mid;
   const exposurePct = exposureLimit > 0 ? (exposure / exposureLimit) * 100 : 0;
   const lossLimit = limits?.dailyLossLimitUsd ?? null;
+  const pctLabel = (frac: number | null | undefined) => (frac == null ? "" : `${+(frac * 100).toFixed(2)}%`);
+  const capitalLabel = limits?.capitalUsd != null ? ` of ${usd0(limits.capitalUsd)}` : "";
   const dailyLossPct = lossLimit && pnl ? Math.max(0, (-pnl.net / lossLimit) * 100) : null;
   const sideColor = side === "SHORT" ? "text-sell" : side === "LONG" ? "text-buy" : "text-text-secondary";
   const utilC = usageColor(util);
@@ -58,15 +70,19 @@ export function InventoryRisk() {
           <span className="text-text-secondary">Net Position</span>
           <span className="text-text-primary whitespace-nowrap">
             {net >= 0 ? "+" : ""}
-            {net.toFixed(3)} {base} {mid > 0 && <span className="text-text-muted">({usd0(exposure)})</span>}
+            {fmtBase(net)} {base} {mid > 0 && <span className="text-text-muted">({usd0(exposure)})</span>}
           </span>
           <span className={cn("font-semibold uppercase text-right", sideColor)}>
             {side} {Math.round(util)}%
           </span>
           <span className="text-text-secondary">Max Allowed</span>
           <SegBar pct={util} color={utilC.bg} />
-          <span className="text-text-muted text-right whitespace-nowrap">
-            ±{maxPos.toFixed(maxPos < 1 ? 3 : 1)} {base}
+          <span
+            className="text-text-muted text-right whitespace-nowrap"
+            title={`max position = ${pctLabel(limits?.maxPositionPct)}${capitalLabel}, converted to ${base} at the live mid`}
+          >
+            ±{fmtBase(maxPos)} {base}
+            {exposureLimit > 0 && ` (${usd0(exposureLimit)})`}
           </span>
           <span className="text-warn">Inventory Skew</span>
           <span className="text-warn col-span-2">{fmtBps(position.inventory_skew_bps)} on ask</span>
@@ -103,7 +119,12 @@ export function InventoryRisk() {
         {/* limits */}
         <div className="grid grid-cols-4 gap-1.5 mt-auto">
           <Tile label="Max Position">
-            <span className={cn("text-sm font-semibold", utilC.text)}>{Math.round(util)}%</span>
+            <span
+              className={cn("text-sm font-semibold", utilC.text)}
+              title={`${fmtBase(Math.abs(net))} / ${fmtBase(maxPos)} ${base}${exposureLimit > 0 ? ` (${usd0(exposure)} / ${usd0(exposureLimit)})` : ""}`}
+            >
+              {Math.round(util)}%
+            </span>
           </Tile>
           <Tile label="Max Drawdown">
             <span className={cn("text-sm font-semibold", ddColor)} title="current drawdown from peak equity / configured limit">
@@ -112,8 +133,12 @@ export function InventoryRisk() {
             </span>
           </Tile>
           <Tile label="Daily Loss Limit">
-            <span className={cn("text-sm font-semibold", dailyLossPct === null ? "text-text-secondary" : usageColor(dailyLossPct).text)}>
+            <span
+              className={cn("text-sm font-semibold", dailyLossPct === null ? "text-text-secondary" : usageColor(dailyLossPct).text)}
+              title={lossLimit !== null ? `limit ${usd0(lossLimit)} = ${pctLabel(limits?.dailyLossPct)}${capitalLabel}` : undefined}
+            >
               {dailyLossPct === null ? "—" : `${Math.round(dailyLossPct)}%`}
+              {lossLimit !== null && <span className="text-text-muted text-[10px] font-normal"> / {usd0(lossLimit)}</span>}
             </span>
           </Tile>
           <Tile label="Kill Switch">

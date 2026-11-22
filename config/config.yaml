@@ -80,7 +80,9 @@ quoting:
   cycle_interval_ms: 500
   base_spread_bps: "10"
   max_skew_bps: "25"
-  quote_size_eth: "0.65"
+  # Quote size as a fraction of risk.capital_usd (H-B11, pair-agnostic): 0.05 of
+  # $10k = $500 per side, converted to base units from the live mid each cycle.
+  quote_notional_pct: "0.05"
   # Passive requote rule: a side follows the market once it falls this many
   # bps behind the desired price; a side the market moves toward is left
   # resting so it can be filled (pulled only if the market runs through it).
@@ -91,12 +93,15 @@ quoting:
   risk_aversion_gamma: 0.1
 
 risk:
-  max_position_eth: "2.0"
-  daily_loss_limit_usd: "200"
-  max_drawdown_pct: 0.20
-  # Paper notional capital (USD): the equity base for daily loss and drawdown
-  # (equity = capital + cash + marked inventory).
+  # Paper notional capital (USD) per pair: every limit below is a fraction of it
+  # and the equity base for daily loss and drawdown (equity = capital + cash +
+  # marked inventory). Base-unit limits are derived from the live mid each cycle.
   capital_usd: "10000"
+  # Max |net position| = capital x pct ($5,000 at 0.50).
+  max_position_pct: "0.50"
+  # Daily loss kill limit = capital x pct ($300 at 0.03).
+  daily_loss_pct: "0.03"
+  max_drawdown_pct: 0.20
 
 paper:
   fees:

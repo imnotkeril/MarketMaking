@@ -4,11 +4,16 @@
 //!
 //! ```text
 //! base_spread     = base_spread_bps * regime.spread_mult
-//! inventory_skew  = (net_eth / max_position_eth) * max_skew_bps
-//! bid = mid - half_spread + skew
-//! ask = mid + half_spread + skew
-//! size = quote_size_eth * regime.size_mult
+//! max_position    = capital_usd * max_position_pct / mid        (base units)
+//! inventory_skew  = (net_base / max_position) * max_skew_bps
+//! bid = mid - half_spread - skew
+//! ask = mid + half_spread - skew
+//! size = (capital_usd * quote_notional_pct / mid) * regime.size_mult
 //! ```
+//!
+//! Limits are capital-relative and pair-agnostic (H-B11): size and max
+//! position are recomputed from each venue mid every cycle, and a venue
+//! without a valid mid is not quoted.
 //!
 //! On stale orderbook data (age > `market_data.stale_threshold_ms`) the
 //! engine cancels all open orders on that venue (`OrderCmd::CancelAllVenue`)
@@ -29,20 +34,37 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::bus::Bus;
-use crate::config::QuotingConfig;
+use crate::config::{usd_to_base, QuotingConfig};
 
 use super::sizer::quote_size;
 use super::skew::{inventory_skew_bps, skewed_quotes};
 use super::spread::effective_spread;
 
 /// Configuration needed by the [`QuotingEngine`] beyond [`QuotingConfig`]:
-/// the position limit (for inventory skew, §8.2) and the staleness
-/// threshold (for the §5.1/§5.4 stale-data pause).
+/// the capital and position fraction (for inventory skew, §8.2) and the
+/// staleness threshold (for the §5.1/§5.4 stale-data pause).
 #[derive(Debug, Clone, Copy)]
 pub struct QuotingEngineConfig {
     pub quoting: QuotingConfigValues,
-    pub max_position_eth: Decimal,
+    /// Notional capital (USD) per pair; the base of every limit.
+    pub capital_usd: Decimal,
+    /// Max |net position| as a fraction of `capital_usd`.
+    pub max_position_pct: Decimal,
     pub stale_threshold_ms: u64,
+}
+
+impl QuotingEngineConfig {
+    /// Per-side quote notional in USD.
+    #[must_use]
+    pub fn quote_notional_usd(&self) -> Decimal {
+        self.capital_usd * self.quoting.quote_notional_pct
+    }
+
+    /// Max |net position| in base units at `mid` (zero while `mid` is unknown).
+    #[must_use]
+    pub fn max_position_base(&self, mid: Decimal) -> Decimal {
+        usd_to_base(self.capital_usd * self.max_position_pct, mid)
+    }
 }
 
 /// Plain-data copy of the [`QuotingConfig`] fields the engine needs, so the
@@ -52,7 +74,7 @@ pub struct QuotingConfigValues {
     pub cycle_interval_ms: u64,
     pub base_spread_bps: Decimal,
     pub max_skew_bps: Decimal,
-    pub quote_size_eth: Decimal,
+    pub quote_notional_pct: Decimal,
     pub requote_threshold_bps: Decimal,
     pub max_quote_life_ms: u64,
 }
@@ -63,7 +85,7 @@ impl From<&QuotingConfig> for QuotingConfigValues {
             cycle_interval_ms: cfg.cycle_interval_ms,
             base_spread_bps: cfg.base_spread_bps,
             max_skew_bps: cfg.max_skew_bps,
-            quote_size_eth: cfg.quote_size_eth,
+            quote_notional_pct: cfg.quote_notional_pct,
             requote_threshold_bps: cfg.requote_threshold_bps,
             max_quote_life_ms: cfg.max_quote_life_ms,
         }
@@ -150,7 +172,7 @@ pub struct QuotingEngine {
     cfg: QuotingEngineConfig,
     orderbooks: HashMap<Venue, Orderbook>,
     regime: RegimeState,
-    net_eth: Decimal,
+    net_base: Decimal,
     /// Venues for which a stale-data alert has already been emitted, so we
     /// don't spam the alert channel every cycle while stale.
     stale_alerted: HashSet<Venue>,
@@ -172,7 +194,7 @@ impl QuotingEngine {
                 size_mult: 1.0,
                 timestamp: Utc::now(),
             },
-            net_eth: Decimal::ZERO,
+            net_base: Decimal::ZERO,
             stale_alerted: HashSet::new(),
             resting: HashMap::new(),
         }
@@ -206,7 +228,7 @@ impl QuotingEngine {
                     self.regime = regime;
                 }
                 Ok(position) = position_rx.recv() => {
-                    self.net_eth = position.net_eth;
+                    self.net_base = position.net_eth;
                 }
                 Ok(fill) = fill_rx.recv() => {
                     self.on_fill(&fill);
@@ -231,7 +253,7 @@ impl QuotingEngine {
             self.regime = regime;
         }
         while let Ok(position) = position_rx.try_recv() {
-            self.net_eth = position.net_eth;
+            self.net_base = position.net_eth;
         }
     }
 
@@ -280,19 +302,25 @@ impl QuotingEngine {
             self.handle_stale(venue, age_ms).await;
             return;
         };
+        // Size and limit are derived from the mid: no valid mid, no quote.
+        if mid <= Decimal::ZERO {
+            self.handle_stale(venue, age_ms).await;
+            return;
+        }
 
         // Fresh data: clear any prior stale-alert flag for this venue.
         self.stale_alerted.remove(&venue);
 
         let (half_spread, _full_spread_bps) =
             effective_spread(mid, self.cfg.quoting.base_spread_bps, self.regime.spread_mult);
-        let skew_bps = inventory_skew_bps(self.net_eth, self.cfg.max_position_eth, self.cfg.quoting.max_skew_bps);
+        let max_position = self.cfg.max_position_base(mid);
+        let skew_bps = inventory_skew_bps(self.net_base, max_position, self.cfg.quoting.max_skew_bps);
         let (desired_bid, desired_ask) = skewed_quotes(mid, half_spread, skew_bps);
         // Post-only never crosses the touch: when |skew| exceeds the half
         // spread, join the best bid/ask instead of resting through it.
         let desired_bid = desired_bid.min(best_bid.price);
         let desired_ask = desired_ask.max(best_ask.price);
-        let size = quote_size(self.cfg.quoting.quote_size_eth, self.regime.size_mult);
+        let size = quote_size(self.cfg.quote_notional_usd(), mid, self.regime.size_mult);
         let input = RequoteInput {
             desired_bid,
             desired_ask,
@@ -401,13 +429,24 @@ mod tests {
                 cycle_interval_ms: 500,
                 base_spread_bps: dec!(10),
                 max_skew_bps: dec!(25),
-                quote_size_eth: dec!(0.1),
+                // 2% of $10k = $200 = 0.1 base at mid 2000
+                quote_notional_pct: dec!(0.02),
                 requote_threshold_bps: dec!(1),
                 max_quote_life_ms: 30_000,
             },
-            max_position_eth: dec!(2),
+            capital_usd: dec!(10000),
+            // 40% of $10k = $4000 = 2 base at mid 2000
+            max_position_pct: dec!(0.40),
             stale_threshold_ms: 500,
         }
+    }
+
+    /// H-U1 defaults: 5% quote, 50% max position of $10k.
+    fn cfg_h_u1() -> QuotingEngineConfig {
+        let mut c = cfg();
+        c.quoting.quote_notional_pct = dec!(0.05);
+        c.max_position_pct = dec!(0.50);
+        c
     }
 
     fn orderbook(venue: Venue, mid: Decimal, timestamp: chrono::DateTime<Utc>) -> Orderbook {
@@ -439,6 +478,59 @@ mod tests {
         assert_eq!(quote.bid, dec!(1999));
         assert_eq!(quote.ask, dec!(2001));
         assert_eq!(quote.bid_size, dec!(0.1));
+    }
+
+    #[tokio::test]
+    async fn btc_and_eth_quote_the_same_usd_notional_in_their_own_units() {
+        // H-B11: $500 per side whatever the pair.
+        for (mid, expected_size) in [(dec!(60000), dec!(0.00833)), (dec!(3000), dec!(0.1667))] {
+            let (bus, _order_cmd_rx, _fill_persist_rx) = Bus::new();
+            let mut engine = QuotingEngine::new(bus.clone(), cfg_h_u1());
+            let mut quote_rx = bus.subscribe_quotes();
+            let now = Utc::now();
+            engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, mid, now));
+            engine.quote_venue(Venue::Binance, now).await;
+            let q = quote_rx.try_recv().expect("quote sent");
+            assert_eq!(q.bid_size.round_dp(expected_size.scale()), expected_size, "mid {mid}");
+            assert!((q.bid_size * mid - dec!(500)).abs() < dec!(0.001), "mid {mid}");
+            assert_eq!(q.bid_size, q.ask_size);
+        }
+    }
+
+    #[tokio::test]
+    async fn skew_uses_the_max_position_derived_from_the_current_mid() {
+        // $5000 max position: 0.0833 BTC at 60k. Long 0.0416667 BTC = half the
+        // limit -> skew = half of max_skew (12.5 bps). The same base position
+        // on ETH at 3k is only 2.5% of its 1.667 limit.
+        let now = Utc::now();
+        let skew_at = |mid: Decimal| async move {
+            let (bus, _order_cmd_rx, _fill_persist_rx) = Bus::new();
+            let mut engine = QuotingEngine::new(bus.clone(), cfg_h_u1());
+            let mut quote_rx = bus.subscribe_quotes();
+            engine.net_base = dec!(0.0416667);
+            engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, mid, now));
+            engine.quote_venue(Venue::Binance, now).await;
+            quote_rx.try_recv().expect("quote sent").skew_bps
+        };
+        assert!((skew_at(dec!(60000)).await - 12.5).abs() < 0.01);
+        assert!((skew_at(dec!(3000)).await - 0.625).abs() < 0.01);
+    }
+
+    #[tokio::test]
+    async fn no_valid_mid_means_no_quote_and_a_cancel() {
+        let (bus, mut order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg_h_u1());
+        let mut quote_rx = bus.subscribe_quotes();
+        let now = Utc::now();
+        // zero-priced book: bid 0 / ask 0 -> mid 0
+        let mut ob = orderbook(Venue::Binance, dec!(0.5), now);
+        ob.bids = vec![Level::new(dec!(0), dec!(1))];
+        ob.asks = vec![Level::new(dec!(0), dec!(1))];
+        engine.orderbooks.insert(Venue::Binance, ob);
+        engine.quote_venue(Venue::Binance, now).await;
+        assert!(quote_rx.try_recv().is_err());
+        assert!(matches!(order_cmd_rx.try_recv(), Ok(OrderCmd::CancelAllVenue(Venue::Binance))));
+        assert!(order_cmd_rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -499,7 +591,7 @@ mod tests {
         let mut engine = QuotingEngine::new(bus.clone(), cfg());
         let mut quote_rx = bus.subscribe_quotes();
 
-        engine.net_eth = dec!(-0.847);
+        engine.net_base = dec!(-0.847);
         engine.regime = RegimeState {
             regime: Regime::Ranging,
             confidence: 1.0,
@@ -532,14 +624,14 @@ mod tests {
         let now = Utc::now();
         engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(2000), now));
 
-        engine.net_eth = dec!(2); // long at the limit: skew +25bps, half-spread 5bps
+        engine.net_base = dec!(2); // long at the limit: skew +25bps, half-spread 5bps
         engine.quote_venue(Venue::Binance, now).await;
         let q = quote_rx.try_recv().expect("quote sent");
         assert!(q.ask >= dec!(2000.5), "ask {} crosses best ask", q.ask);
         assert!(q.bid < q.ask);
 
         engine.resting.clear();
-        engine.net_eth = dec!(-2); // short at the limit
+        engine.net_base = dec!(-2); // short at the limit
         engine.quote_venue(Venue::Binance, now).await;
         let q = quote_rx.try_recv().expect("quote sent");
         assert!(q.bid <= dec!(1999.5), "bid {} crosses best bid", q.bid);

@@ -118,11 +118,11 @@ mod tests {
     fn manager() -> RiskManager {
         RiskManager::new(
             RiskLimitsConfig {
-                max_position_eth: dec!(10),
-                daily_loss_limit_usd: dec!(1000),
+                capital_usd: dec!(10000),
+                max_position_pct: dec!(1.0),
+                daily_loss_pct: dec!(0.10),
                 max_drawdown_pct: 0.5,
                 stale_threshold_ms: 500,
-                capital_usd: dec!(10000),
             },
             KillSwitch::new(Arc::new(AtomicBool::new(false))),
         )

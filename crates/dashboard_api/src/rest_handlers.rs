@@ -4,6 +4,7 @@
 //! `ControlRequest`/`ControlResponse`).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -14,7 +15,7 @@ use shared_core::types::{Alert, AlertKind, AlertSeverity, RunMode};
 use tracing::{info, warn};
 
 use crate::auth;
-use crate::ApiDeps;
+use crate::{ApiDeps, LimitsInfo};
 
 #[derive(Debug, Deserialize)]
 pub struct LoginRequest {
@@ -43,11 +44,74 @@ pub struct ControlResponse {
 }
 
 /// `GET /api/config` — returns the loaded `config.yaml` as raw YAML text for the
-/// read-only Configuration View (§9 Page 8). Secrets live in env, not this file.
+/// read-only Configuration View (§9 Page 8), followed by a `derived:` block with
+/// the capital-relative limits in USD and (when a book is live) base units.
+/// Secrets live in env, not this file.
 pub async fn config(State(deps): State<Arc<ApiDeps>>, headers: HeaderMap) -> Result<String, StatusCode> {
     require_jwt(&deps, &headers)?;
     let path = std::env::var("CONFIG_PATH").unwrap_or_else(|_| "config/config.yaml".to_string());
-    std::fs::read_to_string(&path).map_err(|_| StatusCode::NOT_FOUND)
+    let mut text = std::fs::read_to_string(&path).map_err(|_| StatusCode::NOT_FOUND)?;
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let mid = latest_mid(&deps).await;
+    text.push_str(&derived_limits_yaml(&deps.cfg.limits, mid));
+    Ok(text)
+}
+
+/// First valid mid seen on the orderbook stream (any venue: all books are the
+/// same pair), or `None` if no book arrives within the timeout.
+async fn latest_mid(deps: &ApiDeps) -> Option<f64> {
+    let mut rx = deps.orderbook_tx.subscribe();
+    let wait = async {
+        loop {
+            match rx.recv().await {
+                Ok(book) => {
+                    if let Some(mid) = book.mid_price() {
+                        let mid = shared_core::math::to_f64(mid);
+                        if mid > 0.0 {
+                            return Some(mid);
+                        }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_millis(1500), wait).await.ok().flatten()
+}
+
+/// `value` with at most `dp` decimals and no trailing zeros (`500`, `0.00833333`).
+fn fmt_num(value: f64, dp: usize) -> String {
+    let s = format!("{value:.dp$}");
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        s
+    }
+}
+
+/// The `derived:` YAML block appended to `/api/config`: USD limits always, base
+/// units (`quote_size_base`, `max_position_base`) only when `mid` is known.
+#[must_use]
+pub fn derived_limits_yaml(limits: &LimitsInfo, mid: Option<f64>) -> String {
+    let quote_usd = limits.capital_usd * limits.quote_notional_pct;
+    let max_position_usd = limits.capital_usd * limits.max_position_pct;
+    let daily_loss_usd = limits.capital_usd * limits.daily_loss_pct;
+    let mut rows = vec![
+        ("capital_usd", fmt_num(limits.capital_usd, 2)),
+        ("quote_notional_usd", fmt_num(quote_usd, 2)),
+        ("max_position_usd", fmt_num(max_position_usd, 2)),
+        ("daily_loss_limit_usd", fmt_num(daily_loss_usd, 2)),
+    ];
+    if let Some(mid) = mid.filter(|m| *m > 0.0) {
+        rows.push(("mid_price", fmt_num(mid, 4)));
+        rows.push(("quote_size_base", fmt_num(quote_usd / mid, 8)));
+        rows.push(("max_position_base", fmt_num(max_position_usd / mid, 8)));
+    }
+    let body = rows.iter().map(|(k, v)| format!("  {k}: {v}")).collect::<Vec<_>>().join("\n");
+    format!("\n# Derived at request time from the capital-relative limits (not in config.yaml).\nderived:\n{body}\n")
 }
 
 fn mode_str(mode: RunMode) -> String {
@@ -163,4 +227,51 @@ pub async fn control(
         mode: mode_str(target),
         message: None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limits() -> LimitsInfo {
+        LimitsInfo {
+            capital_usd: 10_000.0,
+            quote_notional_pct: 0.05,
+            max_position_pct: 0.50,
+            daily_loss_pct: 0.03,
+            max_drawdown_pct: 0.20,
+        }
+    }
+
+    fn value<'a>(yaml: &'a str, key: &str) -> Option<&'a str> {
+        yaml.lines().find_map(|l| l.trim().strip_prefix(&format!("{key}: ")))
+    }
+
+    #[test]
+    fn derived_block_has_usd_limits_without_a_mid() {
+        let y = derived_limits_yaml(&limits(), None);
+        assert!(y.contains("\nderived:\n"), "{y}");
+        assert_eq!(value(&y, "quote_notional_usd"), Some("500"));
+        assert_eq!(value(&y, "max_position_usd"), Some("5000"));
+        assert_eq!(value(&y, "daily_loss_limit_usd"), Some("300"));
+        assert_eq!(value(&y, "quote_size_base"), None);
+        assert_eq!(value(&y, "max_position_base"), None);
+    }
+
+    #[test]
+    fn derived_block_converts_to_base_units_for_btc_and_eth() {
+        let btc = derived_limits_yaml(&limits(), Some(60_000.0));
+        assert_eq!(value(&btc, "quote_size_base"), Some("0.00833333"));
+        assert_eq!(value(&btc, "max_position_base"), Some("0.08333333"));
+        let eth = derived_limits_yaml(&limits(), Some(3_000.0));
+        assert_eq!(value(&eth, "quote_size_base"), Some("0.16666667"));
+        assert_eq!(value(&eth, "max_position_base"), Some("1.66666667"));
+        assert_eq!(value(&eth, "mid_price"), Some("3000"));
+    }
+
+    #[test]
+    fn a_non_positive_mid_adds_no_base_units() {
+        let y = derived_limits_yaml(&limits(), Some(0.0));
+        assert_eq!(value(&y, "quote_size_base"), None);
+    }
 }

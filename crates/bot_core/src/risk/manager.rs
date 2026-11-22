@@ -80,6 +80,7 @@ pub struct RiskManager {
     pnl: PnLAccount,
     drawdown: DrawdownTracker,
     limits: RiskLimits,
+    limits_cfg: RiskLimitsConfig,
     kill_switch: KillSwitch,
     /// Notional capital: equity = capital + cash + marked inventory.
     capital_usd: Decimal,
@@ -92,10 +93,13 @@ impl RiskManager {
     #[must_use]
     pub fn new(limits_cfg: RiskLimitsConfig, kill_switch: KillSwitch) -> Self {
         Self {
-            position: PositionTracker::new(limits_cfg.max_position_eth),
+            // The base-unit position limit needs a mid; it is set on the first
+            // observed price (see `observe_mid`), zero until then.
+            position: PositionTracker::new(Decimal::ZERO),
             pnl: PnLAccount::new(),
             drawdown: DrawdownTracker::new(limits_cfg.capital_usd),
             limits: RiskLimits::new(limits_cfg),
+            limits_cfg,
             kill_switch,
             capital_usd: limits_cfg.capital_usd,
             last_mid: Decimal::ZERO,
@@ -114,9 +118,12 @@ impl RiskManager {
         }
     }
 
+    /// Records the latest valid mid and re-derives the base-unit position
+    /// limit from it (`capital x max_position_pct / mid`).
     fn observe_mid(&mut self, mid: Decimal) {
         if mid > Decimal::ZERO {
             self.last_mid = mid;
+            self.position.set_max_allowed(self.limits_cfg.max_position_base(mid));
         }
     }
 
@@ -143,15 +150,15 @@ impl RiskManager {
     #[must_use]
     pub fn pnl_snapshot(&self, mid_price: Decimal) -> shared_core::types::PnLState {
         self.pnl
-            .snapshot(self.position.net_eth(), self.position.avg_entry(), mid_price, Utc::now())
+            .snapshot(self.position.net_base(), self.position.avg_entry(), mid_price, Utc::now())
     }
 
-    /// Total account equity = `capital + net_usd + net_eth * mark` (capital,
+    /// Total account equity = `capital + net_usd + net_base * mark` (capital,
     /// cash, and mark-to-market inventory), used for daily-loss/drawdown
     /// checks. `mid_price <= 0` (book unknown) marks at the last known mid.
     #[must_use]
     pub fn equity(&self, mid_price: Decimal) -> Decimal {
-        self.capital_usd + self.position.net_usd() + self.position.net_eth() * self.mark_price(mid_price)
+        self.capital_usd + self.position.net_usd() + self.position.net_base() * self.mark_price(mid_price)
     }
 
     /// Updates the drawdown tracker's peak-equity high-water mark from the
@@ -177,7 +184,7 @@ impl RiskManager {
         data_age_ms: u64,
         venue_status: VenueStatus,
     ) -> Result<(), BotError> {
-        let (order_size_eth, venue) = match cmd {
+        let (order_size_base, venue) = match cmd {
             OrderCmd::Place(place) => (place.size * Decimal::from(place.side.sign()), place.venue),
             OrderCmd::Cancel(cancel) => (Decimal::ZERO, cancel.venue),
             OrderCmd::CancelAllVenue(v) => (Decimal::ZERO, *v),
@@ -187,8 +194,9 @@ impl RiskManager {
         let daily_pnl_usd = self.drawdown.daily_pnl(self.equity(mid_price));
 
         let input = PreTradeCheckInput {
-            net_eth: self.position.net_eth(),
-            order_size_eth,
+            net_base: self.position.net_base(),
+            order_size_base,
+            mid_price,
             daily_pnl_usd,
             current_drawdown_pct: drawdown_pct,
             kill_switch_active: self.kill_switch.is_triggered(),
@@ -207,7 +215,7 @@ impl RiskManager {
                     error!(limit = %limit, value, max, "pre-trade check failed: risk limit breached");
                     // Daily loss / drawdown breaches trigger the kill switch
                     // (§8.3).
-                    if limit == "daily_loss_limit_usd" || limit == "max_drawdown_pct" {
+                    if limit == "daily_loss_pct" || limit == "max_drawdown_pct" {
                         self.kill_switch.trigger();
                     }
                 }
@@ -232,11 +240,12 @@ mod tests {
 
     fn limits_cfg() -> RiskLimitsConfig {
         RiskLimitsConfig {
-            max_position_eth: dec!(2),
-            daily_loss_limit_usd: dec!(200),
+            // 40% of $10k = $4000 = 2 base units at mid 2000; 2% = $200.
+            capital_usd: dec!(10000),
+            max_position_pct: dec!(0.40),
+            daily_loss_pct: dec!(0.02),
             max_drawdown_pct: 0.20,
             stale_threshold_ms: 500,
-            capital_usd: dec!(10000),
         }
     }
 
@@ -295,6 +304,39 @@ mod tests {
         assert_eq!(mgr.position_snapshot().drawdown_pct, 0.0);
     }
 
+    // ---- H-B11: capital-relative limits derived from the live mid ----
+
+    #[test]
+    fn snapshot_max_allowed_is_zero_until_a_mid_is_seen_then_follows_it() {
+        let mut mgr = manager(); // $4000 max position
+        assert_eq!(mgr.position_snapshot().max_allowed_eth, Decimal::ZERO);
+        let _ = mgr.update_drawdown(dec!(2000));
+        assert_eq!(mgr.position_snapshot().max_allowed_eth, dec!(2));
+        let _ = mgr.update_drawdown(dec!(4000));
+        assert_eq!(mgr.position_snapshot().max_allowed_eth, dec!(1));
+        // an unknown mid (0) keeps the last derived limit
+        let _ = mgr.update_drawdown(Decimal::ZERO);
+        assert_eq!(mgr.position_snapshot().max_allowed_eth, dec!(1));
+    }
+
+    #[test]
+    fn same_capital_gives_equal_usd_position_limit_on_btc_and_eth() {
+        let mut btc = manager();
+        let mut eth = manager();
+        let _ = btc.update_drawdown(dec!(60000));
+        let _ = eth.update_drawdown(dec!(3000));
+        let usd = |m: &RiskManager, mid: Decimal| (m.position_snapshot().max_allowed_eth * mid).round_dp(6);
+        assert_eq!(usd(&btc, dec!(60000)), dec!(4000));
+        assert_eq!(usd(&eth, dec!(3000)), dec!(4000));
+    }
+
+    #[test]
+    fn utilization_uses_the_derived_base_limit() {
+        let mut mgr = manager(); // limit 2 base at mid 2000
+        mgr.on_fill(&fill_at(Side::Buy, dec!(1), dec!(2000)), dec!(2000));
+        assert!((mgr.position_snapshot().utilization_pct - 50.0).abs() < 1e-9);
+    }
+
     fn manager() -> RiskManager {
         RiskManager::new(limits_cfg(), KillSwitch::new(Arc::new(AtomicBool::new(false))))
     }
@@ -326,7 +368,7 @@ mod tests {
         let err = mgr
             .check_order(&cmd, dec!(2000), 100, VenueStatus::Connected)
             .unwrap_err();
-        assert!(matches!(err, BotError::RiskLimitBreached { ref limit, .. } if limit == "max_position_eth"));
+        assert!(matches!(err, BotError::RiskLimitBreached { ref limit, .. } if limit == "max_position_pct"));
     }
 
     #[test]
@@ -355,6 +397,7 @@ mod tests {
         let mut mgr = manager();
         // Push position to the limit first.
         mgr.position = PositionTracker::new(dec!(2));
+        mgr.observe_mid(dec!(2000));
         let cmd = OrderCmd::Cancel(shared_core::types::CancelOrderCmd {
             venue: Venue::Binance,
             order_id: "abc".to_string(),
@@ -400,7 +443,7 @@ mod tests {
             timestamp: Utc::now(),
         };
         mgr.on_fill(&buy, dec!(2000));
-        // net_usd = -2000, net_eth = 1. At mid=1000, equity = 10000 - 2000 + 1000 = 9000
+        // net_usd = -2000, net_base = 1. At mid=1000, equity = 10000 - 2000 + 1000 = 9000
         // daily_pnl = equity - day_start_equity(10000) = -1000, breaches -200 limit.
         let cmd = place_cmd(Side::Buy, dec!(0.01));
         let result = mgr.check_order(&cmd, dec!(1000), 100, VenueStatus::Connected);
