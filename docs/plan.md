@@ -164,7 +164,7 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   uses: [skill:systematic-debugging, skill:verification-before-completion, rule:tests]
   check: dashboard tsc/lint/build; cargo test/clippy if BE touched; headless 1600 screenshots both pairs show BUY+SELL rows, header notional = panel notional, FILLS = DB count
 
-- [ ] H-B13 · BE · Pre-trade exposure counts resting orders and allows reduce-only (R-01, R-02; G1). Risk layer tracks open orders per side across venues (approved Places minus cancels/fills); reject a Place if abs(net + open_same_side + order) > max_position_base(mid); always allow an order that reduces abs(net). Property test: random interleavings of 3-venue quotes and fills never exceed the limit; test: over the limit (fills or mid jump) the reducing side is placed.
+- [x] H-B13 · BE · Pre-trade exposure counts resting orders and allows reduce-only (R-01, R-02; G1). Risk layer tracks open orders per side across venues (approved Places minus cancels/fills); reject a Place if abs(net + open_same_side + order) > max_position_base(mid); always allow an order that reduces abs(net). Property test: random interleavings of 3-venue quotes and fills never exceed the limit; test: over the limit (fills or mid jump) the reducing side is placed.
   owner: backend-dev · model: sonnet · depends: H-R1
   owns: crates/bot_core/src/risk/**, crates/bot_core/src/routing/router.rs
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]

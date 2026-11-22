@@ -46,6 +46,8 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 
 - [x] H-R1 (2026-11-22, reviewer opus): docs/REVIEW.md — P0 0 / P1 6 / P2 9 / P3 4; gates FAIL G1 G2 G3 G5 G8(partial) G10(partial), PASS G9; R-01 (limits.rs ignores resting orders) and R-03 (router.rs:168 gates cancels) verified by orchestrator; 5 P1 reproduced by scratch tests; tasks H-B13..H-B19 added to plan. Security/design reviewers of the review step not yet run.
 
+- [x] H-B13 (2026-11-22) resting exposure + reduce-only (R-01, R-02) - RiskManager tracks acknowledged open orders per venue/side (router: track after place ack, untrack on Cancel/CancelAllVenue, fills reduce remaining); check rejects abs(net+open_same_side+order) > max unless it leaves less exposure than now; tests adv_three_venue_*, adv_mid_jump_*, property (40 seeds x 400 random 3-venue steps), router end-to-end; cargo test --workspace bot_core 192 / dashboard_api 18 / shared_core 34 green on host, clippy -D clean. Deviation: reduce-only is judged on the cumulative worst case (net+open+order), so a sell that starts reducing but together with resting sells flips past the limit is still refused.
+
 ## Next (in plan.md order; step-brief before each)
 - [ ] H-B13 H-B14 H-B15 P1 fixes (resting exposure + reduce-only, ungated cancels, price collar)
 - [ ] H-B16 persistent kill + auto triggers (P1)

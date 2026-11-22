@@ -181,17 +181,28 @@ impl Router {
                     .place_limit_order(place.side, place.size, place.price, place.post_only)
                     .await
                 {
-                    Ok(order_id) => info!(venue = %venue, order_id, "order placed"),
+                    Ok(order_id) => {
+                        self.risk.track_open(venue, place.side, place.size, &order_id);
+                        info!(venue = %venue, order_id, "order placed");
+                    }
                     Err(err) => self.report_venue_error(venue, &err),
                 }
             }
-            OrderCmd::Cancel(cancel) => {
-                if let Err(err) = client.cancel_order(&cancel.order_id).await {
+            OrderCmd::Cancel(cancel) => match client.cancel_order(&cancel.order_id).await {
+                Ok(()) => self.risk.untrack_order(&cancel.order_id),
+                Err(err) => {
+                    // The order is gone either way when the venue does not know it.
+                    if matches!(err, BotError::OrderNotFound { .. }) {
+                        self.risk.untrack_order(&cancel.order_id);
+                    }
                     self.report_venue_error(venue, &err);
                 }
-            }
+            },
             OrderCmd::CancelAllVenue(_) => match client.cancel_all().await {
-                Ok(n) => info!(venue = %venue, n, "cancelled all open orders"),
+                Ok(n) => {
+                    self.risk.untrack_all_on(venue);
+                    info!(venue = %venue, n, "cancelled all open orders");
+                }
                 Err(err) => self.report_venue_error(venue, &err),
             },
         }
@@ -331,6 +342,58 @@ mod tests {
         let client = router.clients.get(&Venue::Binance).expect("client present");
         let open = client.get_open_orders().await.expect("open orders");
         assert_eq!(open.len(), 1);
+    }
+
+    fn seed_book(router: &mut Router, venue: Venue, bid: Decimal, ask: Decimal) {
+        let ob = Orderbook {
+            venue,
+            bids: vec![shared_core::types::Level::new(bid, dec!(1))],
+            asks: vec![shared_core::types::Level::new(ask, dec!(1))],
+            timestamp: Utc::now(),
+            sequence: 1,
+        };
+        router.books.update(ob, Utc::now());
+    }
+
+    fn place_cmd(venue: Venue, side: Side, price: Decimal, size: Decimal) -> OrderCmd {
+        OrderCmd::Place(PlaceOrderCmd {
+            client_order_id: Uuid::new_v4(),
+            venue,
+            side,
+            price,
+            size,
+            post_only: true,
+        })
+    }
+
+    async fn open_count(router: &Router, venue: Venue) -> usize {
+        router.clients[&venue].get_open_orders().await.expect("open orders").len()
+    }
+
+    #[tokio::test]
+    async fn adv_three_venue_bids_stop_at_the_position_limit() {
+        // limit: 40% of $10k = 2.0 base at mid 2000.
+        let (bus, order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let orderbook_rx = bus.subscribe_orderbook();
+        let mut clients: HashMap<Venue, Arc<dyn VenueClient>> = HashMap::new();
+        for v in [Venue::Binance, Venue::Coinbase, Venue::Kraken] {
+            clients.insert(v, Arc::new(PaperVenueClient::new(v, &orderbook_rx, bus.subscribe_trades())));
+        }
+        let mut router = make_router(bus, order_cmd_rx, clients);
+        for v in [Venue::Binance, Venue::Coinbase, Venue::Kraken] {
+            seed_book(&mut router, v, dec!(1999.5), dec!(2000.5));
+        }
+        // 0.8 per venue: 0.8 + 0.8 fit under 2.0, the third (2.4) must not.
+        router.handle_cmd(place_cmd(Venue::Binance, Side::Buy, dec!(1999), dec!(0.8))).await;
+        router.handle_cmd(place_cmd(Venue::Coinbase, Side::Buy, dec!(1999), dec!(0.8))).await;
+        router.handle_cmd(place_cmd(Venue::Kraken, Side::Buy, dec!(1999), dec!(0.8))).await;
+        assert_eq!(open_count(&router, Venue::Binance).await, 1);
+        assert_eq!(open_count(&router, Venue::Coinbase).await, 1);
+        assert_eq!(open_count(&router, Venue::Kraken).await, 0, "third bid would allow 2.4 > 2.0");
+        // cancelling frees the room again
+        router.handle_cmd(OrderCmd::CancelAllVenue(Venue::Binance)).await;
+        router.handle_cmd(place_cmd(Venue::Kraken, Side::Buy, dec!(1999), dec!(0.8))).await;
+        assert_eq!(open_count(&router, Venue::Kraken).await, 1);
     }
 
     #[tokio::test]

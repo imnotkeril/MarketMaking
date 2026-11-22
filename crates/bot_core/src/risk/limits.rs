@@ -61,6 +61,10 @@ pub struct PreTradeCheckInput {
     /// Signed size of the order being checked (positive = buy, negative =
     /// sell), in base units.
     pub order_size_base: Decimal,
+    /// Signed total remaining size of resting orders on the SAME side as the
+    /// order being checked, across all venues (positive = open buys, negative
+    /// = open sells). They are exposure that has not filled yet.
+    pub open_same_side_base: Decimal,
     /// Mid price of the targeted venue, used to convert the USD position limit
     /// to base units (`<= 0` when the book is unknown).
     pub mid_price: Decimal,
@@ -102,9 +106,14 @@ impl RiskLimits {
                     age_ms: input.data_age_ms,
                 });
             }
-            let resulting_position = (input.net_base + input.order_size_base).abs();
+            // Worst case: every resting same-side order and this one fill.
+            let resulting_position = (input.net_base + input.open_same_side_base + input.order_size_base).abs();
             let max_position = self.cfg.max_position_base(input.mid_price);
-            if resulting_position > max_position {
+            // Over the limit (fills, or a mid jump shrank it) an order that
+            // still leaves less exposure than now must pass, or the bot
+            // could never work back.
+            let reduces = resulting_position < input.net_base.abs();
+            if resulting_position > max_position && !reduces {
                 return Err(BotError::RiskLimitBreached {
                     limit: "max_position_pct".to_string(),
                     value: shared_core::math::to_f64(resulting_position),
@@ -184,6 +193,7 @@ mod tests {
         PreTradeCheckInput {
             net_base: dec!(0),
             order_size_base: dec!(0.1),
+            open_same_side_base: dec!(0),
             mid_price: dec!(2000),
             daily_pnl_usd: dec!(10),
             current_drawdown_pct: 0.01,
@@ -217,6 +227,61 @@ mod tests {
         input.net_base = dec!(1.9);
         input.order_size_base = dec!(0.1); // exactly 2.0
         assert!(limits.check(&input).is_ok());
+    }
+
+    // ---- H-B13: resting orders count, reducing orders always pass ----
+
+    #[test]
+    fn resting_same_side_orders_count_toward_the_position_limit() {
+        let limits = RiskLimits::new(cfg()); // max 2.0 at mid 2000
+        let mut input = good_input();
+        input.net_base = dec!(1.8);
+        input.open_same_side_base = dec!(0.15); // resting bids
+        input.order_size_base = dec!(0.1); // 1.8 + 0.15 + 0.1 = 2.05 > 2.0
+        let err = limits.check(&input).unwrap_err();
+        assert!(matches!(err, BotError::RiskLimitBreached { ref limit, .. } if limit == "max_position_pct"));
+        input.order_size_base = dec!(0.05); // exactly 2.0
+        assert!(limits.check(&input).is_ok());
+    }
+
+    #[test]
+    fn resting_sells_count_toward_the_short_limit() {
+        let limits = RiskLimits::new(cfg());
+        let mut input = good_input();
+        input.net_base = dec!(-1.8);
+        input.open_same_side_base = dec!(-0.15);
+        input.order_size_base = dec!(-0.1); // -2.05
+        assert!(limits.check(&input).is_err());
+    }
+
+    #[test]
+    fn reducing_order_passes_when_over_the_limit() {
+        let limits = RiskLimits::new(cfg()); // max 2.0
+        let mut input = good_input();
+        input.net_base = dec!(2.9);
+        input.order_size_base = dec!(-0.25); // 2.65, still over, but smaller
+        assert!(limits.check(&input).is_ok());
+        input.order_size_base = dec!(0.25); // exposure-increasing: refused
+        assert!(limits.check(&input).is_err());
+    }
+
+    #[test]
+    fn reducing_short_order_passes_when_over_the_limit() {
+        let limits = RiskLimits::new(cfg());
+        let mut input = good_input();
+        input.net_base = dec!(-2.9);
+        input.order_size_base = dec!(0.25);
+        assert!(limits.check(&input).is_ok());
+    }
+
+    #[test]
+    fn sell_that_flips_past_the_limit_is_refused_even_though_it_starts_reducing() {
+        let limits = RiskLimits::new(cfg());
+        let mut input = good_input();
+        input.net_base = dec!(0.1);
+        input.open_same_side_base = dec!(-2.0); // resting sells already at the short limit
+        input.order_size_base = dec!(-0.2); // worst case -2.1
+        assert!(limits.check(&input).is_err());
     }
 
     fn capital_relative_cfg() -> RiskLimitsConfig {

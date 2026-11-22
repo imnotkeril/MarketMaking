@@ -11,7 +11,7 @@
 
 use chrono::Utc;
 use rust_decimal::Decimal;
-use shared_core::types::{BotError, Fill, OrderCmd, PositionState, VenueStatus};
+use shared_core::types::{BotError, Fill, OrderCmd, PositionState, Side, Venue, VenueStatus};
 use tracing::{error, warn};
 
 use super::kill_switch::KillSwitch;
@@ -87,6 +87,17 @@ pub struct RiskManager {
     /// Last positive mid seen, used to mark inventory when the caller has
     /// no book yet (mid 0) instead of valuing the inventory at zero.
     last_mid: Decimal,
+    /// Resting orders the router placed and the venue acknowledged, across
+    /// all venues: exposure that has not filled yet (H-B13).
+    open_orders: Vec<OpenExposure>,
+}
+
+/// One resting order's remaining size, tracked for the position check.
+struct OpenExposure {
+    order_id: String,
+    venue: Venue,
+    side: Side,
+    remaining: Decimal,
 }
 
 impl RiskManager {
@@ -103,6 +114,7 @@ impl RiskManager {
             kill_switch,
             capital_usd: limits_cfg.capital_usd,
             last_mid: Decimal::ZERO,
+            open_orders: Vec::new(),
         }
     }
 
@@ -127,11 +139,51 @@ impl RiskManager {
         }
     }
 
+    /// Records an approved order as resting (called by the router once the
+    /// venue acknowledged it).
+    pub fn track_open(&mut self, venue: Venue, side: Side, size: Decimal, order_id: &str) {
+        self.open_orders.push(OpenExposure {
+            order_id: order_id.to_string(),
+            venue,
+            side,
+            remaining: size,
+        });
+    }
+
+    /// Removes one resting order (Cancel).
+    pub fn untrack_order(&mut self, order_id: &str) {
+        self.open_orders.retain(|o| o.order_id != order_id);
+    }
+
+    /// Removes every resting order of `venue` (`CancelAllVenue`).
+    pub fn untrack_all_on(&mut self, venue: Venue) {
+        self.open_orders.retain(|o| o.venue != venue);
+    }
+
+    /// Signed total remaining size of resting orders on `side` (buys positive).
+    fn open_signed(&self, side: Side) -> Decimal {
+        self.open_orders
+            .iter()
+            .filter(|o| o.side == side)
+            .map(|o| o.remaining)
+            .sum::<Decimal>()
+            * Decimal::from(side.sign())
+    }
+
+    /// Reduces the resting size of the order a fill belongs to.
+    fn apply_fill_to_open(&mut self, fill: &Fill) {
+        if let Some(o) = self.open_orders.iter_mut().find(|o| o.order_id == fill.order_id) {
+            o.remaining -= fill.size;
+        }
+        self.open_orders.retain(|o| o.remaining > Decimal::ZERO);
+    }
+
     /// Applies a fill: updates the FIFO position tracker and P&L account.
     /// `mid_at_fill` is the orderbook mid price at the time of the fill
     /// (for spread-capture attribution, §5.6).
     pub fn on_fill(&mut self, fill: &Fill, mid_at_fill: Decimal) {
         self.observe_mid(mid_at_fill);
+        self.apply_fill_to_open(fill);
         let match_result = self.position.apply_fill(fill);
         self.pnl.on_fill(fill, match_result.realized_pnl, mid_at_fill);
     }
@@ -196,6 +248,10 @@ impl RiskManager {
         let input = PreTradeCheckInput {
             net_base: self.position.net_base(),
             order_size_base,
+            open_same_side_base: match cmd {
+                OrderCmd::Place(place) => self.open_signed(place.side),
+                _ => Decimal::ZERO,
+            },
             mid_price,
             daily_pnl_usd,
             current_drawdown_pct: drawdown_pct,
@@ -424,6 +480,182 @@ mod tests {
         mgr.on_fill(&fill, dec!(2000));
         let snap = mgr.position_snapshot();
         assert_eq!(snap.net_eth, dec!(1));
+    }
+
+    // ---- H-B13 regression tests (from the H-R1 review, assertions inverted) ----
+
+    mod adv_review {
+        use super::*;
+
+        /// H-U1 defaults: $10k capital, 50% max position -> 2.5 base at mid 2000.
+        fn h_u1_manager() -> RiskManager {
+            RiskManager::new(
+                RiskLimitsConfig {
+                    capital_usd: dec!(10000),
+                    max_position_pct: dec!(0.50),
+                    daily_loss_pct: dec!(0.03),
+                    max_drawdown_pct: 0.20,
+                    stale_threshold_ms: 500,
+                },
+                KillSwitch::new(Arc::new(AtomicBool::new(false))),
+            )
+        }
+
+        fn place(venue: Venue, side: Side, size: Decimal) -> (OrderCmd, PlaceOrderCmd) {
+            let p = PlaceOrderCmd {
+                client_order_id: Uuid::new_v4(),
+                venue,
+                side,
+                price: dec!(2000),
+                size,
+                post_only: true,
+            };
+            (OrderCmd::Place(p.clone()), p)
+        }
+
+        /// Check a Place and, if approved, register it as resting (what the router does).
+        fn submit(mgr: &mut RiskManager, venue: Venue, side: Side, size: Decimal, mid: Decimal, id: &str) -> bool {
+            let (cmd, p) = place(venue, side, size);
+            if mgr.check_order(&cmd, mid, 100, VenueStatus::Connected).is_ok() {
+                mgr.track_open(p.venue, p.side, p.size, id);
+                true
+            } else {
+                false
+            }
+        }
+
+        fn fill(id: &str, venue: Venue, side: Side, size: Decimal) -> Fill {
+            Fill {
+                order_id: id.to_string(),
+                venue,
+                ..fill_at(side, size, dec!(2000))
+            }
+        }
+
+        #[test]
+        fn adv_three_venue_bids_cannot_fill_past_the_limit() {
+            let mut mgr = h_u1_manager();
+            mgr.on_fill(&fill_at(Side::Buy, dec!(2.3), dec!(2000)), dec!(2000)); // net 2.3, max 2.5
+            assert!(submit(&mut mgr, Venue::Binance, Side::Buy, dec!(0.2), dec!(2000), "b"));
+            assert!(
+                !submit(&mut mgr, Venue::Coinbase, Side::Buy, dec!(0.2), dec!(2000), "c"),
+                "2.3 + 0.2 resting + 0.2 > 2.5"
+            );
+            assert!(!submit(&mut mgr, Venue::Kraken, Side::Buy, dec!(0.2), dec!(2000), "k"));
+            mgr.on_fill(&fill("b", Venue::Binance, Side::Buy, dec!(0.2)), dec!(2000));
+            assert_eq!(mgr.position_snapshot().net_eth, dec!(2.5));
+        }
+
+        #[test]
+        fn cancelled_or_filled_orders_free_their_room() {
+            let mut mgr = h_u1_manager();
+            assert!(submit(&mut mgr, Venue::Binance, Side::Buy, dec!(2.5), dec!(2000), "a"));
+            assert!(!submit(&mut mgr, Venue::Coinbase, Side::Buy, dec!(0.1), dec!(2000), "b"));
+            mgr.untrack_all_on(Venue::Binance); // CancelAllVenue
+            assert!(submit(&mut mgr, Venue::Coinbase, Side::Buy, dec!(0.1), dec!(2000), "b"));
+            mgr.untrack_order("b"); // Cancel
+            assert!(submit(&mut mgr, Venue::Kraken, Side::Buy, dec!(2.5), dec!(2000), "c"));
+            // a partial fill frees only the filled part of the resting size
+            mgr.on_fill(&fill("c", Venue::Kraken, Side::Buy, dec!(1)), dec!(2000));
+            assert_eq!(mgr.position_snapshot().net_eth, dec!(1));
+            assert!(submit(&mut mgr, Venue::Binance, Side::Sell, dec!(1), dec!(2000), "d"));
+            assert!(
+                !submit(&mut mgr, Venue::Binance, Side::Buy, dec!(0.1), dec!(2000), "e"),
+                "net 1 + 1.5 resting bids = 2.5"
+            );
+        }
+
+        #[test]
+        fn adv_mid_jump_still_places_the_reducing_side() {
+            let mut mgr = h_u1_manager();
+            mgr.on_fill(&fill_at(Side::Buy, dec!(2.5), dec!(2000)), dec!(2000)); // long at the limit
+            // mid +20%: limit 5000/2400 = 2.083 < net 2.5
+            assert!(submit(&mut mgr, Venue::Binance, Side::Sell, dec!(0.25), dec!(2400), "s"));
+            assert!(
+                !submit(&mut mgr, Venue::Binance, Side::Buy, dec!(0.05), dec!(2400), "x"),
+                "adding exposure over the limit stays refused"
+            );
+        }
+
+        #[test]
+        fn adv_over_limit_after_fills_still_places_the_reducing_side() {
+            let mut mgr = h_u1_manager();
+            mgr.on_fill(&fill_at(Side::Buy, dec!(2.9), dec!(2000)), dec!(2000)); // 116% of 2.5
+            assert!(submit(&mut mgr, Venue::Binance, Side::Sell, dec!(0.25), dec!(2000), "s"));
+        }
+
+        /// Tiny xorshift so the property test is reproducible without a new dependency.
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn below(&mut self, n: u64) -> u64 {
+                self.next() % n
+            }
+        }
+
+        #[test]
+        fn property_random_three_venue_interleavings_never_exceed_the_limit() {
+            let venues = [Venue::Binance, Venue::Coinbase, Venue::Kraken];
+            for seed in 1..=40_u64 {
+                let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let mut mgr = h_u1_manager();
+                let max = dec!(2.5);
+                // what the venues hold: (id, venue, side, remaining)
+                let mut open: Vec<(String, Venue, Side, Decimal)> = Vec::new();
+                for step in 0..400 {
+                    match rng.below(10) {
+                        0..=4 => {
+                            let venue = venues[rng.below(3) as usize];
+                            let side = if rng.below(2) == 0 { Side::Buy } else { Side::Sell };
+                            let size = Decimal::new(i64::try_from(5 + rng.below(60)).unwrap(), 2); // 0.05..0.64
+                            let id = format!("{seed}-{step}");
+                            if submit(&mut mgr, venue, side, size, dec!(2000), &id) {
+                                open.push((id, venue, side, size));
+                            }
+                        }
+                        5..=7 if !open.is_empty() => {
+                            let i = rng.below(open.len() as u64) as usize;
+                            let (id, venue, side, remaining) = open[i].clone();
+                            let part = if rng.below(2) == 0 {
+                                remaining
+                            } else {
+                                (remaining / dec!(2)).round_dp(2).max(dec!(0.01)).min(remaining)
+                            };
+                            mgr.on_fill(&fill(&id, venue, side, part), dec!(2000));
+                            if part == remaining {
+                                open.remove(i);
+                            } else {
+                                open[i].3 -= part;
+                            }
+                        }
+                        8 if !open.is_empty() => {
+                            let i = rng.below(open.len() as u64) as usize;
+                            let (id, ..) = open.remove(i);
+                            mgr.untrack_order(&id);
+                        }
+                        _ => {
+                            let venue = venues[rng.below(3) as usize];
+                            open.retain(|o| o.1 != venue);
+                            mgr.untrack_all_on(venue);
+                        }
+                    }
+                    let net = mgr.position_snapshot().net_eth;
+                    let buys: Decimal = open.iter().filter(|o| o.2 == Side::Buy).map(|o| o.3).sum();
+                    let sells: Decimal = open.iter().filter(|o| o.2 == Side::Sell).map(|o| o.3).sum();
+                    assert!(net.abs() <= max, "seed {seed} step {step}: net {net} over {max}");
+                    assert!(net + buys <= max, "seed {seed} step {step}: net {net} + open buys {buys} could fill past {max}");
+                    assert!(
+                        net - sells >= -max,
+                        "seed {seed} step {step}: net {net} - open sells {sells} could fill past -{max}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
