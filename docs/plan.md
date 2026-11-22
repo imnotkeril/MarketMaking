@@ -170,7 +170,7 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings; new tests adv_three_venue_* and adv_mid_jump_* inverted and green
 
-- [ ] H-B14 · BE · Cancels are never gated by pre-trade checks (R-03). Cancel / CancelAllVenue skip position, loss, stale, venue-health and kill checks in RiskManager::check_order; engine re-posts after a stale period only after a CancelAllVenue for that venue.
+- [x] H-B14 · BE · Cancels are never gated by pre-trade checks (R-03). Cancel / CancelAllVenue skip position, loss, stale, venue-health and kill checks in RiskManager::check_order; engine re-posts after a stale period only after a CancelAllVenue for that venue.
   owner: backend-dev · model: sonnet · depends: H-R1
   owns: crates/bot_core/src/risk/manager.rs, crates/bot_core/src/risk/limits.rs, crates/bot_core/src/routing/router.rs, crates/bot_core/src/quoting/engine.rs
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]

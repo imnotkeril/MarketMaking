@@ -222,9 +222,8 @@ impl RiskManager {
     }
 
     /// Runs the §8.1 pre-trade checks for a candidate [`OrderCmd`]. Only
-    /// [`OrderCmd::Place`] carries a position delta; `Cancel` and
-    /// `CancelAllVenue` commands skip the position check but still respect
-    /// the kill switch (check 4).
+    /// [`OrderCmd::Place`] is checked; `Cancel` and `CancelAllVenue` skip every
+    /// check (position, loss, kill, stale, venue health) and always pass.
     ///
     /// `mid_price` is used for the daily-loss/drawdown equity calculation.
     /// `data_age_ms` and `venue_status` describe the venue this command
@@ -236,11 +235,12 @@ impl RiskManager {
         data_age_ms: u64,
         venue_status: VenueStatus,
     ) -> Result<(), BotError> {
-        let (order_size_base, venue) = match cmd {
-            OrderCmd::Place(place) => (place.size * Decimal::from(place.side.sign()), place.venue),
-            OrderCmd::Cancel(cancel) => (Decimal::ZERO, cancel.venue),
-            OrderCmd::CancelAllVenue(v) => (Decimal::ZERO, *v),
+        // Cancels reduce risk: never gate them (R-03). A stale or down venue is
+        // exactly when resting orders must be pulled.
+        let OrderCmd::Place(place) = cmd else {
+            return Ok(());
         };
+        let (order_size_base, venue) = (place.size * Decimal::from(place.side.sign()), place.venue);
 
         let drawdown_pct = self.update_drawdown(mid_price);
         let daily_pnl_usd = self.drawdown.daily_pnl(self.equity(mid_price));
@@ -248,10 +248,7 @@ impl RiskManager {
         let input = PreTradeCheckInput {
             net_base: self.position.net_base(),
             order_size_base,
-            open_same_side_base: match cmd {
-                OrderCmd::Place(place) => self.open_signed(place.side),
-                _ => Decimal::ZERO,
-            },
+            open_same_side_base: self.open_signed(place.side),
             mid_price,
             daily_pnl_usd,
             current_drawdown_pct: drawdown_pct,
@@ -461,6 +458,27 @@ mod tests {
         assert!(mgr
             .check_order(&cmd, dec!(2000), 100, VenueStatus::Connected)
             .is_ok());
+    }
+
+    #[test]
+    fn cancels_skip_every_pre_trade_check() {
+        // H-B14: never gate a risk-reducing action (R-03).
+        let mut mgr = manager();
+        mgr.kill_switch.trigger();
+        let cancel_all = OrderCmd::CancelAllVenue(Venue::Kraken);
+        let cancel = OrderCmd::Cancel(shared_core::types::CancelOrderCmd {
+            venue: Venue::Kraken,
+            order_id: "abc".to_string(),
+        });
+        for cmd in [&cancel_all, &cancel] {
+            // stale data, venue down, kill switch active, no mid at all
+            assert!(mgr.check_order(cmd, Decimal::ZERO, 60_000, VenueStatus::Down).is_ok());
+            assert!(mgr.check_order(cmd, dec!(2000), 600, VenueStatus::Degraded).is_ok());
+        }
+        // even deep in a loss: the cancel goes through (the kill is raised by the Place path / publisher)
+        let mut lossy = manager();
+        lossy.on_fill(&fill_at(Side::Buy, dec!(1), dec!(2000)), dec!(2000));
+        assert!(lossy.check_order(&cancel_all, dec!(1000), 100, VenueStatus::Connected).is_ok());
     }
 
     #[test]

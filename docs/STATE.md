@@ -48,6 +48,8 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 
 - [x] H-B13 (2026-11-22) resting exposure + reduce-only (R-01, R-02) - RiskManager tracks acknowledged open orders per venue/side (router: track after place ack, untrack on Cancel/CancelAllVenue, fills reduce remaining); check rejects abs(net+open_same_side+order) > max unless it leaves less exposure than now; tests adv_three_venue_*, adv_mid_jump_*, property (40 seeds x 400 random 3-venue steps), router end-to-end; cargo test --workspace bot_core 192 / dashboard_api 18 / shared_core 34 green on host, clippy -D clean. Deviation: reduce-only is judged on the cumulative worst case (net+open+order), so a sell that starts reducing but together with resting sells flips past the limit is still refused.
 
+- [x] H-B14 (2026-11-22) cancels never gated (R-03) - RiskManager::check_order returns Ok for Cancel/CancelAllVenue before any check (position, loss, kill, stale, venue health); engine always sends CancelAllVenue before posting a pair (even when its resting entry was cleared by a stale period); tests: manager cancels_skip_every_pre_trade_check, router adv_stale_venue_cancel_all_still_cancels_everything (book 600 ms old -> 0 open) + stale_then_fresh_never_leaves_two_bids_on_one_venue, engine first_quote_after_a_stale_period_cancels_the_venue_before_posting (each red first); cargo test bot_core 196 / dashboard_api 18 / shared_core 34 green, clippy -D clean
+
 ## Next (in plan.md order; step-brief before each)
 - [ ] H-B13 H-B14 H-B15 P1 fixes (resting exposure + reduce-only, ungated cancels, price collar)
 - [ ] H-B16 persistent kill + auto triggers (P1)

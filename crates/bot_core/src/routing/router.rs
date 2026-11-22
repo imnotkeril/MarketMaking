@@ -397,6 +397,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adv_stale_venue_cancel_all_still_cancels_everything() {
+        let (bus, order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let orderbook_rx = bus.subscribe_orderbook();
+        let mut clients: HashMap<Venue, Arc<dyn VenueClient>> = HashMap::new();
+        clients.insert(
+            Venue::Kraken,
+            Arc::new(PaperVenueClient::new(Venue::Kraken, &orderbook_rx, bus.subscribe_trades())),
+        );
+        let mut router = make_router(bus, order_cmd_rx, clients);
+        seed_book(&mut router, Venue::Kraken, dec!(1999.5), dec!(2000.5));
+        router.handle_cmd(place_cmd(Venue::Kraken, Side::Buy, dec!(1999), dec!(0.1))).await;
+        router.handle_cmd(place_cmd(Venue::Kraken, Side::Sell, dec!(2001), dec!(0.1))).await;
+        assert_eq!(open_count(&router, Venue::Kraken).await, 2);
+
+        // The book is now 600 ms old (> 500 ms threshold): the venue is stale.
+        let ob = router.books.get(Venue::Kraken).expect("book").clone();
+        router.books.update(ob, Utc::now() - chrono::Duration::milliseconds(600));
+        router.handle_cmd(OrderCmd::CancelAllVenue(Venue::Kraken)).await;
+        assert_eq!(open_count(&router, Venue::Kraken).await, 0, "cancel must never be gated by staleness");
+    }
+
+    #[tokio::test]
+    async fn stale_then_fresh_never_leaves_two_bids_on_one_venue() {
+        let (bus, order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let orderbook_rx = bus.subscribe_orderbook();
+        let mut clients: HashMap<Venue, Arc<dyn VenueClient>> = HashMap::new();
+        clients.insert(
+            Venue::Kraken,
+            Arc::new(PaperVenueClient::new(Venue::Kraken, &orderbook_rx, bus.subscribe_trades())),
+        );
+        let mut router = make_router(bus, order_cmd_rx, clients);
+        seed_book(&mut router, Venue::Kraken, dec!(1999.5), dec!(2000.5));
+        router.handle_cmd(place_cmd(Venue::Kraken, Side::Buy, dec!(1999), dec!(0.1))).await;
+
+        // stale: the engine sends CancelAllVenue and forgets its resting quote
+        let ob = router.books.get(Venue::Kraken).expect("book").clone();
+        router.books.update(ob, Utc::now() - chrono::Duration::milliseconds(600));
+        router.handle_cmd(OrderCmd::CancelAllVenue(Venue::Kraken)).await;
+
+        // fresh again: the engine's first post for a venue is cancel + bid + ask
+        seed_book(&mut router, Venue::Kraken, dec!(1999.5), dec!(2000.5));
+        router.handle_cmd(OrderCmd::CancelAllVenue(Venue::Kraken)).await;
+        router.handle_cmd(place_cmd(Venue::Kraken, Side::Buy, dec!(1999), dec!(0.1))).await;
+        router.handle_cmd(place_cmd(Venue::Kraken, Side::Sell, dec!(2001), dec!(0.1))).await;
+        let open = router.clients[&Venue::Kraken].get_open_orders().await.expect("open");
+        assert_eq!(open.iter().filter(|o| o.side == Side::Buy).count(), 1);
+        assert_eq!(open.iter().filter(|o| o.side == Side::Sell).count(), 1);
+    }
+
+    #[tokio::test]
     async fn handle_fill_result_updates_position_and_forwards() {
         let (bus, order_cmd_rx, mut fill_persist_rx) = Bus::new();
         let mut fill_rx = bus.subscribe_fills();

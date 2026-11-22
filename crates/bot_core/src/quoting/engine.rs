@@ -369,7 +369,10 @@ impl QuotingEngine {
                 post_only: true,
             })
         };
-        if self.resting.contains_key(&venue) && tx.send(OrderCmd::CancelAllVenue(venue)).await.is_err() {
+        // Always cancel first, even when `resting` has no entry: it is cleared
+        // on stale/pause, and a cancel that did not land must not leave the old
+        // pair next to the new one (double send).
+        if tx.send(OrderCmd::CancelAllVenue(venue)).await.is_err() {
             warn!(venue = ?venue, "order_cmd_tx closed, cannot requote");
             return;
         }
@@ -748,6 +751,29 @@ mod tests {
         // same market next cycle: nothing re-sent
         engine.quote_venue(Venue::Binance, now).await;
         assert!(order_cmd_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn first_quote_after_a_stale_period_cancels_the_venue_before_posting() {
+        // H-B14: the engine forgets `resting` when it goes stale; the re-post
+        // must still be preceded by a CancelAllVenue for that venue.
+        let (bus, mut order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg());
+        let now = Utc::now();
+        engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(2000), now));
+        engine.quote_venue(Venue::Binance, now).await;
+        while order_cmd_rx.try_recv().is_ok() {}
+
+        let later = now + chrono::Duration::milliseconds(1000);
+        engine.quote_venue(Venue::Binance, later).await; // stale
+        assert!(matches!(order_cmd_rx.try_recv(), Ok(OrderCmd::CancelAllVenue(Venue::Binance))));
+        while order_cmd_rx.try_recv().is_ok() {}
+
+        engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(2000), later));
+        engine.quote_venue(Venue::Binance, later).await; // fresh again
+        assert!(matches!(order_cmd_rx.try_recv(), Ok(OrderCmd::CancelAllVenue(Venue::Binance))));
+        assert!(matches!(order_cmd_rx.try_recv(), Ok(OrderCmd::Place(p)) if p.side == Side::Buy));
+        assert!(matches!(order_cmd_rx.try_recv(), Ok(OrderCmd::Place(p)) if p.side == Side::Sell));
     }
 
     #[tokio::test]
