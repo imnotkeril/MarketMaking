@@ -94,6 +94,9 @@ risk:
   max_position_eth: "2.0"
   daily_loss_limit_usd: "200"
   max_drawdown_pct: 0.20
+  # Paper notional capital (USD): the equity base for daily loss and drawdown
+  # (equity = capital + cash + marked inventory).
+  capital_usd: "10000"
 
 paper:
   fees:

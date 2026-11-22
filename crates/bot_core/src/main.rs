@@ -478,6 +478,7 @@ fn build_risk_manager(cfg: &AppConfig, bus: &Bus, restored_fills: &[Fill]) -> Ri
             daily_loss_limit_usd: cfg.risk.daily_loss_limit_usd,
             max_drawdown_pct: cfg.risk.max_drawdown_pct,
             stale_threshold_ms: cfg.market_data.stale_threshold_ms,
+            capital_usd: cfg.risk.capital_usd,
         },
         KillSwitch::new(Arc::clone(&bus.kill_switch)),
     );

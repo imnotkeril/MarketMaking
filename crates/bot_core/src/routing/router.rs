@@ -235,6 +235,7 @@ mod tests {
             daily_loss_limit_usd: dec!(200),
             max_drawdown_pct: 0.20,
             stale_threshold_ms: 500,
+            capital_usd: dec!(10000),
         }
     }
 

@@ -122,6 +122,7 @@ mod tests {
                 daily_loss_limit_usd: dec!(1000),
                 max_drawdown_pct: 0.5,
                 stale_threshold_ms: 500,
+                capital_usd: dec!(10000),
             },
             KillSwitch::new(Arc::new(AtomicBool::new(false))),
         )

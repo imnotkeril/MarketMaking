@@ -22,6 +22,10 @@ pub struct RiskLimitsConfig {
     pub daily_loss_limit_usd: Decimal,
     pub max_drawdown_pct: f64,
     pub stale_threshold_ms: u64,
+    /// Notional account capital (USD): the equity base for daily loss and
+    /// drawdown. Without it equity starts at 0 and any dip after a tiny
+    /// profit reads as a >100% drawdown.
+    pub capital_usd: Decimal,
 }
 
 /// Inputs to a single pre-trade check, gathered from in-memory state
@@ -132,6 +136,7 @@ mod tests {
             daily_loss_limit_usd: dec!(200),
             max_drawdown_pct: 0.20,
             stale_threshold_ms: 500,
+            capital_usd: dec!(10000),
         }
     }
 

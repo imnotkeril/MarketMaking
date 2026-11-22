@@ -70,6 +70,11 @@ pub struct RiskManager {
     drawdown: DrawdownTracker,
     limits: RiskLimits,
     kill_switch: KillSwitch,
+    /// Notional capital: equity = capital + cash + marked inventory.
+    capital_usd: Decimal,
+    /// Last positive mid seen, used to mark inventory when the caller has
+    /// no book yet (mid 0) instead of valuing the inventory at zero.
+    last_mid: Decimal,
 }
 
 impl RiskManager {
@@ -78,9 +83,29 @@ impl RiskManager {
         Self {
             position: PositionTracker::new(limits_cfg.max_position_eth),
             pnl: PnLAccount::new(),
-            drawdown: DrawdownTracker::new(Decimal::ZERO),
+            drawdown: DrawdownTracker::new(limits_cfg.capital_usd),
             limits: RiskLimits::new(limits_cfg),
             kill_switch,
+            capital_usd: limits_cfg.capital_usd,
+            last_mid: Decimal::ZERO,
+        }
+    }
+
+    /// Price used to mark inventory: `mid` if known, else the last known
+    /// mid, else the average entry (inventory at cost, no unrealized P&L).
+    fn mark_price(&self, mid: Decimal) -> Decimal {
+        if mid > Decimal::ZERO {
+            mid
+        } else if self.last_mid > Decimal::ZERO {
+            self.last_mid
+        } else {
+            self.position.avg_entry()
+        }
+    }
+
+    fn observe_mid(&mut self, mid: Decimal) {
+        if mid > Decimal::ZERO {
+            self.last_mid = mid;
         }
     }
 
@@ -88,6 +113,7 @@ impl RiskManager {
     /// `mid_at_fill` is the orderbook mid price at the time of the fill
     /// (for spread-capture attribution, §5.6).
     pub fn on_fill(&mut self, fill: &Fill, mid_at_fill: Decimal) {
+        self.observe_mid(mid_at_fill);
         let match_result = self.position.apply_fill(fill);
         self.pnl.on_fill(fill, match_result.realized_pnl, mid_at_fill);
     }
@@ -106,17 +132,19 @@ impl RiskManager {
             .snapshot(self.position.net_eth(), self.position.avg_entry(), mid_price, Utc::now())
     }
 
-    /// Total account equity = `net_usd + net_eth * mid_price` (cash +
-    /// mark-to-market inventory value), used for daily-loss/drawdown checks.
+    /// Total account equity = `capital + net_usd + net_eth * mark` (capital,
+    /// cash, and mark-to-market inventory), used for daily-loss/drawdown
+    /// checks. `mid_price <= 0` (book unknown) marks at the last known mid.
     #[must_use]
     pub fn equity(&self, mid_price: Decimal) -> Decimal {
-        self.position.net_usd() + self.position.net_eth() * mid_price
+        self.capital_usd + self.position.net_usd() + self.position.net_eth() * self.mark_price(mid_price)
     }
 
     /// Updates the drawdown tracker's peak-equity high-water mark from the
     /// current mark-to-market equity and returns the current drawdown
     /// fraction.
     pub fn update_drawdown(&mut self, mid_price: Decimal) -> f64 {
+        self.observe_mid(mid_price);
         self.drawdown.update(self.equity(mid_price))
     }
 
@@ -141,9 +169,8 @@ impl RiskManager {
             OrderCmd::CancelAllVenue(v) => (Decimal::ZERO, *v),
         };
 
-        let equity = self.equity(mid_price);
         let drawdown_pct = self.update_drawdown(mid_price);
-        let daily_pnl_usd = self.drawdown.daily_pnl(equity);
+        let daily_pnl_usd = self.drawdown.daily_pnl(self.equity(mid_price));
 
         let input = PreTradeCheckInput {
             net_eth: self.position.net_eth(),
@@ -195,7 +222,48 @@ mod tests {
             daily_loss_limit_usd: dec!(200),
             max_drawdown_pct: 0.20,
             stale_threshold_ms: 500,
+            capital_usd: dec!(10000),
         }
+    }
+
+    fn fill_at(side: Side, size: Decimal, price: Decimal) -> Fill {
+        Fill {
+            fill_id: "f".to_string(),
+            venue: Venue::Binance,
+            side,
+            size,
+            price,
+            fee: dec!(0),
+            pnl: None,
+            order_id: "o".to_string(),
+            timestamp: Utc::now(),
+        }
+    }
+
+    // ---- H-B9: spurious kills once fills flow ----
+
+    #[test]
+    fn small_mark_to_market_dip_is_not_a_drawdown_breach() {
+        // Seen live: sold 0.455 ETH, equity +$0.1 then -$0.05 -> drawdown 8.24 -> KILL.
+        let mut mgr = manager();
+        mgr.on_fill(&fill_at(Side::Sell, dec!(0.455), dec!(1690.48)), dec!(1690));
+        assert!(mgr.update_drawdown(dec!(1690.20)) < 0.001); // small profit: new peak
+        let dd = mgr.update_drawdown(dec!(1690.80)); // small loss vs that peak
+        assert!(dd < 0.001, "drawdown {dd} must be a fraction of capital, not of a $0.1 peak");
+        let cmd = place_cmd(Side::Buy, dec!(0.1));
+        assert!(mgr.check_order(&cmd, dec!(1690.80), 100, VenueStatus::Connected).is_ok());
+        assert!(!mgr.kill_switch.is_triggered());
+    }
+
+    #[test]
+    fn unknown_mid_does_not_mark_inventory_at_zero() {
+        // Seen live: restored long 0.02175 BTC, startup cancel checked with mid=0
+        // -> equity = net_usd = -$1303 -> "daily loss" -> KILL at boot.
+        let mut mgr = manager();
+        mgr.on_fill(&fill_at(Side::Buy, dec!(0.02175), dec!(59900)), dec!(59900));
+        let cancel = OrderCmd::CancelAllVenue(Venue::Binance);
+        let _ = mgr.check_order(&cancel, Decimal::ZERO, u64::MAX, VenueStatus::Down);
+        assert!(!mgr.kill_switch.is_triggered());
     }
 
     fn manager() -> RiskManager {
@@ -303,8 +371,8 @@ mod tests {
             timestamp: Utc::now(),
         };
         mgr.on_fill(&buy, dec!(2000));
-        // net_usd = -2000, net_eth = 1. At mid=1000, equity = -2000 + 1000 = -1000
-        // daily_pnl = equity - day_start_equity(0) = -1000, breaches -200 limit.
+        // net_usd = -2000, net_eth = 1. At mid=1000, equity = 10000 - 2000 + 1000 = 9000
+        // daily_pnl = equity - day_start_equity(10000) = -1000, breaches -200 limit.
         let cmd = place_cmd(Side::Buy, dec!(0.01));
         let result = mgr.check_order(&cmd, dec!(1000), 100, VenueStatus::Connected);
         assert!(result.is_err());

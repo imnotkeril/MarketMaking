@@ -127,6 +127,13 @@ pub struct RiskConfig {
     pub max_position_eth: Decimal,
     pub daily_loss_limit_usd: Decimal,
     pub max_drawdown_pct: f64,
+    /// Paper notional capital (USD): equity base for daily loss / drawdown.
+    #[serde(default = "default_capital_usd")]
+    pub capital_usd: Decimal,
+}
+
+fn default_capital_usd() -> Decimal {
+    Decimal::from(10_000)
 }
 
 #[derive(Debug, Clone, Deserialize)]
