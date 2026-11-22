@@ -39,6 +39,8 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 
 - [x] H-B11 capital-relative pair-agnostic limits - config: risk.capital_usd 10000 + quoting.quote_notional_pct 0.05, risk.max_position_pct 0.50, risk.daily_loss_pct 0.03, risk.max_drawdown_pct 0.20; old ETH-named keys rejected with a clear config error; quote size + max position derived from live mid each cycle (no quote without a mid); *_eth renamed *_base in quoting/risk; /api/config appends derived USD + base block, Inventory & Risk shows both; halt reason "daily_loss_pct: loss X > limit 300.00 (3% of 10000)". Evidence: cargo test 181+18+34 green (rust:1 container, host exe blocked), clippy -D clean, tsc/lint/build ok; live: BTC mid 60806 -> quote 0.00822 BTC / max 0.0822 BTC ($500/$5000), ETH mid 1711 -> 0.292 / 2.92 ETH, ETH ran 3m50s with no kill; bot-btc re-killed on restart from restored fills: "daily_loss_pct: loss 753.54 > limit 300.00 (3% of 10000)" (correct, awaiting user decision on today BTC paper history)
 
+- [x] H-B11 follow-up BTC history (2026-11-22): user chose "Перенести в архив" → 3276 BTC/USDT fills of 2026-11-22 moved to new table fills_archive (archived_at, archive_reason), bot-btc restarted clean — 3.5 min later /api/health halted:false Running, fills BUY 21 / SELL 96 in 4 min, no breach/kill lines
+
 ## Next (in plan.md order; step-brief before each)
 - [ ] H-V2 re-run for BTC after limits fix (H-B11) + kill state shown on dashboard
 - [ ] H-R1 adversarial review of order path + risk layer (reviewer, opus) → docs/REVIEW.md
