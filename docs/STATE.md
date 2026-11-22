@@ -34,6 +34,7 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 ## Next (in plan.md order; step-brief before each)
 - [ ] H-V2 re-run for BTC after limits fix (H-B11) + kill state shown on dashboard
 - [ ] H-B8 drawdown in position WS message + Inventory tile (backend-dev → frontend-dev)
+- [ ] H-B12 dashboard shows risk-triggered halt (found in H-V2; verify on halted bot-btc before restart)
 - [ ] H-B11 capital-relative pair-agnostic limits (backend-dev → frontend-dev)
 - [ ] H-R1 adversarial review of order path + risk layer (reviewer, opus) → docs/REVIEW.md
 - [ ] H-V1 remainder kill/restart (user yes given in H-U1); then H-Q1 qa → H-D1 docs → H-P1 release-prep (paper-ready) → H-G1 repo-polish
