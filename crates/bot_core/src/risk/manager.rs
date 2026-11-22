@@ -198,6 +198,16 @@ impl RiskManager {
         self.pnl.on_fill(fill, match_result.realized_pnl, mid_at_fill);
     }
 
+    /// Seeds position and FIFO lots from fills of earlier UTC days without
+    /// touching the daily P&L window, then restarts the day-start equity and
+    /// drawdown peak at the inventory's cost (H-B17).
+    pub fn seed_carryover(&mut self, fills: &[Fill]) {
+        for fill in fills {
+            self.position.apply_fill(fill);
+        }
+        self.drawdown = DrawdownTracker::new(self.equity(Decimal::ZERO));
+    }
+
     /// Builds the current [`PositionState`] snapshot.
     #[must_use]
     pub fn position_snapshot(&self) -> PositionState {

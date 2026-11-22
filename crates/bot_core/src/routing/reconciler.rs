@@ -24,6 +24,36 @@ use tracing::{debug, error, warn};
 
 use crate::bus::Bus;
 
+/// Startup reconciliation (G5): before the first quote, compares the venues'
+/// open orders with what the bot knows it has resting. `Err(reason)` on any
+/// unknown order or when a venue cannot be queried (fail closed).
+///
+/// # Errors
+/// A human-readable mismatch reason, used as the halt reason.
+#[allow(clippy::implicit_hasher)] // concrete std maps are the only callers
+pub async fn startup_reconcile(
+    clients: &HashMap<Venue, Arc<dyn VenueClient>>,
+    known_open: &std::collections::HashSet<String>,
+) -> Result<(), String> {
+    let mut problems = Vec::new();
+    for (venue, client) in clients {
+        match client.get_open_orders().await {
+            Ok(orders) => {
+                for order in orders.iter().filter(|o| !known_open.contains(&o.order_id)) {
+                    problems.push(format!("{venue} holds unknown open order {}", order.order_id));
+                }
+            }
+            Err(err) => problems.push(format!("{venue} open orders unreadable: {err}")),
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        problems.sort();
+        Err(format!("startup reconciliation mismatch: {}", problems.join("; ")))
+    }
+}
+
 /// Reconciler task state.
 pub struct Reconciler {
     bus: Bus,
@@ -152,6 +182,44 @@ mod tests {
         reconciler.reconcile_once().await;
 
         assert!(alerts.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn should_pass_startup_reconcile_when_venues_have_no_open_orders() {
+        let mut clients = HashMap::new();
+        clients.insert(Venue::Binance, make_client(Venue::Binance));
+        clients.insert(Venue::Kraken, make_client(Venue::Kraken));
+        let known = std::collections::HashSet::new();
+        assert_eq!(startup_reconcile(&clients, &known).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn should_halt_startup_reconcile_when_venue_holds_unknown_order() {
+        let client = make_client(Venue::Binance);
+        let id = client
+            .place_limit_order(Side::Buy, dec!(1), dec!(2000), true)
+            .await
+            .unwrap();
+        let mut clients = HashMap::new();
+        clients.insert(Venue::Binance, client);
+        let reason = startup_reconcile(&clients, &std::collections::HashSet::new())
+            .await
+            .unwrap_err();
+        assert!(reason.contains("reconciliation"), "{reason}");
+        assert!(reason.contains(&id), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn should_pass_startup_reconcile_when_open_order_is_known() {
+        let client = make_client(Venue::Binance);
+        let id = client
+            .place_limit_order(Side::Buy, dec!(1), dec!(2000), true)
+            .await
+            .unwrap();
+        let mut clients = HashMap::new();
+        clients.insert(Venue::Binance, client);
+        let known: std::collections::HashSet<String> = [id].into_iter().collect();
+        assert_eq!(startup_reconcile(&clients, &known).await, Ok(()));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! market-data feeds → signal/regime → quoting → risk/router → reconciler →
 //! persistence → dashboard API → kill-switch self-test → main wait loop.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +15,7 @@ use bot_core::config::AppConfig;
 use bot_core::market_data;
 use bot_core::persistence::db;
 use bot_core::persistence::PersistenceWriter;
-use bot_core::restore;
+use bot_core::restore::{self, RestoredState};
 use bot_core::quoting::{QuotingEngine, QuotingEngineConfig};
 use bot_core::regime::features::SignalFeatures;
 use bot_core::regime::{build_classifier, Classifier};
@@ -23,6 +23,7 @@ use bot_core::risk::{
     breach_reason, cancel_until_flat, AllVenuesDown, CancelPolicy, DailyLossLimit, FlatOutcome, KillSwitch,
     RiskLimitsConfig, RiskManager,
 };
+use bot_core::routing::reconciler::startup_reconcile;
 use bot_core::routing::{Reconciler, Router};
 use bot_core::signals::SignalEngine;
 use chrono::Utc;
@@ -81,22 +82,23 @@ async fn main() -> anyhow::Result<()> {
     let pool = connect_database(&secrets.database_url, &bus).await;
     let db_connected = Arc::new(AtomicBool::new(pool.is_some()));
 
-    // 3b. Restore today's fills for this symbol (start from zero if the DB is
-    //     down) so position / P&L / fees survive restarts.
-    let restored_fills = match &pool {
-        Some(pool) => match restore::load_todays_fills(pool, &cfg.trading.symbol).await {
-            Ok(fills) => fills,
+    // 3b. Restore this symbol's fills (start from zero if the DB is down):
+    //     earlier days seed position/lots (R-10), today's also drive P&L / fees.
+    let restored = match &pool {
+        Some(pool) => match restore::load_restored_state(pool, &cfg.trading.symbol).await {
+            Ok(state) => state,
             Err(err) => {
-                warn!(error = %err, "could not load today's fills; starting from zero");
-                Vec::new()
+                warn!(error = %err, "could not load persisted fills; starting from zero");
+                RestoredState::default()
             }
         },
-        None => Vec::new(),
+        None => RestoredState::default(),
     };
     info!(
         symbol = %cfg.trading.symbol,
-        fills = restored_fills.len(),
-        "restored today's fills (position / PnL / fees replayed)"
+        carryover_fills = restored.carryover.len(),
+        todays_fills = restored.today.len(),
+        "restored persisted fills (position carried over, today's PnL / fees replayed)"
     );
 
     // 3c. Durable kill switch (H-B16): read BEFORE quoting/router spawn and fail
@@ -127,17 +129,28 @@ async fn main() -> anyhow::Result<()> {
     // 7-9. Quoting engine (§5.4), risk + router (§8.1/§5.5), reconciler (§5.5):
     //      NOT spawned while a persisted kill is active; the supervisor (14)
     //      spawns them on clear-kill.
-    let trading = (!started_halted)
-        .then(|| TradingTasks::spawn(&cfg, &bus, order_cmd_rx.clone(), &clients, &restored_fills));
+    //      Startup reconciliation (G5, H-B17) runs first: a venue holding an
+    //      order the bot does not know about halts instead of quoting.
+    let mismatch = if started_halted {
+        None
+    } else {
+        startup_reconcile(&clients, &HashSet::new()).await.err()
+    };
+    let trading = (!started_halted && mismatch.is_none())
+        .then(|| TradingTasks::spawn(&cfg, &bus, order_cmd_rx.clone(), &clients, &restored));
+    if let Some(reason) = mismatch {
+        error!(%reason, "startup reconciliation failed: halting before the first quote");
+        trip_kill(&bus, &halt, reason, "Startup reconciliation mismatch - KILL").await;
+    }
 
     // 10. Position / P&L publisher + risk kill triggers (§5.6/§8.3)
-    spawn_risk_publisher(&cfg, &bus, &restored_fills, halt.clone());
+    spawn_risk_publisher(&cfg, &bus, &restored, halt.clone());
 
     // 11. Venue health sampler (Page 6) + all-venues-down kill (R-13)
     spawn_health_sampler(&cfg, &bus, &clients, halt.clone());
 
     // 12. Dashboard API (§10, ADR-002)
-    spawn_dashboard_api(&cfg, &secrets, &bus, Arc::clone(&db_connected), pool.clone(), &restored_fills, halt.clone());
+    spawn_dashboard_api(&cfg, &secrets, &bus, Arc::clone(&db_connected), pool.clone(), &restored.today, halt.clone());
 
     // 13. Kill-switch self-test (§16.2e)
     kill_switch_self_test();
@@ -471,7 +484,7 @@ fn spawn_signal_and_regime(cfg: &AppConfig, bus: &Bus, classifier: Box<dyn Class
 
 /// Builds a [`RiskManager`] and replays the restored fills through it, so the
 /// router's and the publisher's instances start from the same state.
-fn build_risk_manager(cfg: &AppConfig, bus: &Bus, restored_fills: &[Fill]) -> RiskManager {
+fn build_risk_manager(cfg: &AppConfig, bus: &Bus, restored: &RestoredState) -> RiskManager {
     let mut risk = RiskManager::new(
         RiskLimitsConfig {
             capital_usd: cfg.risk.capital_usd,
@@ -483,7 +496,7 @@ fn build_risk_manager(cfg: &AppConfig, bus: &Bus, restored_fills: &[Fill]) -> Ri
         KillSwitch::new(Arc::clone(&bus.kill_switch)),
     )
     .with_price_collar_bps(cfg.risk.price_collar_bps);
-    restore::replay_fills(&mut risk, restored_fills);
+    restore::replay_state(&mut risk, restored);
     risk
 }
 
@@ -501,7 +514,7 @@ impl TradingTasks {
         bus: &Bus,
         order_cmd_rx: OrderCmdReceiver,
         clients: &HashMap<Venue, Arc<dyn VenueClient>>,
-        restored_fills: &[Fill],
+        restored: &RestoredState,
     ) -> Self {
         let quoting = tokio::spawn(
             QuotingEngine::new(
@@ -515,7 +528,7 @@ impl TradingTasks {
             )
             .run(),
         );
-        let risk = build_risk_manager(cfg, bus, restored_fills);
+        let risk = build_risk_manager(cfg, bus, restored);
         let router = tokio::spawn(
             Router::new(
                 bus.clone(),
@@ -621,25 +634,30 @@ impl Supervisor {
 
             // 4. Resume: rebuild the router's risk state from persisted fills
             //    (fail closed if they cannot be read), respawn trading.
-            let fills = match &self.pool {
-                Some(pool) => restore::load_todays_fills(pool, &self.cfg.trading.symbol).await.map_err(|e| e.to_string()),
+            let state = match &self.pool {
+                Some(pool) => restore::load_restored_state(pool, &self.cfg.trading.symbol).await.map_err(|e| e.to_string()),
                 None => Err("database not reachable".to_string()),
             };
-            match fills {
-                Ok(fills) => {
+            // Venue state must match before quoting again (G5, H-B17).
+            let state = match state {
+                Ok(state) => startup_reconcile(&self.clients, &HashSet::new()).await.map(|()| state),
+                Err(err) => Err(err),
+            };
+            match state {
+                Ok(state) => {
                     trading = Some(TradingTasks::spawn(
                         &self.cfg,
                         &self.bus,
                         self.order_cmd_rx.clone(),
                         &self.clients,
-                        &fills,
+                        &state,
                     ));
                     self.bus.set_run_mode(RunMode::Running).await;
-                    info!(fills = fills.len(), "kill cleared: trading resumed");
+                    info!(carryover = state.carryover.len(), today = state.today.len(), "kill cleared: trading resumed");
                 }
                 Err(err) => {
                     error!(error = %err, "could not reload today's fills on resume; re-halting");
-                    trip_kill(&self.bus, &self.halt, format!("resume failed: could not reload today's fills ({err})"), "KILL: resume failed").await;
+                    trip_kill(&self.bus, &self.halt, format!("resume failed: {err}"), "KILL: resume failed").await;
                 }
             }
         }
@@ -673,10 +691,10 @@ async fn trip_kill(bus: &Bus, halt: &HaltState, reason: String, alert_message: &
 fn spawn_risk_publisher(
     cfg: &AppConfig,
     bus: &Bus,
-    restored_fills: &[Fill],
+    restored: &RestoredState,
     halt: dashboard_api::halt::HaltState,
 ) {
-    let mut risk = build_risk_manager(cfg, bus, restored_fills);
+    let mut risk = build_risk_manager(cfg, bus, restored);
     let daily_loss_limit = DailyLossLimit {
         limit_usd: to_f64(cfg.risk.daily_loss_limit_usd()),
         pct: to_f64(cfg.risk.daily_loss_pct),

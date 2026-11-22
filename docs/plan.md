@@ -188,7 +188,7 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: cargo test/clippy -D green; test: kill -> restart -> still halted with the same reason; qa drill: docker restart of a killed bot stays HALTED on the dashboard
 
-- [ ] H-B17 · BE · Reconciliation and restore beyond today (R-10; G5). Restore position (net, lots) across UTC days, separate from the daily P&L window; startup reconcile local open orders/position vs venue client before the first quote; mismatch -> halt + alert.
+- [x] H-B17 · BE · Reconciliation and restore beyond today (R-10; G5). Restore position (net, lots) across UTC days, separate from the daily P&L window; startup reconcile local open orders/position vs venue client before the first quote; mismatch -> halt + alert.
   owner: backend-dev · model: sonnet · depends: H-B16
   owns: crates/bot_core/src/restore.rs, crates/bot_core/src/routing/reconciler.rs, crates/bot_core/src/main.rs, crates/bot_core/src/persistence/**
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
