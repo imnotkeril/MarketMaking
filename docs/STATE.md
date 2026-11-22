@@ -88,6 +88,8 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 
 - note kill timing (2026-11-22 live drill, H-B22 agent report, ETH :8080): flag raised 16:13:38.645Z, router stopped .653, first cancel pass flat .706 (61 ms from flag, 42 ms from supervisor noticing) for 6 resting orders; QA-audit A-01..A-05 addressed in df9b166 (370 tests; verdict paper-ready CONDITIONAL until H-B24)
 
+- [x] H-B24 (2026-11-23): monitors moved to bot_core::monitors, 7 tests red-first, mutation caught, live both bots halted:false — 563b52b; tests 288+8+39+6+36. Agent skipped 2 brief files (TDD skill, rules/tests) - accepted on red/mutation evidence. QA audit disposition filled (docs/audit/qa-audit.md): A-01/03/04/05 fixed, A-02 user decision. Leftover: crates/dashboard_api/src/lib.rs has an uncommitted whitespace-only cargo-fmt diff; the agent's revert was refused by the auto-mode classifier, so it is left for the user (`git checkout -- crates/dashboard_api/src/lib.rs`)
+
 ## Next (in plan.md order; step-brief before each)
 - [ ] H-D1 docs (tech-writer) → H-P1 release-prep paper-ready (devops) → H-G1 repo-polish (local only); P2/P3 backlog (docs/REVIEW.md round 2 verification) waits for the user
 - [ ] then H-Q1 qa → H-D1 docs → H-P1 release-prep (paper-ready) → H-G1 repo-polish

@@ -253,7 +253,7 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   owner: backend-dev · model: sonnet · owns: crates/bot_core/src/routing/router.rs, crates/bot_core/src/quoting/engine.rs
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: cargo test/clippy -D; test: router starts after first book, engine quote rejected, re-posted within one cycle
-- [ ] H-B24 · BE · (P3, user decides; QA N-1) Move clock-drift and all-venues-down monitors from main.rs into the library with tests.
+- [x] H-B24 · BE · (P3, user decides; QA N-1) Move clock-drift and all-venues-down monitors from main.rs into the library with tests.
   owner: backend-dev · model: sonnet · owns: crates/bot_core/src/main.rs, crates/bot_core/src/supervisor.rs, crates/bot_core/src/market_data/clock.rs
   uses: [skill:test-driven-development, rule:tests]
   check: cargo test/clippy -D; mutation: disabling either monitor fails a test
