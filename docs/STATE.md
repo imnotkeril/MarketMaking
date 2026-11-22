@@ -77,6 +77,8 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 
 - [x] review-fixes/H-S1 control plane locked down (S-01, S-04): CORS origin allowlist + Host/Origin guard (403 on foreign Host, foreign Origin on POST and /ws), boot rejects weak JWT_SECRET/CONTROL_PIN unless MM_DEV_INSECURE=1 (never with live), secrets moved from compose to git-ignored .env, manual kill now flag-first with background persist — cargo test --workspace green (281+39+36), clippy -D clean, live: evil Origin/Host 403, no ACAO, LIVE badge, both pairs filling, halted:false. main.rs touched (2 lines wiring ApiConfig, outside owns). Dev PIN 000000 still active under MM_DEV_INSECURE=1 (user to rotate)
 
+- note H-S1 (2026-11-23): one-line main.rs wiring outside owns accepted; local .env has new JWT_SECRET and MM_DEV_INSECURE=1 (PIN 000000 / password admin unchanged - user to rotate, then drop the flag)
+
 ## Next (in plan.md order; step-brief before each)
-- [ ] H-S1 (+ manual kill flag-first in rest_handlers.rs, follow-up of H-B20); then re-verify the P1s (reviewer) and decide P2s with the user
+- [ ] re-verify review r2 P1s closed (reviewer, opus → docs/review/verify-r2.md); then decide P2s with the user (R-09, R-24..R-30, S-03..S-08, D-03..D-13)
 - [ ] then H-Q1 qa → H-D1 docs → H-P1 release-prep (paper-ready) → H-G1 repo-polish
