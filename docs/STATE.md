@@ -86,6 +86,8 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 
 - [x] docs/H-D1 - 14 commands verified (clean clone: cargo build/clippy/test 364 passed, hash_password, npm ci/tsc/lint/build; main repo: compose config -q/ps/up --no-deps dashboard, health x2): docs/RUNBOOK.md (first start, kill paths, clear-kill, restore, rotation, unattended), README (Credentials, Configuration, Paper simplifications), CHANGELOG.md, ARCHITECTURE/SPEC key names + new tables; env names README == .env.example; API: 10 routes in lib.rs router, 10 documented in RUNBOOK section 12; /llms.txt NOT served by the bot (0 of 1 required) - needs a code task
 
+- note kill timing (2026-11-22 live drill, H-B22 agent report, ETH :8080): flag raised 16:13:38.645Z, router stopped .653, first cancel pass flat .706 (61 ms from flag, 42 ms from supervisor noticing) for 6 resting orders; QA-audit A-01..A-05 addressed in df9b166 (370 tests; verdict paper-ready CONDITIONAL until H-B24)
+
 ## Next (in plan.md order; step-brief before each)
 - [ ] H-D1 docs (tech-writer) → H-P1 release-prep paper-ready (devops) → H-G1 repo-polish (local only); P2/P3 backlog (docs/REVIEW.md round 2 verification) waits for the user
 - [ ] then H-Q1 qa → H-D1 docs → H-P1 release-prep (paper-ready) → H-G1 repo-polish
