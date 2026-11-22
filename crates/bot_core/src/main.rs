@@ -827,7 +827,7 @@ fn spawn_clock_monitor(bus: &Bus, halt: HaltState) {
                     let Some(offset) = estimator.offset_ms() else { continue };
                     if !announced {
                         announced = true;
-                        info!(offset_ms = offset, "clock offset measured (local minus exchange)");
+                        info!(offset_ms = offset, venues = ?estimator.venue_offsets(), "clock offset measured (local minus exchange)");
                         let _ = bus.alert_tx.send(Alert {
                             severity: AlertSeverity::Info,
                             kind: AlertKind::System,
@@ -837,7 +837,7 @@ fn spawn_clock_monitor(bus: &Bus, halt: HaltState) {
                         });
                     } else if last_log.elapsed() >= Duration::from_secs(CLOCK_LOG_INTERVAL_SECS) {
                         last_log = std::time::Instant::now();
-                        info!(offset_ms = offset, "clock offset (local minus exchange)");
+                        info!(offset_ms = offset, venues = ?estimator.venue_offsets(), "clock offset (local minus exchange)");
                     }
                     if let Some(reason) = estimator.drift_breach(max_drift_ms) {
                         if !bus.is_killed() && !bus.is_shutdown() {

@@ -2,10 +2,11 @@
 //!
 //! Every market-data trade carries an exchange timestamp; the difference to
 //! the local receive time is one sample of `offset = local - exchange`
-//! (positive = local clock ahead, negative = behind; network latency adds a
-//! small positive bias). Samples are kept per venue, each venue's median is
-//! taken, and the offset is the median of those venue medians, so a single
-//! odd venue or a latency spike cannot move it.
+//! (positive = local clock ahead, negative = behind). Network latency, queueing
+//! and replayed history only ever make a sample LARGER than the true offset,
+//! so each venue is summarised by a low quantile (10th percentile, the
+//! classic min-filter) of its recent samples, and the estimate is the median
+//! of those venue values, so one odd venue cannot move it.
 //!
 //! The Docker Desktop VM clock is known to drift by seconds (see
 //! known-traps), so staleness checks never use exchange time; this module only
@@ -51,13 +52,26 @@ impl ClockOffsetEstimator {
             .samples
             .values()
             .filter(|q| q.len() >= MIN_SAMPLES)
-            .map(|q| median(q.iter().copied().collect()))
+            .map(low_quantile)
             .collect();
         if medians.is_empty() {
             None
         } else {
             Some(median(std::mem::take(&mut medians)))
         }
+    }
+
+    /// Per-venue offsets (venues with enough samples), sorted by venue.
+    #[must_use]
+    pub fn venue_offsets(&self) -> Vec<(Venue, i64)> {
+        let mut out: Vec<(Venue, i64)> = self
+            .samples
+            .iter()
+            .filter(|(_, q)| q.len() >= MIN_SAMPLES)
+            .map(|(v, q)| (*v, low_quantile(q)))
+            .collect();
+        out.sort_by_key(|(v, _)| v.as_str());
+        out
     }
 
     /// `Some(reason)` when `|offset|` exceeds `max_abs_ms`.
@@ -69,6 +83,13 @@ impl ClockOffsetEstimator {
             format!("clock drift {offset} ms: local clock is {side} the exchanges (limit {max_abs_ms} ms)")
         })
     }
+}
+
+/// 10th percentile of a non-empty sample set.
+fn low_quantile(q: &VecDeque<i64>) -> i64 {
+    let mut v: Vec<i64> = q.iter().copied().collect();
+    v.sort_unstable();
+    v[v.len() / 10]
 }
 
 /// Median of a non-empty list (mean of the two middle values when even).
@@ -149,6 +170,26 @@ mod tests {
         feed(&mut est, Venue::Coinbase, 30, 150);
         feed(&mut est, Venue::Kraken, 30, 90_000);
         assert_eq!(est.drift_breach(5_000), None);
+    }
+
+    #[test]
+    fn should_ignore_a_backlog_of_old_trades_once_fresh_ones_arrive() {
+        // A venue that replays recent history on (re)connect delivers trades
+        // minutes old: 50 samples at +200 s, then live ones at ~100 ms.
+        let mut est = ClockOffsetEstimator::new();
+        feed(&mut est, Venue::Binance, 50, 200_000);
+        feed(&mut est, Venue::Binance, 12, 100);
+        assert_eq!(est.offset_ms(), Some(100));
+        assert_eq!(est.drift_breach(5_000), None);
+    }
+
+    #[test]
+    fn should_expose_per_venue_offsets_sorted() {
+        let mut est = ClockOffsetEstimator::new();
+        feed(&mut est, Venue::Kraken, 25, 300);
+        feed(&mut est, Venue::Binance, 25, 100);
+        feed(&mut est, Venue::Coinbase, 5, 999); // too few samples: omitted
+        assert_eq!(est.venue_offsets(), vec![(Venue::Binance, 100), (Venue::Kraken, 300)]);
     }
 
     #[test]

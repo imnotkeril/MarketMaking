@@ -154,7 +154,8 @@ fn handle_message(bus: &Bus, text: &str, book: &mut Orderbook, depth: usize) {
     };
 
     match channel {
-        "trade" => handle_trades(bus, &envelope.data),
+        // The first trade message is a snapshot of past trades, not live prints.
+        "trade" if envelope.msg_type.as_deref() != Some("snapshot") => handle_trades(bus, &envelope.data),
         "book" => handle_book(bus, &envelope, book, depth),
         _ => {}
     }
@@ -347,6 +348,31 @@ mod tests {
         let raw: RawBookSnapshot = serde_json::from_value(json).expect("parse snapshot");
         assert_eq!(raw.bids[0].price, dec!(2978.40));
         assert_eq!(raw.asks[0].price, dec!(2980.10));
+    }
+
+    #[test]
+    fn should_not_publish_snapshot_trades_which_are_history() {
+        let (bus, _, _) = Bus::new();
+        let mut rx = bus.subscribe_trades();
+        let mut book = Orderbook {
+            venue: Venue::Kraken,
+            bids: vec![],
+            asks: vec![],
+            timestamp: Utc::now(),
+            sequence: 0,
+        };
+        let msg = |kind: &str| {
+            serde_json::json!({
+                "channel": "trade", "type": kind,
+                "data": [{ "symbol": "ETH/USDC", "side": "buy", "price": "2978.40", "qty": "1.5",
+                           "ord_type": "market", "trade_id": 7, "timestamp": "2024-01-01T00:00:00.000000Z" }]
+            })
+            .to_string()
+        };
+        handle_message(&bus, &msg("snapshot"), &mut book, 10);
+        assert!(rx.try_recv().is_err(), "snapshot trades must be skipped");
+        handle_message(&bus, &msg("update"), &mut book, 10);
+        assert!(rx.try_recv().is_ok(), "update trades are published");
     }
 
     #[test]
