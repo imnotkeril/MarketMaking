@@ -3,7 +3,11 @@
 Date: 2026-11-22 19:54-20:18 UTC (live part; 2026-11-23 local) · Build: `f5cefa9` (develop) + new `crates/bot_core/tests/order_path_fault_injection.rs` · Env: local Docker stack, PAPER only, no live keys, no live venue calls · Author: qa-tester
 Task: H-Q1. No product code was changed.
 
-**Verdict: GREEN for "paper-ready" - scope-limited, see section 8.** 0 failed / 0 skipped tests, 0 open tier-A issues, all drills passed. This is NOT evidence for a live stage: the 14-day Stage-1 soak (G6), the backtest-live parity report (G11) and the venue-side gates (G4, G7) are not done and are not claimed. One open P2 (R-09) was reproduced again, with live numbers (section 6); it is tier B (lost quotes, no exposure), not tier A.
+**Verdict (revised after the QA audit, `docs/audit/qa-audit.md`): all executed tests are green (370 passed, 0 failed, 0 skipped, 0 ignored; drills passed), but the verdict is "paper-ready, CONDITIONAL" and not an unconditional GREEN, because two items are open (see section 12):**
+- **A-01 (tier A, in progress, see H-B24):** the monitor wiring (`spawn_clock_monitor`, `spawn_health_sampler`) that feeds the clock-drift and all-venues-down kill triggers is not covered by an automated test; H-B24 (another agent) is adding those tests. Until it lands and is re-run, the tier-A kill-trigger claim is limited to the building blocks and the supervisor.
+- **A-02 (R-09, tier B):** open P2, **waiver pending user decision (H-B23 in backlog)**. The exit check forbids GREEN with anything open in tier A/B; this report does not claim that waiver.
+
+This is NOT evidence for a live stage: the 14-day Stage-1 soak (G6), the backtest-live parity report (G11) and the venue-side gates (G4, G7) are not done and are not claimed. Several SPEC section 5 ACs are not verified (section 10, AC table). R-09 was reproduced again, with live numbers (section 6); it is tier B (lost quotes, no exposure; the no-exposure part is argued from the engine's cancel-before-post, not tested).
 
 ## 1. Risk map
 
@@ -18,7 +22,7 @@ Task: H-Q1. No product code was changed.
 | Stale feed / disconnect | A | G7-lite | `orderbook_store.rs` 140-158, `engine.rs` 546-596, `router.rs` 721, new stale-feed + single-venue-disconnect tests | pass |
 | Paper venue fill model | B | G11 | `paper.rs` 617-877 (13) | pass |
 | Quoting engine / skew / sizing | B | - | `quoting/*` 39 tests | pass |
-| Control-plane auth (JWT, PIN, Origin/Host) | A | G9 | `auth.rs` 113-136, `dashboard_api/lib.rs` 276-326; live: wrong PIN rejected on clear-kill | pass |
+| Control-plane auth (JWT, PIN, Origin/Host) | A | G9 | `auth.rs` 113-136, `dashboard_api/lib.rs` 276-326; live: wrong PIN rejected on clear-kill. **Added for audit A-03** in `crates/dashboard_api/tests/control_auth.rs` (6 tests): missing / empty / scheme-only / malformed / wrong-scheme / lowercase-scheme / wrong-signature / expired (1 h and 5 min, past leeway) Bearer -> 401 on `POST /api/control/kill` (:110, flag, halt reason and mode unchanged) and `POST /api/control/clear-kill` (:125, a really killed bot stays halted; durable in-memory store, so a dropped check would clear it); token checked before PIN on kill/clear-kill/pause/unpause (:148); valid token control case (:161); `/ws` handshake over real loopback TCP: no / empty / malformed / wrong-signature / expired token -> 401, valid -> 101 (:217, :232) | pass (6/6) |
 | Dashboard | C | - | `tsc --noEmit`, `next lint`, `npm run build` (no UI change in H-Q1) | pass |
 | Live venue clients, rate limits (429/418), signing | A (future) | G4, G7 | unit tests only (`shared_core/venues/live/*`); never exercised against a venue | **not tested** (paper stage) |
 
@@ -30,7 +34,8 @@ All on the host (Kaspersky did not block the test binaries this time).
 |---|---|---|
 | `cargo build --workspace` | exit 0 | - |
 | `cargo clippy --workspace --all-targets -- -D warnings` | exit 0 | 0 warnings |
-| `cargo test --workspace` | exit 0 | bot_core lib **281** + integration `order_path_fault_injection` **8** + dashboard_api **39** + shared_core **36** = **364 passed, 0 failed, 0 ignored** (bin/doc targets 0 tests) |
+| `cargo test --workspace` (re-run for the audit fixes, 2026-11-23) | exit 0 | bot_core lib **281** + integration `order_path_fault_injection` **8** + dashboard_api lib **39** + dashboard_api integration `control_auth` **6** + shared_core **36** = **370 passed, 0 failed, 0 ignored** (bin/doc targets 0 tests). H-Q1 original run was 364 (without `control_auth`). Runtime of the whole suite (excl. compile): 0.59 + 4.71 + 1.15 + 0.01 + 0.07 = ~6.5 s |
+| `cargo clippy --workspace --all-targets -- -D warnings` (same re-run) | exit 0 | 0 warnings |
 | `cd dashboard && npx tsc --noEmit` / `npx next lint` | exit 0 / "No ESLint warnings or errors" | - |
 | `cd dashboard && npm run build` | exit 0 | - |
 
@@ -152,8 +157,8 @@ Fill activity in the window was low (market quiet; earlier windows saw 100+ BTC 
 
 | # | Severity | Repro | Status | Regression test |
 |---|---|---|---|---|
-| R-09 (existing, re-confirmed) | P2, tier B | The router can handle a Place before it has seen that venue's book (select picks the command first, or the router subscribed after the first book): REJECT "Stale market data: last update 18446744073709551615 ms ago"; the engine already marked the quote as resting and does not re-send until the market moves or the 30 s quote life ends. Reproduced in the test harness (every integration test was flaky under load until the feed was started after the router was subscribed) and live: 59 stale rejects in the 17-min soak (~0.8 % of orders) and 2 of 240 after the BTC restart. No exposure risk (a missing quote, never an extra order; the engine always cancels before posting). | **open** (backlog P2). Proposed: H-B23 (BE, sonnet, owns `routing/router.rs`, `quoting/engine.rs`): router returns per-order outcome (ack/reject) to the engine; engine clears the side on reject and re-posts next cycle; also seed the router book store at spawn. check: test "router started after the first book, engine quote rejected -> re-posted within one cycle". | none yet (workaround in harness: `start_feeds_after_boot`) |
-| N-1 | P3 | `spawn_clock_monitor` and `spawn_health_sampler` (the wiring of drift / all-down triggers) live in `main.rs` (binary) and have no automated test; only the building blocks and the supervisor are tested. Live: clock monitor ran, no halt. | open (proposal H-B24: move both into the library and test them) | - |
+| R-09 (existing, re-confirmed) | P2, tier B | The router can handle a Place before it has seen that venue's book (select picks the command first, or the router subscribed after the first book): REJECT "Stale market data: last update 18446744073709551615 ms ago"; the engine already marked the quote as resting and does not re-send until the market moves or the 30 s quote life ends. Reproduced in the test harness (every integration test was flaky under load until the feed was started after the router was subscribed) and live: 59 stale rejects in the 17-min soak (~0.8 % of orders) and 2 of 240 after the BTC restart. No exposure risk (a missing quote, never an extra order; the engine always cancels before posting). | **open** (backlog P2; **R-09 is tier B, waiver pending user decision (H-B23 in backlog)** - fix it or record the user's waiver; this report does not grant one). Proposed: H-B23 (BE, sonnet, owns `routing/router.rs`, `quoting/engine.rs`): router returns per-order outcome (ack/reject) to the engine; engine clears the side on reject and re-posts next cycle; also seed the router book store at spawn. check: test "router started after the first book, engine quote rejected -> re-posted within one cycle". | none yet (workaround in harness: `start_feeds_after_boot`) |
+| N-1 | P3 | `spawn_clock_monitor` and `spawn_health_sampler` (the wiring of drift / all-down triggers) live in `main.rs` (binary) and have no automated test; only the building blocks and the supervisor are tested. Live: clock monitor ran, no halt. | **open, in progress, see H-B24** (another agent is moving both into the library and adding the wiring tests; re-run and update this row when it lands). Tier A per the risk map (kill triggers), so this blocks an unconditional GREEN | - |
 | N-2 | info | Live clock offset changed from -9.2 s to ~0 ms between 19:22 and 20:12 (Docker VM clock re-synced). Staleness uses receive time, so unaffected. | no action | - |
 
 No test failed. Nothing else found. Review round-2 backlog (R-24..R-41, S-03..S-08, D-03..D-13) was not re-opened.
@@ -167,8 +172,9 @@ No test failed. Nothing else found. Review round-2 backlog (R-24..R-41, S-03..S-
 - Live clock-drift halt not drilled (compose has no env pass-through); `main.rs` monitor wiring untested by automation (N-1).
 - Load / many pairs; 3 venues, 2 pairs only.
 - Dev credentials (admin/admin, PIN 000000, `MM_DEV_INSECURE=1`) still active (REVIEW R-37: user to rotate).
-- Browser E2E not re-run in H-Q1 (no UI change since the H-F9 / H-F8 Playwright passes).
-- Tier-A branch coverage was not measured (no `cargo llvm-cov` in the toolchain); the tier-A claim rests on the inventory and the mutation table, not on a percentage.
+- Browser E2E not re-run in H-Q1; earlier evidence is linked in section 11 (dashboard unchanged since 43b046d, checked with git).
+- Tier-A branch coverage was not measured (`cargo llvm-cov` is not installed: `cargo llvm-cov --version` -> "no such command"; not installed on purpose); the tier-A claim rests on the inventory and the mutation table, not on a percentage.
+- The `control_auth` tests were not mutation-checked against product code (QA does not edit product code); they assert 401 plus unchanged state, and a valid-token control case proves the harness reaches the handlers.
 
 ## 9. Gate evidence summary (paper scope)
 
@@ -184,3 +190,68 @@ No test failed. Nothing else found. Review round-2 backlog (R-24..R-41, S-03..S-
 | G9 secrets | no keys in this stack; control-plane guards tested (`lib.rs:276-326`) |
 | G10 monitoring | order_events 100 % consistent over the soak; alert-route test to an external channel not run here |
 | G11 parity | OPEN (note in section 6) |
+
+## 10. Acceptance criteria table (SPEC section 5) - added for audit A-04
+
+Legend: **VERIFIED** = test or recorded live evidence directly shows the AC; **PARTIAL** = the part named is shown, the rest is not; **NOT VERIFIED** = no evidence in the repo (reason given). Test refs are `file:line` of the test fn. Dates/times UTC. Nothing here was re-walked in a browser for this audit pass (see section 11).
+
+| AC | Status | Evidence / reason |
+|---|---|---|
+| **5.1** 3 venues connected simultaneously (book + trades) | PARTIAL | Live: soak (section 6) shows order flow and stale rejects naming Kraken and Coinbase plus Binance quotes on both bots, 17/17 samples Running; `docs/review/verify-r2.md` stack up. No test asserts "3 WS feeds connected"; pairs are ETH/USDT, BTC/USDT (not USDC). |
+| 5.1 Aggregated L2 book correct, rendered <= 250 ms | PARTIAL | Merge logic: `market_data/aggregator.rs:133`, `:148`. Panel render shown in `docs/screenshots/live-1600.png` / QA-H-V1 Part A. The 250 ms latency was **not measured**. |
+| 5.1 Reconnect: exponential backoff, DEGRADED/DOWN in Panel 6.1, REST re-sync | PARTIAL | Backoff: `market_data/mod.rs:108`, `:118`, live clients `shared_core/venues/live/binance.rs:490`, `coinbase.rs:475`, `kraken.rs:442`. Panel 6.1 DEGRADED/DOWN after killing a WS and REST snapshot re-sync on reconnect: **NOT VERIFIED** (no venue-connection kill drill in the paper stack). |
+| 5.1 Stale > 500 ms: badges + quoting pauses for that venue | PARTIAL | Quoting pause/cancel: `market_data/orderbook_store.rs:148`, `quoting/engine.rs:563`, `routing/router.rs:859`, `crates/bot_core/tests/order_path_fault_injection.rs:344` (cancels all, silent for 3x the stale window, recovers). `STALE DATA` / `STALE WARNING` badges in Panels 1.1/1.8: **NOT VERIFIED** in a browser. |
+| **5.2** 5 signals on every tick, Panel 1.11, ranges (OFI/Momentum in [-1,1]) | PARTIAL | Unit tests per signal in `signals/` (e.g. `vol_acceleration.rs:67`, `:74`, `large_print.rs:104-143`, `regime/features.rs:54-83` normalisation/clamp). The [-1,1] bound for OFI/Momentum and the Panel 1.11 render were not separately asserted or checked by QA: **NOT VERIFIED** for those two parts. |
+| 5.2 Regime classifier RANGING/TRENDING/CHAOTIC + confidence, thresholds | PARTIAL | `regime/rules.rs:130`, `:139`, `:148`, `:155`, `:165`, `:173`, `:182` (rules, priority, exact threshold). Panel 1.10 render not checked by QA. |
+| 5.2 `ml` feature without model file falls back to rules, no panic | NOT VERIFIED | Only the no-`ml` path is tested: `regime/mod.rs:90`. A build with `--features ml` and no model file was not run. |
+| **5.3** Quote every 500 ms per venue, `base_spread x regime.spread_mult`, skew | PARTIAL | Spread/skew math: `quoting/spread.rs:29`, `quoting/skew.rs:57`, `quoting/engine.rs:490`, `:527`, `:615`, `:644`. The 500 ms cadence as a measurement and the Panel 1.8 display: not measured. |
+| 5.3 Paper place resolves after simulated latency per venue (5/12/20 ms), Panel 1.13 | PARTIAL | `shared_core/venues/paper.rs:877` (p50 reflects configured latency). Panel 1.13 column not checked by QA. |
+| 5.3 Resting bid/ask fills on opposite print, size = min(trade, remaining) | VERIFIED | `paper.rs:655` (bid), `:682` (ask), `:735` (no fill above bid), `:758` (other venue no fill); soak order events 100% consistent. Paper-fill optimism: see the parity note, section 6. |
+| 5.3 Partial fills reduce `remaining_size`, stay resting | VERIFIED | `paper.rs:707` |
+| 5.3 Fees per venue reflected in P&L "Fees Paid" | PARTIAL | Fee math: `paper.rs:811`, `:830`; the "Fees Paid" panel value was not checked against the DB by QA. |
+| 5.3 Lifecycle CREATED->SENT->ACK->FILLED/CANCELLED observable | VERIFIED | `routing/router.rs:627`, `:644`, `:654`, `:671`, `:697`, `:707`; live soak 2026-11-22 19:54-20:11: CREATED = ACK + REJECT exactly on both bots, 0 duplicate CREATED, 0 ACK without CREATED (section 6). |
+| **5.4** 6 pre-trade checks block; each < 1 us via benchmark | PARTIAL | Blocking: `risk/limits.rs` 252-525 (24 tests), `risk/manager.rs:1009` property test, `routing/router.rs:833-:941`. **The < 1 us benchmark does not exist** (no `benches/` directory): that part is NOT VERIFIED. |
+| 5.4 Manual KILL (button + PIN) cancels all open paper orders on 3 venues in < 1 s, sets flag, top bar red within one WS tick | PARTIAL | Bound at unit level: `bot_core/src/supervisor.rs:622` (flag + first cancel pass within 200 ms with a hung kill store) and `dashboard_api/src/rest_handlers.rs:372` (kill handler answers within 200 ms and raises the flag with a hung store). Live drill A (2026-11-22 20:12:14 kill; health `halted:true` at the 3 s poll; 0 new CREATED/fills in the 83 s halted window) shows the end state at seconds resolution. **Caveat:** the "42-61 ms" live kill timing attributed to H-B20/H-B22 is **not written in STATE.md or any doc in the repo** (those STATE lines give a 20 ms supervisor poll and red/green test counts, no live timing), so it is not cited as evidence; if it was measured in an agent session it needs to be recorded. Header HALTED: QA-H-V1 B3c, screenshot `docs/screenshots/killed-eth-1600.png`; "within one WS tick" not measured. H-V1 drove the kill via REST (QA-H-V1 note 6); the UI path was exercised in the H-F8 headless drill (STATE). |
+| 5.4 PAUSE (correct PIN) stops new quotes, keeps resting orders; wrong PIN rejected, no state change | PARTIAL | Wrong PIN, no state change: `crates/dashboard_api/tests/control_auth.rs:161` (kill with wrong PIN -> `ok:false` "Incorrect PIN", flag still down) and live drill A (wrong PIN on clear-kill, 20:13:48). PAUSE semantic (no new quotes, resting orders kept): **NOT VERIFIED** by a dedicated test or drill. |
+| 5.4 Daily loss / max drawdown trigger kill-switch behaviour | VERIFIED | `risk/manager.rs:1069` (daily loss breach trips the kill switch), `risk/kill_switch.rs:241`, `:254`, `risk/limits.rs:462`, `:471`, `supervisor.rs:698` (automatic trigger persisted). |
+| **5.5** Page 1: 15 panels render with live data, WS msgpack | PARTIAL | QA-H-V1 Part A checks 7 panels/tiles with live data (header, fills feed, P&L, print chart, inventory, max allowed, risk tiles); screenshots `docs/screenshots/live-*.png`, `docs/review/shots/live-*`. Not all 15 panels were individually checked; msgpack framing is covered by `dashboard_api/src/serializers.rs` tests and live (`ws_frames=265` in `docs/review/verify-r2.md`). |
+| 5.5 Page 6: 5 panels, component status grid (bot, 3 venue WS, TimescaleDB, Redis, Dashboard API) | PARTIAL | Screenshots `docs/review/shots/health-{eth,btc}-{375,768,1440}.png` exist (design round 2); panel contents and the live status of every component were not verified by QA. |
+| 5.5 Top bar: status dot, regime, uptime, fills, net PnL, position %, PAUSE/KILL + PIN modal | PARTIAL | QA-H-V1 Part A/B (header values equal DB: FILLS 132 = 36+96); `docs/review/verify-r2.md` D-01/D-02 closed (TopBar at 375/768/1440/1600, modal focus trap); STATE H-F8/H-F9. PAUSE flow not driven. |
+| 5.5 Navigation; pages 2,3,4,5,7,8 placeholder without error | PARTIAL | These pages are implemented beyond "coming soon" (`docs/review/shots/{analytics,microstructure,pnl,replay,audit,config}-*`, 375/768/1440, design round 2); error-free rendering was not asserted by an automated test. Console: one pre-existing `404` (D-12, `verify-r2.md`). |
+| 5.5 Login: password -> JWT, dashboard loads; expired/missing JWT -> login redirect; WS rejects missing/invalid Bearer | PARTIAL | Password -> JWT and UI login + WS: `verify-r2.md` ("UI login + WS: ws_frames=265, no 403/401 responses, console errors only the 404"); `auth.rs:113-136`. **WS rejects missing/invalid/expired token: VERIFIED**, `crates/dashboard_api/tests/control_auth.rs:217` (401 for no/empty/malformed/wrong-signature/expired) and `:232` (valid -> 101). Control routes: `:110`, `:125`, `:148`. **Redirect to login on expired/missing JWT in the browser: NOT VERIFIED** (no record in the repo). |
+| **5.6** `docker-compose up` brings up timescaledb, redis, prometheus, grafana, bot, dashboard | PARTIAL | `docs/review/verify-r2.md` `docker compose ps`: bot, bot-btc, dashboard, grafana, prometheus, redis, timescaledb (healthy) all Up. "On a clean machine with nothing beyond `.env`" not tested (secrets are now required via `${VAR:?}`, STATE H-S2). |
+| 5.6 Migrations create fills, quotes_sent, signals, daily_pnl as hypertables | PARTIAL | Migration files exist (`migrations/20260101000001_fills` ... `_000004_daily_pnl`, plus later ones) and the stack runs on them. "As hypertables" was not queried by QA: NOT VERIFIED. |
+| 5.6 Fills/quotes/signals persisted, survive restart, visible after restart | PARTIAL | Fills: drill B (2026-11-22 20:14:16 restart; DB fills 4185 and net -0.0023806 identical before and after), QA-H-V1 B2 (5478 unchanged), position/PnL restored. Quotes and signals persistence across restart not separately checked. |
+| 5.6 Prometheus scrapes bot metrics (target UP); Grafana reachable | NOT VERIFIED | Containers are Up (above); the Prometheus target state was not checked in this QA pass (STATE H-S2 notes Grafana answered 200 on 2026-11-23, which covers "reachable" only). |
+| **5.7** Coverage targets (`risk/` 100%, `signals/` 95%, `quoting/` 90%, `regime/` 90%, `routing/` 80%, overall 85%) | NOT VERIFIED | Not measured: `cargo llvm-cov` is not installed (`cargo llvm-cov --version` -> "no such command") and no tool was installed for this task. The test inventory (section 3) and the mutation table stand in for tier A, not for these percentages. |
+| 5.7 `cargo test` <= 30 s | VERIFIED | Run 2026-11-23: suite runtime ~6.5 s (0.59 + 4.71 + 1.15 + 0.01 + 0.07 s), compile time excluded. |
+| 5.7 Cold start <= 5 s | NOT VERIFIED | Not measured. |
+| 5.7 Signal compute p99 <= 1 ms | NOT VERIFIED | No benchmark or instrumentation run by QA. |
+| 5.7 Quote cycle p99 <= 500 ms, order-placement latency instrumentation exists | PARTIAL | Instrumentation: `PaperVenueClient` latency p50 (`paper.rs:877`) exists; quote-cycle p99 not measured. |
+| 5.7 Dashboard refresh lag <= 250 ms | NOT VERIFIED | Not measured. |
+
+Totals: 32 rows. VERIFIED 5, PARTIAL 21, NOT VERIFIED 6. No row is marked verified without a test, drill or screenshot reference. The PARTIAL and NOT VERIFIED rows are why the verdict is scoped to "paper-ready, conditional" and is not an acceptance of the whole MVP.
+
+## 11. Browser pass (evidence reused, not re-run) - added for audit A-05
+
+No new browser run was done for the audit fixes (this task owns tests and docs only). The dashboard source is unchanged since the last browser passes: `git log --oneline 43b046d..HEAD -- dashboard` printed nothing on 2026-11-23, so no commit touches `dashboard/` after `43b046d` (the H-F9 commit). The production build was last run from that tree (`npm run build` exit 0, section 2).
+
+| Evidence | What it covers | Result |
+|---|---|---|
+| `docs/QA-H-V1.md` (2026-11-22 10:50-10:57) | BTC and ETH live pages on the production stack: header/fills/P&L/print chart/inventory/max allowed/risk tiles vs DB; kill via REST, HALTED header with reason, restart, console errors on both pairs | PASS; console: only `404 /favicon.ico`, 0 JS errors, 0 failed API/WS requests (B5). Observations 1-4 were fixed later by H-F7 |
+| STATE H-F8 / H-F9 | TopBar "Clear kill" + PIN modal headless drill on ETH (kill via UI -> HALTED, wrong PIN -> "Incorrect PIN", PIN -> RUNNING); TopBar wrap, modal focus trap (Playwright rects, keyboard trap) | PASS as recorded in STATE |
+| `docs/review/design-r2.md` | 8 routes x 375/768/1440 (+1600 Live) x ETH/BTC = 54 screenshots in `docs/review/shots/`; P1 D-01 (KILL clipped) and D-02 (modal focus) found; P2 findings D-03..D-12 | screenshots only, no console capture |
+| `docs/review/verify-r2.md` | Headless Chrome on the fixed build: UI login + WS `ws_frames=265`, no 401/403 responses, console errors `[404 (pre-existing D-12)]`; TopBar scrollWidth == viewport at 375/768/1440/1600 with 0 clipped items (Kill right edge 363/756/1428/1588); modal focus trap, inert background, Esc/Cancel focus return | PASS; D-01, D-02 CLOSED |
+| Screenshots | `docs/screenshots/{live-1600,live-fills-eth-1600,live-fills-btc-1600,killed-eth-1600,halted-btc-1600,clear-kill-modal-eth}.png`; `docs/review/shots/*.png` (54 files) | present |
+
+Gaps (stated, not hidden): no single browser run on the current production build covers every AC flow; the Kill-button UI click was only driven headless in H-F8 and not re-run since; expired-JWT redirect to login, the PAUSE flow, venue-down badges and the 250 ms render lag have no browser evidence (section 10). Open design P2 items (D-03..D-12) are not QA blockers but remain open.
+
+## 12. Audit findings (docs/audit/qa-audit.md) - status
+
+| Finding | Status | Where |
+|---|---|---|
+| A-01 monitor wiring untested | **in progress, see H-B24** (another agent); tier A; blocks an unconditional GREEN until the tests land and are re-run | section 7 (N-1), verdict |
+| A-02 GREEN with open tier-B R-09 | **R-09 tier B, waiver pending user decision (H-B23 in backlog)**; verdict is conditional, no waiver assumed | section 7, verdict |
+| A-03 missing/expired Bearer on control routes and `/ws` | **fixed**: `crates/dashboard_api/tests/control_auth.rs` (6 tests, all pass); no product bug found (every rejection was a 401 with state unchanged), so no FAIL or H-task is needed | section 1, section 2 |
+| A-04 AC table | **done** (section 10); 5.7 coverage not measured (tool not installed), 5.4 benchmark missing | section 10 |
+| A-05 browser pass | **evidence linked** (section 11); dashboard unchanged since 43b046d verified with git; not re-run | section 11 |
