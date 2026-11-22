@@ -8,7 +8,7 @@ Finish the MM bot (Rust paper market maker + Next.js terminal) as "paper-ready v
 
 ## State
 - Done: hardening H-B0..H-B24, H-F1..H-F9, H-S1, H-S2; review r1 + r2 + verification (P0=P1=0); QA H-Q1 (paper-ready CONDITIONAL, 377 tests) + audit dispositioned; docs H-D1; release-prep H-P1 v0.2.0 (837dfc2).
-- In flight at handoff: H-G1 repo-polish devops agent (local only; writes README, docs/img/, community files). Check `git log` for its commit; untracked docs/img/ is its work.
+- H-G1 repo-polish done locally (7c4f44d): repo-audit 36 pass / 8 warn / 4 FAIL, all 4 FAIL need the user (LICENSE, GitHub topics, delete-branch-on-merge, social preview). Fix README test badge 364 -> 377; new .github/workflows/ci.yml never ran (may need a DB for cargo test).
 - Release-prep audit done: docs/audit/release-prep-audit.md, verdict FIX (shadow), Disposition table empty.
 - Running: Docker stack on 127.0.0.1, bot + bot-btc halted:false, dashboard :3300.
 - Uncommitted: crates/dashboard_api/src/lib.rs whitespace-only cargo-fmt diff - LEFT FOR THE USER (agent revert refused by auto-mode classifier; do not work around).
@@ -18,7 +18,7 @@ Finish the MM bot (Rust paper market maker + Next.js terminal) as "paper-ready v
 - P2/P3 backlog (H-B23, R-09, R-24..R-41, S-03..S-10, D-03..D-13, release gaps G-1..G-9) = user decides.
 
 ## Next
-1. `/dev-team`; wait for/verify the H-G1 commit (repo-audit.mjs 0 FAIL), fill docs/audit/release-prep-audit.md Disposition, dispatch devops (sonnet) for A-01/A-02/A-03/A-05 into docs/RELEASE.md + CHANGELOG.md, commit.
+1. `/dev-team`; fill docs/audit/release-prep-audit.md Disposition, dispatch devops (sonnet) for A-01/A-02/A-03/A-05 into docs/RELEASE.md + CHANGELOG.md, commit.
 2. Write docs/PROPOSALS.md (user asked: design improvements + features/functionality, prioritised, effort estimates, no code) from docs/review/design-r2.md, REVIEW backlog, RELEASE gaps, screenshots; can use design-reviewer + an analyst agent for ideas.
 3. Finish: `node E:/Main/Dev/coding-brain/scripts/state-audit.mjs --project .` fix problems; build summary to E:/Main/Dev/coding-brain/knowledge/output/2026-11-23-marketmaking-build.md; final Russian report to the user listing their yes-items (lib.rs revert, PIN/password rotation + drop MM_DEV_INSECURE, tag v0.2.0, push develop, P2 backlog, 14-day paper clock, risk limits signature).
 
