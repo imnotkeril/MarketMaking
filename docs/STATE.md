@@ -22,7 +22,8 @@ On a rate-limit cut or new session: read this file, then `docs/plan.md` (section
 
 ## Next
 - [x] H-B7b steady-state fills (2026-11-22): after H-B7 only startup sweeps filled (1 order in a whole run). Root causes: Coinbase trade side is the maker side (verified live, parser used it as aggressor) + plan_requote re-centred on every regime size change. Fixed both; 198 tests / clippy -D green; rebuilt bots: ETH ask swept and filled 0.455 within 40 s
-- [ ] H-B9 risk kill fires spuriously once fills flow: zero-capital drawdown (ETH killed at drawdown=8.24 with $0.04 loss) + mid=0 equity on startup cancels (BTC killed at boot, "daily loss" $1303 from restored long). Both bots are KILLED now (paper)
+- [x] H-B9 spurious risk kills (2026-11-22): zero-capital drawdown (ETH killed at drawdown=8.24 with $0.04 loss) + mid=0 equity on startup cancels (BTC killed at boot, "daily loss" $1303). Fixed: `risk.capital_usd` 10000 equity base + last-known-mid marking; bots ran 3 min without a kill
+- [x] H-B10 skew sign (2026-11-22): code followed SPEC §8.2 (contradicts §5.4) → short pushed quotes down, asks 16-19 bps under the market, runaway selling to the position limit. Fixed to §5.4 + never-cross-the-touch clamp; 202 tests / clippy -D green. SPEC §8.2 text is wrong (user's ТЗ, not edited)
 - note: docker VM clock ~8 s behind exchange timestamps (kill logged 09:35:14, fill exchange-ts 09:35:22); quoting stale check uses exchange ts → age clamps to 0
 - [ ] User decisions: (1) allow kill + restart test on the running bots (H-V1 remainder, now meaningful with fills); (2) push develop to GitHub
 - [ ] H-B8 drawdown in position message

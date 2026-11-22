@@ -274,7 +274,9 @@ impl QuotingEngine {
             return;
         }
 
-        let Some(mid) = orderbook.mid_price() else {
+        let (Some(mid), Some(best_bid), Some(best_ask)) =
+            (orderbook.mid_price(), orderbook.best_bid(), orderbook.best_ask())
+        else {
             self.handle_stale(venue, age_ms).await;
             return;
         };
@@ -286,6 +288,10 @@ impl QuotingEngine {
             effective_spread(mid, self.cfg.quoting.base_spread_bps, self.regime.spread_mult);
         let skew_bps = inventory_skew_bps(self.net_eth, self.cfg.max_position_eth, self.cfg.quoting.max_skew_bps);
         let (desired_bid, desired_ask) = skewed_quotes(mid, half_spread, skew_bps);
+        // Post-only never crosses the touch: when |skew| exceeds the half
+        // spread, join the best bid/ask instead of resting through it.
+        let desired_bid = desired_bid.min(best_bid.price);
+        let desired_ask = desired_ask.max(best_ask.price);
         let size = quote_size(self.cfg.quoting.quote_size_eth, self.regime.size_mult);
         let input = RequoteInput {
             desired_bid,
@@ -509,9 +515,35 @@ mod tests {
         let quote = quote_rx.try_recv().expect("quote sent");
         // skew = (-0.847/2.0)*25 = -10.5875bps -> negative skew
         assert!(quote.skew_bps < 0.0);
-        // both sides should be pulled down vs. the flat case
-        assert!(quote.bid < dec!(1999));
-        assert!(quote.ask < dec!(2001));
+        // short: both sides move up vs. the flat case (1999 / 2001) so we buy back
+        assert!(quote.bid > dec!(1999));
+        assert!(quote.ask > dec!(2001));
+        // ...but the bid never crosses the touch (book 1999.5 / 2000.5)
+        assert!(quote.bid <= dec!(1999.5));
+    }
+
+    #[tokio::test]
+    async fn heavy_skew_never_crosses_the_book() {
+        // H-B10: skew larger than the half-spread put asks 16-19 bps below the
+        // market and every buy print filled them.
+        let (bus, _order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg());
+        let mut quote_rx = bus.subscribe_quotes();
+        let now = Utc::now();
+        engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(2000), now));
+
+        engine.net_eth = dec!(2); // long at the limit: skew +25bps, half-spread 5bps
+        engine.quote_venue(Venue::Binance, now).await;
+        let q = quote_rx.try_recv().expect("quote sent");
+        assert!(q.ask >= dec!(2000.5), "ask {} crosses best ask", q.ask);
+        assert!(q.bid < q.ask);
+
+        engine.resting.clear();
+        engine.net_eth = dec!(-2); // short at the limit
+        engine.quote_venue(Venue::Binance, now).await;
+        let q = quote_rx.try_recv().expect("quote sent");
+        assert!(q.bid <= dec!(1999.5), "bid {} crosses best bid", q.bid);
+        assert!(q.bid < q.ask);
     }
 
     // ---- order placement / passive requote (H-B7: the engine never placed orders) ----

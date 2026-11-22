@@ -1,20 +1,23 @@
-//! Inventory skew (§8.2): shifts both quote sides in the same direction to
+//! Inventory skew (§5.4): shifts both quote sides in the same direction to
 //! bias fills toward reducing inventory imbalance.
 //!
 //! ```text
 //! skew_bps = (net_eth / max_eth) * max_skew_bps
 //!
-//! bid = mid - half_spread + skew
-//! ask = mid + half_spread + skew
+//! bid = mid - half_spread - skew
+//! ask = mid + half_spread - skew
 //! ```
 //!
-//! Worked example (§8.2): `net_eth = -0.847`, `max_eth = 2.0`,
-//! `max_skew_bps = 25` ⇒ `skew = (-0.847 / 2.0) * 25 = -10.6 bps`. With
-//! `half_spread = 8.5 bps`:
-//! `ask = mid + 8.5 + (-10.6) = mid - 2.1 bps` (below mid — an attractive
-//! ask that encourages buyers to lift it, reducing the short). Symmetrically
-//! `bid = mid - 8.5 + (-10.6) = mid - 19.1 bps` (further below mid — less
-//! attractive to sellers, discouraging further shorting).
+//! Long (skew > 0) moves both quotes down: the ask is easier to lift (we sell,
+//! reducing the long) and the bid is less likely to be hit. Short (skew < 0)
+//! moves both quotes up: the bid is easier to hit (we buy back) and the ask is
+//! less likely to be lifted. This is the Avellaneda-Stoikov reservation-price
+//! direction (`r = s - q*gamma*sigma^2*(T-t)`).
+//!
+//! SPEC §8.2 describes the opposite sign ("short: ask moves DOWN"); that is a
+//! positive-feedback loop (a lifted ask is a sale, which grows the short) and
+//! was observed live as runaway selling with asks 16-19 bps below the market
+//! (H-B10). §5.4's formula is the one implemented.
 
 use rust_decimal::Decimal;
 use shared_core::math::bps_to_fraction;
@@ -34,13 +37,13 @@ pub fn inventory_skew_bps(net_eth: Decimal, max_eth: Decimal, max_skew_bps: Deci
 /// Applies the half-spread and inventory skew to a mid price, returning
 /// `(bid, ask)`.
 ///
-/// `skew_bps` is added to both sides (§8.2): `bid = mid - half_spread +
-/// skew`, `ask = mid + half_spread + skew`.
+/// `skew_bps` is subtracted from both sides (§5.4): `bid = mid - half_spread -
+/// skew`, `ask = mid + half_spread - skew`.
 #[must_use]
 pub fn skewed_quotes(mid: Decimal, half_spread: Decimal, skew_bps: Decimal) -> (Decimal, Decimal) {
     let skew = mid * bps_to_fraction(skew_bps);
-    let bid = mid - half_spread + skew;
-    let ask = mid + half_spread + skew;
+    let bid = mid - half_spread - skew;
+    let ask = mid + half_spread - skew;
     (bid, ask)
 }
 
@@ -77,23 +80,26 @@ mod tests {
     }
 
     #[test]
-    fn short_position_shifts_both_quotes_down_attracting_buys() {
-        // mid = 2000, half_spread = 8.5bps of mid = 2000 * 0.00085 = 1.7
-        // skew = -10.5875bps of mid = 2000 * -0.00105875 = -2.1175
+    fn short_position_shifts_both_quotes_up_to_buy_back() {
+        // mid = 2000, half_spread = 8.5bps of mid = 1.7
+        // skew = -10.5875bps of mid = -2.1175 -> both sides move UP by 2.1175
         let mid = dec!(2000);
         let half_spread = mid * bps_to_fraction(dec!(8.5));
         let skew_bps = inventory_skew_bps(dec!(-0.847), dec!(2.0), dec!(25));
         let (bid, ask) = skewed_quotes(mid, half_spread, skew_bps);
+        // bid = 2000 - 1.7 + 2.1175: more aggressive, sellers hit it, short shrinks
+        assert_eq!(bid, dec!(2000.4175));
+        // ask = 2000 + 1.7 + 2.1175: further away, fewer sales
+        assert_eq!(ask, dec!(2003.8175));
+    }
 
-        // ask = mid + half_spread + skew = 2000 + 1.7 - 2.1175 = 1999.5825
-        // i.e. below mid -> attractive ask, encourages buys (reduces short)
-        assert!(ask < mid);
-        assert_eq!(ask, dec!(1999.5825));
-
-        // bid = mid - half_spread + skew = 2000 - 1.7 - 2.1175 = 1996.1825
-        // i.e. further below mid -> less attractive to sellers
+    #[test]
+    fn long_position_shifts_both_quotes_down_to_sell() {
+        let mid = dec!(2000);
+        let half_spread = mid * bps_to_fraction(dec!(5));
+        let (bid, ask) = skewed_quotes(mid, half_spread, dec!(10));
         assert!(bid < mid - half_spread);
-        assert_eq!(bid, dec!(1996.1825));
+        assert!(ask < mid + half_spread);
     }
 
     #[test]
