@@ -692,13 +692,21 @@ All checks run in < 1μs (no I/O, pure memory reads).
 ```
 skew_bps = (net_eth / max_eth) × max_skew_bps
 
-If net_eth < 0 (short):
-  ask moves DOWN → cheaper to buy from us → we get more buys → reduces short
-  bid moves DOWN → we pay less for buys we initiate
+bid = mid - half_spread - skew      (same formula as §5.4)
+ask = mid + half_spread - skew
 
-Example: net = -0.847 ETH, max = 2.0 ETH, max_skew = 25 bps
+If net_eth < 0 (short): skew < 0 → BOTH quotes move UP
+  bid moves UP   → more competitive bid → sellers hit us more → we buy → reduces short
+  ask moves UP   → less attractive ask → we sell less
+If net_eth > 0 (long): skew > 0 → both quotes move DOWN (mirror image)
+
+Example: net = -0.847 ETH, max = 2.0 ETH, max_skew = 25 bps, half_spread = 8.5 bps
 skew = (-0.847 / 2.0) × 25 = -10.6 bps
-ask = mid + 8.5 - 10.6 = mid - 2.1 bps  (below mid = very attractive ask)
+bid = mid - 8.5 + 10.6 = mid + 2.1 bps  (clamped to never cross the best ask)
+ask = mid + 8.5 + 10.6 = mid + 19.1 bps
+
+(Corrected 2026-11-22, user-approved in H-U1: the original text moved the ask DOWN
+when short, which contradicts §5.4 and made the bot sell further into its short.)
 ```
 
 ### 8.3 Kill Switch
@@ -1469,7 +1477,7 @@ mod tests {
     }
 
     #[test]
-    fn inventory_skew_short_moves_ask_down() {
+    fn inventory_skew_short_moves_quotes_up() {
         let position = PositionState {
             net_eth: dec!(-0.847),
             max_allowed_eth: dec!(2.0),
@@ -1477,7 +1485,7 @@ mod tests {
         };
         let skew = InventorySkewAdjuster::new(dec!(25.0));
         let adjustment = skew.compute(&position);
-        assert!(adjustment < dec!(0)); // ask should move down
+        assert!(adjustment < dec!(0)); // negative skew: bid/ask = mid ± half - skew move UP
     }
 }
 ```

@@ -146,10 +146,16 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: BE + FE checks; WS contract serializers.rs ↔ types/index.ts in sync; tile shows drawdown / max_drawdown_pct
 
+- [ ] H-B11 · BE+FE · Capital-relative, pair-agnostic limits (user decision H-U1, "Умеренные"): config takes `risk.capital_usd` 10000 per pair and fractions `quoting.quote_notional_pct` 0.05, `risk.max_position_pct` 0.50, `risk.daily_loss_pct` 0.03, `risk.max_drawdown_pct` 0.20; the bot converts to base units from the live mid (quote size and max position recomputed each cycle; no quoting until a mid exists). Remove ETH-named fields (`quote_size_eth`, `max_position_eth`, `daily_loss_limit_usd`) with a clear config error if old keys are present; /api/config and dashboard limits show both USD and base units. Pairs stay BTC+ETH (user: "Пока только BTC+ETH"), but nothing in config/risk/quoting may be ETH-specific.
+  owner: backend-dev then frontend-dev · model: sonnet · depends: H-B8
+  owns: config/config.yaml, crates/bot_core/src/config.rs, crates/bot_core/src/main.rs, crates/bot_core/src/quoting/**, crates/bot_core/src/risk/**, crates/bot_core/src/restore.rs, crates/bot_core/src/routing/router.rs (tests), crates/dashboard_api/src/** (config endpoint), dashboard/lib/configApi.ts, dashboard/components/panels/InventoryRisk.tsx
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings; dashboard tsc/lint/build; rebuilt bots: BTC quote ≈ $500 notional (~0.005 BTC), max position ≈ $5k, ETH the same in USD; both bots trade without kills for 3 min
+
 ## Workflow close-out (router finance/trading-live steps 6-9, then repo-polish)
 Run in order; `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --task <id>` before each. Paper only: the release step (live rollout, G6) is NOT reached; the project ends "paper-ready".
 
-- [ ] H-U1 · USER · Decisions the user signs in chat (agents propose, never decide; router absolute rule 6):
+- [x] H-U1 · USER · Decisions the user signs in chat (agents propose, never decide; router absolute rule 6):
   (1) risk limits table per pair: `risk.capital_usd` 10000 (proposed in H-B9), daily loss 200 USD, max drawdown 20%, max position 2.0 base units — NOTE the BTC bot shares config/config.yaml, so it runs 2.0 BTC max (~$120k) and 0.65 BTC base quote size against $10k capital; propose per-pair values;
   (2) inventory skew sign: SPEC §8.2 text contradicts §5.4; §5.4 implemented (H-B10) — confirm, and allow correcting §8.2 in docs/SPEC.md;
   (3) yes for the H-V1 kill/restart test on the running bots.

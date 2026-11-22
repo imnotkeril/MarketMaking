@@ -26,9 +26,12 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 
 - [x] process gap (2026-11-22): H-B7b/H-B9/H-B10 were done outside the workflow (no debug router, no step-brief, no reviewer, capital default chosen without the user). Recorded in coding-brain known-traps.md (commit d0ffd06, local); plan.md got "Workflow close-out" tasks with owner/owns/model/uses/check. develop pushed to origin @ 136f4f0 (user yes)
 
+- [x] H-U1 partial (2026-11-22): (2) skew - user: "делай как правильно чтобы работало" → §5.4 kept (long → quotes down, short → up), MM_BOT_V2.md §8.2 text + §14 test name corrected; (3) kill/restart test - user: "Да, запускай"; (1) limits - user: "поч такие рамки жоские везде, это все баланситься должно и не ток бтф эфир" → open: limits must scale with capital/price and work for any pair (proposal H-B11 pending user OK)
+- [x] H-U1 done (2026-11-22): limits - user picked "Умеренные": capital $10k per pair, quote 5% ($500/side), max position 50% ($5k), daily loss 3% ($300), drawdown 20%, all as % of capital converted by live price; pairs - user: "Пока только BTC+ETH" → task H-B11 added to plan
+
 ## Next (in plan.md order; step-brief before each)
-- [ ] H-U1 user decisions: risk limits table per pair (capital_usd 10000 proposed; BTC bot runs ETH-sized limits in BTC units), SPEC §8.2 vs §5.4 skew, yes for kill/restart test
 - [ ] H-V2 dashboard shows flowing fills (qa-tester)
 - [ ] H-B8 drawdown in position WS message + Inventory tile (backend-dev → frontend-dev)
+- [ ] H-B11 capital-relative pair-agnostic limits (backend-dev → frontend-dev)
 - [ ] H-R1 adversarial review of order path + risk layer (reviewer, opus) → docs/REVIEW.md
-- [ ] H-V1 remainder kill/restart after the user's yes; then H-Q1 qa → H-D1 docs → H-P1 release-prep (paper-ready) → H-G1 repo-polish
+- [ ] H-V1 remainder kill/restart (user yes given in H-U1); then H-Q1 qa → H-D1 docs → H-P1 release-prep (paper-ready) → H-G1 repo-polish
