@@ -73,6 +73,26 @@ impl DrawdownTracker {
     pub fn reset_day(&mut self, current_equity: Decimal) {
         self.day_start_equity = current_equity;
     }
+
+    /// Sets both baselines (restart restore, R-22).
+    pub fn restore(&mut self, day_start_equity: Decimal, peak_equity: Decimal) {
+        self.day_start_equity = day_start_equity;
+        self.peak_equity = peak_equity;
+    }
+}
+
+/// Persisted daily-loss / drawdown baselines for one symbol (R-22).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RiskBaselines {
+    /// UTC day `day_start_equity` belongs to.
+    pub day: NaiveDate,
+    /// Equity at the start of `day`: carried inventory marked at the first
+    /// mark of the day (the midnight mark for a bot running at midnight).
+    pub day_start_equity: Decimal,
+    /// Drawdown high-water mark.
+    pub peak_equity: Decimal,
+    /// `capital_usd` the two equities were computed with.
+    pub capital_usd: Decimal,
 }
 
 /// Risk Manager: owns position/P&L state and gates orders through the §8.1
@@ -97,6 +117,17 @@ pub struct RiskManager {
     /// UTC clock (injectable for tests) and the UTC day the daily window belongs to.
     clock: Clock,
     day: NaiveDate,
+    /// Set by [`Self::seed_carryover`] until the day start is known (R-22).
+    pending_day_start: Option<PendingDayStart>,
+}
+
+/// Day start not fixed yet: the carried inventory, to be marked at the first
+/// real mark, and a restored peak if one was stored.
+#[derive(Debug, Clone, Copy)]
+struct PendingDayStart {
+    carry_usd: Decimal,
+    carry_base: Decimal,
+    peak: Option<Decimal>,
 }
 
 /// Source of the current UTC time.
@@ -128,6 +159,7 @@ impl RiskManager {
             price_collar_bps: DEFAULT_PRICE_COLLAR_BPS,
             clock: Arc::new(Utc::now),
             day: Utc::now().date_naive(),
+            pending_day_start: None,
         }
     }
 
@@ -156,7 +188,12 @@ impl RiskManager {
     /// Daily P&L in USD against the day-start equity, marked at `mid`.
     #[must_use]
     pub fn daily_pnl(&self, mid: Decimal) -> Decimal {
-        self.drawdown.daily_pnl(self.equity(mid))
+        let equity = self.equity(mid);
+        match &self.pending_day_start {
+            // Day start not fixed yet: it is the carry at the same mark.
+            Some(pending) => equity - self.carry_equity(pending, self.mark_price(mid)),
+            None => self.drawdown.daily_pnl(equity),
+        }
     }
 
     /// Sets the pre-trade price collar (`risk.price_collar_bps`).
@@ -238,13 +275,71 @@ impl RiskManager {
     }
 
     /// Seeds position and FIFO lots from fills of earlier UTC days without
-    /// touching the daily P&L window, then restarts the day-start equity and
-    /// drawdown peak at the inventory's cost (H-B17).
+    /// touching the daily P&L window (H-B17). The day start is NOT the
+    /// inventory's cost (R-22): it is the carried inventory marked at the
+    /// first mark seen, unless [`Self::restore_baselines`] supplies today's.
     pub fn seed_carryover(&mut self, fills: &[Fill]) {
         for fill in fills {
             self.position.apply_fill(fill);
         }
-        self.drawdown = DrawdownTracker::new(self.equity(Decimal::ZERO));
+        self.pending_day_start = Some(PendingDayStart {
+            carry_usd: self.position.net_usd(),
+            carry_base: self.position.net_base(),
+            peak: None,
+        });
+    }
+
+    /// The daily-loss / drawdown baselines to persist; `None` while the day
+    /// start is still waiting for its first mark.
+    #[must_use]
+    pub fn baselines(&self) -> Option<RiskBaselines> {
+        if self.pending_day_start.is_some() {
+            return None;
+        }
+        Some(RiskBaselines {
+            day: self.day,
+            day_start_equity: self.drawdown.day_start_equity,
+            peak_equity: self.drawdown.peak_equity,
+            capital_usd: self.capital_usd,
+        })
+    }
+
+    /// Restores persisted baselines (R-22), after [`Self::seed_carryover`]
+    /// and before today's fills are replayed. A baseline for today restores
+    /// both the day start and the peak; one from an earlier day only the
+    /// peak (the day then starts at the first mark seen). Both are shifted by
+    /// a changed `capital_usd`.
+    pub fn restore_baselines(&mut self, stored: Option<&RiskBaselines>) {
+        let Some(stored) = stored else {
+            return;
+        };
+        let shift = self.capital_usd - stored.capital_usd;
+        let peak = stored.peak_equity + shift;
+        let today = (self.clock)().date_naive();
+        if stored.day == today {
+            self.pending_day_start = None;
+            self.day = today;
+            self.drawdown.restore(stored.day_start_equity + shift, peak);
+        } else {
+            let (carry_usd, carry_base) = (self.position.net_usd(), self.position.net_base());
+            self.pending_day_start
+                .get_or_insert(PendingDayStart { carry_usd, carry_base, peak: None })
+                .peak = Some(peak);
+        }
+    }
+
+    /// Equity of the carried inventory marked at `mark`: the day start.
+    fn carry_equity(&self, pending: &PendingDayStart, mark: Decimal) -> Decimal {
+        self.capital_usd + pending.carry_usd + pending.carry_base * mark
+    }
+
+    /// Fixes the pending day start at the first real mark `mid` (> 0).
+    fn resolve_day_start(&mut self, mid: Decimal) {
+        if let Some(pending) = self.pending_day_start.take() {
+            let start = self.carry_equity(&pending, mid);
+            let peak = pending.peak.map_or(start, |p| p.max(start));
+            self.drawdown.restore(start, peak);
+        }
     }
 
     /// Builds the current [`PositionState`] snapshot.
@@ -277,6 +372,13 @@ impl RiskManager {
     /// fraction.
     pub fn update_drawdown(&mut self, mid_price: Decimal) -> f64 {
         self.observe_mid(mid_price);
+        if self.pending_day_start.is_some() {
+            // No real mark yet: no baseline, no drawdown.
+            if mid_price <= Decimal::ZERO {
+                return self.drawdown.current();
+            }
+            self.resolve_day_start(mid_price);
+        }
         self.roll_day_if_needed(mid_price);
         self.drawdown.update(self.equity(mid_price))
     }
@@ -317,7 +419,7 @@ impl RiskManager {
         let (order_size_base, venue) = (place.size * Decimal::from(place.side.sign()), place.venue);
 
         let drawdown_pct = self.update_drawdown(mid_price);
-        let daily_pnl_usd = self.drawdown.daily_pnl(self.equity(mid_price));
+        let daily_pnl_usd = self.daily_pnl(mid_price);
 
         let input = PreTradeCheckInput {
             net_base: self.position.net_base(),
@@ -487,6 +589,135 @@ mod tests {
     fn advance(now: &TestClock, hours: i64) {
         let mut g = now.lock().unwrap();
         *g += chrono::Duration::hours(hours);
+    }
+
+    // ---- H-B21: risk baselines survive a restart (R-22) ----
+
+    /// H-U1 limits: $10k capital, 3% daily loss ($300), 50% position, 20% DD.
+    fn h_u1(now: &TestClock) -> RiskManager {
+        let handle = Arc::clone(now);
+        RiskManager::new(
+            RiskLimitsConfig {
+                capital_usd: dec!(10000),
+                max_position_pct: dec!(0.50),
+                daily_loss_pct: dec!(0.03),
+                max_drawdown_pct: 0.20,
+                stale_threshold_ms: 500,
+            },
+            KillSwitch::new(Arc::new(AtomicBool::new(false))),
+        )
+        .with_clock(Arc::new(move || *handle.lock().unwrap()))
+    }
+
+    fn clock_at(ts: &str) -> TestClock {
+        Arc::new(std::sync::Mutex::new(DateTime::parse_from_rfc3339(ts).unwrap().with_timezone(&Utc)))
+    }
+
+    /// Continuous run: buy 2.5 @ `entry` yesterday, peak at `high`, close at
+    /// `close`, roll over to today at `close`. Returns the live manager.
+    fn run_through_midnight(now: &TestClock, entry: Decimal, high: Decimal, close: Decimal) -> RiskManager {
+        let mut live = h_u1(now);
+        live.on_fill(&fill_at(Side::Buy, dec!(2.5), entry), entry);
+        let _ = live.update_drawdown(high);
+        let _ = live.update_drawdown(close);
+        advance(now, 2); // 01:30 today
+        let _ = live.update_drawdown(close);
+        live
+    }
+
+    /// Reviewer R-22 (a), inverted: carry bought @2000, midnight mark 1880,
+    /// now 1870 = today's real move -25; a restart must not kill.
+    #[test]
+    fn should_keep_todays_daily_pnl_and_drawdown_when_restarted_mid_day() {
+        let now = clock_at("2026-11-20T23:30:00Z");
+        let mut live = run_through_midnight(&now, dec!(2000), dec!(2100), dec!(1880));
+        let live_dd = live.update_drawdown(dec!(1870));
+        assert_eq!(live.daily_pnl(dec!(1870)), dec!(-25));
+        let saved = live.baselines().expect("baselines known after the rollover");
+
+        let mut restarted = h_u1(&now);
+        restarted.seed_carryover(&[fill_at(Side::Buy, dec!(2.5), dec!(2000))]);
+        restarted.restore_baselines(Some(&saved));
+        let cmd = place_cmd_at(Side::Sell, dec!(0.1), dec!(1870));
+        assert!(restarted.check_order(&cmd, dec!(1870), 100, VenueStatus::Connected).is_ok());
+        assert!(!restarted.kill_switch.is_triggered(), "no spurious kill at boot");
+        assert_eq!(restarted.daily_pnl(dec!(1870)), dec!(-25), "same daily P&L as the continuous run");
+        assert!((restarted.update_drawdown(dec!(1870)) - live_dd).abs() < 1e-12, "same drawdown (peak 2100 kept)");
+    }
+
+    /// Reviewer R-22 (b), inverted: carry bought @1800, yesterday's close 2000
+    /// (that gain was yesterday's), now 1870 = today's real loss -325 > 300:
+    /// a restart must still kill.
+    #[test]
+    fn should_kill_on_todays_real_loss_when_restarted_with_a_carried_gain() {
+        let now = clock_at("2026-11-20T23:30:00Z");
+        let live = run_through_midnight(&now, dec!(1800), dec!(2000), dec!(2000));
+        let saved = live.baselines().expect("baselines");
+
+        let mut restarted = h_u1(&now);
+        restarted.seed_carryover(&[fill_at(Side::Buy, dec!(2.5), dec!(1800))]);
+        restarted.restore_baselines(Some(&saved));
+        let cmd = place_cmd_at(Side::Sell, dec!(0.1), dec!(1870));
+        let res = restarted.check_order(&cmd, dec!(1870), 100, VenueStatus::Connected);
+        assert!(matches!(res, Err(BotError::RiskLimitBreached { ref limit, .. }) if limit == "daily_loss_pct"), "{res:?}");
+        assert!(restarted.kill_switch.is_triggered());
+        assert_eq!(restarted.daily_pnl(dec!(1870)), dec!(-325));
+    }
+
+    /// No stored baseline for today (bot was down at midnight): the day starts
+    /// at the first mark seen, never at the carry's cost.
+    #[test]
+    fn should_start_the_day_at_the_first_mark_when_no_baseline_is_stored() {
+        let now = clock_at("2026-11-21T09:00:00Z");
+        let mut restarted = h_u1(&now);
+        restarted.seed_carryover(&[fill_at(Side::Buy, dec!(2.5), dec!(2000))]);
+        restarted.restore_baselines(None);
+        let cmd = place_cmd_at(Side::Sell, dec!(0.1), dec!(1870));
+        assert!(restarted.check_order(&cmd, dec!(1870), 100, VenueStatus::Connected).is_ok());
+        assert!(!restarted.kill_switch.is_triggered());
+        assert_eq!(restarted.daily_pnl(dec!(1870)), Decimal::ZERO);
+        assert_eq!(restarted.daily_pnl(dec!(1860)), dec!(-25), "moves after the start count");
+    }
+
+    /// A baseline from an earlier day keeps its peak; the day start is lazy.
+    #[test]
+    fn should_keep_the_peak_but_not_the_day_start_of_an_older_baseline() {
+        let now = clock_at("2026-11-21T09:00:00Z");
+        let old = RiskBaselines {
+            day: NaiveDate::from_ymd_opt(2026, 11, 19).unwrap(),
+            day_start_equity: dec!(9000),
+            peak_equity: dec!(11000),
+            capital_usd: dec!(10000),
+        };
+        let mut restarted = h_u1(&now);
+        restarted.seed_carryover(&[fill_at(Side::Buy, dec!(2.5), dec!(2000))]);
+        restarted.restore_baselines(Some(&old));
+        let dd = restarted.update_drawdown(dec!(2000)); // equity 10000 vs peak 11000
+        assert!((dd - 1.0 / 11.0).abs() < 1e-9, "{dd}");
+        assert_eq!(restarted.daily_pnl(dec!(2000)), Decimal::ZERO);
+        let saved = restarted.baselines().expect("known once the day started");
+        assert_eq!(saved.day, NaiveDate::from_ymd_opt(2026, 11, 21).unwrap());
+        assert_eq!(saved.day_start_equity, dec!(10000));
+        assert_eq!(saved.peak_equity, dec!(11000));
+    }
+
+    /// Equity is capital-based: a changed `capital_usd` shifts stored
+    /// baselines by the difference instead of booking it as P&L.
+    #[test]
+    fn should_shift_baselines_by_the_capital_change() {
+        let now = clock_at("2026-11-21T09:00:00Z");
+        // Flat book; today it had lost 100 from a 9100 start, peak 9200 (capital 9000).
+        let stored = RiskBaselines {
+            day: NaiveDate::from_ymd_opt(2026, 11, 21).unwrap(),
+            day_start_equity: dec!(9100),
+            peak_equity: dec!(9200),
+            capital_usd: dec!(9000),
+        };
+        let mut restarted = h_u1(&now); // capital 10000, flat
+        restarted.restore_baselines(Some(&stored));
+        assert_eq!(restarted.daily_pnl(dec!(2000)), dec!(-100));
+        let dd = restarted.update_drawdown(dec!(2000));
+        assert!((dd - 200.0 / 10200.0).abs() < 1e-9, "{dd}");
     }
 
     #[test]

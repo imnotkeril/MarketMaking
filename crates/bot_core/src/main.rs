@@ -14,6 +14,8 @@ use bot_core::bus::{Bus, FillPersistReceiver, OrderCmdReceiver};
 use bot_core::config::AppConfig;
 use bot_core::market_data::{self, ClockOffsetEstimator, FreshMids};
 use bot_core::persistence::db;
+use bot_core::persistence::repositories::risk_state;
+use bot_core::risk::manager::RiskBaselines;
 use bot_core::persistence::order_events::{OrderEventSink, PgOrderEventSink};
 use bot_core::persistence::PersistenceWriter;
 use bot_core::restore::{self, RestoredState};
@@ -167,7 +169,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // 10. Position / P&L publisher + risk kill triggers (§5.6/§8.3)
-    spawn_risk_publisher(&cfg, &bus, &restored, halt.clone());
+    spawn_risk_publisher(&cfg, &bus, &restored, halt.clone(), pool.clone());
 
     // 10b. Clock offset monitor (G8, R-14): measure, log, halt on drift.
     spawn_clock_monitor(&bus, halt.clone());
@@ -785,6 +787,7 @@ fn spawn_risk_publisher(
     bus: &Bus,
     restored: &RestoredState,
     halt: dashboard_api::halt::HaltState,
+    pool: Option<sqlx::PgPool>,
 ) {
     let mut risk = build_risk_manager(cfg, bus, restored);
     let daily_loss_limit = DailyLossLimit {
@@ -794,9 +797,13 @@ fn spawn_risk_publisher(
     };
     let max_drawdown = cfg.risk.max_drawdown_pct;
     let stale_ms = cfg.market_data.stale_threshold_ms;
+    let symbol = cfg.trading.symbol.clone();
     let bus = bus.clone();
 
     tokio::spawn(async move {
+        // Day start / peak are persisted so a restart keeps them (R-22).
+        let mut throttle = risk_state::WriteThrottle::default();
+        let baseline_failed = Arc::new(AtomicBool::new(false));
         let mut fill_rx = bus.subscribe_fills();
         let mut orderbook_rx = bus.subscribe_orderbook();
         let mut timer = tokio::time::interval(Duration::from_secs(1));
@@ -829,6 +836,14 @@ fn spawn_risk_publisher(
                         continue;
                     }
                     let drawdown = risk.update_drawdown(mid);
+                    if let (Some(pool), Some(b)) = (&pool, risk.baselines()) {
+                        if baseline_failed.swap(false, Ordering::AcqRel) {
+                            throttle.reset();
+                        }
+                        if throttle.due(&b, std::time::Instant::now()) {
+                            spawn_baseline_write(pool.clone(), symbol.clone(), b, Arc::clone(&baseline_failed));
+                        }
+                    }
                     let pnl = risk.pnl_snapshot(mid);
                     // Equity-based and re-based at UTC midnight (R-07).
                     let daily_loss = -to_f64(risk.daily_pnl(mid));
@@ -861,6 +876,21 @@ fn spawn_risk_publisher(
             }
         }
         info!("risk publisher stopped");
+    });
+}
+
+/// Upserts the risk baselines on a background task (bounded by
+/// [`PERSIST_TIMEOUT`]); a failure sets `failed` so the next tick retries.
+fn spawn_baseline_write(pool: sqlx::PgPool, symbol: String, b: RiskBaselines, failed: Arc<AtomicBool>) {
+    tokio::spawn(async move {
+        let result = tokio::time::timeout(PERSIST_TIMEOUT, risk_state::save(&pool, &symbol, &b)).await;
+        let err = match result {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "timed out".to_string(),
+        };
+        warn!(error = %err, "risk baselines not persisted; retrying next tick");
+        failed.store(true, Ordering::Release);
     });
 }
 

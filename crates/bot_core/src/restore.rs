@@ -11,6 +11,8 @@ use rust_decimal::Decimal;
 use shared_core::types::{Fill, Side, Venue};
 use sqlx::{PgPool, Row};
 
+use crate::persistence::repositories::risk_state;
+use crate::risk::manager::RiskBaselines;
 use crate::risk::RiskManager;
 
 /// Per-venue counters derived from the restored fills (seeds the dashboard
@@ -38,6 +40,8 @@ pub fn replay_fills(risk: &mut RiskManager, fills: &[Fill]) {
 pub struct RestoredState {
     pub carryover: Vec<Fill>,
     pub today: Vec<Fill>,
+    /// Persisted day-start / peak equity (R-22), if any.
+    pub baselines: Option<RiskBaselines>,
 }
 
 impl RestoredState {
@@ -45,14 +49,16 @@ impl RestoredState {
     #[must_use]
     pub fn from_fills(all: Vec<Fill>, midnight: DateTime<Utc>) -> Self {
         let (carryover, today) = all.into_iter().partition(|f| f.timestamp < midnight);
-        Self { carryover, today }
+        Self { carryover, today, baselines: None }
     }
 }
 
 /// Rebuilds `risk` from `state`: carried-over fills seed position and lots
-/// only, then today's fills are replayed through the live accounting.
+/// only, the persisted baselines (R-22) restore the day start and peak, then
+/// today's fills are replayed through the live accounting.
 pub fn replay_state(risk: &mut RiskManager, state: &RestoredState) {
     risk.seed_carryover(&state.carryover);
+    risk.restore_baselines(state.baselines.as_ref());
     replay_fills(risk, &state.today);
 }
 
@@ -124,7 +130,9 @@ pub async fn load_restored_state(pool: &PgPool, symbol: &str) -> Result<Restored
             timestamp: r.try_get("ts")?,
         });
     }
-    Ok(RestoredState::from_fills(out, utc_midnight(Utc::now())))
+    let mut state = RestoredState::from_fills(out, utc_midnight(Utc::now()));
+    state.baselines = risk_state::load(pool, symbol).await?;
+    Ok(state)
 }
 
 #[cfg(test)]
@@ -298,5 +306,26 @@ mod tests {
         replay_state(&mut risk, &RestoredState::from_fills(all, midnight));
         assert_eq!(risk.position_snapshot().net_eth, Decimal::ZERO);
         assert_eq!(risk.pnl_snapshot(dec!(2050)).realized, dec!(50));
+    }
+
+    /// R-22: the stored day start (carry at the midnight mark) is used, not
+    /// the carry's cost; today's fills still count on top of it.
+    #[test]
+    fn should_use_the_stored_day_start_when_restoring_state() {
+        let midnight = utc_midnight(Utc::now());
+        // Carry 1 @ 2000; midnight mark 1900 -> day start 10000 - 2000 + 1900.
+        let mut state = RestoredState::from_fills(
+            vec![fill_at("a", Side::Buy, dec!(1), dec!(2000), midnight - Duration::hours(2))],
+            midnight,
+        );
+        state.baselines = Some(RiskBaselines {
+            day: Utc::now().date_naive(),
+            day_start_equity: dec!(9900),
+            peak_equity: dec!(10000),
+            capital_usd: dec!(10000),
+        });
+        let mut risk = manager();
+        replay_state(&mut risk, &state);
+        assert_eq!(risk.daily_pnl(dec!(1890)), dec!(-10), "only today's move from the 1900 mark");
     }
 }

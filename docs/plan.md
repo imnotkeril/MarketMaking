@@ -237,7 +237,7 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   uses: [skill:test-driven-development, skill:systematic-debugging, skill:verification-before-completion, rule:tests]
   check: cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings; red-first tests: fill after kill reaches fill_persist_tx; KillStore with a 30 s save -> flag + first cancel pass < 200 ms
 
-- [ ] H-B21 · BE · Persist and restore risk baselines (R-22; G1). Day-start equity (at the UTC rollover) and equity peak per symbol stored (risk_state row or last pnl_snapshot before midnight) and restored on restart and on clear-kill resume, instead of the carry's cost basis.
+- [x] H-B21 · BE · Persist and restore risk baselines (R-22; G1). Day-start equity (at the UTC rollover) and equity peak per symbol stored (risk_state row or last pnl_snapshot before midnight) and restored on restart and on clear-kill resume, instead of the carry's cost basis.
   owner: backend-dev · model: sonnet · depends: -
   owns: crates/bot_core/src/restore.rs, crates/bot_core/src/risk/manager.rs, crates/bot_core/src/persistence/**, migrations/**, crates/bot_core/src/main.rs
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
