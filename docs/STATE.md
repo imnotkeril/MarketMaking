@@ -44,7 +44,11 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 - [x] H-V2 (2026-11-22): BTC re-run PASS after H-B11 + archive — psql 10 min BTC BUY 36/SELL 96, ETH 43/43; header RUNNING, Inventory ±0.0822 BTC ($5,000), drawdown 0.00%/20%; docs/screenshots/live-fills-btc-1600.png
 - [x] H-V1 (2026-11-22): restart keeps state PASS (ETH 5478 fills, +0.1681 ETH, realized -$60.89 restored); manual kill PASS (HALTED + "manual kill (dashboard)", fills flat 60 s, 0 orders after kill, killed-eth-1600.png); kill does NOT persist across restart (G2 fact); console only favicon 404 — docs/QA-H-V1.md; observations → H-F7
 
+- [x] H-R1 (2026-11-22, reviewer opus): docs/REVIEW.md — P0 0 / P1 6 / P2 9 / P3 4; gates FAIL G1 G2 G3 G5 G8(partial) G10(partial), PASS G9; R-01 (limits.rs ignores resting orders) and R-03 (router.rs:168 gates cancels) verified by orchestrator; 5 P1 reproduced by scratch tests; tasks H-B13..H-B19 added to plan. Security/design reviewers of the review step not yet run.
+
 ## Next (in plan.md order; step-brief before each)
-- [ ] H-R1 adversarial review of order path + risk layer (reviewer, opus) → docs/REVIEW.md
+- [ ] H-B13 H-B14 H-B15 P1 fixes (resting exposure + reduce-only, ungated cancels, price collar)
+- [ ] H-B16 persistent kill + auto triggers (P1)
+- [ ] H-B17..H-B19 (P2, user decides)
 - [ ] H-F7 dashboard QA observations (fills feed sides, BTC pnl curve, header notional, 5000 cap)
 - [ ] then H-Q1 qa → H-D1 docs → H-P1 release-prep (paper-ready) → H-G1 repo-polish

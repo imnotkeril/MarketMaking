@@ -164,6 +164,49 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   uses: [skill:systematic-debugging, skill:verification-before-completion, rule:tests]
   check: dashboard tsc/lint/build; cargo test/clippy if BE touched; headless 1600 screenshots both pairs show BUY+SELL rows, header notional = panel notional, FILLS = DB count
 
+- [ ] H-B13 · BE · Pre-trade exposure counts resting orders and allows reduce-only (R-01, R-02; G1). Risk layer tracks open orders per side across venues (approved Places minus cancels/fills); reject a Place if abs(net + open_same_side + order) > max_position_base(mid); always allow an order that reduces abs(net). Property test: random interleavings of 3-venue quotes and fills never exceed the limit; test: over the limit (fills or mid jump) the reducing side is placed.
+  owner: backend-dev · model: sonnet · depends: H-R1
+  owns: crates/bot_core/src/risk/**, crates/bot_core/src/routing/router.rs
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings; new tests adv_three_venue_* and adv_mid_jump_* inverted and green
+
+- [ ] H-B14 · BE · Cancels are never gated by pre-trade checks (R-03). Cancel / CancelAllVenue skip position, loss, stale, venue-health and kill checks in RiskManager::check_order; engine re-posts after a stale period only after a CancelAllVenue for that venue.
+  owner: backend-dev · model: sonnet · depends: H-R1
+  owns: crates/bot_core/src/risk/manager.rs, crates/bot_core/src/risk/limits.rs, crates/bot_core/src/routing/router.rs, crates/bot_core/src/quoting/engine.rs
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: cargo test/clippy -D green; test: venue book 600 ms old, CancelAllVenue leaves 0 open orders; test: stale -> fresh never leaves 2 bids on one venue
+
+- [ ] H-B15 · BE · Price collar and post-only cross protection (R-04, R-05; G1). Pre-trade collar abs(price-mid)/mid <= risk.price_collar_bps (config, conservative default, validated) and post-only cross reject (buy >= best_ask, sell <= best_bid) in the router's check with the venue book; engine clamps the final planned bid/ask (incl. held sides) to the touch; paper venue rejects crossing post-only orders.
+  owner: backend-dev · model: sonnet · depends: H-R1
+  owns: crates/bot_core/src/risk/**, crates/bot_core/src/routing/router.rs, crates/bot_core/src/quoting/engine.rs, crates/bot_core/src/config.rs, config/config.yaml, crates/shared_core/src/venues/paper.rs
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: cargo test/clippy -D green; tests: held bid after a gap is never above best ask; Place at 3000 with book 1999/2001 rejected; order exactly at the collar passes
+
+- [ ] H-B16 · BE · Persistent kill switch and automatic triggers (R-06, R-13; G2). On any kill write {reason, at} to a durable store (DB row or file on a volume) before cancel-all; at startup load it before spawning quoting/router and stay Killed until a PIN-gated clear-kill control action; add kill on all venues Down > N s. Watcher repeats cancel_all until every venue reports 0 open orders (R-12).
+  owner: backend-dev · model: sonnet · depends: H-R1
+  owns: crates/bot_core/src/main.rs, crates/bot_core/src/bus.rs, crates/bot_core/src/risk/kill_switch.rs, crates/dashboard_api/src/rest_handlers.rs, crates/dashboard_api/src/halt.rs, migrations/**
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: cargo test/clippy -D green; test: kill -> restart -> still halted with the same reason; qa drill: docker restart of a killed bot stays HALTED on the dashboard
+
+- [ ] H-B17 · BE · Reconciliation and restore beyond today (R-10; G5). Restore position (net, lots) across UTC days, separate from the daily P&L window; startup reconcile local open orders/position vs venue client before the first quote; mismatch -> halt + alert.
+  owner: backend-dev · model: sonnet · depends: H-B16
+  owns: crates/bot_core/src/restore.rs, crates/bot_core/src/routing/reconciler.rs, crates/bot_core/src/main.rs, crates/bot_core/src/persistence/**
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: cargo test/clippy -D green; test: fills before and after midnight restore the full position; injected mismatch halts
+
+- [ ] H-B18 · BE · Client order ids and order event log (R-11, R-15; G3, G10). place_limit_order takes the client_order_id; router persists CREATED before send and ACK/REJECT(reason)/CANCEL after; rejects visible on the dashboard alerts.
+  owner: backend-dev · model: sonnet · depends: H-R1
+  owns: crates/shared_core/src/venues/**, crates/bot_core/src/routing/router.rs, crates/bot_core/src/persistence/**, migrations/**
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: cargo test/clippy -D green; test: every Place has a CREATED row before the venue call; duplicate client id rejected
+
+- [ ] H-B19 · BE · Clock offset and day rollover (R-14, R-07, R-08, R-17; G8). Measure local vs exchange offset (median of event time vs receive time), log at start, publish as metric, halt above threshold; UTC-midnight reset of day-start equity and daily P&L in both RiskManagers; publisher ignores mids older than stale_threshold_ms; signal windows use receive time.
+  owner: backend-dev · model: sonnet · depends: H-B16
+  owns: crates/bot_core/src/main.rs, crates/bot_core/src/risk/**, crates/bot_core/src/market_data/**, crates/bot_core/src/signals/**
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: cargo test/clippy -D green; drift-injection test halts; test: loss on day 1 does not count on day 2; dead venue mid not in the mark
+```
+
 ## Workflow close-out (router finance/trading-live steps 6-9, then repo-polish)
 Run in order; `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --task <id>` before each. Paper only: the release step (live rollout, G6) is NOT reached; the project ends "paper-ready".
 
@@ -172,7 +215,7 @@ Run in order; `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . 
   (2) inventory skew sign: SPEC §8.2 text contradicts §5.4; §5.4 implemented (H-B10) — confirm, and allow correcting §8.2 in docs/SPEC.md;
   (3) yes for the H-V1 kill/restart test on the running bots.
   owner: orchestrator (asks) · check: user's answers quoted in docs/STATE.md
-- [ ] H-R1 · REVIEW · Router step 6, adversarial review of the order path and risk layer after H-B7..H-B10: try to produce a double-send, a crossing/off-market quote, a position over limit, a trade while halted, a missed or spurious kill. Check G1 (price collar vs mark is missing; only a touch clamp exists), G2 (kill persists across restart?), G8 (Docker clock ~8 s behind exchange; stale check uses exchange ts).
+- [x] H-R1 · REVIEW · Router step 6, adversarial review of the order path and risk layer after H-B7..H-B10: try to produce a double-send, a crossing/off-market quote, a position over limit, a trade while halted, a missed or spurious kill. Check G1 (price collar vs mark is missing; only a touch clamp exists), G2 (kill persists across restart?), G8 (Docker clock ~8 s behind exchange; stale check uses exchange ts).
   owner: reviewer · model: opus · owns: docs/REVIEW.md
   uses: [skill:verification-before-completion]
   check: docs/REVIEW.md per-gate pass/fail with file:line; every fail becomes a new H-task here
