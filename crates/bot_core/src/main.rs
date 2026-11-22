@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use bot_core::bus::{Bus, FillPersistReceiver};
 use bot_core::config::AppConfig;
-use bot_core::market_data::{self, ClockOffsetEstimator, FreshMids};
+use bot_core::market_data::{self, FreshMids};
+use bot_core::monitors::{self, ClockMonitorConfig, HealthSamplerConfig};
 use bot_core::persistence::db;
 use bot_core::persistence::order_events::{OrderEventSink, PgOrderEventSink};
 use bot_core::persistence::repositories::risk_state;
@@ -21,11 +22,11 @@ use bot_core::regime::features::SignalFeatures;
 use bot_core::regime::{build_classifier, Classifier};
 use bot_core::restore::{self, RestoredState};
 use bot_core::risk::manager::RiskBaselines;
-use bot_core::risk::{breach_reason, AllVenuesDown, DailyLossLimit, KillSwitch};
+use bot_core::risk::{breach_reason, DailyLossLimit, KillSwitch};
 use bot_core::routing::router::spawn_fill_forwarder;
 use bot_core::signals::SignalEngine;
 use bot_core::supervisor::{
-    self, build_risk_manager, persist_kill_in_background, trip_kill, trip_on_trigger, AppTradingFactory,
+    self, build_risk_manager, persist_kill_in_background, trip_kill, AppTradingFactory,
     PgStateLoader, Supervisor, TradingFactory, PERSIST_TIMEOUT,
 };
 use chrono::Utc;
@@ -33,7 +34,7 @@ use dashboard_api::halt::{self, HaltState, KillStore, PgKillStore, GENERIC_REASO
 use rust_decimal::Decimal;
 use shared_core::math::decimal::to_f64;
 use shared_core::types::{
-    Alert, AlertKind, AlertSeverity, Fill, HealthSnapshot, RunMode, Venue, VenueStatus,
+    Alert, AlertKind, AlertSeverity, Fill, RunMode, Venue,
 };
 use shared_core::venues::{FeeConfig, LatencyConfig, PaperVenueClient, VenueClient};
 use tracing::{error, info, warn};
@@ -44,13 +45,6 @@ use tracing::{error, info, warn};
 const CUM_DELTA_NORMALIZATION: f64 = 10_000.0;
 /// Cadence for the regime classification task (§2.2: 1s interval).
 const REGIME_INTERVAL_MS: u64 = 1000;
-/// Clock drift (|local - exchange| median, ms) above which trading halts (G8).
-/// Override with `MM_MAX_CLOCK_DRIFT_MS`.
-const DEFAULT_MAX_CLOCK_DRIFT_MS: i64 = 30_000;
-/// How often the clock monitor evaluates the offset.
-const CLOCK_CHECK_INTERVAL_SECS: u64 = 5;
-/// How often the measured offset is logged after the first measurement.
-const CLOCK_LOG_INTERVAL_SECS: u64 = 60;
 
 #[tokio::main]
 #[allow(clippy::too_many_lines)] // linear startup sequence
@@ -146,10 +140,10 @@ async fn main() -> anyhow::Result<()> {
     spawn_risk_publisher(&cfg, &bus, &restored, halt.clone(), pool.clone());
 
     // 10b. Clock offset monitor (G8, R-14): measure, log, halt on drift.
-    spawn_clock_monitor(&bus, halt.clone());
+    monitors::spawn_clock_monitor(&bus, halt.clone(), ClockMonitorConfig::from_env());
 
     // 11. Venue health sampler (Page 6) + all-venues-down kill (R-13)
-    spawn_health_sampler(&cfg, &bus, &clients, halt.clone());
+    monitors::spawn_health_sampler(HealthSamplerConfig::from_app_config(&cfg), &bus, &clients, halt.clone());
 
     // 12. Dashboard API (§10, ADR-002)
     spawn_dashboard_api(&cfg, &secrets, &bus, Arc::clone(&db_connected), pool.clone(), &restored.today, halt.clone());
@@ -590,124 +584,6 @@ fn spawn_baseline_write(pool: sqlx::PgPool, symbol: String, b: RiskBaselines, fa
         };
         warn!(error = %err, "risk baselines not persisted; retrying next tick");
         failed.store(true, Ordering::Release);
-    });
-}
-
-/// Estimates the local-vs-exchange clock offset from trade timestamps (G8,
-/// R-14): logs it once measured and then every minute, announces it as an
-/// Info alert, and halts (persisted) when it exceeds the drift limit.
-fn spawn_clock_monitor(bus: &Bus, halt: HaltState) {
-    let max_drift_ms = std::env::var("MM_MAX_CLOCK_DRIFT_MS")
-        .ok()
-        .and_then(|v| v.trim().parse::<i64>().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(DEFAULT_MAX_CLOCK_DRIFT_MS);
-    let bus = bus.clone();
-
-    tokio::spawn(async move {
-        info!(max_drift_ms, "clock monitor started");
-        let mut trade_rx = bus.subscribe_trades();
-        let mut timer = tokio::time::interval(Duration::from_secs(CLOCK_CHECK_INTERVAL_SECS));
-        let mut estimator = ClockOffsetEstimator::new();
-        let mut announced = false;
-        let mut last_log = std::time::Instant::now();
-
-        loop {
-            if bus.is_shutdown() {
-                break;
-            }
-            tokio::select! {
-                Ok(trade) = trade_rx.recv() => {
-                    estimator.observe(trade.venue, trade.timestamp, Utc::now());
-                }
-                _ = timer.tick() => {
-                    let Some(offset) = estimator.offset_ms() else { continue };
-                    if !announced {
-                        announced = true;
-                        info!(offset_ms = offset, venues = ?estimator.venue_offsets(), "clock offset measured (local minus exchange)");
-                        let _ = bus.alert_tx.send(Alert {
-                            severity: AlertSeverity::Info,
-                            kind: AlertKind::System,
-                            venue: None,
-                            message: format!("clock offset vs exchange: {offset} ms (halt above {max_drift_ms} ms)"),
-                            timestamp: Utc::now(),
-                        });
-                    } else if last_log.elapsed() >= Duration::from_secs(CLOCK_LOG_INTERVAL_SECS) {
-                        last_log = std::time::Instant::now();
-                        info!(offset_ms = offset, venues = ?estimator.venue_offsets(), "clock offset (local minus exchange)");
-                    }
-                    trip_on_trigger(&bus, &halt, estimator.drift_breach(max_drift_ms), "Clock drift above limit - KILL").await;
-                }
-            }
-        }
-        info!("clock monitor stopped");
-    });
-}
-
-fn spawn_health_sampler(
-    cfg: &AppConfig,
-    bus: &Bus,
-    clients: &HashMap<Venue, Arc<dyn VenueClient>>,
-    halt: HaltState,
-) {
-    let all_down_kill = Duration::from_secs(cfg.risk.all_venues_down_kill_secs);
-    let interval_secs = cfg.health.snapshot_interval_secs.max(1);
-    let stale_ms = cfg.market_data.stale_threshold_ms;
-    let clients = clients.clone();
-    let bus = bus.clone();
-
-    tokio::spawn(async move {
-        let mut orderbook_rx = bus.subscribe_orderbook();
-        let mut timer = tokio::time::interval(Duration::from_secs(interval_secs));
-        let mut last_update: HashMap<Venue, chrono::DateTime<Utc>> = HashMap::new();
-        let mut update_counts: HashMap<Venue, u64> = HashMap::new();
-        let mut all_down = AllVenuesDown::new(all_down_kill);
-
-        loop {
-            if bus.is_shutdown() {
-                break;
-            }
-            tokio::select! {
-                Ok(orderbook) = orderbook_rx.recv() => {
-                    last_update.insert(orderbook.venue, orderbook.timestamp);
-                    *update_counts.entry(orderbook.venue).or_insert(0) += 1;
-                }
-                _ = timer.tick() => {
-                    let now = Utc::now();
-                    let mut down_count = 0_usize;
-                    for venue in [Venue::Binance, Venue::Coinbase, Venue::Kraken] {
-                        #[allow(clippy::cast_sign_loss)]
-                        let age_ms = last_update
-                            .get(&venue)
-                            .map_or(u64::MAX, |ts| (now - *ts).num_milliseconds().max(0) as u64);
-                        let status = if age_ms <= stale_ms {
-                            VenueStatus::Connected
-                        } else if age_ms <= stale_ms * 10 {
-                            VenueStatus::Degraded
-                        } else {
-                            VenueStatus::Down
-                        };
-                        down_count += usize::from(status == VenueStatus::Down);
-                        let latency_ms = clients.get(&venue).map(|client| client.latency_p50_ms());
-                        #[allow(clippy::cast_precision_loss)]
-                        let update_rate = update_counts
-                            .remove(&venue)
-                            .map(|count| count as f64 / interval_secs as f64);
-                        let _ = bus.health_tx.send(HealthSnapshot {
-                            venue,
-                            status,
-                            latency_ms,
-                            update_rate,
-                            timestamp: now,
-                        });
-                    }
-                    // R-13: every venue Down for > N s halts trading (persisted).
-                    let reason = all_down.observe(std::time::Instant::now(), down_count == 3);
-                    trip_on_trigger(&bus, &halt, reason, "All venues down - KILL").await;
-                }
-            }
-        }
-        info!("health sampler stopped");
     });
 }
 
