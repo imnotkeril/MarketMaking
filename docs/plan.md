@@ -158,7 +158,7 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   uses: [skill:systematic-debugging, skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: cargo test/clippy -D green; dashboard tsc/lint/build; WS contract in sync; with a halted bot the dashboard shows HALTED + reason (verify on bot-btc before its restart, headless screenshot)
 
-- [ ] H-F7 · FE(+BE) · QA observations from H-V1/H-V2 (docs/QA-H-V1.md): (1) BTC Fills Feed shows only SELL rows though DB has BUYs; (2) BTC P&L "today" curve dips to ~-$1600 from pnl_snapshots written before the fills archive (archive the 2026-11-22 BTC pnl_snapshots rows too, or start the curve after the archive); (3) header position notional uses a stale price (ETH header $351 vs panel $287); (4) header FILLS and Fills Feed cap at 5000 while DB has more.
+- [x] H-F7 · FE(+BE) · QA observations from H-V1/H-V2 (docs/QA-H-V1.md): (1) BTC Fills Feed shows only SELL rows though DB has BUYs; (2) BTC P&L "today" curve dips to ~-$1600 from pnl_snapshots written before the fills archive (archive the 2026-11-22 BTC pnl_snapshots rows too, or start the curve after the archive); (3) header position notional uses a stale price (ETH header $351 vs panel $287); (4) header FILLS and Fills Feed cap at 5000 while DB has more.
   owner: frontend-dev (backend-dev for counts/snapshots) · model: sonnet
   owns: dashboard/components/**, dashboard/stores/**, crates/dashboard_api/src/** (fills count / history endpoints)
   uses: [skill:systematic-debugging, skill:verification-before-completion, rule:tests]

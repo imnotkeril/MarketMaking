@@ -118,6 +118,7 @@ pub fn router(deps: Arc<ApiDeps>) -> Router {
         .route("/api/control/{action}", post(rest_handlers::control))
         .route("/api/history/signals", get(history::history_signals))
         .route("/api/history/fills", get(history::history_fills))
+        .route("/api/history/fills/today", get(history::history_fills_today))
         .route("/api/history/alerts", get(history::history_alerts))
         .route("/api/history/pnl", get(history::history_pnl))
         .route("/api/config", get(rest_handlers::config))

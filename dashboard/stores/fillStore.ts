@@ -20,6 +20,12 @@ interface FillStoreState {
   pushFill: (f: Fill) => void;
   /** Merge backfilled fills (any order); dedupes by fill_id, keeps newest-first. */
   mergeFills: (rows: Fill[]) => void;
+  /**
+   * Set today's totals from the DB (`/api/history/fills/today`), which is not
+   * capped at FILLS_MAX. Fills newer than `asOf` (the DB clock at query time) that
+   * are already in the store are added on top; later live fills increment as usual.
+   */
+  setTodayTotals: (count: number, wins: number, asOf: string) => void;
 }
 
 export const useFillStore = create<FillStoreState>((set, get) => ({
@@ -58,5 +64,18 @@ export const useFillStore = create<FillStoreState>((set, get) => ({
       if ((f.pnl ?? 0) > 0) wins++;
     }
     set({ fills, totalToday: Math.max(total, get().totalToday), winCount: Math.max(wins, get().winCount) });
+  },
+  setTodayTotals: (count, wins, asOf) => {
+    const cutoff = new Date(asOf).getTime();
+    let newer = 0;
+    let newerWins = 0;
+    if (Number.isFinite(cutoff)) {
+      for (const f of get().fills) {
+        if (new Date(f.timestamp).getTime() <= cutoff) break; // newest-first
+        newer++;
+        if ((f.pnl ?? 0) > 0) newerWins++;
+      }
+    }
+    set({ totalToday: count + newer, winCount: wins + newerWins });
   },
 }));

@@ -19,6 +19,8 @@ import { usePnlStore } from "@/stores/pnlStore";
 import { usePositionStore } from "@/stores/positionStore";
 import { useFillStore } from "@/stores/fillStore";
 import { useConnectionStore } from "@/stores/connectionStore";
+import { useMarketStore } from "@/stores/marketStore";
+import { useThrottledStore } from "@/hooks/useThrottled";
 import { useHealthStore } from "@/stores/healthStore";
 import { usePairStore } from "@/stores/pairStore";
 import { useBaseAsset } from "@/hooks/usePair";
@@ -105,7 +107,10 @@ export function TopBar() {
   const positionPct = position?.utilization_pct ?? 0;
   const positionSide = position?.side ?? "FLAT";
   const netEth = position?.net_eth ?? 0;
-  const netUsd = position?.net_usd ?? 0;
+  // Same mark as the Inventory panel (live mid x |net|). position.net_usd is only
+  // refreshed when the bot publishes a position, so it goes stale between fills.
+  const liveMid = useThrottledStore(() => useMarketStore.getState().lastTick?.mid ?? 0, 1000);
+  const netUsd = liveMid > 0 ? Math.abs(netEth) * liveMid : (position?.net_usd ?? 0);
   const hedgeRatio = position?.hedge_ratio ?? 0;
 
   const handlePauseConfirm = async (pin: string) => {
