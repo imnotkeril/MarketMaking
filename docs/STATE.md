@@ -18,6 +18,9 @@ On a rate-limit cut or new session: read this file, then `docs/plan.md` (section
 - [x] H-F6 secondary pages (2026-11-22): Replay/Config used unauthenticated fetches (401) → shared JWT clients; fill-derived charts show "no paper fills yet"; recharts width(-1) warnings gone — commit eb7867b; `npm run build` green
 - [~] H-V1 QA (2026-11-22): Docker prod build, headless Chrome (scratchpad shot.mjs): Live populated ≤10 s at 1440/1600/1920, pair isolation OK, 0 console errors on 9 routes; kill/restart checks NOT run (need user's yes); found zero paper fills → H-B7; root README + docs/screenshots/live-1600.png
 
+- [x] H-B7 zero fills (2026-11-22): root cause = quoting engine never placed orders (only Quote msgs + cancels); now places post-only bid/ask with passive requote rule, fills clear the side — commit 242704c; cargo build/test (197)/clippy -D green; bots rebuilt: 6 ETH paper fills within ~5 s (was 0 ever)
+
 ## Next
-- [ ] User decisions: (1) H-B7 paper spread/quote-life so fills happen; (2) allow kill + restart test on the running bots (H-V1 remainder); (3) push develop to GitHub
-- [ ] H-B8 drawdown in position message; then re-run H-V1 restart/kill checks with fills present
+- [ ] Docker engine was found stopped after H-B7 verify: start Docker Desktop, `docker compose up -d`, check fills for both pairs (`select symbol, side, count(*) from fills group by 1,2`), watch P&L/Fills panels fill in
+- [ ] User decisions: (1) allow kill + restart test on the running bots (H-V1 remainder, now meaningful with fills); (2) push develop to GitHub
+- [ ] H-B8 drawdown in position message
