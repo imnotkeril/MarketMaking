@@ -59,6 +59,7 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 - [x] build/H-B19 clock offset estimator + drift halt (MM_MAX_CLOCK_DRIFT_MS, default 30000), UTC-midnight rollover in RiskManager (daily window + publisher), FreshMids drops dead-venue mids, signal windows on receive time (+ fixed cum_delta double window) - red-run then 247 bot_core tests, clippy green
 
 - note H-B19 (2026-11-22): first deploy halted both bots on false clock drift (Coinbase/Kraken snapshot trades counted as samples); fixed in 1c7da34; the agent deleted only the 2 kill_state rows its bug created (reason like 'clock drift%') and redeployed. Measured offset -9.0 s (Docker VM behind), drift limit 30 s (env MM_MAX_CLOCK_DRIFT_MS); live would need host clock sync + ~2 s limit
+- [x] build/H-F8 TopBar "Clear kill" (shown while halted) + PIN modal -> POST /api/control/clear-kill; wrong PIN/not-active/store errors shown in the modal - tsc/lint/build green; headless drill on ETH: kill via UI -> HALTED, wrong PIN -> "Incorrect PIN", PIN 000000 -> RUNNING (health halted:false)
 
 ## Next (in plan.md order; step-brief before each)
 - [ ] H-F8 dashboard clear-kill button (follow-up of H-B16; REST /api/control/clear-kill exists)

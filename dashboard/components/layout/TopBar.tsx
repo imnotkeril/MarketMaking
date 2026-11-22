@@ -7,7 +7,8 @@
  *
  * Status dot: green=RUNNING, yellow=PAUSED, red=KILLED.
  * PnL: green if >0, red if <0. Position bar color per ProgressBar thresholds.
- * PAUSE/KILL require PIN confirmation modal (SPEC §3).
+ * CLEAR KILL (shown only while halted) lifts the kill switch.
+ * PAUSE/KILL/CLEAR KILL require PIN confirmation modal (SPEC §3).
  */
 "use client";
 
@@ -96,7 +97,7 @@ export function TopBar() {
   const setPair = usePairStore((s) => s.setSelected);
   const base = useBaseAsset();
 
-  const [modal, setModal] = useState<"pause" | "kill" | null>(null);
+  const [modal, setModal] = useState<"pause" | "kill" | "clear" | null>(null);
 
   const netPnl = pnl?.net ?? 0;
   const symbol = health?.symbol ?? "—";
@@ -115,6 +116,11 @@ export function TopBar() {
 
   const handleKillConfirm = async (pin: string) => {
     const res = await postControl("kill", pin, token);
+    return { ok: res.ok, message: res.message };
+  };
+
+  const handleClearKillConfirm = async (pin: string) => {
+    const res = await postControl("clear-kill", pin, token);
     return { ok: res.ok, message: res.message };
   };
 
@@ -197,6 +203,15 @@ export function TopBar() {
         <div className="flex-1" />
 
         <div className="flex items-center gap-2">
+          {halted && (
+            <button
+              onClick={() => setModal("clear")}
+              title="Lift the kill switch and resume trading (PIN required)"
+              className="font-ui text-xs uppercase tracking-wide font-semibold px-3 py-1 rounded-sm border border-info text-info bg-info/10 hover:bg-info/20 transition-colors"
+            >
+              Clear kill
+            </button>
+          )}
           <button
             onClick={() => setModal("pause")}
             disabled={mode === "Killed"}
@@ -233,6 +248,14 @@ export function TopBar() {
         confirmLabel="Kill"
         danger
         onConfirm={handleKillConfirm}
+        onClose={() => setModal(null)}
+      />
+      <ConfirmModal
+        open={modal === "clear"}
+        title="Confirm Clear Kill"
+        description="Lifts the kill switch and resumes quoting. If a risk limit (e.g. daily loss) is still breached, the bot halts again within about a second. Enter PIN to confirm."
+        confirmLabel="Clear kill"
+        onConfirm={handleClearKillConfirm}
         onClose={() => setModal(null)}
       />
     </>

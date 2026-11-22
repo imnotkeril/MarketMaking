@@ -207,7 +207,7 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   check: cargo test/clippy -D green; drift-injection test halts; test: loss on day 1 does not count on day 2; dead venue mid not in the mark
 ```
 
-- [ ] H-F8 · FE · Dashboard clear-kill control (follow-up of H-B16): when halted, TopBar shows "Clear kill" behind the PIN modal → POST /api/control/clear-kill; errors (wrong PIN, store down) shown.
+- [x] H-F8 · FE · Dashboard clear-kill control (follow-up of H-B16): when halted, TopBar shows "Clear kill" behind the PIN modal → POST /api/control/clear-kill; errors (wrong PIN, store down) shown.
   owner: frontend-dev · model: sonnet · depends: H-B16
   owns: dashboard/components/layout/TopBar.tsx, dashboard/components/**/PinModal*, dashboard/lib/**, dashboard/stores/uiStore.ts
   uses: [skill:verification-before-completion]
