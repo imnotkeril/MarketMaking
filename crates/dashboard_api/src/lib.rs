@@ -125,7 +125,11 @@ impl ApiDeps {
 /// `Access-Control-Allow-Origin`, methods GET/POST, headers
 /// Authorization/Content-Type (S-01).
 fn cors_layer(cfg: &ApiConfig) -> CorsLayer {
-    let origins: Vec<HeaderValue> = cfg.allowed_origins.iter().filter_map(|o| HeaderValue::from_str(o).ok()).collect();
+    let origins: Vec<HeaderValue> = cfg
+        .allowed_origins
+        .iter()
+        .filter_map(|o| HeaderValue::from_str(o).ok())
+        .collect();
     CorsLayer::new()
         .allow_origin(AllowOrigin::list(origins))
         .allow_methods([Method::GET, Method::POST])
@@ -138,14 +142,24 @@ fn cors_layer(cfg: &ApiConfig) -> CorsLayer {
 /// upgrade). A request with no `Origin` (curl, health probes, server-side
 /// fetches) passes the origin check; it still needs the JWT and PIN.
 async fn guard(State(deps): State<Arc<ApiDeps>>, req: Request, next: Next) -> Response {
-    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok());
-    if !host.is_some_and(|h| deps.cfg.allowed_hosts.iter().any(|a| a.eq_ignore_ascii_case(h))) {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok());
+    if !host.is_some_and(|h| {
+        deps.cfg
+            .allowed_hosts
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(h))
+    }) {
         warn!(host = ?host, path = %req.uri().path(), "rejected request: Host not allowed");
         return StatusCode::FORBIDDEN.into_response();
     }
     if req.method() != Method::OPTIONS {
         if let Some(origin) = req.headers().get(header::ORIGIN) {
-            let allowed = origin.to_str().is_ok_and(|o| deps.cfg.allowed_origins.iter().any(|a| a == o));
+            let allowed = origin
+                .to_str()
+                .is_ok_and(|o| deps.cfg.allowed_origins.iter().any(|a| a == o));
             if !allowed {
                 warn!(origin = ?origin, path = %req.uri().path(), "rejected request: Origin not allowed");
                 return StatusCode::FORBIDDEN.into_response();
@@ -164,7 +178,10 @@ pub fn router(deps: Arc<ApiDeps>) -> Router {
         .route("/api/control/{action}", post(rest_handlers::control))
         .route("/api/history/signals", get(history::history_signals))
         .route("/api/history/fills", get(history::history_fills))
-        .route("/api/history/fills/today", get(history::history_fills_today))
+        .route(
+            "/api/history/fills/today",
+            get(history::history_fills_today),
+        )
         .route("/api/history/alerts", get(history::history_alerts))
         .route("/api/history/pnl", get(history::history_pnl))
         .route("/api/config", get(rest_handlers::config))
@@ -211,7 +228,10 @@ pub(crate) mod test_support {
             stale_threshold_ms: 1000,
             symbol: "ETH/USDT".into(),
             limits: LimitsInfo::default(),
-            allowed_origins: vec!["http://localhost:3300".into(), "http://127.0.0.1:3300".into()],
+            allowed_origins: vec![
+                "http://localhost:3300".into(),
+                "http://127.0.0.1:3300".into(),
+            ],
             allowed_hosts: vec![
                 "localhost:8080".into(),
                 "127.0.0.1:8080".into(),
@@ -259,11 +279,17 @@ mod tests {
     const EVIL: &str = "http://evil.example";
 
     async fn send(req: Request<Body>) -> axum::response::Response {
-        router(deps_with(halt::HaltState::new())).oneshot(req).await.expect("router is infallible")
+        router(deps_with(halt::HaltState::new()))
+            .oneshot(req)
+            .await
+            .expect("router is infallible")
     }
 
     fn req(method: Method, uri: &str, host: &str, origin: Option<&str>) -> Request<Body> {
-        let mut b = Request::builder().method(method).uri(uri).header(header::HOST, host);
+        let mut b = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, host);
         if let Some(o) = origin {
             b = b.header(header::ORIGIN, o);
         }
@@ -275,38 +301,85 @@ mod tests {
     #[tokio::test]
     async fn preflight_from_a_foreign_origin_gets_no_acao() {
         let mut r = req(Method::OPTIONS, "/api/login", "localhost:8080", Some(EVIL));
-        r.headers_mut().insert(header::ACCESS_CONTROL_REQUEST_METHOD, "POST".parse().expect("hv"));
+        r.headers_mut().insert(
+            header::ACCESS_CONTROL_REQUEST_METHOD,
+            "POST".parse().expect("hv"),
+        );
         let resp = send(r).await;
-        assert!(resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(), "{:?}", resp.headers());
+        assert!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none(),
+            "{:?}",
+            resp.headers()
+        );
     }
 
     #[tokio::test]
     async fn preflight_from_the_dashboard_origin_is_allowed_for_get_post_only() {
-        let mut r = req(Method::OPTIONS, "/api/login", "localhost:8080", Some("http://localhost:3300"));
-        r.headers_mut().insert(header::ACCESS_CONTROL_REQUEST_METHOD, "POST".parse().expect("hv"));
-        r.headers_mut().insert(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization,content-type".parse().expect("hv"));
+        let mut r = req(
+            Method::OPTIONS,
+            "/api/login",
+            "localhost:8080",
+            Some("http://localhost:3300"),
+        );
+        r.headers_mut().insert(
+            header::ACCESS_CONTROL_REQUEST_METHOD,
+            "POST".parse().expect("hv"),
+        );
+        r.headers_mut().insert(
+            header::ACCESS_CONTROL_REQUEST_HEADERS,
+            "authorization,content-type".parse().expect("hv"),
+        );
         let resp = send(r).await;
         let h = resp.headers();
-        assert_eq!(h.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).expect("acao"), "http://localhost:3300");
-        let methods = h.get(header::ACCESS_CONTROL_ALLOW_METHODS).expect("methods").to_str().expect("str").to_uppercase();
-        assert!(methods.contains("POST") && methods.contains("GET") && !methods.contains("DELETE"), "{methods}");
+        assert_eq!(
+            h.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).expect("acao"),
+            "http://localhost:3300"
+        );
+        let methods = h
+            .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+            .expect("methods")
+            .to_str()
+            .expect("str")
+            .to_uppercase();
+        assert!(
+            methods.contains("POST") && methods.contains("GET") && !methods.contains("DELETE"),
+            "{methods}"
+        );
     }
 
     #[tokio::test]
     async fn control_post_from_a_foreign_origin_is_403() {
-        let resp = send(req(Method::POST, "/api/control/kill", "localhost:8080", Some(EVIL))).await;
+        let resp = send(req(
+            Method::POST,
+            "/api/control/kill",
+            "localhost:8080",
+            Some(EVIL),
+        ))
+        .await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
     async fn ws_from_a_foreign_origin_is_403() {
-        let resp = send(req(Method::GET, "/ws?token=x", "localhost:8080", Some(EVIL))).await;
+        let resp = send(req(
+            Method::GET,
+            "/ws?token=x",
+            "localhost:8080",
+            Some(EVIL),
+        ))
+        .await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
     async fn foreign_host_is_403_for_every_route() {
-        for (m, uri) in [(Method::GET, "/api/health"), (Method::POST, "/api/login"), (Method::GET, "/ws")] {
+        for (m, uri) in [
+            (Method::GET, "/api/health"),
+            (Method::POST, "/api/login"),
+            (Method::GET, "/ws"),
+        ] {
             let resp = send(req(m, uri, "evil.example", None)).await;
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{uri}");
         }
@@ -316,7 +389,12 @@ mod tests {
 
     #[tokio::test]
     async fn health_without_origin_works_for_curl_and_server_side_fetches() {
-        for host in ["localhost:8080", "127.0.0.1:8080", "bot:8080", "LOCALHOST:8080"] {
+        for host in [
+            "localhost:8080",
+            "127.0.0.1:8080",
+            "bot:8080",
+            "LOCALHOST:8080",
+        ] {
             let resp = send(req(Method::GET, "/api/health", host, None)).await;
             assert_eq!(resp.status(), StatusCode::OK, "{host}");
         }
@@ -324,11 +402,19 @@ mod tests {
 
     #[tokio::test]
     async fn allowed_origin_passes_the_guard_and_reaches_the_handler() {
-        let resp = send(req(Method::POST, "/api/login", "localhost:8080", Some("http://localhost:3300"))).await;
+        let resp = send(req(
+            Method::POST,
+            "/api/login",
+            "localhost:8080",
+            Some("http://localhost:3300"),
+        ))
+        .await;
         // Wrong password / bad hash -> handler's 401, not the guard's 403.
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
-            resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).expect("acao"),
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .expect("acao"),
             "http://localhost:3300"
         );
     }
