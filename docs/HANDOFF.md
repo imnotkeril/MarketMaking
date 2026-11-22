@@ -1,38 +1,37 @@
 # Handoff
-status: consumed
+status: active
 date: 2026-11-22
-from-chat-tokens: 160000
+from-chat-tokens: 245000
 
 ## Goal
-Bring the MM bot (Rust paper market maker + Next.js terminal) to "paper-ready" through the coding-brain workflow: finish hardening (H-B11), then router finance/trading-live steps 6-9 (review, qa, docs, release-prep) and repo-polish. Paper only, never live.
+Bring the MM bot (Rust paper market maker + Next.js terminal) to "paper-ready" through the coding-brain workflow (router finance/trading-live): fix review findings, then qa, docs, release-prep, repo-polish. Paper only, never live.
 
 ## State
-- Done this chat: H-U1 (user decisions, MM_BOT_V2.md 8.2 skew text fixed), H-V2 partial (ETH pass, BTC was halted), H-B8 drawdown in WS + tile (4973ddb), H-B12 halt state shown on dashboard (f117998).
-- Running: full Docker stack; bot (ETH) trading; bot-btc HALTED by daily-loss kill (old $200 limit, loss ~$958 from restored fills) - expected until H-B11; dashboard http://localhost:3300 (admin / PIN 000000).
-- Branch/commit: develop, tree clean after this note's commit; origin still @ 136f4f0 (no push since).
+- Done this chat: H-U1, H-V2, H-B8, H-B12, H-B11 (limits as % of capital), BTC 2026-11-22 fills archived to fills_archive (user OK), H-V1, H-R1 review (docs/REVIEW.md: P1 6 / P2 9 / P3 4), P1 fixes H-B13 H-B14 H-B15 H-B16.
+- Running: full Docker stack; bot (ETH) and bot-btc both Running, halted:false; dashboard http://localhost:3300 (admin / PIN 000000).
+- Branch/commit: develop, tree clean after this note's commit; origin still @ 136f4f0 (no push).
 
 ## Decisions
-- Limits: user picked "Умеренные" - all as % of capital $10k per pair (quote 5%, max position 50%, daily loss 3%, drawdown 20%), converted to base units by live mid; pairs stay BTC+ETH. Spec in plan.md task H-B11.
-- Skew: code per 5.4 is correct; user said "делай как правильно" so MM_BOT_V2.md 8.2 was corrected.
-- Kill/restart test on paper bots: user said yes.
-- H-B12 accepted despite the agent not opening the brief's skill files (logged in STATE); H-R1 must review H-B12 too.
+- P2 tasks H-B17..H-B19 (reconciliation/restore across days, client order ids + order log, clock offset + UTC day rollover) wait for the user's yes (dev-team rule: P2/P3 are the user's call). Recommend doing them: they are G3/G5/G8/G10 gates.
+- Kill now persists per symbol in table kill_state; clear only via PIN-gated POST /api/control/clear-kill (UI button = H-F8).
+- Review step still lacks security-reviewer and design-reviewer runs (process/review.md wants all three) - run after fixes, merge into docs/REVIEW.md.
 
 ## Next
-1. Run `/dev-team`, then `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --task H-B11` and dispatch backend-dev (sonnet) with the brief; rebuild bot + bot-btc + dashboard; BTC must trade without a kill for 3 min.
-2. Re-run H-V2 for BTC (qa-tester), then H-V1 remainder kill/restart (yes given), recording whether kill persists across restart (it does not: G2).
-3. H-R1 adversarial review (reviewer, opus) of order path + risk layer incl. H-B8/H-B12 code → docs/REVIEW.md; then H-Q1 → H-D1 → H-P1 → H-G1.
+1. Run `/dev-team`, ask the user once: do P2 H-B17..H-B19 now (recommended) or skip to H-F7/H-F8.
+2. Dispatch in order with step-brief each: H-F8 (frontend-dev) and H-F7 (frontend-dev/backend-dev) - same dashboard files, sequential; then H-B17..H-B19 if yes.
+3. Re-run review: reviewer (opus) re-check R-01..R-06 closed + security-reviewer + design-reviewer in parallel → update docs/REVIEW.md; then H-Q1 → H-D1 → H-P1 → H-G1.
 
 ## Open questions
-- none for now; every push / PR / merge needs its own user yes.
+- User: P2 tasks H-B17..H-B19 yes/no. Every push / PR / merge needs its own yes.
 
 ## Traps
-- Kaspersky Free flags fresh `target/debug/deps/bot_core-*.exe` (VHO:Trojan.Win64.Convagent.gen, heuristic) and locks it: host `cargo test` gives "Permission denied (os error 5)". User was advised to exclude `target/`; fallback: run tests in a `rust:1-bookworm` container with `CARGO_TARGET_DIR=/t`, `MSYS_NO_PATHCONV=1`.
-- After restart a bot restores today's fills, so a daily-loss breach re-kills it within ~0.5 s; manual kills are not persisted.
-- Pause state is still browser-local (only halt comes from the bot).
-- Built-in browser pane is hidden: use scratchpad Playwright scripts (shot.py / hb8.py pattern), login admin / PIN 000000.
-- PowerShell `git commit -F -` does not pipe; write the message to a file.
+- Kaspersky Free may lock fresh target/debug/deps/bot_core-*.exe ("Permission denied (os error 5)"); fallback: tests in rust:1-bookworm container with CARGO_TARGET_DIR=/t, MSYS_NO_PATHCONV=1.
+- rtk wrapper mangles `grep -c` / piped grep output: save logs to a file, count with awk; python heredocs and `perl -0pi` mangled Rust edits - use the Edit tool.
+- Subagents running in parallel must not both edit docs/STATE.md / plan.md: orchestrator does bookkeeping when running agents in parallel.
+- H-B15/H-B16 agents wrote tests together with code (no red run) - reviewer should check test strength.
+- If the DB is unreachable at bot start, the bot starts HALTED (fail closed, H-B16).
 
 ## Verify
-- `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (or the container fallback)
-- `docker compose ps` shows bot and bot-btc Up; `curl -s localhost:3300` returns 200
-- `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --task H-B11` prints a brief with no MISSING
+- `cargo test --workspace` (bot_core 214 / dashboard_api 29 / shared_core 35) and `cargo clippy --workspace --all-targets -- -D warnings`
+- `curl -s localhost:8080/api/health` and `:8081` show halted:false
+- `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --task H-F8` prints a brief with no MISSING

@@ -207,6 +207,12 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   check: cargo test/clippy -D green; drift-injection test halts; test: loss on day 1 does not count on day 2; dead venue mid not in the mark
 ```
 
+- [ ] H-F8 · FE · Dashboard clear-kill control (follow-up of H-B16): when halted, TopBar shows "Clear kill" behind the PIN modal → POST /api/control/clear-kill; errors (wrong PIN, store down) shown.
+  owner: frontend-dev · model: sonnet · depends: H-B16
+  owns: dashboard/components/layout/TopBar.tsx, dashboard/components/**/PinModal*, dashboard/lib/**, dashboard/stores/uiStore.ts
+  uses: [skill:verification-before-completion]
+  check: dashboard tsc/lint/build; headless drill on ETH: kill → HALTED → Clear kill with PIN → RUNNING
+
 ## Workflow close-out (router finance/trading-live steps 6-9, then repo-polish)
 Run in order; `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --task <id>` before each. Paper only: the release step (live rollout, G6) is NOT reached; the project ends "paper-ready".
 
