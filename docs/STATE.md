@@ -58,8 +58,9 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 - [x] build/H-B18 client_order_id passed to venues (paper dup-reject, live clientOrderId/cl_ord_id) + order_events log (migration 010; CREATED before venue call, ACK/REJECT reason/CANCEL; throttled reject alerts) - red-run then 229 bot_core + 36 shared_core tests, clippy green
 - [x] build/H-B19 clock offset estimator + drift halt (MM_MAX_CLOCK_DRIFT_MS, default 30000), UTC-midnight rollover in RiskManager (daily window + publisher), FreshMids drops dead-venue mids, signal windows on receive time (+ fixed cum_delta double window) - red-run then 247 bot_core tests, clippy green
 
+- note H-B19 (2026-11-22): first deploy halted both bots on false clock drift (Coinbase/Kraken snapshot trades counted as samples); fixed in 1c7da34; the agent deleted only the 2 kill_state rows its bug created (reason like 'clock drift%') and redeployed. Measured offset -9.0 s (Docker VM behind), drift limit 30 s (env MM_MAX_CLOCK_DRIFT_MS); live would need host clock sync + ~2 s limit
+
 ## Next (in plan.md order; step-brief before each)
 - [ ] H-F8 dashboard clear-kill button (follow-up of H-B16; REST /api/control/clear-kill exists)
-- [ ] H-B17 → H-B18 → H-B19 (P2, user yes) → backend-dev in progress
 - [ ] H-F7 dashboard QA observations (fills feed sides, BTC pnl curve, header notional, 5000 cap)
 - [ ] then H-Q1 qa → H-D1 docs → H-P1 release-prep (paper-ready) → H-G1 repo-polish
