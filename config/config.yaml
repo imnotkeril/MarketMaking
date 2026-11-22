@@ -105,6 +105,9 @@ risk:
   # Pre-trade price collar: an order further than this from the venue mid is
   # rejected (fat-finger / stale-quote guard). Quotes sit ~5-30 bps from mid.
   price_collar_bps: "50"
+  # Auto-kill (persisted, needs clear-kill) when EVERY venue has been Down (no
+  # market data) for longer than this many seconds. Range 1..=3600.
+  all_venues_down_kill_secs: 30
 
 paper:
   fees:

@@ -160,6 +160,10 @@ pub struct RiskConfig {
     /// points. Must be > 0.
     #[serde(default = "default_price_collar_bps")]
     pub price_collar_bps: Decimal,
+    /// Kill when every venue has been `Down` (no market data) for longer than
+    /// this many seconds (R-13). Must be in 1..=3600.
+    #[serde(default = "default_all_venues_down_kill_secs")]
+    pub all_venues_down_kill_secs: u64,
 }
 
 impl RiskConfig {
@@ -193,6 +197,10 @@ fn reject_removed_keys(raw: &Config) -> Result<(), BotError> {
         }
     }
     Ok(())
+}
+
+const fn default_all_venues_down_kill_secs() -> u64 {
+    30
 }
 
 fn default_price_collar_bps() -> Decimal {
@@ -464,6 +472,11 @@ impl AppConfig {
         if self.risk.price_collar_bps <= Decimal::ZERO {
             return Err(BotError::ConfigError("risk.price_collar_bps must be > 0".to_string()));
         }
+        if !(1..=3600).contains(&self.risk.all_venues_down_kill_secs) {
+            return Err(BotError::ConfigError(
+                "risk.all_venues_down_kill_secs must be in 1..=3600".to_string(),
+            ));
+        }
         if !(0.0..=1.0).contains(&self.risk.max_drawdown_pct) {
             return Err(BotError::ConfigError(
                 "risk.max_drawdown_pct must be in [0.0, 1.0]".to_string(),
@@ -681,6 +694,22 @@ reconciler:
         for bad in ["0", "-5"] {
             let err = load_err(&with(bad));
             assert!(err.contains("price_collar_bps must be > 0"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn all_venues_down_kill_defaults_to_30s_and_must_be_in_range() {
+        set_env();
+        let file = TempFile::new(VALID_YAML);
+        let cfg = AppConfig::load_from(&file.path).expect("load config");
+        assert_eq!(cfg.risk.all_venues_down_kill_secs, 30);
+
+        let with = |v: &str| VALID_YAML.replace("max_drawdown_pct: 0.2\n", &format!("max_drawdown_pct: 0.2\n  all_venues_down_kill_secs: {v}\n"));
+        let file = TempFile::new(&with("90"));
+        assert_eq!(AppConfig::load_from(&file.path).expect("load").risk.all_venues_down_kill_secs, 90);
+        for bad in ["0", "3601"] {
+            let err = load_err(&with(bad));
+            assert!(err.contains("all_venues_down_kill_secs must be in 1..=3600"), "{bad}: {err}");
         }
     }
 

@@ -7,7 +7,9 @@ pub mod manager;
 pub mod pnl;
 pub mod position;
 
-pub use kill_switch::{breach_reason, DailyLossLimit, KillSwitch};
+pub use kill_switch::{
+    breach_reason, cancel_until_flat, AllVenuesDown, CancelPolicy, DailyLossLimit, FlatOutcome, KillSwitch,
+};
 pub use limits::{DEFAULT_PRICE_COLLAR_BPS, PreTradeCheckInput, RiskLimits, RiskLimitsConfig};
 pub use manager::RiskManager;
 pub use pnl::PnLAccount;

@@ -171,9 +171,10 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
         .strip_prefix("Bearer ")
 }
 
-/// `POST /api/control/{pause|unpause|kill}` — requires valid JWT (Bearer)
-/// AND the control PIN in the body (SPEC §3). `resume` is accepted as an
-/// alias for `unpause`.
+/// `POST /api/control/{pause|unpause|kill|clear-kill}` — requires valid JWT
+/// (Bearer) AND the control PIN in the body (SPEC §3). `resume` is accepted as
+/// an alias for `unpause`. A kill is persisted (H-B16) and survives restarts;
+/// only `clear-kill` lifts it.
 pub async fn control(
     State(deps): State<Arc<ApiDeps>>,
     Path(action): Path<String>,
@@ -191,6 +192,10 @@ pub async fn control(
         }));
     }
 
+    if matches!(action.as_str(), "clear-kill" | "clear_kill") {
+        return Ok(Json(clear_kill(&deps).await));
+    }
+
     let target = match action.as_str() {
         "pause" => RunMode::Paused,
         "unpause" | "resume" => RunMode::Running,
@@ -202,13 +207,19 @@ pub async fn control(
         // Record the reason first (first-wins) so the dashboard never sees a
         // halt without one.
         deps.halt.record("manual kill (dashboard)");
+        // Durable BEFORE the flag (and so before the watcher's cancel-all). If
+        // the store is down the kill still takes effect, it just would not
+        // survive a restart; the error is logged.
+        if let Err(err) = deps.halt.persist().await {
+            tracing::error!(error = %err, "manual kill NOT persisted");
+        }
         deps.kill_switch.store(true, std::sync::atomic::Ordering::Release);
     } else if deps.kill_switch.load(std::sync::atomic::Ordering::Acquire) {
         // Kill switch is one-way (§8.3): no resume after KILL.
         return Ok(Json(ControlResponse {
             ok: false,
             mode: mode_str(RunMode::Killed),
-            message: Some("Kill switch active — restart required".to_string()),
+            message: Some("Kill switch active — use clear-kill".to_string()),
         }));
     }
 
@@ -227,6 +238,42 @@ pub async fn control(
         mode: mode_str(target),
         message: None,
     }))
+}
+
+/// `clear-kill`: deletes the persisted kill, lowers the flag and wakes the bot
+/// supervisor, which respawns quoting / router / reconciler. A store failure
+/// leaves the kill active.
+async fn clear_kill(deps: &ApiDeps) -> ControlResponse {
+    if !deps.kill_switch.load(std::sync::atomic::Ordering::Acquire) {
+        let mode = *deps.mode.read().await;
+        return ControlResponse {
+            ok: false,
+            mode: mode_str(mode),
+            message: Some("Kill switch is not active".to_string()),
+        };
+    }
+    if let Err(err) = deps.halt.clear_kill(&deps.kill_switch).await {
+        warn!(error = %err, "clear-kill failed; staying halted");
+        return ControlResponse {
+            ok: false,
+            mode: mode_str(RunMode::Killed),
+            message: Some(format!("Could not clear the kill: {err}")),
+        };
+    }
+    *deps.mode.write().await = RunMode::Running;
+    info!("kill cleared via control action; trading resuming");
+    let _ = deps.alert_tx.send(Alert {
+        severity: AlertSeverity::Critical,
+        kind: AlertKind::System,
+        venue: None,
+        message: "Control action via dashboard: CLEAR-KILL (trading resuming)".to_string(),
+        timestamp: Utc::now(),
+    });
+    ControlResponse {
+        ok: true,
+        mode: mode_str(RunMode::Running),
+        message: Some("Kill cleared — trading resuming".to_string()),
+    }
 }
 
 #[cfg(test)]

@@ -19,10 +19,14 @@ use bot_core::restore;
 use bot_core::quoting::{QuotingEngine, QuotingEngineConfig};
 use bot_core::regime::features::SignalFeatures;
 use bot_core::regime::{build_classifier, Classifier};
-use bot_core::risk::{breach_reason, DailyLossLimit, KillSwitch, RiskLimitsConfig, RiskManager};
+use bot_core::risk::{
+    breach_reason, cancel_until_flat, AllVenuesDown, CancelPolicy, DailyLossLimit, FlatOutcome, KillSwitch,
+    RiskLimitsConfig, RiskManager,
+};
 use bot_core::routing::{Reconciler, Router};
 use bot_core::signals::SignalEngine;
 use chrono::Utc;
+use dashboard_api::halt::{self, HaltState, KillStore, PgKillStore, GENERIC_REASON};
 use rust_decimal::Decimal;
 use shared_core::math::decimal::to_f64;
 use shared_core::types::{
@@ -41,6 +45,9 @@ const RECONCILER_MAX_ORDER_AGE_SECS: i64 = 60;
 const REGIME_INTERVAL_MS: u64 = 1000;
 /// How often the kill watcher polls the kill flag.
 const KILL_POLL_INTERVAL_MS: u64 = 100;
+/// How long the supervisor waits for quoting/router/reconciler to exit on their
+/// own after a kill before aborting them.
+const STOP_GRACE_MS: u64 = 500;
 
 #[tokio::main]
 #[allow(clippy::too_many_lines)] // linear startup sequence
@@ -92,6 +99,20 @@ async fn main() -> anyhow::Result<()> {
         "restored today's fills (position / PnL / fees replayed)"
     );
 
+    // 3c. Durable kill switch (H-B16): read BEFORE quoting/router spawn and fail
+    //     closed (start halted) if the store is missing or unreadable.
+    let kill_store: Option<Arc<dyn KillStore>> =
+        pool.clone().map(|p| Arc::new(PgKillStore::new(p)) as Arc<dyn KillStore>);
+    let halt = HaltState::with_store(kill_store.clone(), cfg.trading.symbol.clone());
+    let startup_kill = halt::load_initial(kill_store.as_ref(), &cfg.trading.symbol).await;
+    let started_halted = startup_kill.is_some();
+    if let Some(info) = startup_kill {
+        error!(reason = %info.reason, at = %info.at, "starting HALTED: persisted kill is active (clear-kill to resume)");
+        halt.restore(info);
+        bus.trigger_kill_switch();
+        bus.set_run_mode(RunMode::Killed).await;
+    }
+
     spawn_persistence(&cfg, pool.clone(), bus.clone(), fill_persist_rx);
 
     // 4. Venue clients — paper (SPEC §2) or live (§7), per execution.mode.
@@ -103,44 +124,20 @@ async fn main() -> anyhow::Result<()> {
     // 6. Signal engine + regime classifier (§5.2/§5.3)
     spawn_signal_and_regime(&cfg, &bus, classifier);
 
-    // 7. Quoting engine (§5.4)
-    tokio::spawn(
-        QuotingEngine::new(
-            bus.clone(),
-            QuotingEngineConfig {
-                quoting: (&cfg.quoting).into(),
-                capital_usd: cfg.risk.capital_usd,
-                max_position_pct: cfg.risk.max_position_pct,
-                stale_threshold_ms: cfg.market_data.stale_threshold_ms,
-            },
-        )
-        .run(),
-    );
-
-    // 8. Risk + router (§8.1/§5.5)
-    spawn_router(&cfg, &bus, order_cmd_rx, &clients, &restored_fills);
-
-    // 9. Reconciler (§5.5)
-    tokio::spawn(
-        Reconciler::new(
-            bus.clone(),
-            clients.clone(),
-            cfg.reconciler.interval_secs,
-            RECONCILER_MAX_ORDER_AGE_SECS,
-        )
-        .run(),
-    );
-
-    let halt = dashboard_api::halt::HaltState::new();
+    // 7-9. Quoting engine (§5.4), risk + router (§8.1/§5.5), reconciler (§5.5):
+    //      NOT spawned while a persisted kill is active; the supervisor (14)
+    //      spawns them on clear-kill.
+    let trading = (!started_halted)
+        .then(|| TradingTasks::spawn(&cfg, &bus, order_cmd_rx.clone(), &clients, &restored_fills));
 
     // 10. Position / P&L publisher + risk kill triggers (§5.6/§8.3)
     spawn_risk_publisher(&cfg, &bus, &restored_fills, halt.clone());
 
-    // 11. Venue health sampler (Page 6)
-    spawn_health_sampler(&cfg, &bus, &clients);
+    // 11. Venue health sampler (Page 6) + all-venues-down kill (R-13)
+    spawn_health_sampler(&cfg, &bus, &clients, halt.clone());
 
     // 12. Dashboard API (§10, ADR-002)
-    spawn_dashboard_api(&cfg, &secrets, &bus, Arc::clone(&db_connected), pool, &restored_fills, halt);
+    spawn_dashboard_api(&cfg, &secrets, &bus, Arc::clone(&db_connected), pool.clone(), &restored_fills, halt.clone());
 
     // 13. Kill-switch self-test (§16.2e)
     kill_switch_self_test();
@@ -153,33 +150,32 @@ async fn main() -> anyhow::Result<()> {
         timestamp: Utc::now(),
     });
 
-    // 14. Kill watcher (§8.3). A kill HALTS trading — quoting/router stop and
-    //     every open order is cancelled — but the process stays up so market
-    //     data, P&L, persistence and the dashboard keep working and the
-    //     operator can see the halted state. Clearing it requires a restart.
-    let kill_clients = clients.clone();
-    let kill_bus = bus.clone();
-    tokio::spawn(async move {
-        loop {
-            if kill_bus.is_shutdown() {
-                break;
-            }
-            if kill_bus.is_killed() {
-                kill_bus.set_run_mode(RunMode::Killed).await;
-                shutdown_cancel_all(&kill_clients).await;
-                warn!("kill switch active: trading halted, all orders cancelled (restart to resume)");
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(KILL_POLL_INTERVAL_MS)).await;
+    // 14. Kill supervisor (§8.3, H-B16). A kill HALTS trading — the kill is
+    //     persisted first, quoting/router stop, every open order is cancelled
+    //     (repeated until each venue reports 0) — but the process stays up so
+    //     market data, P&L, persistence and the dashboard keep working and the
+    //     operator can see the halted state. The PIN-gated clear-kill action
+    //     wakes the supervisor, which respawns the trading tasks.
+    tokio::spawn(
+        Supervisor {
+            cfg: cfg.clone(),
+            bus: bus.clone(),
+            halt: halt.clone(),
+            pool: pool.clone(),
+            clients: clients.clone(),
+            order_cmd_rx,
         }
-    });
+        .run(trading),
+    );
 
-    // 15. Process shutdown on SIGINT / SIGTERM (§16.3).
+    // 15. Process shutdown on SIGINT / SIGTERM (§16.3). `shutdown` is raised
+    //     BEFORE the kill flag so the supervisor never mistakes a graceful stop
+    //     for a kill (which would be persisted and survive the restart).
     wait_for_shutdown_signal().await;
     info!("shutdown signal received, stopping");
+    bus.trigger_shutdown();
     bus.set_run_mode(RunMode::Killed).await;
     bus.trigger_kill_switch();
-    bus.trigger_shutdown();
 
     // Give the kill watcher / cancel-all + persistence flush a moment.
     shutdown_cancel_all(&clients).await;
@@ -491,24 +487,183 @@ fn build_risk_manager(cfg: &AppConfig, bus: &Bus, restored_fills: &[Fill]) -> Ri
     risk
 }
 
-fn spawn_router(
-    cfg: &AppConfig,
-    bus: &Bus,
+/// The tasks that place and manage orders: quoting engine (§5.4), router with
+/// its own risk manager (§8.1/§5.5) and reconciler (§5.5). All three exit on a
+/// kill; the supervisor stops them for good and respawns them after a
+/// clear-kill.
+struct TradingTasks {
+    handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl TradingTasks {
+    fn spawn(
+        cfg: &AppConfig,
+        bus: &Bus,
+        order_cmd_rx: OrderCmdReceiver,
+        clients: &HashMap<Venue, Arc<dyn VenueClient>>,
+        restored_fills: &[Fill],
+    ) -> Self {
+        let quoting = tokio::spawn(
+            QuotingEngine::new(
+                bus.clone(),
+                QuotingEngineConfig {
+                    quoting: (&cfg.quoting).into(),
+                    capital_usd: cfg.risk.capital_usd,
+                    max_position_pct: cfg.risk.max_position_pct,
+                    stale_threshold_ms: cfg.market_data.stale_threshold_ms,
+                },
+            )
+            .run(),
+        );
+        let risk = build_risk_manager(cfg, bus, restored_fills);
+        let router = tokio::spawn(
+            Router::new(
+                bus.clone(),
+                order_cmd_rx,
+                risk,
+                clients.clone(),
+                cfg.market_data.stale_threshold_ms,
+            )
+            .run(),
+        );
+        let reconciler = tokio::spawn(
+            Reconciler::new(
+                bus.clone(),
+                clients.clone(),
+                cfg.reconciler.interval_secs,
+                RECONCILER_MAX_ORDER_AGE_SECS,
+            )
+            .run(),
+        );
+        Self {
+            handles: vec![quoting, router, reconciler],
+        }
+    }
+
+    /// Waits briefly for the tasks to notice the kill flag and exit, then
+    /// aborts any that have not, so no stale task survives to a respawn.
+    async fn stop(self) {
+        for mut handle in self.handles {
+            if tokio::time::timeout(Duration::from_millis(STOP_GRACE_MS), &mut handle).await.is_err() {
+                handle.abort();
+            }
+        }
+    }
+}
+
+/// Owns the kill lifecycle: persist → stop trading → cancel until flat →
+/// wait for clear-kill → reload state → respawn trading.
+struct Supervisor {
+    cfg: AppConfig,
+    bus: Bus,
+    halt: HaltState,
+    pool: Option<sqlx::PgPool>,
+    clients: HashMap<Venue, Arc<dyn VenueClient>>,
     order_cmd_rx: OrderCmdReceiver,
-    clients: &HashMap<Venue, Arc<dyn VenueClient>>,
-    restored_fills: &[Fill],
-) {
-    let risk = build_risk_manager(cfg, bus, restored_fills);
-    tokio::spawn(
-        Router::new(
-            bus.clone(),
-            order_cmd_rx,
-            risk,
-            clients.clone(),
-            cfg.market_data.stale_threshold_ms,
-        )
-        .run(),
-    );
+}
+
+impl Supervisor {
+    async fn run(self, mut trading: Option<TradingTasks>) {
+        loop {
+            // Running phase: wait for the kill flag. Shutdown wins (checked
+            // after loading the flag; main raises shutdown before the flag).
+            loop {
+                let killed = self.bus.is_killed();
+                if self.bus.is_shutdown() {
+                    return;
+                }
+                if killed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(KILL_POLL_INTERVAL_MS)).await;
+            }
+
+            // 1. Durable first (R-06); a specific reason may already be set.
+            self.halt.record(GENERIC_REASON);
+            if let Err(err) = self.halt.persist().await {
+                error!(error = %err, "kill NOT persisted: it will not survive a restart");
+            }
+            self.bus.set_run_mode(RunMode::Killed).await;
+            // 2. Stop quoting/router/reconciler, then cancel until flat (R-12).
+            if let Some(tasks) = trading.take() {
+                tasks.stop().await;
+            }
+            let targets: Vec<Arc<dyn VenueClient>> = self.clients.values().cloned().collect();
+            match cancel_until_flat(&targets, CancelPolicy::default()).await {
+                FlatOutcome::Flat { passes } => {
+                    warn!(passes, "kill switch active: trading halted, all orders cancelled (clear-kill to resume)");
+                }
+                FlatOutcome::NotFlat { passes, remaining } => {
+                    let _ = self.bus.alert_tx.send(Alert {
+                        severity: AlertSeverity::Critical,
+                        kind: AlertKind::System,
+                        venue: None,
+                        message: format!("KILL: open orders remain after {passes} cancel passes: {remaining:?}"),
+                        timestamp: Utc::now(),
+                    });
+                }
+            }
+
+            // 3. Halted: wait for clear-kill (or shutdown).
+            loop {
+                tokio::select! {
+                    () = self.halt.wait_resume() => {}
+                    () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+                if self.bus.is_shutdown() {
+                    return;
+                }
+                // A stale resume permit while still killed: keep waiting.
+                if !self.bus.is_killed() {
+                    break;
+                }
+            }
+
+            // 4. Resume: rebuild the router's risk state from persisted fills
+            //    (fail closed if they cannot be read), respawn trading.
+            let fills = match &self.pool {
+                Some(pool) => restore::load_todays_fills(pool, &self.cfg.trading.symbol).await.map_err(|e| e.to_string()),
+                None => Err("database not reachable".to_string()),
+            };
+            match fills {
+                Ok(fills) => {
+                    trading = Some(TradingTasks::spawn(
+                        &self.cfg,
+                        &self.bus,
+                        self.order_cmd_rx.clone(),
+                        &self.clients,
+                        &fills,
+                    ));
+                    self.bus.set_run_mode(RunMode::Running).await;
+                    info!(fills = fills.len(), "kill cleared: trading resumed");
+                }
+                Err(err) => {
+                    error!(error = %err, "could not reload today's fills on resume; re-halting");
+                    trip_kill(&self.bus, &self.halt, format!("resume failed: could not reload today's fills ({err})"), "KILL: resume failed").await;
+                }
+            }
+        }
+    }
+}
+
+/// Raises the kill: records `reason` (first-wins), persists it, then sets the
+/// flag, so the durable row exists before the watcher cancels anything.
+async fn trip_kill(bus: &Bus, halt: &HaltState, reason: String, alert_message: &str) {
+    halt.record(reason);
+    if let Err(err) = halt.persist().await {
+        error!(error = %err, "kill NOT persisted: it will not survive a restart");
+    }
+    if !bus.is_killed() {
+        bus.trigger_kill_switch();
+        bus.set_run_mode(RunMode::Killed).await;
+        let _ = bus.alert_tx.send(Alert {
+            severity: AlertSeverity::Critical,
+            kind: AlertKind::RiskWarning,
+            venue: None,
+            message: alert_message.to_string(),
+            timestamp: Utc::now(),
+        });
+    }
 }
 
 /// Maintains a second [`RiskManager`] fed from the broadcast fill stream to
@@ -535,7 +690,6 @@ fn spawn_risk_publisher(
         let mut orderbook_rx = bus.subscribe_orderbook();
         let mut timer = tokio::time::interval(Duration::from_secs(1));
         let mut mids: HashMap<Venue, Decimal> = HashMap::new();
-        let mut kill_alerted = false;
 
         let agg_mid = |mids: &HashMap<Venue, Decimal>| -> Decimal {
             if mids.is_empty() {
@@ -577,26 +731,28 @@ fn spawn_risk_publisher(
 
                     let reason = breach_reason(daily_loss, daily_loss_limit, drawdown, max_drawdown);
                     // Record the halt reason for the dashboard (first-wins: a
-                    // manual kill keeps "manual"). A kill raised elsewhere
-                    // (pre-trade check) with no breach seen here gets a
-                    // generic reason so the UI still shows HALTED.
-                    if let Some(r) = &reason {
-                        halt.record(r.clone());
-                    } else if bus.is_killed() {
-                        halt.record("kill switch triggered");
+                    // manual kill keeps "manual"; a generic reason is refined
+                    // by a specific one). A kill raised elsewhere (pre-trade
+                    // check) with no breach seen here gets a generic reason so
+                    // the UI still shows HALTED. Every change is persisted
+                    // (H-B16) before the flag is raised here.
+                    if bus.is_shutdown() {
+                        break;
                     }
-                    if reason.is_some() && !kill_alerted {
-                        kill_alerted = true;
-                        error!(daily_loss, drawdown, "risk limit breached, triggering kill switch");
-                        bus.trigger_kill_switch();
-                        bus.set_run_mode(RunMode::Killed).await;
-                        let _ = bus.alert_tx.send(Alert {
-                            severity: AlertSeverity::Critical,
-                            kind: AlertKind::RiskWarning,
-                            venue: None,
-                            message: "Daily loss / drawdown limit breached — KILL".to_string(),
-                            timestamp: Utc::now(),
-                        });
+                    if let Some(r) = &reason {
+                        if halt.record(r.clone()) {
+                            if let Err(err) = halt.persist().await {
+                                error!(error = %err, "kill reason NOT persisted");
+                            }
+                        }
+                        if !bus.is_killed() {
+                            error!(daily_loss, drawdown, "risk limit breached, triggering kill switch");
+                            trip_kill(&bus, &halt, r.clone(), "Daily loss / drawdown limit breached — KILL").await;
+                        }
+                    } else if bus.is_killed() && halt.record(GENERIC_REASON) {
+                        if let Err(err) = halt.persist().await {
+                            error!(error = %err, "kill reason NOT persisted");
+                        }
                     }
                 }
             }
@@ -605,7 +761,13 @@ fn spawn_risk_publisher(
     });
 }
 
-fn spawn_health_sampler(cfg: &AppConfig, bus: &Bus, clients: &HashMap<Venue, Arc<dyn VenueClient>>) {
+fn spawn_health_sampler(
+    cfg: &AppConfig,
+    bus: &Bus,
+    clients: &HashMap<Venue, Arc<dyn VenueClient>>,
+    halt: HaltState,
+) {
+    let all_down_kill = Duration::from_secs(cfg.risk.all_venues_down_kill_secs);
     let interval_secs = cfg.health.snapshot_interval_secs.max(1);
     let stale_ms = cfg.market_data.stale_threshold_ms;
     let clients = clients.clone();
@@ -616,6 +778,7 @@ fn spawn_health_sampler(cfg: &AppConfig, bus: &Bus, clients: &HashMap<Venue, Arc
         let mut timer = tokio::time::interval(Duration::from_secs(interval_secs));
         let mut last_update: HashMap<Venue, chrono::DateTime<Utc>> = HashMap::new();
         let mut update_counts: HashMap<Venue, u64> = HashMap::new();
+        let mut all_down = AllVenuesDown::new(all_down_kill);
 
         loop {
             if bus.is_shutdown() {
@@ -628,6 +791,7 @@ fn spawn_health_sampler(cfg: &AppConfig, bus: &Bus, clients: &HashMap<Venue, Arc
                 }
                 _ = timer.tick() => {
                     let now = Utc::now();
+                    let mut down_count = 0_usize;
                     for venue in [Venue::Binance, Venue::Coinbase, Venue::Kraken] {
                         #[allow(clippy::cast_sign_loss)]
                         let age_ms = last_update
@@ -640,6 +804,7 @@ fn spawn_health_sampler(cfg: &AppConfig, bus: &Bus, clients: &HashMap<Venue, Arc
                         } else {
                             VenueStatus::Down
                         };
+                        down_count += usize::from(status == VenueStatus::Down);
                         let latency_ms = clients.get(&venue).map(|client| client.latency_p50_ms());
                         #[allow(clippy::cast_precision_loss)]
                         let update_rate = update_counts
@@ -652,6 +817,13 @@ fn spawn_health_sampler(cfg: &AppConfig, bus: &Bus, clients: &HashMap<Venue, Arc
                             update_rate,
                             timestamp: now,
                         });
+                    }
+                    // R-13: every venue Down for > N s halts trading (persisted).
+                    if let Some(reason) = all_down.observe(std::time::Instant::now(), down_count == 3) {
+                        if !bus.is_killed() && !bus.is_shutdown() {
+                            error!(%reason, "all venues down, triggering kill switch");
+                            trip_kill(&bus, &halt, reason, "All venues down - KILL").await;
+                        }
                     }
                 }
             }

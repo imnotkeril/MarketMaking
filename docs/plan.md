@@ -182,7 +182,7 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: cargo test/clippy -D green; tests: held bid after a gap is never above best ask; Place at 3000 with book 1999/2001 rejected; order exactly at the collar passes
 
-- [ ] H-B16 · BE · Persistent kill switch and automatic triggers (R-06, R-13; G2). On any kill write {reason, at} to a durable store (DB row or file on a volume) before cancel-all; at startup load it before spawning quoting/router and stay Killed until a PIN-gated clear-kill control action; add kill on all venues Down > N s. Watcher repeats cancel_all until every venue reports 0 open orders (R-12).
+- [x] H-B16 · BE · Persistent kill switch and automatic triggers (R-06, R-13; G2). On any kill write {reason, at} to a durable store (DB row or file on a volume) before cancel-all; at startup load it before spawning quoting/router and stay Killed until a PIN-gated clear-kill control action; add kill on all venues Down > N s. Watcher repeats cancel_all until every venue reports 0 open orders (R-12).
   owner: backend-dev · model: sonnet · depends: H-R1
   owns: crates/bot_core/src/main.rs, crates/bot_core/src/bus.rs, crates/bot_core/src/risk/kill_switch.rs, crates/dashboard_api/src/rest_handlers.rs, crates/dashboard_api/src/halt.rs, migrations/**
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
