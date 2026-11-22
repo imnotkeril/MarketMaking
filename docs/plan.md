@@ -261,7 +261,7 @@ Run in order; `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . 
   owner: reviewer · model: opus · owns: docs/REVIEW.md
   uses: [skill:verification-before-completion]
   check: docs/REVIEW.md per-gate pass/fail with file:line; every fail becomes a new H-task here
-- [ ] H-Q1 · QA · Router step 7 on paper: tier-A tests on the order path, fault injection (stale feed, disconnect, clock skew, restart mid-order), property test "position never exceeds limit", paper soak with a parity note (paper fills are optimistic: no queue position), recovery drills (kill, restart, restore).
+- [x] H-Q1 · QA · Router step 7 on paper: tier-A tests on the order path, fault injection (stale feed, disconnect, clock skew, restart mid-order), property test "position never exceeds limit", paper soak with a parity note (paper fills are optimistic: no queue position), recovery drills (kill, restart, restore).
   owner: qa-tester · model: sonnet · owns: docs/QA.md, crates/**/tests
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: docs/QA.md counts pasted, verdict GREEN only with zero open tier-A issues
