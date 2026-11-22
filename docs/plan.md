@@ -136,4 +136,41 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
 - [x] H-B7b · BE · Steady-state fills were still ~0 after H-B7 (only startup sweeps). Root causes: (1) Coinbase `market_trades.side` is the maker side (verified live: BUY prints at best bid, SELL at best ask) but was used as the aggressor, so Coinbase prints could never reach our quotes; (2) `plan_requote` re-centred both sides on every size change, and regime flips change `size_mult` every ~10 s, resetting the passive side. Fixed: Coinbase side mapped maker→aggressor; a size change re-sends at the passive prices. 198 tests, clippy -D green.
 - [x] H-B9 · BE · Risk kill fired spuriously once fills flowed. (1) DrawdownTracker started at equity 0 (no capital): equity +$0.1 then −$0.05 → drawdown 150% → KILL (seen: drawdown=8.24, daily_loss=$0.04). (2) `check_order` marked inventory at mid=0 when the venue book was not yet known (startup cancels): restored long 0.02175 BTC → "daily loss" $1303 → KILL at boot. Fixed: `risk.capital_usd` (default 10000) is the equity base; inventory is marked at the last known mid (else avg_entry) when mid is unknown. 2 regression tests.
 - [x] H-B10 · BE · Inventory skew had the wrong sign (code followed SPEC §8.2, which contradicts §5.4): short moved both quotes DOWN, so asks sat 16-19 bps below the market, every buy print filled them, the short grew (612 SELL / 0 BUY in 10 min, both bots ran to the position limit). Fixed to §5.4 (`bid/ask = mid ∓ half − skew`, Avellaneda-Stoikov direction) and post-only quotes are clamped to never cross the touch (join best bid/ask). 202 tests, clippy -D green.
-- [ ] H-B8 · BE · Publish current drawdown (fraction of peak equity) in the position WS message so Inventory & Risk can show utilisation instead of the configured limit only.
+- [ ] H-V2 · QA · Dashboard shows the now-flowing fills for ETH and BTC: Fills Feed rows, P&L moves, Print Chart fill triangles, Inventory net ≠ 0; headless screenshot at 1600 to docs/screenshots/.
+  owner: qa-tester · model: sonnet · owns: docs/screenshots/
+  uses: [skill:verification-before-completion]
+  check: psql `select symbol, side, count(*) from fills where ts > now() - interval '10 minutes' group by 1,2` shows BUY+SELL both pairs; screenshot shows them in the panels
+- [ ] H-B8 · BE+FE · Publish current drawdown (fraction of peak equity) in the position WS message so Inventory & Risk can show utilisation instead of the configured limit only.
+  owner: backend-dev then frontend-dev · model: sonnet
+  owns: crates/bot_core/src/main.rs (spawn_risk_publisher), crates/bot_core/src/risk/manager.rs, crates/shared_core/src/types/fill.rs (PositionState), crates/dashboard_api/src/serializers.rs, dashboard/types/index.ts, dashboard/components/panels/InventoryRisk.tsx
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: BE + FE checks; WS contract serializers.rs ↔ types/index.ts in sync; tile shows drawdown / max_drawdown_pct
+
+## Workflow close-out (router finance/trading-live steps 6-9, then repo-polish)
+Run in order; `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --task <id>` before each. Paper only: the release step (live rollout, G6) is NOT reached; the project ends "paper-ready".
+
+- [ ] H-U1 · USER · Decisions the user signs in chat (agents propose, never decide; router absolute rule 6):
+  (1) risk limits table per pair: `risk.capital_usd` 10000 (proposed in H-B9), daily loss 200 USD, max drawdown 20%, max position 2.0 base units — NOTE the BTC bot shares config/config.yaml, so it runs 2.0 BTC max (~$120k) and 0.65 BTC base quote size against $10k capital; propose per-pair values;
+  (2) inventory skew sign: SPEC §8.2 text contradicts §5.4; §5.4 implemented (H-B10) — confirm, and allow correcting §8.2 in docs/SPEC.md;
+  (3) yes for the H-V1 kill/restart test on the running bots.
+  owner: orchestrator (asks) · check: user's answers quoted in docs/STATE.md
+- [ ] H-R1 · REVIEW · Router step 6, adversarial review of the order path and risk layer after H-B7..H-B10: try to produce a double-send, a crossing/off-market quote, a position over limit, a trade while halted, a missed or spurious kill. Check G1 (price collar vs mark is missing; only a touch clamp exists), G2 (kill persists across restart?), G8 (Docker clock ~8 s behind exchange; stale check uses exchange ts).
+  owner: reviewer · model: opus · owns: docs/REVIEW.md
+  uses: [skill:verification-before-completion]
+  check: docs/REVIEW.md per-gate pass/fail with file:line; every fail becomes a new H-task here
+- [ ] H-Q1 · QA · Router step 7 on paper: tier-A tests on the order path, fault injection (stale feed, disconnect, clock skew, restart mid-order), property test "position never exceeds limit", paper soak with a parity note (paper fills are optimistic: no queue position), recovery drills (kill, restart, restore).
+  owner: qa-tester · model: sonnet · owns: docs/QA.md, crates/**/tests
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: docs/QA.md counts pasted, verdict GREEN only with zero open tier-A issues
+- [ ] H-D1 · DOCS · Router step 8: docs/RUNBOOK.md (start/stop, kill switch paths, halted-state recovery, restart restore, what the bot does unattended) + root README re-verified by running every documented command in a clean clone + paper simplifications visible (T-48) + CHANGELOG.
+  owner: tech-writer · model: sonnet · owns: README.md, docs/RUNBOOK.md, CHANGELOG.md
+  uses: [skill:verification-before-completion]
+  check: each documented command's output pasted; runbook dry-run on paper
+- [ ] H-P1 · DEVOPS · Router step 9 release-prep, paper-ready only: gitleaks scan (G9), `.env.example` complete, docs/ROLLOUT.md stage ledger (stage 1 paper; no live stage), kill-switch dry-run on paper, alert route test, version bump.
+  owner: devops · model: sonnet · owns: docs/RELEASE.md, docs/ROLLOUT.md
+  uses: [skill:ship-local, skill:verification-before-completion]
+  check: checklist ticked with evidence; gitleaks clean
+- [ ] H-G1 · DEVOPS · GitHub polish (process/release.md step 7; repo already on GitHub) via routers/tasks/repo-polish.md: audit → polish → audit. Every push / PR / merge / release / repo-settings change needs its own user yes.
+  owner: devops + tech-writer · model: sonnet · owns: README.md, docs/img/, community files, CHANGELOG.md
+  uses: [skill:repo-polish, skill:verification-before-completion]
+  check: `node E:/Main/Dev/coding-brain/scripts/repo-audit.mjs --project .` 0 FAIL

@@ -1,40 +1,40 @@
 # Handoff
 status: active
 date: 2026-11-22
-from-chat-tokens: 245000
+from-chat-tokens: 300000
 
 ## Goal
-Hardening sprint of the MM bot (Rust paper market maker + Next.js terminal): make it work, look like docs/reference, and actually trade on paper. Paper only, never live.
+Bring the MM bot (Rust paper market maker + Next.js terminal) through the coding-brain workflow to "paper-ready": finish the hardening sprint, then router finance/trading-live steps 6-9 (review, qa, docs, release-prep) and repo-polish. Paper only, never live.
 
 ## State
-- Done this chat: H-B7b (steady-state fills: Coinbase maker-side parse + no re-centre on size change), H-B9 (spurious risk kills: capital base + last-known-mid marking), H-B10 (skew sign per SPEC 5.4 + never cross the touch). Bots now quote two-sided around the market; positions converged to ~+0.2 on both pairs.
-- Running: full Docker stack (`docker compose up -d`), both bots Up and trading on paper, dashboard on http://localhost:3300.
-- Branch/commit: develop @ see `git log -1`, tree clean; pushed to origin up to 136f4f0 (user yes), later commits local.
+- Done: hardening sprint H-B0..H-B10 + H-F1..H-F6; bots trade two-sided on paper (fills flow, positions ~+0.2 both pairs, no spurious kills). The last three fixes (H-B7b, H-B9, H-B10) were done OUTSIDE the workflow (no debug router, step-brief, reviewer or user yes on the capital default) - that is why H-R1 and H-U1 exist.
+- Running: full Docker stack, both bots Up on paper, dashboard http://localhost:3300 (admin / PIN 000000).
+- Branch/commit: develop, tree clean; origin has develop @ 136f4f0 (user yes), later docs commits local. coding-brain repo: known-traps commit d0ffd06 local, not pushed.
 
 ## Decisions
-- Inventory skew is SUBTRACTED (SPEC 5.4, Avellaneda-Stoikov). SPEC 8.2 text says the opposite and is economically wrong; the ТЗ file was not edited - tell the user.
-- Post-only quotes are clamped to the touch (bid <= best bid, ask >= best ask) because |skew| can exceed the half-spread.
-- `risk.capital_usd` = 10000 (paper notional, serde default) is the equity base for daily loss and drawdown. With it, max_drawdown 20% ($2000) binds far later than daily loss $200 - user may want to tune.
-- A regime size change re-sends at the passive prices; only max_quote_life_ms (30 s) re-centres.
+- The rest of the work goes strictly through the workflow: `/dev-team` with router finance/trading-live, tasks from docs/plan.md "Workflow close-out", step-brief before each task, the owner agent and model named in the task block.
+- Skew implemented per SPEC 5.4 (H-B10); 8.2 text is wrong but user-owned - H-U1 asks.
+- `risk.capital_usd` 10000 is only a PROPOSAL until the user signs the limits table (H-U1).
 
 ## Next
-1. Open http://localhost:3300 (password admin, PIN 000000) and confirm Fills Feed, P&L, Print Chart triangles and Inventory show the flowing fills for ETH and BTC; fix any panel that stays empty.
-2. H-B8: add current drawdown fraction to the position WS message (crates/dashboard_api/src/serializers.rs PositionDto <-> dashboard/types/index.ts), source it from the risk publisher (main.rs spawn_risk_publisher already computes `drawdown` each second), show utilisation (drawdown / max_drawdown_pct) in the Max Drawdown tile of dashboard/components/panels/InventoryRisk.tsx.
-3. Ask the user: yes for the H-V1 kill/restart test on running bots (KILL via PIN on bot-btc, restart, confirm P&L/fills restored).
+1. Run `/dev-team` (it resumes from docs/STATE.md), then `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --task H-U1` and ask the user the H-U1 questions in one message (limits table per pair incl. the BTC-units problem, SPEC 8.2 vs 5.4, yes for the kill/restart test).
+2. While waiting: H-V2 (qa-tester) then H-B8 (backend-dev → frontend-dev), each with its step-brief, check, plan tick, STATE line, local commit.
+3. H-R1 adversarial review (agent reviewer, opus) of the order path and risk layer → docs/REVIEW.md; fails become new H-tasks; then H-V1 remainder → H-Q1 → H-D1 → H-P1 → H-G1 in plan order.
 
 ## Open questions
-- User yes needed: kill/restart test on running bots. Each further push needs its own yes.
-- Tell user: SPEC 8.2 skew text contradicts 5.4 (implemented 5.4); capital_usd 10000 default OK?
+- H-U1: limits table per pair (BTC bot shares config/config.yaml: max position 2.0 BTC ≈ $120k and 0.65 BTC base quote vs $10k capital).
+- H-U1: correct SPEC 8.2 skew text? yes for kill/restart test on running bots?
+- Every further push / PR / merge / release needs its own user yes.
 
 ## Traps
-- Paper fill model has no queue position: a bid joined at the touch fills on every sell print (1635 BTC prints while buying back a short). Optimistic; known limitation.
-- Docker VM clock ~8 s behind exchange timestamps; quoting stale check uses exchange ts so age clamps to 0.
-- Regime flips TRENDING/CHAOTIC/RANGING about every 10 s (no hysteresis) - not fixed.
-- PowerShell `git commit -F -` with a here-string does not pipe; write the message to a scratch file and pass its path.
+- Do not work straight from this Next list without `/dev-team` + step-brief: that is exactly the trap this chat fell into (now in known-traps.md, Process).
+- Paper fill model has no queue position: a bid at the touch fills on every sell print; do not read paper PnL as proof.
+- Docker VM clock ~8 s behind exchange timestamps; stale check uses exchange ts (H-R1 checks G8).
+- PowerShell `git commit -F -` with a here-string does not pipe; write the message to a scratch file.
 - Built-in browser pane is hidden and crops screenshots: use a headless Chrome CDP script (login via POST /api/login, seed localStorage mm_bot_jwt / mm_bot_pair).
-- Do not run `npm run build` while `next dev` uses the same .next.
 - Auto-mode blocks acting on running bots (kill API) without an explicit user yes.
 
 ## Verify
 - `cargo test --workspace` (202 pass) and `cargo clippy --workspace --all-targets -- -D warnings`
-- `docker compose exec -T timescaledb psql -U mm_bot -d mm_bot -c "select symbol, side, count(*) from fills where ts > now() - interval '10 minutes' group by 1,2"` shows BUY and SELL for both pairs
+- `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --task H-R1` prints a brief with no MISSING ids
+- `docker compose ps` shows bot and bot-btc Up

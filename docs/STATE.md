@@ -1,7 +1,7 @@
 # STATE — MM Bot
 
 Append-only progress log. One line per completed step: `- [x] <phase>/<task id> <what> — <check evidence>`. Next work = first item below "Next".
-On a rate-limit cut or new session: read this file, then `docs/plan.md` (section "Hardening sprint"), continue with "Next".
+On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live), read this file, then `docs/plan.md` (sections "Hardening sprint" and "Workflow close-out"), run `step-brief.mjs --task <id>` and continue with "Next".
 
 ## Log
 - [x] pre-brain build (June 2026): Rust engine + paper venue + dashboard_api + Next.js dashboard, 8 pages (see `STATUS.md` history)
@@ -24,7 +24,11 @@ On a rate-limit cut or new session: read this file, then `docs/plan.md` (section
 - [x] H-B10 skew sign (2026-11-22): code followed SPEC §8.2 (contradicts §5.4) → short pushed quotes down, asks 16-19 bps under the market, runaway selling to the position limit. Fixed to §5.4 + never-cross-the-touch clamp; 202 tests / clippy -D green. SPEC §8.2 text is wrong (user's ТЗ, not edited)
 - note: docker VM clock ~8 s behind exchange timestamps (kill logged 09:35:14, fill exchange-ts 09:35:22); quoting stale check uses exchange ts → age clamps to 0
 
-## Next
-- [ ] Confirm dashboard http://localhost:3300 shows the now-flowing fills: Fills Feed, P&L, Print Chart triangles, Inventory (positions ~+0.2 both pairs)
-- [ ] H-B8 drawdown fraction in position WS message + utilisation tile (now meaningful: capital base from H-B9)
-- [ ] User decision: allow kill + restart test on the running bots (H-V1 remainder, now meaningful with fills). develop pushed to origin 2026-11-22 (user yes) @ 136f4f0
+- [x] process gap (2026-11-22): H-B7b/H-B9/H-B10 were done outside the workflow (no debug router, no step-brief, no reviewer, capital default chosen without the user). Recorded in coding-brain known-traps.md (commit d0ffd06, local); plan.md got "Workflow close-out" tasks with owner/owns/model/uses/check. develop pushed to origin @ 136f4f0 (user yes)
+
+## Next (in plan.md order; step-brief before each)
+- [ ] H-U1 user decisions: risk limits table per pair (capital_usd 10000 proposed; BTC bot runs ETH-sized limits in BTC units), SPEC §8.2 vs §5.4 skew, yes for kill/restart test
+- [ ] H-V2 dashboard shows flowing fills (qa-tester)
+- [ ] H-B8 drawdown in position WS message + Inventory tile (backend-dev → frontend-dev)
+- [ ] H-R1 adversarial review of order path + risk layer (reviewer, opus) → docs/REVIEW.md
+- [ ] H-V1 remainder kill/restart after the user's yes; then H-Q1 qa → H-D1 docs → H-P1 release-prep (paper-ready) → H-G1 repo-polish
