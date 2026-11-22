@@ -305,14 +305,36 @@ export function RollingSharpe() {
 
 export function PnlWaterfall() {
   const pnl = usePnlStore((s) => s.current);
+  const fees = pnl?.fees_paid ?? 0;
+  // Backend (risk/pnl.rs): every component is already SIGNED (negative = loss) and
+  //   net = spread_capture + inventory_risk + adverse_selection,
+  // because adverse_selection = realized - spread_capture - fees already contains the
+  // fees. To show Fees as its own row without counting them twice, Adverse Sel. is
+  // shown ex-fees (= realized - spread_capture). Then the four rows sum to Net.
   const rows = [
     { label: "Gross Spread", value: pnl?.spread_capture ?? 0 },
-    { label: "Fees", value: -(pnl?.fees_paid ?? 0) },
-    { label: "Inventory", value: -(pnl?.inventory_risk ?? 0) },
-    { label: "Adverse Sel.", value: -(pnl?.adverse_selection ?? 0) },
+    { label: "Fees", value: -fees },
+    { label: "Inventory", value: pnl?.inventory_risk ?? 0 },
+    { label: "Adverse Sel.", value: (pnl?.adverse_selection ?? 0) + fees },
   ];
   const net = pnl?.net ?? 0;
-  const maxAbs = Math.max(1, ...rows.map((r) => Math.abs(r.value)), Math.abs(net));
+  const maxAbs = Math.max(1e-9, ...rows.map((r) => Math.abs(r.value)), Math.abs(net));
+
+  // Diverging bars from a centre zero line; right = profit, left = loss; 2px minimum when non-zero.
+  const bar = (v: number, tone: string) => {
+    const w = v === 0 ? 0 : Math.max(2, (Math.abs(v) / maxAbs) * 50);
+    return (
+      <div className="flex-1 h-4 relative">
+        <div className="absolute top-0 bottom-0 left-1/2 w-px bg-bg-border" />
+        {v !== 0 && (
+          <div
+            className={cn("absolute top-0 bottom-0 rounded-sm", tone)}
+            style={v > 0 ? { left: "50%", width: `${w}%` } : { right: "50%", width: `${w}%` }}
+          />
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className="panel">
@@ -321,17 +343,13 @@ export function PnlWaterfall() {
         {rows.map((r) => (
           <div key={r.label} className="flex items-center gap-2">
             <span className="w-28 text-text-secondary shrink-0">{r.label}</span>
-            <div className="flex-1 h-4 relative">
-              <div className={cn("absolute top-0 bottom-0 rounded-sm", r.value >= 0 ? "bg-buy/60 left-0" : "bg-sell/60 left-0")} style={{ width: `${(Math.abs(r.value) / maxAbs) * 100}%` }} />
-            </div>
+            {bar(r.value, r.value >= 0 ? "bg-buy/60" : "bg-sell/60")}
             <span className={cn("w-20 text-right", r.value >= 0 ? "text-buy" : "text-sell")}>{fmtUsd(r.value)}</span>
           </div>
         ))}
         <div className="border-t border-bg-border mt-1 pt-2 flex items-center gap-2">
           <span className="w-28 text-text-primary font-semibold shrink-0">NET P&amp;L</span>
-          <div className="flex-1 h-4 relative">
-            <div className="absolute top-0 bottom-0 rounded-sm bg-info/60 left-0" style={{ width: `${(Math.abs(net) / maxAbs) * 100}%` }} />
-          </div>
+          {bar(net, "bg-info/60")}
           <span className={cn("w-20 text-right font-semibold", net >= 0 ? "text-buy" : "text-sell")}>{fmtUsd(net)}</span>
         </div>
       </div>

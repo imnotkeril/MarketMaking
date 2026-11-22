@@ -225,7 +225,7 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   uses: [skill:verification-before-completion]
   check: docker compose config shows every published port as host_ip 127.0.0.1 (or removed for timescaledb/redis/prometheus); POSTGRES_PASSWORD and GRAFANA_PASSWORD use ${VAR:?...}; redis has requirepass or is removed; after `docker compose up -d`, `docker compose ps` shows 127.0.0.1:... only; bot still healthy (`curl localhost:8080/api/health`)
 
-- [ ] H-F9 · FE · Design review r2 P1 (docs/review/design-r2.md): D-01 TopBar never clips PAUSE, KILL, Clear kill, Net PnL or position at 375/768/1440/1600 (wrap or compact layout); D-02 ConfirmModal focus trap, focus return to opener, inert background, Esc closes; plus D-05 P&L waterfall sign check (Adverse Sel. +$81.15 green while Net -$81.22 — find root cause, fix if a bug).
+- [x] H-F9 · FE · Design review r2 P1 (docs/review/design-r2.md): D-01 TopBar never clips PAUSE, KILL, Clear kill, Net PnL or position at 375/768/1440/1600 (wrap or compact layout); D-02 ConfirmModal focus trap, focus return to opener, inert background, Esc closes; plus D-05 P&L waterfall sign check (Adverse Sel. +$81.15 green while Net -$81.22 — find root cause, fix if a bug).
   owner: frontend-dev · model: sonnet
   owns: dashboard/components/layout/TopBar.tsx, dashboard/components/layout/AppShell.tsx, dashboard/components/ui/ConfirmModal.tsx, dashboard/components/**/Waterfall* (or the P&L attribution panel), crates/dashboard_api/src/** only if D-05 is a backend sign bug
   uses: [skill:systematic-debugging, skill:verification-before-completion]

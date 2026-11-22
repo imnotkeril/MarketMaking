@@ -64,6 +64,8 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 
 - note H-F7 (2026-11-23): agent edited dashboard/lib/historyApi.ts and added docs/ops/archive-btc-pnl-snapshots-2026-11-22.sql outside owns - accepted (needed for the 5000-cap fix / archive record)
 
+- [x] build/H-F9 Design r2 P1: TopBar wraps (no clipping at 375/768/1440/1600, Net PnL/Position/PAUSE/KILL/Clear kill pinned), ConfirmModal portal + inert background + Tab trap + focus return + Esc, P&L waterfall sign fix (frontend negated already-signed backend values and double-counted fees; backend verified correct: net = spread+inventory+adverse) - tsc/lint/build green, Playwright rects in viewport, keyboard trap verified, waterfall rows sum to Net (ETH -84.87, BTC -6.59)
+
 ## Next (in plan.md order; step-brief before each)
 - [ ] review re-run (step review): reviewer + security-reviewer + design-reviewer in parallel → docs/REVIEW.md round 2
 - [ ] then H-Q1 qa → H-D1 docs → H-P1 release-prep (paper-ready) → H-G1 repo-polish

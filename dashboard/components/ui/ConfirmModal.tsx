@@ -6,6 +6,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { cn } from "@/lib/utils";
 
 interface ConfirmModalProps {
@@ -23,15 +24,42 @@ export function ConfirmModal({ open, title, description, confirmLabel, danger, o
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  // Portal host: a direct child of <body>, so every other body child can be made inert.
+  const [host, setHost] = useState<HTMLElement | null>(null);
 
   useEffect(() => {
-    if (open) {
-      setPin("");
-      setError(null);
-      setSubmitting(false);
-      setTimeout(() => inputRef.current?.focus(), 50);
+    if (!open) return;
+    setPin("");
+    setError(null);
+    setSubmitting(false);
+
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const el = document.createElement("div");
+    document.body.appendChild(el);
+    // Background inert: not focusable, not clickable, hidden from assistive tech.
+    const made: HTMLElement[] = [];
+    for (const child of Array.from(document.body.children)) {
+      if (child !== el && child instanceof HTMLElement && !child.hasAttribute("inert")) {
+        child.setAttribute("inert", "");
+        made.push(child);
+      }
     }
+    setHost(el);
+
+    return () => {
+      for (const c of made) c.removeAttribute("inert");
+      setHost(null);
+      el.remove();
+      // Return focus to the control that opened the dialog.
+      if (opener && opener.isConnected) opener.focus();
+    };
   }, [open]);
+
+  // Initial focus: the PIN input, as soon as the portal content is mounted.
+  useEffect(() => {
+    if (host) inputRef.current?.focus();
+  }, [host]);
 
   useEffect(() => {
     if (!open) return;
@@ -42,7 +70,26 @@ export function ConfirmModal({ open, title, description, confirmLabel, danger, o
     return () => window.removeEventListener("keydown", onKey);
   }, [open, onClose]);
 
-  if (!open) return null;
+  // Focus trap: Tab / Shift+Tab cycle inside the dialog.
+  const handleTrap = (e: React.KeyboardEvent) => {
+    if (e.key !== "Tab") return;
+    const nodes = dialogRef.current?.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), input:not([disabled]), [href], select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    );
+    if (!nodes || nodes.length === 0) return;
+    const first = nodes[0];
+    const last = nodes[nodes.length - 1];
+    const active = document.activeElement;
+    if (e.shiftKey && (active === first || !dialogRef.current?.contains(active))) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && (active === last || !dialogRef.current?.contains(active))) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+
+  if (!open || !host) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -66,8 +113,10 @@ export function ConfirmModal({ open, title, description, confirmLabel, danger, o
     }
   };
 
-  return (
+  return createPortal(
     <div
+      ref={dialogRef}
+      onKeyDown={handleTrap}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm"
       role="dialog"
       aria-modal="true"
@@ -119,6 +168,7 @@ export function ConfirmModal({ open, title, description, confirmLabel, danger, o
           </button>
         </div>
       </form>
-    </div>
+    </div>,
+    host,
   );
 }
