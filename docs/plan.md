@@ -243,7 +243,7 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: cargo test/clippy -D green; the two adv_r2_restart_* tests (correctness-r2.md) inverted and red before the fix; restart mid-day keeps the same daily P&L and drawdown as a continuous run
 
-- [ ] H-B22 · BE · Supervisor into the lib with tests (R-23, R-24; G2, G5). Move Supervisor/TradingTasks/trip_kill to bot_core::supervisor with injected KillStore, clients and task factory; drain order_cmd_rx before respawn; tests: persisted kill -> no trading task; kill -> row written + venues flat; clear-kill -> exactly one router/engine/reconciler; resume reconcile mismatch -> halted; drift / all-down trigger -> persisted halt; queued pre-kill Place not sent after respawn.
+- [x] H-B22 · BE · Supervisor into the lib with tests (R-23, R-24; G2, G5). Move Supervisor/TradingTasks/trip_kill to bot_core::supervisor with injected KillStore, clients and task factory; drain order_cmd_rx before respawn; tests: persisted kill -> no trading task; kill -> row written + venues flat; clear-kill -> exactly one router/engine/reconciler; resume reconcile mismatch -> halted; drift / all-down trigger -> persisted halt; queued pre-kill Place not sent after respawn.
   owner: backend-dev · model: opus · depends: H-B20
   owns: crates/bot_core/src/supervisor.rs (new), crates/bot_core/src/lib.rs, crates/bot_core/src/main.rs, crates/bot_core/src/bus.rs
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]

@@ -120,6 +120,16 @@ impl OrderCmdReceiver {
     pub fn try_recv(&mut self) -> Result<OrderCmd, mpsc::error::TryRecvError> {
         self.0.try_recv()
     }
+
+    /// Discards every queued command; returns how many (R-24). Call only
+    /// while no consumer is running.
+    pub fn drain(&mut self) -> usize {
+        let mut dropped = 0;
+        while self.try_recv().is_ok() {
+            dropped += 1;
+        }
+        dropped
+    }
 }
 
 /// Receiving half of the never-drop fill-persistence pipe. Held by exactly
@@ -310,6 +320,19 @@ mod tests {
         // a second consumer (respawned router) reads the same pipe
         bus.order_cmd_tx.send(OrderCmd::CancelAllVenue(Venue::Kraken)).await.expect("send");
         assert!(matches!(kept.recv().await, Some(OrderCmd::CancelAllVenue(Venue::Kraken))));
+    }
+
+    #[tokio::test]
+    async fn should_discard_every_queued_command_when_drained() {
+        use shared_core::types::Venue;
+
+        let (bus, mut order_cmd_rx, _fill_persist_rx) = Bus::new();
+        for venue in [Venue::Binance, Venue::Kraken] {
+            bus.order_cmd_tx.send(OrderCmd::CancelAllVenue(venue)).await.expect("send");
+        }
+        assert_eq!(order_cmd_rx.drain(), 2);
+        assert!(order_cmd_rx.try_recv().is_err(), "queue empty after drain");
+        assert_eq!(order_cmd_rx.drain(), 0);
     }
 
     #[tokio::test]

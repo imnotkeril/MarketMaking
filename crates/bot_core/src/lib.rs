@@ -15,3 +15,4 @@ pub mod restore;
 pub mod risk;
 pub mod routing;
 pub mod signals;
+pub mod supervisor;
