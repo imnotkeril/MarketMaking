@@ -295,6 +295,7 @@ fn fmt_decimal(d: Decimal) -> String {
 impl VenueClient for CoinbaseLiveClient {
     async fn place_limit_order(
         &self,
+        client_order_id: uuid::Uuid,
         side: Side,
         size: Decimal,
         price: Decimal,
@@ -312,9 +313,8 @@ impl VenueClient for CoinbaseLiveClient {
             Side::Buy => "BUY",
             Side::Sell => "SELL",
         };
-        let client_order_id = uuid::Uuid::new_v4().to_string();
         let body = serde_json::json!({
-            "client_order_id": client_order_id,
+            "client_order_id": client_order_id.to_string(),
             "product_id": self.product_id,
             "side": side_str,
             "order_configuration": {

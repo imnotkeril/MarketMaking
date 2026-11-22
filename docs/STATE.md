@@ -55,6 +55,7 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 
 - [x] decision (2026-11-22): P2 tasks H-B17..H-B19 - user: "Да, делай P2"
 - [x] build/H-B17 restore position across UTC days (seed_carryover, RestoredState) + startup reconcile halts on unknown venue orders (startup and clear-kill resume) — red-run on stubs, 221 bot_core tests + clippy green
+- [x] build/H-B18 client_order_id passed to venues (paper dup-reject, live clientOrderId/cl_ord_id) + order_events log (migration 010; CREATED before venue call, ACK/REJECT reason/CANCEL; throttled reject alerts) - red-run then 229 bot_core + 36 shared_core tests, clippy green
 
 ## Next (in plan.md order; step-brief before each)
 - [ ] H-F8 dashboard clear-kill button (follow-up of H-B16; REST /api/control/clear-kill exists)

@@ -14,6 +14,7 @@ use bot_core::bus::{Bus, FillPersistReceiver, OrderCmdReceiver};
 use bot_core::config::AppConfig;
 use bot_core::market_data;
 use bot_core::persistence::db;
+use bot_core::persistence::order_events::{OrderEventSink, PgOrderEventSink};
 use bot_core::persistence::PersistenceWriter;
 use bot_core::restore::{self, RestoredState};
 use bot_core::quoting::{QuotingEngine, QuotingEngineConfig};
@@ -105,6 +106,10 @@ async fn main() -> anyhow::Result<()> {
     //     closed (start halted) if the store is missing or unreadable.
     let kill_store: Option<Arc<dyn KillStore>> =
         pool.clone().map(|p| Arc::new(PgKillStore::new(p)) as Arc<dyn KillStore>);
+    // Order event log (G3/G10): CREATED/ACK/REJECT/CANCEL, only with a database.
+    let events: Option<Arc<dyn OrderEventSink>> = pool.clone().map(|p| {
+        Arc::new(PgOrderEventSink::new(p, cfg.trading.symbol.clone())) as Arc<dyn OrderEventSink>
+    });
     let halt = HaltState::with_store(kill_store.clone(), cfg.trading.symbol.clone());
     let startup_kill = halt::load_initial(kill_store.as_ref(), &cfg.trading.symbol).await;
     let started_halted = startup_kill.is_some();
@@ -137,7 +142,7 @@ async fn main() -> anyhow::Result<()> {
         startup_reconcile(&clients, &HashSet::new()).await.err()
     };
     let trading = (!started_halted && mismatch.is_none())
-        .then(|| TradingTasks::spawn(&cfg, &bus, order_cmd_rx.clone(), &clients, &restored));
+        .then(|| TradingTasks::spawn(&cfg, &bus, order_cmd_rx.clone(), &clients, &restored, events.clone()));
     if let Some(reason) = mismatch {
         error!(%reason, "startup reconciliation failed: halting before the first quote");
         trip_kill(&bus, &halt, reason, "Startup reconciliation mismatch - KILL").await;
@@ -177,6 +182,7 @@ async fn main() -> anyhow::Result<()> {
             pool: pool.clone(),
             clients: clients.clone(),
             order_cmd_rx,
+            events,
         }
         .run(trading),
     );
@@ -515,6 +521,7 @@ impl TradingTasks {
         order_cmd_rx: OrderCmdReceiver,
         clients: &HashMap<Venue, Arc<dyn VenueClient>>,
         restored: &RestoredState,
+        events: Option<Arc<dyn OrderEventSink>>,
     ) -> Self {
         let quoting = tokio::spawn(
             QuotingEngine::new(
@@ -529,16 +536,17 @@ impl TradingTasks {
             .run(),
         );
         let risk = build_risk_manager(cfg, bus, restored);
-        let router = tokio::spawn(
-            Router::new(
-                bus.clone(),
-                order_cmd_rx,
-                risk,
-                clients.clone(),
-                cfg.market_data.stale_threshold_ms,
-            )
-            .run(),
+        let mut router = Router::new(
+            bus.clone(),
+            order_cmd_rx,
+            risk,
+            clients.clone(),
+            cfg.market_data.stale_threshold_ms,
         );
+        if let Some(sink) = events {
+            router = router.with_event_sink(sink);
+        }
+        let router = tokio::spawn(router.run());
         let reconciler = tokio::spawn(
             Reconciler::new(
                 bus.clone(),
@@ -573,6 +581,7 @@ struct Supervisor {
     pool: Option<sqlx::PgPool>,
     clients: HashMap<Venue, Arc<dyn VenueClient>>,
     order_cmd_rx: OrderCmdReceiver,
+    events: Option<Arc<dyn OrderEventSink>>,
 }
 
 impl Supervisor {
@@ -651,6 +660,7 @@ impl Supervisor {
                         self.order_cmd_rx.clone(),
                         &self.clients,
                         &state,
+                        self.events.clone(),
                     ));
                     self.bus.set_run_mode(RunMode::Running).await;
                     info!(carryover = state.carryover.len(), today = state.today.len(), "kill cleared: trading resumed");

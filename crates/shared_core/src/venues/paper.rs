@@ -159,6 +159,9 @@ pub struct PaperVenueClient {
     /// background task; `None` until the first book arrives. Used to reject
     /// post-only orders that would cross, as a real venue does.
     touch: Arc<std::sync::Mutex<Option<(Decimal, Decimal)>>>,
+    /// Client order ids already used on this venue; a reused id is rejected
+    /// like a real venue does (G3 idempotency).
+    used_client_ids: Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
 }
 
 impl PaperVenueClient {
@@ -206,6 +209,7 @@ impl PaperVenueClient {
             trade_rx_template: trade_rx.resubscribe(),
             latency_tracker: Arc::new(LatencyTracker::default()),
             touch: Arc::new(std::sync::Mutex::new(None)),
+            used_client_ids: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         };
 
         client.spawn_fill_matcher(trade_rx);
@@ -387,6 +391,7 @@ impl VenueClient for PaperVenueClient {
     #[instrument(skip(self), fields(venue = %self.venue))]
     async fn place_limit_order(
         &self,
+        client_order_id: Uuid,
         side: Side,
         size: Decimal,
         price: Decimal,
@@ -420,6 +425,17 @@ impl VenueClient for PaperVenueClient {
                     message: format!("post-only {side:?} at {price} would cross the book {best_bid}/{best_ask}"),
                 });
             }
+        }
+
+        let fresh = self
+            .used_client_ids
+            .lock()
+            .map_or(false, |mut ids| ids.insert(client_order_id));
+        if !fresh {
+            return Err(BotError::VenueError {
+                venue: self.venue,
+                message: format!("duplicate client_order_id {client_order_id}"),
+            });
         }
 
         let order_id = Uuid::new_v4().to_string();
@@ -608,16 +624,31 @@ mod tests {
         }
 
         // buy at/through the best ask and sell at/through the best bid cross
-        assert!(client.place_limit_order(Side::Buy, dec!(1), dec!(2001), true).await.is_err());
-        assert!(client.place_limit_order(Side::Buy, dec!(1), dec!(2005), true).await.is_err());
-        assert!(client.place_limit_order(Side::Sell, dec!(1), dec!(1999), true).await.is_err());
-        assert!(client.place_limit_order(Side::Sell, dec!(1), dec!(1990), true).await.is_err());
+        assert!(client.place_limit_order(uuid::Uuid::new_v4(), Side::Buy, dec!(1), dec!(2001), true).await.is_err());
+        assert!(client.place_limit_order(uuid::Uuid::new_v4(), Side::Buy, dec!(1), dec!(2005), true).await.is_err());
+        assert!(client.place_limit_order(uuid::Uuid::new_v4(), Side::Sell, dec!(1), dec!(1999), true).await.is_err());
+        assert!(client.place_limit_order(uuid::Uuid::new_v4(), Side::Sell, dec!(1), dec!(1990), true).await.is_err());
         assert!(client.get_open_orders().await.unwrap().is_empty());
 
         // resting orders just inside the touch are accepted
-        assert!(client.place_limit_order(Side::Buy, dec!(1), dec!(2000.99), true).await.is_ok());
-        assert!(client.place_limit_order(Side::Sell, dec!(1), dec!(1999.01), true).await.is_ok());
+        assert!(client.place_limit_order(uuid::Uuid::new_v4(), Side::Buy, dec!(1), dec!(2000.99), true).await.is_ok());
+        assert!(client.place_limit_order(uuid::Uuid::new_v4(), Side::Sell, dec!(1), dec!(1999.01), true).await.is_ok());
         assert_eq!(client.get_open_orders().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn should_reject_duplicate_client_order_id_when_reused() {
+        let (client, _ob_tx, _trade_tx) = make_client(Venue::Binance);
+        let id = Uuid::new_v4();
+        client.place_limit_order(id, Side::Buy, dec!(1), dec!(2000), true).await.expect("first");
+        let err = client
+            .place_limit_order(id, Side::Buy, dec!(1), dec!(2000), true)
+            .await
+            .expect_err("duplicate must be rejected");
+        assert!(err.to_string().contains("duplicate client_order_id"), "{err}");
+        assert_eq!(client.get_open_orders().await.unwrap().len(), 1);
+        // A different id is still fine.
+        client.place_limit_order(Uuid::new_v4(), Side::Buy, dec!(1), dec!(2000), true).await.expect("fresh id");
     }
 
     #[tokio::test]
@@ -626,7 +657,7 @@ mod tests {
         let mut fill_rx = client.subscribe_fills();
 
         let order_id = client
-            .place_limit_order(Side::Buy, dec!(1.0), dec!(2978.40), true)
+            .place_limit_order(uuid::Uuid::new_v4(), Side::Buy, dec!(1.0), dec!(2978.40), true)
             .await
             .expect("place order");
 
@@ -653,7 +684,7 @@ mod tests {
         let mut fill_rx = client.subscribe_fills();
 
         let order_id = client
-            .place_limit_order(Side::Sell, dec!(1.0), dec!(2980.10), true)
+            .place_limit_order(uuid::Uuid::new_v4(), Side::Sell, dec!(1.0), dec!(2980.10), true)
             .await
             .expect("place order");
 
@@ -678,7 +709,7 @@ mod tests {
         let mut fill_rx = client.subscribe_fills();
 
         client
-            .place_limit_order(Side::Buy, dec!(2.0), dec!(2978.00), true)
+            .place_limit_order(uuid::Uuid::new_v4(), Side::Buy, dec!(2.0), dec!(2978.00), true)
             .await
             .expect("place order");
 
@@ -706,7 +737,7 @@ mod tests {
         let mut fill_rx = client.subscribe_fills();
 
         client
-            .place_limit_order(Side::Buy, dec!(1.0), dec!(2978.40), true)
+            .place_limit_order(uuid::Uuid::new_v4(), Side::Buy, dec!(1.0), dec!(2978.40), true)
             .await
             .expect("place order");
 
@@ -729,7 +760,7 @@ mod tests {
         let mut fill_rx = client.subscribe_fills();
 
         client
-            .place_limit_order(Side::Buy, dec!(1.0), dec!(2978.40), true)
+            .place_limit_order(uuid::Uuid::new_v4(), Side::Buy, dec!(1.0), dec!(2978.40), true)
             .await
             .expect("place order");
 
@@ -753,7 +784,7 @@ mod tests {
         let client_clone = Arc::clone(&client);
         let place_handle = tokio::spawn(async move {
             client_clone
-                .place_limit_order(Side::Buy, dec!(1.0), dec!(2978.40), true)
+                .place_limit_order(uuid::Uuid::new_v4(), Side::Buy, dec!(1.0), dec!(2978.40), true)
                 .await
         });
 
@@ -782,7 +813,7 @@ mod tests {
         let mut fill_rx = client.subscribe_fills();
 
         client
-            .place_limit_order(Side::Sell, dec!(1.0), dec!(2000), true)
+            .place_limit_order(uuid::Uuid::new_v4(), Side::Sell, dec!(1.0), dec!(2000), true)
             .await
             .expect("place order");
 
@@ -801,7 +832,7 @@ mod tests {
         let mut fill_rx = client.subscribe_fills();
 
         client
-            .place_limit_order(Side::Buy, dec!(1.0), dec!(2000), true)
+            .place_limit_order(uuid::Uuid::new_v4(), Side::Buy, dec!(1.0), dec!(2000), true)
             .await
             .expect("place order");
 
@@ -817,7 +848,7 @@ mod tests {
     async fn non_post_only_order_rejected() {
         let (client, _ob_tx, _trade_tx) = make_client(Venue::Binance);
         let result = client
-            .place_limit_order(Side::Buy, dec!(1.0), dec!(2000), false)
+            .place_limit_order(uuid::Uuid::new_v4(), Side::Buy, dec!(1.0), dec!(2000), false)
             .await;
         assert!(result.is_err());
     }
@@ -827,11 +858,11 @@ mod tests {
         let (client, _ob_tx, _trade_tx) = make_client(Venue::Binance);
 
         client
-            .place_limit_order(Side::Buy, dec!(1.0), dec!(2000), true)
+            .place_limit_order(uuid::Uuid::new_v4(), Side::Buy, dec!(1.0), dec!(2000), true)
             .await
             .unwrap();
         client
-            .place_limit_order(Side::Sell, dec!(1.0), dec!(2010), true)
+            .place_limit_order(uuid::Uuid::new_v4(), Side::Sell, dec!(1.0), dec!(2010), true)
             .await
             .unwrap();
 
@@ -846,7 +877,7 @@ mod tests {
     async fn latency_p50_reflects_configured_placement_latency() {
         let (client, _ob_tx, _trade_tx) = make_client(Venue::Coinbase); // 12ms
         client
-            .place_limit_order(Side::Buy, dec!(1.0), dec!(2000), true)
+            .place_limit_order(uuid::Uuid::new_v4(), Side::Buy, dec!(1.0), dec!(2000), true)
             .await
             .unwrap();
 

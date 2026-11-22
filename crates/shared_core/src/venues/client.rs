@@ -9,6 +9,7 @@
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use tokio::sync::broadcast;
+use uuid::Uuid;
 
 use crate::types::{BotError, Fill, OpenOrder, Orderbook, Side, Trade, Venue};
 
@@ -18,7 +19,9 @@ use crate::types::{BotError, Fill, OpenOrder, Orderbook, Side, Trade, Venue};
 /// `Send + Sync` for use across tokio tasks.
 #[async_trait]
 pub trait VenueClient: Send + Sync {
-    /// Places a limit order. `post_only` must be `true` in MVP (§5.5 — only
+    /// Places a limit order tagged with the caller-generated `client_order_id`
+    /// (G3: the id exists, and is persisted, before this call; live venues
+    /// receive it as their client order id). `post_only` must be `true` in MVP (§5.5 — only
     /// post-only orders are supported; live venues would reject
     /// `post_only: false` would-cross orders, but that rejection path is
     /// out of scope per SPEC §2.6).
@@ -28,6 +31,7 @@ pub trait VenueClient: Send + Sync {
     /// `order_id`.
     async fn place_limit_order(
         &self,
+        client_order_id: Uuid,
         side: Side,
         size: Decimal,
         price: Decimal,

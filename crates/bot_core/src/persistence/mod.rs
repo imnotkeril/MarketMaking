@@ -4,6 +4,7 @@
 //! the MVP single-process wiring (ADR-002).
 
 pub mod db;
+pub mod order_events;
 pub mod redis;
 pub mod repositories;
 

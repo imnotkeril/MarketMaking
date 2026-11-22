@@ -197,7 +197,7 @@ mod tests {
     async fn should_halt_startup_reconcile_when_venue_holds_unknown_order() {
         let client = make_client(Venue::Binance);
         let id = client
-            .place_limit_order(Side::Buy, dec!(1), dec!(2000), true)
+            .place_limit_order(uuid::Uuid::new_v4(), Side::Buy, dec!(1), dec!(2000), true)
             .await
             .unwrap();
         let mut clients = HashMap::new();
@@ -213,7 +213,7 @@ mod tests {
     async fn should_pass_startup_reconcile_when_open_order_is_known() {
         let client = make_client(Venue::Binance);
         let id = client
-            .place_limit_order(Side::Buy, dec!(1), dec!(2000), true)
+            .place_limit_order(uuid::Uuid::new_v4(), Side::Buy, dec!(1), dec!(2000), true)
             .await
             .unwrap();
         let mut clients = HashMap::new();

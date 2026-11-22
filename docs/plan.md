@@ -194,7 +194,7 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: cargo test/clippy -D green; test: fills before and after midnight restore the full position; injected mismatch halts
 
-- [ ] H-B18 · BE · Client order ids and order event log (R-11, R-15; G3, G10). place_limit_order takes the client_order_id; router persists CREATED before send and ACK/REJECT(reason)/CANCEL after; rejects visible on the dashboard alerts.
+- [x] H-B18 · BE · Client order ids and order event log (R-11, R-15; G3, G10). place_limit_order takes the client_order_id; router persists CREATED before send and ACK/REJECT(reason)/CANCEL after; rejects visible on the dashboard alerts.
   owner: backend-dev · model: sonnet · depends: H-R1
   owns: crates/shared_core/src/venues/**, crates/bot_core/src/routing/router.rs, crates/bot_core/src/persistence/**, migrations/**
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
