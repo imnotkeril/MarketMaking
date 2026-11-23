@@ -4,6 +4,20 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+Sprint S1 "measure first" (2026-11-23).
+
+### Added
+- Realized P&L on every closing fill (`FillPnlTracker`), FIFO backfill script, arrival sequence `fills.seq` (migrations 013, 016).
+- Markouts at 1/5/30/60 s (`fill_markouts`) and edge / adverse selection / inventory / fees attribution; `/api/history/markouts`, `/api/history/attribution`; P&L edge waterfall and Microstructure markout curve + adverse-share KPI.
+- Market-data recorder: trades and top-20 books per venue (`md_trades`, `md_book`, migration 015).
+- Data lifecycle: compression and retention policies, batched `order_events` prune (7 days), daily `pg_dump` backup service (migration 014, `scripts/backup.sh`).
+- Halted / paused banners, disabled controls while halted, warm-up and minimum-sample states in the dashboard.
+
+### Changed
+- `cargo update`: RustSec advisories 21 -> 2 (both lockfile-only); pyo3 0.29.
+- Empty cancel-all no longer writes CANCEL rows (R-32).
+- README screenshots and banner re-shot from the running app.
+
 ## [0.2.0] - 2026-11-23
 
 Hardening sprint and review fixes (2026-11-22 to 2026-11-23). State at the end: paper-ready, not live-ready (no testnet run, no 14-day paper stage, no backtest-live parity; paper fills are optimistic because there is no queue position). QA verdict paper-ready, CONDITIONAL (R-09 waiver pending); 377 tests passed at release-prep: `cargo test --workspace` 377 passed, clippy `-D warnings`, dashboard `tsc` / `next lint` / `next build` clean (`docs/QA.md`).

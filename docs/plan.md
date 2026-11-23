@@ -324,7 +324,7 @@ Chosen by the orchestrator: the owner was away and asked agents to proceed; orde
   owns: docs/img/**, README.md (images section only)
   uses: [skill:verification-before-completion]
   check: every PNG viewed: filled charts, no cropped panels; README renders the new images
-- [ ] S1-R1 · BE+FE · Fix sprint S1 review findings (docs/review/s1-review.md): S1R-01 persist an arrival sequence on fills and order restore + backfill by it; S1R-02 attribution aggregates in SQL (no LIMIT truncation); S1R-03 order_events prune by index-backed batched deletes, keep_days from measured rate; S1R-04 restore spread capture with venue mid; S1R-07 no reference mid -> markout not booked as adverse; S1R-05 pause dialog text; S1R-06 TopBar ignores stale health response after pair switch.
+- [x] S1-R1 · BE+FE · Fix sprint S1 review findings (docs/review/s1-review.md): S1R-01 persist an arrival sequence on fills and order restore + backfill by it; S1R-02 attribution aggregates in SQL (no LIMIT truncation); S1R-03 order_events prune by index-backed batched deletes, keep_days from measured rate; S1R-04 restore spread capture with venue mid; S1R-07 no reference mid -> markout not booked as adverse; S1R-05 pause dialog text; S1R-06 TopBar ignores stale health response after pair switch.
   owner: backend-dev · model: sonnet · depends: S1-F13
   owns: migrations/2026*016*, crates/bot_core/src/restore.rs, crates/bot_core/src/routing/fill_pnl.rs, crates/bot_core/src/persistence/**, crates/dashboard_api/src/markouts.rs, crates/shared_core/src/math/attribution.rs, scripts/backfill_fill_pnl.sql, dashboard/components/layout/TopBar.tsx, dashboard/components/ui/ConfirmModal.tsx (text only)
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
