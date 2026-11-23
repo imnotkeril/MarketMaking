@@ -23,7 +23,8 @@ use bot_core::regime::{build_classifier, Classifier};
 use bot_core::restore::{self, RestoredState};
 use bot_core::risk::manager::RiskBaselines;
 use bot_core::risk::{breach_reason, DailyLossLimit, KillSwitch};
-use bot_core::routing::router::spawn_fill_forwarder;
+use bot_core::routing::router::spawn_fill_forwarder_with;
+use bot_core::routing::FillPnlTracker;
 use bot_core::signals::SignalEngine;
 use bot_core::supervisor::{
     self, build_risk_manager, persist_kill_in_background, trip_kill, AppTradingFactory,
@@ -114,7 +115,12 @@ async fn main() -> anyhow::Result<()> {
     let clients = build_venue_clients(&cfg, &bus);
     // 4b. Venue fills -> bus + persistence for the whole process, also while
     //     a kill has stopped the router (R-20).
-    let _fill_forwarders = spawn_fill_forwarder(&bus, &clients);
+    //     Realized P&L is stamped on each fill (B-05); the FIFO queue is seeded
+    //     with every persisted fill so closes after a restart match old lots.
+    let fill_pnl = Arc::new(FillPnlTracker::seeded(
+        &restored.carryover.iter().chain(&restored.today).cloned().collect::<Vec<_>>(),
+    ));
+    let _fill_forwarders = spawn_fill_forwarder_with(&bus, &clients, &fill_pnl);
 
     // 5. Market data feeds (§5.1)
     spawn_feeds(&cfg, &bus);

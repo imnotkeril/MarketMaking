@@ -33,6 +33,7 @@ use crate::bus::{Bus, OrderCmdReceiver};
 use crate::market_data::OrderbookStore;
 use crate::persistence::order_events::{spawn_event_writer, OrderEvent, OrderEventKind, OrderEventSink, SinkError};
 use crate::risk::RiskManager;
+use super::fill_pnl::FillPnlTracker;
 
 /// Order Router task state.
 pub struct Router {
@@ -397,11 +398,25 @@ fn reject_class(err: &BotError) -> String {
 /// Forwards every venue's fills to `bus.fill_tx` and `bus.fill_persist_tx`
 /// for the whole process lifetime, independent of the router (R-20).
 /// One task per venue; each ends when its venue's fill stream closes.
+/// Starts from an empty lot queue; use [`spawn_fill_forwarder_with`] to carry
+/// restored lots over a restart.
 #[must_use]
 #[allow(clippy::implicit_hasher)] // concrete std maps are the only callers
 pub fn spawn_fill_forwarder(
     bus: &Bus,
     clients: &HashMap<Venue, Arc<dyn VenueClient>>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    spawn_fill_forwarder_with(bus, clients, &Arc::new(FillPnlTracker::new()))
+}
+
+/// [`spawn_fill_forwarder`] with a caller-supplied FIFO tracker (seeded from
+/// the persisted fills). Every fill leaves here with `pnl` stamped (B-05).
+#[must_use]
+#[allow(clippy::implicit_hasher)] // concrete std maps are the only callers
+pub fn spawn_fill_forwarder_with(
+    bus: &Bus,
+    clients: &HashMap<Venue, Arc<dyn VenueClient>>,
+    pnl: &Arc<FillPnlTracker>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     clients
         .values()
@@ -409,10 +424,11 @@ pub fn spawn_fill_forwarder(
             let venue = client.name();
             let mut rx = client.subscribe_fills();
             let bus = bus.clone();
+            let pnl = Arc::clone(pnl);
             tokio::spawn(async move {
                 loop {
                     match rx.recv().await {
-                        Ok(fill) => forward_fill(&bus, fill),
+                        Ok(fill) => pnl.stamp_with(fill, |fill| forward_fill(&bus, fill)),
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             error!(venue = %venue, skipped = n, "fill forwarder lagged: fills skipped");
                         }
@@ -1025,6 +1041,36 @@ mod tests {
         assert!(matches!(forwarded, Ok(Ok(_))), "fill reaches fill_tx (position/P&L): {forwarded:?}");
         let persisted = tokio::time::timeout(Duration::from_millis(500), fill_persist_rx.0.recv()).await;
         assert!(matches!(persisted, Ok(Some(_))), "fill reaches fill_persist_tx: {persisted:?}");
+    }
+
+    /// B-05: a fill that closes (part of) a position leaves the forwarder with
+    /// the FIFO realized P&L on it, on both the broadcast and the persistence
+    /// path; opening fills stay `None` ("no realized result yet").
+    #[tokio::test]
+    async fn should_stamp_fifo_realized_pnl_on_forwarded_fills() {
+        let (bus, _order_cmd_rx, mut fill_persist_rx) = Bus::new();
+        let mut bus_fills = bus.subscribe_fills();
+        let client: Arc<dyn VenueClient> =
+            Arc::new(PaperVenueClient::new(Venue::Binance, &bus.subscribe_orderbook(), bus.subscribe_trades()));
+        client.place_limit_order(Uuid::new_v4(), Side::Buy, dec!(0.1), dec!(1999), true).await.expect("bid");
+        client.place_limit_order(Uuid::new_v4(), Side::Sell, dec!(0.1), dec!(2001), true).await.expect("ask");
+        let mut clients = HashMap::new();
+        clients.insert(Venue::Binance, Arc::clone(&client));
+        let _forwarders = spawn_fill_forwarder(&bus, &clients);
+
+        // Our bid fills first (opens a long), then our ask closes it at +2.
+        let _ = bus.trade_tx.send(sell_print(Venue::Binance, dec!(1998)));
+        let open = tokio::time::timeout(Duration::from_millis(500), bus_fills.recv()).await.unwrap().unwrap();
+        assert_eq!((open.side, open.pnl), (Side::Buy, None), "opening fill carries no realized P&L");
+        let _ = bus.trade_tx.send(shared_core::types::Trade { side: Side::Buy, ..sell_print(Venue::Binance, dec!(2002)) });
+        let close = tokio::time::timeout(Duration::from_millis(500), bus_fills.recv()).await.unwrap().unwrap();
+        assert_eq!((close.side, close.pnl), (Side::Sell, Some(dec!(0.2))), "(2001-1999) x 0.1");
+
+        // The persistence path sees the same values.
+        let p_open = fill_persist_rx.0.recv().await.unwrap();
+        let p_close = fill_persist_rx.0.recv().await.unwrap();
+        assert_eq!(p_open.pnl, None);
+        assert_eq!(p_close.pnl, Some(dec!(0.2)));
     }
 
     #[tokio::test]

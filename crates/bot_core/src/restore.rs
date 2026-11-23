@@ -25,8 +25,10 @@ pub struct FillTotals {
 }
 
 /// Replays `fills` (oldest first) through `risk`. The mid at fill time is not
-/// persisted, so the fill price is used (spread-capture attribution of
-/// restored fills is therefore zero; position/realized/fees are exact).
+/// persisted (the `fills` table has no such column), so the fill price is
+/// used (spread-capture attribution of restored fills is therefore zero;
+/// position/realized/fees are exact). Persisting it needs a migration plus a
+/// `mid_at_fill` field on `Fill`; tracked with F-05 (`mid_at_quote`).
 pub fn replay_fills(risk: &mut RiskManager, fills: &[Fill]) {
     for fill in fills {
         risk.on_fill(fill, fill.price);
