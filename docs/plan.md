@@ -294,7 +294,7 @@ Chosen by the orchestrator: the owner was away and asked agents to proceed; orde
   owner: devops · model: sonnet · owns: Cargo.lock, Cargo.toml (features only), crates/*/Cargo.toml (features only), docs/RELEASE.md
   uses: [skill:verification-before-completion]
   check: cargo audit (docker) vuln count lower, cargo test --workspace + clippy -D green on host 1.96
-- [ ] S1-B05 · BE · Per-fill realized P&L (B-05): `fill.pnl = Some(realized_delta)` from the position tracker before persist/broadcast; restore keeps real `mid_at_fill`; idempotent backfill SQL/script recomputing `fills.pnl` FIFO per symbol for existing rows (run on the live DB only after a pg_dump).
+- [x] S1-B05 · BE · Per-fill realized P&L (B-05): `fill.pnl = Some(realized_delta)` from the position tracker before persist/broadcast; restore keeps real `mid_at_fill`; idempotent backfill SQL/script recomputing `fills.pnl` FIFO per symbol for existing rows (run on the live DB only after a pg_dump).
   owner: backend-dev · model: sonnet · depends: S1-O05
   owns: crates/bot_core/src/routing/**, crates/bot_core/src/risk/**, crates/bot_core/src/restore.rs, crates/bot_core/src/persistence/**, crates/shared_core/src/venues/paper.rs, scripts/backfill_fill_pnl.sql
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
