@@ -348,7 +348,7 @@ Decided by the orchestrator in the S1 chat (owner asked for a ready plan, not a 
   owns: docker-compose.yml, scripts/watchdog*, docs/RUNBOOK.md
   uses: [skill:verification-before-completion]
   check: `docker compose ps` shows healthy; stop bot-btc 4 min -> alert row in alerts table and on the dashboard; start it again, both halted:false
-- [ ] S2-T03 · QUANT+BE · Fair value = microprice (PROPOSALS T-03): size-weighted touch of the lead venue (Binance) instead of plain mid, optional OFI alpha term (bps per unit OFI) fitted offline on md_trades/md_book (S1-F13 data); config `quoting.fair_value: mid | microprice` (default mid until the A/B), `quoting.ofi_alpha_bps`.
+- [~] S2-T03 · QUANT+BE · Fair value = microprice (PROPOSALS T-03): size-weighted touch of the lead venue (Binance) instead of plain mid, optional OFI alpha term (bps per unit OFI) fitted offline on md_trades/md_book (S1-F13 data); config `quoting.fair_value: mid | microprice` (default mid until the A/B), `quoting.ofi_alpha_bps`.
   owner: quant-research (fit) then backend-dev (engine) · model: sonnet · depends: S2-B01
   owns: crates/bot_core/src/quoting/**, crates/bot_core/src/config.rs, config/config.yaml, research/s2_microprice/**
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
