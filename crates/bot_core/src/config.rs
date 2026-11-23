@@ -241,6 +241,86 @@ pub struct PersistenceConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct RecorderConfig {
+    #[serde(default = "default_recorder_enabled")]
+    pub enabled: bool,
+    /// Book snapshot cadence per venue.
+    #[serde(default = "default_recorder_snapshot_ms")]
+    pub snapshot_interval_ms: u64,
+    /// Levels kept per side in a snapshot.
+    #[serde(default = "default_recorder_depth")]
+    pub depth: usize,
+    /// Writer flush interval.
+    #[serde(default = "default_recorder_flush_ms")]
+    pub flush_interval_ms: u64,
+    /// Writer flush batch size (rows).
+    #[serde(default = "default_recorder_flush_rows")]
+    pub flush_max_rows: usize,
+    /// Bounded queue between the taps and the writer (rows).
+    #[serde(default = "default_recorder_queue_cap")]
+    pub queue_cap: usize,
+}
+
+fn default_recorder_enabled() -> bool {
+    true
+}
+fn default_recorder_snapshot_ms() -> u64 {
+    250
+}
+fn default_recorder_depth() -> usize {
+    20
+}
+fn default_recorder_flush_ms() -> u64 {
+    500
+}
+fn default_recorder_flush_rows() -> usize {
+    1000
+}
+fn default_recorder_queue_cap() -> usize {
+    8192
+}
+
+impl Default for RecorderConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_recorder_enabled(),
+            snapshot_interval_ms: default_recorder_snapshot_ms(),
+            depth: default_recorder_depth(),
+            flush_interval_ms: default_recorder_flush_ms(),
+            flush_max_rows: default_recorder_flush_rows(),
+            queue_cap: default_recorder_queue_cap(),
+        }
+    }
+}
+
+impl RecorderConfig {
+    /// Range checks for the recorder keys (F-13).
+    ///
+    /// # Errors
+    /// [`BotError::ConfigError`] naming the offending key.
+    pub fn validate(&self) -> Result<(), BotError> {
+        let bad = |msg: &str| Err(BotError::ConfigError(msg.to_string()));
+        if !(50..=60_000).contains(&self.snapshot_interval_ms) {
+            return bad("recorder.snapshot_interval_ms must be in 50..=60000");
+        }
+        if !(1..=100).contains(&self.depth) {
+            return bad("recorder.depth must be in 1..=100");
+        }
+        if !(10..=60_000).contains(&self.flush_interval_ms) {
+            return bad("recorder.flush_interval_ms must be in 10..=60000");
+        }
+        if !(1..=10_000).contains(&self.flush_max_rows) {
+            return bad("recorder.flush_max_rows must be in 1..=10000");
+        }
+        if self.queue_cap < self.flush_max_rows {
+            return bad("recorder.queue_cap must be >= recorder.flush_max_rows");
+        }
+        Ok(())
+    }
+}
+
+/// Dashboard HTTP/WS server settings.
+#[derive(Debug, Clone, Deserialize)]
 pub struct DashboardConfig {
     pub host: String,
     pub port: u16,
@@ -405,6 +485,8 @@ pub struct AppConfig {
     pub risk: RiskConfig,
     pub paper: PaperConfig,
     pub persistence: PersistenceConfig,
+    #[serde(default)]
+    pub recorder: RecorderConfig,
     pub dashboard: DashboardConfig,
     pub health: HealthConfig,
     pub reconciler: ReconcilerConfig,
@@ -607,6 +689,7 @@ impl AppConfig {
                 "dashboard.port must be > 0".to_string(),
             ));
         }
+        self.recorder.validate()?;
         Ok(())
     }
 }
@@ -783,6 +866,35 @@ reconciler:
         for bad in ["0", "-5"] {
             let err = load_err(&with(bad));
             assert!(err.contains("price_collar_bps must be > 0"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn recorder_defaults_on_and_validates_ranges() {
+        set_env();
+        let file = TempFile::new(VALID_YAML);
+        let cfg = AppConfig::load_from(&file.path).expect("load config");
+        assert!(cfg.recorder.enabled);
+        assert_eq!(cfg.recorder.snapshot_interval_ms, 250);
+        assert_eq!(cfg.recorder.depth, 20);
+        assert_eq!(cfg.recorder.flush_interval_ms, 500);
+        assert_eq!(cfg.recorder.flush_max_rows, 1000);
+
+        let with = |kv: &str| format!("{VALID_YAML}\nrecorder:\n  {kv}\n");
+        let file = TempFile::new(&with("enabled: false"));
+        assert!(!AppConfig::load_from(&file.path).expect("load").recorder.enabled);
+
+        for (kv, key) in [
+            ("snapshot_interval_ms: 0", "snapshot_interval_ms"),
+            ("snapshot_interval_ms: 10", "snapshot_interval_ms"),
+            ("depth: 0", "depth"),
+            ("depth: 500", "depth"),
+            ("flush_interval_ms: 0", "flush_interval_ms"),
+            ("flush_max_rows: 0", "flush_max_rows"),
+            ("queue_cap: 10", "queue_cap"),
+        ] {
+            let err = load_err(&with(kv));
+            assert!(err.contains(&format!("recorder.{key}")), "{kv}: {err}");
         }
     }
 

@@ -110,6 +110,11 @@ async fn main() -> anyhow::Result<()> {
     let startup_kill = halt::load_initial(kill_store.as_ref(), &cfg.trading.symbol).await;
 
     spawn_persistence(&cfg, pool.clone(), bus.clone(), fill_persist_rx);
+    // F-13: market-data recorder (trades + top-N books); observer only, drops
+    // rows rather than ever blocking a producer.
+    let _recorder = pool.clone().and_then(|p| {
+        bot_core::persistence::recorder::spawn(p, &bus, &cfg.recorder, &cfg.trading.symbol)
+    });
 
     // 4. Venue clients — paper (SPEC §2) or live (§7), per execution.mode.
     let clients = build_venue_clients(&cfg, &bus);

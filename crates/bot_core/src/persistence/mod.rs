@@ -5,6 +5,7 @@
 
 pub mod db;
 pub mod order_events;
+pub mod recorder;
 pub mod redis;
 pub mod repositories;
 
