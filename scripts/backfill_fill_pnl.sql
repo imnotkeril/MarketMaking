@@ -80,10 +80,10 @@ BEGIN
 END $$;
 
 UPDATE fills f
-SET pnl = x.pnl
+SET pnl = round(x.pnl, 18)  -- rust_decimal holds at most 28 digits of scale
 FROM _fifo x
 WHERE f.symbol = x.symbol AND f.fill_id = x.fill_id AND f.ts = x.ts
-  AND f.pnl IS DISTINCT FROM x.pnl;
+  AND f.pnl IS DISTINCT FROM round(x.pnl, 18);
 
 \echo === before ===
 SELECT * FROM _pnl_before ORDER BY symbol;

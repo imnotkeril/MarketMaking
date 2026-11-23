@@ -299,7 +299,7 @@ Chosen by the orchestrator: the owner was away and asked agents to proceed; orde
   owns: crates/bot_core/src/routing/**, crates/bot_core/src/risk/**, crates/bot_core/src/restore.rs, crates/bot_core/src/persistence/**, crates/shared_core/src/venues/paper.rs, scripts/backfill_fill_pnl.sql
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: failing test first (fill persisted with pnl None) then green; cargo test/clippy -D; live: new fills have non-null pnl, Analytics win rate non-zero
-- [ ] S1-F05 · BE+FE · Markouts and attribution (F-05): carry `mid_at_quote` on orders/fills; background job writes `fill_markouts` (+1/5/30/60 s from aggregated mid); attribution edge / adverse (markout 5 s - edge) / inventory / fees; REST + WS fields (serializers.rs <-> types/index.ts in sync); P&L waterfall uses it; markout curve panel on Microstructure; adverse-share KPI vs 10 % goal.
+- [~] S1-F05 · BE+FE · Markouts and attribution (F-05): carry `mid_at_quote` on orders/fills; background job writes `fill_markouts` (+1/5/30/60 s from aggregated mid); attribution edge / adverse (markout 5 s - edge) / inventory / fees; REST + WS fields (serializers.rs <-> types/index.ts in sync); P&L waterfall uses it; markout curve panel on Microstructure; adverse-share KPI vs 10 % goal.
   owner: backend-dev then frontend-dev · model: sonnet · depends: S1-B05
   owns: migrations/2026*013*, crates/bot_core/src/**(markout module), crates/dashboard_api/src/**, dashboard/components/pnl/**, dashboard/components/microstructure/**, dashboard/types/index.ts
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
