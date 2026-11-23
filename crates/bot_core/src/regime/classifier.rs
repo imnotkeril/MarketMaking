@@ -1,4 +1,4 @@
-//! GMM-based regime classifier (PyO3 bridge, §5.3), compiled only under the
+//! GMM-based regime classifier (`PyO3` bridge, §5.3), compiled only under the
 //! `ml` feature (ADR-006). Falls back to [`super::rules::RuleClassifier`]
 //! if no model file is present at the configured path (SPEC §4) — never
 //! panics.

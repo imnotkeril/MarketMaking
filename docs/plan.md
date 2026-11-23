@@ -290,7 +290,7 @@ Run in order; `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . 
 ## Sprint S1 (2026-11-23) - measure first (docs/PROPOSALS.md section 7)
 Chosen by the orchestrator: the owner was away and asked agents to proceed; order follows PROPOSALS section 7. F-01/O-07 (Telegram) left out: needs the owner's bot token. U-10 and B-01 next sprint.
 
-- [ ] S1-O05 · DEVOPS · `cargo update` for the semver-compatible RustSec fixes (quinn-proto, quinn-udp, rustls, rustls-webpki, url, webpki-roots, tokio, anyhow, event-listener, crossbeam-epoch); `cargo tree -i` for pyo3/rsa/rkyv/libsqlite3-sys and disable unused sqlx/optional features if that removes them; record before/after `cargo audit` in docs/RELEASE.md G-2.
+- [x] S1-O05 · DEVOPS · `cargo update` for the semver-compatible RustSec fixes (quinn-proto, quinn-udp, rustls, rustls-webpki, url, webpki-roots, tokio, anyhow, event-listener, crossbeam-epoch); `cargo tree -i` for pyo3/rsa/rkyv/libsqlite3-sys and disable unused sqlx/optional features if that removes them; record before/after `cargo audit` in docs/RELEASE.md G-2.
   owner: devops · model: sonnet · owns: Cargo.lock, Cargo.toml (features only), crates/*/Cargo.toml (features only), docs/RELEASE.md
   uses: [skill:verification-before-completion]
   check: cargo audit (docker) vuln count lower, cargo test --workspace + clippy -D green on host 1.96
