@@ -35,13 +35,36 @@ probe() { # base host
 
 sql_escape() { printf '%s' "$1" | sed "s/'/''/g"; }
 
-# insert_alert <severity> <message> <own-symbol> <other-symbols>
+# A symbol goes into SQL text, so only [A-Z0-9/]+ is accepted (S2R-11).
+valid_symbol() {
+  case "$1" in
+    "" | *[!A-Z0-9/]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+# insert_alert <severity> <message> <own-symbol> <other-symbols> [marker-prefix]
+# Returns 0 when every row is written, 1 when any insert failed. With a
+# marker prefix, each written symbol leaves a "<prefix>.<symbol>" marker so a
+# retry on the next poll only writes the rows still missing (S2R-11).
 insert_alert() {
-  sev="$1"; msg="$(sql_escape "$2")"; own="$3"; others="$4"
+  sev="$1"; msg="$(sql_escape "$2")"; own="$3"; others="$4"; prefix="${5:-}"
+  rc=0
   for sym in $own $others; do
-    psql -v ON_ERROR_STOP=1 -qAt -c "INSERT INTO alerts (severity, kind, venue, message, ts, symbol) VALUES ('$sev', 'System', NULL, '$msg', now(), '$sym')" >/dev/null 2>&1 \
-      || log "WARN: alert insert failed for symbol $sym (DB unreachable?)"
+    valid_symbol "$sym" || { log "WARN: skipping invalid symbol"; continue; }
+    mark=""
+    if [ -n "$prefix" ]; then
+      mark="$prefix.$(printf '%s' "$sym" | tr '/' '_')"
+      [ -f "$mark" ] && continue
+    fi
+    if psql -v ON_ERROR_STOP=1 -qAt -c "INSERT INTO alerts (severity, kind, venue, message, ts, symbol) VALUES ('$sev', 'System', NULL, '$msg', now(), '$sym')" >/dev/null 2>&1; then
+      [ -n "$mark" ] && : > "$mark"
+    else
+      log "WARN: alert insert failed for symbol $sym (DB unreachable?), will retry"
+      rc=1
+    fi
   done
+  return $rc
 }
 
 notify() { # severity name message
@@ -54,7 +77,9 @@ notify() { # severity name message
 
 ALL_SYMBOLS=""
 for t in $TARGETS; do
-  s="${t##*|}"; ALL_SYMBOLS="$ALL_SYMBOLS $s"
+  s="${t##*|}"
+  valid_symbol "$s" || { log "WARN: ignoring target with invalid symbol: ${t%%|*}"; continue; }
+  ALL_SYMBOLS="$ALL_SYMBOLS $s"
 done
 
 log "started: threshold=${THRESHOLD}s interval=${INTERVAL}s targets=$TARGETS"
@@ -64,8 +89,11 @@ while :; do
     name="${t%%|*}"; rest="${t#*|}"
     base="${rest%%|*}"; rest="${rest#*|}"
     host="${rest%%|*}"; sym="${rest#*|}"
+    valid_symbol "$sym" || continue
     down="$STATE_DIR/$name.down"     # file holds epoch of first failure
-    fired="$STATE_DIR/$name.alerted" # exists while the outage is already alerted
+    fired="$STATE_DIR/$name.alerted" # exists once every CRITICAL row of the outage is written
+    notified="$STATE_DIR/$name.notified" # the notifier ran for this outage
+    written="$STATE_DIR/$name.written"   # prefix of the per-symbol "row written" markers
     others=""
     for s in $ALL_SYMBOLS; do [ "$s" != "$sym" ] && others="$others $s"; done
 
@@ -76,16 +104,21 @@ while :; do
         insert_alert INFO "$msg" "$sym" "$others"
         notify INFO "$name" "$msg"
       fi
-      for f in "$down" "$fired"; do [ -f "$f" ] && unlink "$f"; done
+      for f in "$down" "$fired" "$notified" "$written".*; do [ -f "$f" ] && unlink "$f"; done
     else
       [ -f "$down" ] || { echo "$now" > "$down"; log "WARN: $name unreachable, counting"; }
       since=$(cat "$down")
       if [ $((now - since)) -ge "$THRESHOLD" ] && [ ! -f "$fired" ]; then
         msg="Watchdog: $name bot ($sym) health unreachable for $((now - since))s (> ${THRESHOLD}s); process or host may be dead"
-        # Mark first so a failing DB cannot cause a retry storm of duplicates.
-        : > "$fired"
-        insert_alert CRITICAL "$msg" "$sym" "$others"
-        notify CRITICAL "$name" "$msg"
+        # The notifier runs once per outage; the DB rows are retried every poll
+        # until all are written (per-symbol markers prevent duplicates).
+        if [ ! -f "$notified" ]; then
+          : > "$notified"
+          notify CRITICAL "$name" "$msg"
+        fi
+        if insert_alert CRITICAL "$msg" "$sym" "$others" "$written"; then
+          : > "$fired"
+        fi
       fi
     fi
   done

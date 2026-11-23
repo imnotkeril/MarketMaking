@@ -917,6 +917,19 @@ impl AppConfig {
             ));
         }
         self.quoting.toxicity.validate()?;
+        // Not an error: the engine clamps to the collar (S2R-03). Warn so the
+        // coupling is visible in the log at startup.
+        if self.quoting.toxicity.enabled {
+            let worst = self.worst_case_quote_distance_bps();
+            let limit = shared_core::math::to_f64(self.risk.price_collar_bps) * 0.9;
+            if worst > limit {
+                tracing::warn!(
+                    worst_case_bps = worst,
+                    collar_use_bps = limit,
+                    "toxicity widening can exceed 0.9 x risk.price_collar_bps; the quoting engine clamps the distance to it"
+                );
+            }
+        }
         if !(Decimal::ZERO..=Decimal::ONE).contains(&self.quoting.ofi_alpha_bps) {
             return Err(BotError::ConfigError(
                 "quoting.ofi_alpha_bps must be in 0..=1".to_string(),
@@ -943,6 +956,19 @@ impl AppConfig {
             ));
         }
         Ok(())
+    }
+
+    /// Worst-case distance (bps) of a quote from the fair value when every
+    /// widening stacks: base half-spread x largest regime multiplier x
+    /// toxicity `max_factor` x `dir_widen_mult`, plus the full inventory skew.
+    #[must_use]
+    pub fn worst_case_quote_distance_bps(&self) -> f64 {
+        let m = &self.regime.multipliers;
+        let max_regime = m.ranging.spread_mult.max(m.trending.spread_mult).max(m.chaotic.spread_mult).max(1.0);
+        let t = &self.quoting.toxicity;
+        let half = shared_core::math::to_f64(self.quoting.base_spread_bps) / 2.0;
+        half * max_regime * t.max_factor.max(1.0) * t.dir_widen_mult.max(1.0)
+            + shared_core::math::to_f64(self.quoting.max_skew_bps)
     }
 
     fn validate(&self) -> Result<(), BotError> {
@@ -1169,6 +1195,16 @@ reconciler:
             let err = load_err(&VALID_YAML.replace(from, to));
             assert!(err.contains("must be"), "{to}: {err}");
         }
+    }
+
+    #[test]
+    fn default_stacked_widening_exceeds_the_collar_so_the_engine_clamp_is_needed() {
+        // S2R-03: 10/2 bps x chaotic 2.5 x max_factor 2 x dir 1.5 + skew 25 = 62.5 bps > 50.
+        set_env();
+        let file = TempFile::new(VALID_YAML);
+        let cfg = AppConfig::load_from(&file.path).expect("load config");
+        assert!((cfg.worst_case_quote_distance_bps() - 62.5).abs() < 1e-9);
+        assert!(cfg.worst_case_quote_distance_bps() > 0.9 * 50.0);
     }
 
     #[test]

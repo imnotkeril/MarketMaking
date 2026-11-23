@@ -11,9 +11,10 @@
 //!
 //! Only the *centre* of the quotes moves: spread, skew, sizing and the touch
 //! clamps are untouched, so the shift never widens risk. All windows run on
-//! the exchange timestamps of the lead-venue book updates (deterministic and
-//! injectable in tests); `now` only decides which events are still in the 1 s
-//! window. With `fair_value: mid` and `ofi_alpha_bps: 0` the offset is exactly
+//! the timestamps of the lead-venue book updates. The Binance adapter stamps
+//! those with the local receive time (`Utc::now()`), so the windows are local-
+//! clock based and immune to the exchange clock offset (tests inject the
+//! stamps); `now` only decides which events are still in the 1 s window. With `fair_value: mid` and `ofi_alpha_bps: 0` the offset is exactly
 //! zero and the engine is unchanged.
 
 use std::collections::VecDeque;
