@@ -74,10 +74,20 @@ impl ClockOffsetEstimator {
         out
     }
 
-    /// `Some(reason)` when `|offset|` exceeds `max_abs_ms`.
+    /// `Some(reason)` when every venue's offset exceeds `max_abs_ms` on the
+    /// same side. A real local-clock drift shows on all venues, while a venue
+    /// that delivers old event times (backfill after a reconnect) only makes
+    /// its own samples larger, so the venue closest to zero decides. With two
+    /// venues a median is their mean and one bad venue alone could halt.
     #[must_use]
     pub fn drift_breach(&self, max_abs_ms: i64) -> Option<String> {
-        let offset = self.offset_ms()?;
+        let offsets = self.venue_offsets();
+        let all_ahead = offsets.iter().all(|(_, o)| *o > max_abs_ms);
+        let all_behind = offsets.iter().all(|(_, o)| *o < -max_abs_ms);
+        if offsets.is_empty() || !(all_ahead || all_behind) {
+            return None;
+        }
+        let offset = offsets.iter().map(|(_, o)| *o).min_by_key(|o| o.abs())?;
         (offset.abs() > max_abs_ms).then(|| {
             let side = if offset < 0 { "behind" } else { "ahead of" };
             format!("clock drift {offset} ms: local clock is {side} the exchanges (limit {max_abs_ms} ms)")
@@ -181,6 +191,25 @@ mod tests {
         feed(&mut est, Venue::Binance, 12, 100);
         assert_eq!(est.offset_ms(), Some(100));
         assert_eq!(est.drift_breach(5_000), None);
+    }
+
+    #[test]
+    fn should_not_halt_when_one_of_two_venues_reports_stale_event_times() {
+        // Live 2026-11-23: Coinbase delivered trades ~55 min old while
+        // Binance sat at -860 ms; the two-venue median (a mean) tripped G8.
+        let mut est = ClockOffsetEstimator::new();
+        feed(&mut est, Venue::Binance, 30, -860);
+        feed(&mut est, Venue::Coinbase, 30, 3_310_202);
+        assert_eq!(est.drift_breach(30_000), None);
+    }
+
+    #[test]
+    fn should_halt_on_the_smallest_offset_when_every_venue_is_far_ahead() {
+        let mut est = ClockOffsetEstimator::new();
+        feed(&mut est, Venue::Binance, 30, 45_000);
+        feed(&mut est, Venue::Coinbase, 30, 3_000_000);
+        let reason = est.drift_breach(30_000).expect("drift on every venue must halt");
+        assert!(reason.contains("45000"), "{reason}");
     }
 
     #[test]
