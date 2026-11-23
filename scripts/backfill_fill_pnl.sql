@@ -3,7 +3,8 @@
 -- the fill sequence, so running it twice changes nothing the second time.
 --
 -- Convention (must match crates/bot_core/src/routing/fill_pnl.rs):
---   * per symbol (= per bot instance), fills ordered by (ts, fill_id);
+--   * per symbol (= per bot instance), fills ordered by seq (arrival order,
+--     migration 016; the live tracker stamps in that order);
 --   * one FIFO lot queue per symbol, spanning venues;
 --   * pnl = gross realized result of the lots closed by this fill
 --     (fees are NOT included; they live in fills.fee);
@@ -49,7 +50,7 @@ BEGIN
         lot_px   := ARRAY[]::NUMERIC[];
         FOR r IN
             SELECT fill_id, ts, price, size, CASE side WHEN 'BUY' THEN 1 ELSE -1 END AS sgn
-            FROM fills WHERE symbol = sym ORDER BY ts, fill_id
+            FROM fills WHERE symbol = sym ORDER BY seq
         LOOP
             remaining := r.size * r.sgn;
             realized  := 0;

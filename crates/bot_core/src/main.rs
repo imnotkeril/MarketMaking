@@ -536,7 +536,7 @@ fn spawn_risk_publisher(
                 }
                 Ok(fill) = fill_rx.recv() => {
                     let now = Utc::now();
-                    let mid = mids.fresh_mid(fill.venue, now, stale_ms).unwrap_or(fill.price);
+                    let mid = bot_core::restore::fill_mid(&fill, mids.fresh_mid(fill.venue, now, stale_ms));
                     risk.on_fill(&fill, mid);
                     let _ = risk.update_drawdown(mids.aggregate(now, stale_ms).max(mid));
                     let _ = bus.position_tx.send(risk.position_snapshot());

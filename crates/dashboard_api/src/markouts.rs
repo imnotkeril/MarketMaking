@@ -19,9 +19,8 @@ use axum::Json;
 use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use shared_core::math::attribution::{attribute, Attribution, AttributionFill};
+use shared_core::math::attribution::{attribute, attribute_totals, Attribution, AttributionTotals};
 use shared_core::math::to_f64;
-use shared_core::types::Side;
 use sqlx::Row;
 
 use crate::rest_handlers::require_jwt;
@@ -31,8 +30,13 @@ use crate::ApiDeps;
 /// Longest window a request may ask for.
 const MAX_WINDOW_HOURS: i64 = 168;
 const DEFAULT_WINDOW_HOURS: i64 = 24;
-/// Fills read per attribution request.
-const ATTRIBUTION_FILLS_LIMIT: i64 = 50_000;
+/// Window sums for the attribution, computed by the database over EVERY fill
+/// in the window (S1R-02: a row limit would silently drop the newest fills on
+/// long windows). Edge per fill = `sign * (ref_mid - price) * size` with
+/// `ref_mid = mid_at_quote, else mid_at_fill`; adverse = `markout_5s - edge`
+/// over fills that have both (S1R-07). Every computed numeric is rounded to
+/// 18 places: `rust_decimal` cannot decode scales above 28.
+const ATTRIBUTION_SQL: &str = "WITH x AS (     SELECT CASE upper(f.side) WHEN 'BUY' THEN 1 ELSE -1 END AS sgn, f.size, f.price, f.fee, f.pnl,            COALESCE(f.mid_at_quote, f.mid_at_fill) AS ref_mid, m5.markout_usd     FROM fills f     LEFT JOIN fill_markouts m5 ON m5.fill_id = f.fill_id AND m5.ts = f.ts AND m5.horizon_s = 5     WHERE f.symbol = $1 AND f.ts >= $2 AND upper(f.side) IN ('BUY', 'SELL') ), e AS (     SELECT *, sgn * (ref_mid - price) * size AS edge FROM x ) SELECT count(*) AS fills,        round(COALESCE(sum(round(pnl, 18)), 0), 18) AS realized,        round(COALESCE(sum(fee), 0), 18) AS fees,        round(COALESCE(sum(size * price), 0), 18) AS notional,        round(COALESCE(sum(edge), 0), 18) AS edge,        count(edge) AS with_edge,        round(COALESCE(sum(markout_usd - edge), 0), 18) AS adverse,        count(markout_usd - edge) AS with_markout FROM e";
 /// Business goal: adverse selection below this share of gross edge.
 pub const ADVERSE_SHARE_GOAL: f64 = 0.10;
 
@@ -236,44 +240,26 @@ pub async fn history_attribution(
     let Some(pool) = deps.db.as_ref() else {
         return Ok(Json(empty()));
     };
-    let rows = sqlx::query(
-        "SELECT f.side, f.size, f.price, f.fee, round(f.pnl, 18) AS pnl, f.mid_at_quote, f.mid_at_fill, m5.markout_usd \
-         FROM fills f \
-         LEFT JOIN fill_markouts m5 ON m5.fill_id = f.fill_id AND m5.ts = f.ts AND m5.horizon_s = 5 \
-         WHERE f.symbol = $1 AND f.ts >= $2 ORDER BY f.ts ASC LIMIT $3",
-    )
-    .bind(&symbol)
-    .bind(since)
-    .bind(ATTRIBUTION_FILLS_LIMIT)
-    .fetch_all(pool)
-    .await;
-    let rows = match rows {
+    let row = sqlx::query(ATTRIBUTION_SQL).bind(&symbol).bind(since).fetch_one(pool).await;
+    let row = match row {
         Ok(r) => r,
         Err(err) => {
             tracing::warn!(error = %err, "history attribution query failed");
             return Ok(Json(empty()));
         }
     };
-    let mut fills = Vec::with_capacity(rows.len());
-    let mut realized = Decimal::ZERO;
-    for r in &rows {
-        let side: String = r.try_get("side").unwrap_or_default();
-        let side = match side.to_ascii_uppercase().as_str() {
-            "BUY" => Side::Buy,
-            "SELL" => Side::Sell,
-            _ => continue,
-        };
-        realized += r.try_get::<Option<Decimal>, _>("pnl").ok().flatten().unwrap_or_default();
-        fills.push(AttributionFill {
-            side,
-            size: r.try_get("size").unwrap_or_default(),
-            price: r.try_get("price").unwrap_or_default(),
-            fee: r.try_get("fee").unwrap_or_default(),
-            mid_at_quote: r.try_get::<Option<Decimal>, _>("mid_at_quote").ok().flatten(),
-            mid_at_fill: r.try_get::<Option<Decimal>, _>("mid_at_fill").ok().flatten(),
-            markout_5s_usd: r.try_get::<Option<Decimal>, _>("markout_usd").ok().flatten(),
-        });
-    }
+    let dec = |col: &str| row.try_get::<Decimal, _>(col).unwrap_or_default();
+    let count = |col: &str| u64::try_from(row.try_get::<i64, _>(col).unwrap_or_default()).unwrap_or_default();
+    let realized = dec("realized");
+    let totals = AttributionTotals {
+        fills: count("fills"),
+        fees: dec("fees"),
+        notional: dec("notional"),
+        edge: dec("edge"),
+        adverse: dec("adverse"),
+        fills_with_edge: count("with_edge"),
+        fills_with_markout: count("with_markout"),
+    };
     // Window net = realized (FIFO deltas on the fills) - fees + change of the
     // unrealized mark between the start and the latest snapshot. Snapshots'
     // own cumulative `net` is not used: it restarts with the restore.
@@ -298,9 +284,8 @@ pub async fn history_attribution(
         }
     };
     let (u_start, u_end) = (unrealized(Some(since)).await, unrealized(None).await);
-    let fees: Decimal = fills.iter().map(|f| f.fee).sum();
-    let net = realized - fees + (u_end - u_start);
-    Ok(Json(attribution_dto(&symbol, since, now, &attribute(&fills, net), "fills+snapshots")))
+    let net = realized - totals.fees + (u_end - u_start);
+    Ok(Json(attribution_dto(&symbol, since, now, &attribute_totals(&totals, net), "fills+snapshots")))
 }
 
 #[cfg(test)]
@@ -308,6 +293,8 @@ mod tests {
     use axum::body::Body;
     use axum::http::{header, Request};
     use rust_decimal_macros::dec;
+    use shared_core::math::attribution::AttributionFill;
+    use shared_core::types::Side;
     use tower::ServiceExt;
 
     use super::*;
@@ -381,6 +368,16 @@ mod tests {
         assert!((dto.adverse_share.unwrap() - 1.5).abs() < 1e-12);
         assert!((dto.adverse_share_goal - 0.10).abs() < 1e-12);
         assert_eq!(dto.fills, 1);
+    }
+
+    /// S1R-02: the whole window is aggregated in SQL; a row LIMIT would drop
+    /// the newest fills once a 7 d window holds more than the limit.
+    #[test]
+    fn attribution_query_aggregates_the_whole_window_in_sql() {
+        let sql = ATTRIBUTION_SQL.to_ascii_uppercase();
+        assert!(!sql.contains("LIMIT"), "no row limit: {sql}");
+        assert!(sql.contains("SUM("), "aggregates in SQL: {sql}");
+        assert!(sql.contains("ROUND("), "rounds computed numerics (rust_decimal scale 28): {sql}");
     }
 
     #[test]

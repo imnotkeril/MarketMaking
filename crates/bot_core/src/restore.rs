@@ -30,8 +30,17 @@ pub struct FillTotals {
 /// position/realized/fees are exact either way).
 pub fn replay_fills(risk: &mut RiskManager, fills: &[Fill]) {
     for fill in fills {
-        risk.on_fill(fill, fill.mid_at_fill.unwrap_or(fill.price));
+        risk.on_fill(fill, fill_mid(fill, None));
     }
+}
+
+/// The mid a fill is accounted against (spread capture), shared by the live
+/// router/publisher and the replay so a restart cannot move the number
+/// (S1R-04): the persisted aggregated `mid_at_fill` first, then the fill
+/// venue's own mid (live only; a replay has none), then the fill price.
+#[must_use]
+pub fn fill_mid(fill: &Fill, venue_mid: Option<Decimal>) -> Decimal {
+    fill.mid_at_fill.or(venue_mid).unwrap_or(fill.price)
 }
 
 /// Persisted fills split at the UTC day boundary (R-10): everything before
@@ -98,6 +107,12 @@ pub(crate) fn parse_side(s: &str) -> Option<Side> {
     }
 }
 
+/// Arrival order (S1R-01): `seq` is assigned when the fill is persisted, which
+/// is the order the FIFO tracker published (and stamped) them in. Ordering by
+/// the exchange `ts` would not be deterministic: paper fills share a ts, and
+/// venue clocks are not in arrival order.
+pub(crate) const RESTORE_FILLS_SQL: &str = "SELECT fill_id, venue, side, size, price, fee,      round(pnl, 18) AS pnl, order_id, ts, mid_at_quote, mid_at_fill      FROM fills WHERE symbol = $1 ORDER BY seq ASC";
+
 /// Loads this symbol's persisted fills (all days, oldest first) and splits
 /// them at today's UTC midnight (R-10). Rows with an unknown venue/side are
 /// skipped.
@@ -105,12 +120,7 @@ pub(crate) fn parse_side(s: &str) -> Option<Side> {
 /// # Errors
 /// Returns the underlying [`sqlx::Error`] if the query fails.
 pub async fn load_restored_state(pool: &PgPool, symbol: &str) -> Result<RestoredState, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT fill_id, venue, side, size, price, fee, round(pnl, 18) AS pnl, order_id, ts, mid_at_quote, mid_at_fill          FROM fills WHERE symbol = $1 ORDER BY ts ASC",
-    )
-    .bind(symbol)
-    .fetch_all(pool)
-    .await?;
+    let rows = sqlx::query(RESTORE_FILLS_SQL).bind(symbol).fetch_all(pool).await?;
 
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
@@ -351,5 +361,34 @@ mod tests {
         let mut risk = manager();
         replay_state(&mut risk, &state);
         assert_eq!(risk.daily_pnl(dec!(1890)), dec!(-10), "only today's move from the 1900 mark");
+    }
+
+    /// S1R-01: the persisted arrival sequence (not the exchange ts, which
+    /// paper fills often share) orders the replay, so FIFO lots match in the
+    /// order the live tracker stamped them.
+    #[test]
+    fn should_order_restored_fills_by_arrival_sequence() {
+        let sql = RESTORE_FILLS_SQL.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(sql.ends_with("ORDER BY seq ASC"), "restore order: {sql}");
+    }
+
+    /// S1R-04: live accounting and the replay use the same spread reference:
+    /// the persisted aggregated mid first, then the venue's own mid, then the
+    /// fill price.
+    #[test]
+    fn should_use_the_same_spread_reference_live_and_on_replay() {
+        let f = Fill { mid_at_fill: Some(dec!(2000)), ..fill("1", Venue::Binance, Side::Buy, dec!(1), dec!(1999), dec!(0)) };
+        // Live: the venue's own book mid differs (2001) but the fill carries the aggregated mid.
+        let live_mid = fill_mid(&f, Some(dec!(2001)));
+        let mut live = manager();
+        live.on_fill(&f, live_mid);
+        let mut replayed = manager();
+        replay_fills(&mut replayed, std::slice::from_ref(&f));
+        assert_eq!(live.pnl_snapshot(dec!(2000)).spread_capture, replayed.pnl_snapshot(dec!(2000)).spread_capture);
+
+        // Without a stamped mid the venue mid, then the price, is used.
+        let bare = fill("2", Venue::Binance, Side::Buy, dec!(1), dec!(1999), dec!(0));
+        assert_eq!(fill_mid(&bare, Some(dec!(2001))), dec!(2001));
+        assert_eq!(fill_mid(&bare, None), dec!(1999));
     }
 }

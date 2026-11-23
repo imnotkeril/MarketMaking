@@ -140,12 +140,8 @@ impl Router {
     fn handle_fill_result(&mut self, result: Result<Fill, broadcast::error::RecvError>) -> bool {
         match result {
             Ok(fill) => {
-                let mid_price = self
-                    .books
-                    .get(fill.venue)
-                    .and_then(Orderbook::mid_price)
-                    .unwrap_or(fill.price);
-                self.risk.on_fill(&fill, mid_price);
+                let venue_mid = self.books.get(fill.venue).and_then(Orderbook::mid_price);
+                self.risk.on_fill(&fill, crate::restore::fill_mid(&fill, venue_mid));
                 true
             }
             Err(broadcast::error::RecvError::Lagged(n)) => {

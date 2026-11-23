@@ -107,12 +107,17 @@ export function TopBar() {
   const apiUrl = selectedPair.api;
   useEffect(() => {
     if ((process.env.NEXT_PUBLIC_DATA_MODE ?? "mock") === "mock") return;
+    // A response that lands after the pair switched (or the effect was torn
+    // down) belongs to the previous instance and must not touch the mode (S1R-06):
+    // abort the request and re-check `alive` after every await.
     let alive = true;
+    const ctrl = new AbortController();
     const poll = async () => {
       try {
-        const res = await fetch(`${apiUrl}/api/health`, { cache: "no-store" });
+        const res = await fetch(`${apiUrl}/api/health`, { cache: "no-store", signal: ctrl.signal });
         if (!res.ok || !alive) return;
         const h = (await res.json()) as { mode?: string };
+        if (!alive) return;
         if (h.mode === "Paused" || h.mode === "Running") useUiStore.getState().setMode(h.mode);
       } catch {
         /* offline: keep the last known mode */
@@ -122,6 +127,7 @@ export function TopBar() {
     const id = setInterval(poll, 5000);
     return () => {
       alive = false;
+      ctrl.abort();
       clearInterval(id);
     };
   }, [apiUrl]);
@@ -285,7 +291,7 @@ export function TopBar() {
         description={
           mode === "Paused"
             ? "Resume new quote placement. Enter PIN to confirm."
-            : "Stop new quote placement. Existing resting orders will NOT be cancelled. Enter PIN to confirm."
+            : "No new quotes; resting orders are cancelled. Enter PIN to confirm."
         }
         confirmLabel={mode === "Paused" ? "Unpause" : "Pause"}
         onConfirm={handlePauseConfirm}

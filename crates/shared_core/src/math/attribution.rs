@@ -4,7 +4,7 @@
 //! * edge      = `s * (mid_at_quote - p) * q` (positive when we buy below / sell
 //!   above the aggregated mid at quote time; falls back to `mid_at_fill`, then 0)
 //! * adverse   = `markout_5s_usd - edge` (negative = the mid ran against us;
-//!   0 while the 5 s markout is not known yet)
+//!   0 while the 5 s markout or the reference mid is not known)
 //! * inventory = the rest of the mark-to-market: `net + fees - edge - adverse`
 //! * fees      = `-sum(fee)`
 //!
@@ -54,41 +54,63 @@ impl Attribution {
     }
 }
 
+/// Window sums of the per-fill terms. Built from rows by [`attribute`], or
+/// pre-aggregated by the database (S1R-02: no row limit on long windows) and
+/// passed to [`attribute_totals`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AttributionTotals {
+    pub fills: u64,
+    /// Sum of fees (positive).
+    pub fees: Decimal,
+    /// Sum of `size * price`.
+    pub notional: Decimal,
+    /// Sum of per-fill edge over fills with a reference mid.
+    pub edge: Decimal,
+    /// Sum of `markout_5s - edge` over fills with both an edge and a 5 s markout.
+    pub adverse: Decimal,
+    pub fills_with_edge: u64,
+    pub fills_with_markout: u64,
+}
+
 /// Attributes `net` (window P&L after fees: realized + unrealized - fees)
 /// over `fills`.
 #[must_use]
 pub fn attribute(fills: &[AttributionFill], net: Decimal) -> Attribution {
-    let mut edge = Decimal::ZERO;
-    let mut adverse = Decimal::ZERO;
-    let mut fee_sum = Decimal::ZERO;
-    let mut notional = Decimal::ZERO;
-    let (mut with_edge, mut with_markout) = (0_u64, 0_u64);
+    let mut t = AttributionTotals { fills: fills.len() as u64, ..AttributionTotals::default() };
     for f in fills {
-        fee_sum += f.fee;
-        notional += f.size * f.price;
+        t.fees += f.fee;
+        t.notional += f.size * f.price;
         let fill_edge = f.mid_at_quote.or(f.mid_at_fill).map(|mid| {
-            with_edge += 1;
+            t.fills_with_edge += 1;
             Decimal::from(f.side.sign()) * (mid - f.price) * f.size
         });
-        edge += fill_edge.unwrap_or_default();
-        if let Some(m5) = f.markout_5s_usd {
-            with_markout += 1;
-            adverse += m5 - fill_edge.unwrap_or_default();
+        t.edge += fill_edge.unwrap_or_default();
+        // No reference mid -> no edge to net the markout against: leave it in
+        // inventory instead of booking all of it as adverse (S1R-07).
+        if let (Some(m5), Some(edge)) = (f.markout_5s_usd, fill_edge) {
+            t.fills_with_markout += 1;
+            t.adverse += m5 - edge;
         }
     }
+    attribute_totals(&t, net)
+}
+
+/// Same as [`attribute`] from pre-summed [`AttributionTotals`].
+#[must_use]
+pub fn attribute_totals(t: &AttributionTotals, net: Decimal) -> Attribution {
     // Everything not explained by edge / adverse is inventory (mark-to-market
     // after 5 s plus unclosed lots), so the four parts always sum to `net`.
-    let inventory = net + fee_sum - edge - adverse;
+    let inventory = net + t.fees - t.edge - t.adverse;
     Attribution {
-        edge,
-        adverse,
+        edge: t.edge,
+        adverse: t.adverse,
         inventory,
-        fees: -fee_sum,
+        fees: -t.fees,
         net,
-        notional,
-        fills: fills.len() as u64,
-        fills_with_edge: with_edge,
-        fills_with_markout: with_markout,
+        notional: t.notional,
+        fills: t.fills,
+        fills_with_edge: t.fills_with_edge,
+        fills_with_markout: t.fills_with_markout,
     }
 }
 
@@ -179,5 +201,39 @@ mod tests {
         let a = attribute(&[], dec!(3));
         assert_eq!(a.inventory, dec!(3));
         assert_eq!(a.edge + a.adverse + a.inventory + a.fees, dec!(3));
+    }
+
+    /// S1R-07: a markout without a reference mid has no edge to net against;
+    /// booking it all as adverse would bias the adverse share, so it stays in
+    /// inventory and the fill does not count as "markout known".
+    #[test]
+    fn markout_without_a_reference_mid_is_not_booked_as_adverse() {
+        let f = fill(Side::Buy, dec!(1), dec!(1999), None, Some(dec!(-2)));
+        let a = attribute(&[f], dec!(0));
+        assert_eq!(a.adverse, Decimal::ZERO);
+        assert_eq!(a.fills_with_markout, 0);
+        assert_eq!(a.edge + a.adverse + a.inventory + a.fees, dec!(0));
+    }
+
+    /// S1R-02: the SQL path feeds pre-summed totals; the result must equal
+    /// the per-fill computation.
+    #[test]
+    fn totals_give_the_same_attribution_as_per_fill_rows() {
+        let fills = [
+            fill(Side::Buy, dec!(1), dec!(1999), Some(dec!(2000)), Some(dec!(-3))),
+            fill(Side::Sell, dec!(2), dec!(2001), Some(dec!(2000)), Some(dec!(0.5))),
+            fill(Side::Buy, dec!(0.5), dec!(1998.5), Some(dec!(2000)), None),
+            fill(Side::Sell, dec!(1), dec!(2001), None, Some(dec!(1))),
+        ];
+        let totals = AttributionTotals {
+            fills: 4,
+            fees: dec!(0.04),
+            notional: fills.iter().map(|f| f.size * f.price).sum(),
+            edge: dec!(1) + dec!(2) + dec!(0.75),
+            adverse: (dec!(-3) - dec!(1)) + (dec!(0.5) - dec!(2)),
+            fills_with_edge: 3,
+            fills_with_markout: 2,
+        };
+        assert_eq!(attribute_totals(&totals, dec!(7.5)), attribute(&fills, dec!(7.5)));
     }
 }
