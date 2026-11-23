@@ -343,7 +343,7 @@ Decided by the orchestrator in the S1 chat (owner asked for a ready plan, not a 
   owns: crates/bot_core/src/risk/**, crates/bot_core/src/routing/**, crates/bot_core/src/quoting/engine.rs, crates/bot_core/src/config.rs, config/config.yaml
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: failing test first per item (cap exceeded rejected, throttle, reject clears side, venue-touch price, reconcile mismatch halts); cargo test/clippy -D; live 15 min: reject rate not higher than before, both bots halted:false
-- [ ] S2-O07 · DEVOPS · Heartbeat / watchdog (PROPOSALS O-07, no token needed): Docker `healthcheck` on bot, bot-btc, dashboard using /api/health; `restart: unless-stopped` kept; a small watchdog compose service that writes a CRITICAL alert row when a bot's health is unreachable > 3 min, with a pluggable notifier (log-only now, Telegram once F-01 exists).
+- [x] S2-O07 · DEVOPS · Heartbeat / watchdog (PROPOSALS O-07, no token needed): Docker `healthcheck` on bot, bot-btc, dashboard using /api/health; `restart: unless-stopped` kept; a small watchdog compose service that writes a CRITICAL alert row when a bot's health is unreachable > 3 min, with a pluggable notifier (log-only now, Telegram once F-01 exists).
   owner: devops · model: sonnet · depends: S2-O00
   owns: docker-compose.yml, scripts/watchdog*, docs/RUNBOOK.md
   uses: [skill:verification-before-completion]
