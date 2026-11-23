@@ -133,6 +133,25 @@ services:
       - grafana_data:/var/lib/grafana
     restart: unless-stopped
 
+  # Daily pg_dump -Fc into ./backups (gitignored), newest 7 kept. See
+  # docs/RUNBOOK.md section 8. One-off run: docker compose exec backup sh /scripts/backup.sh
+  backup:
+    image: timescale/timescaledb:latest-pg16
+    entrypoint: ["sh", "/scripts/backup.sh", "loop"]
+    environment:
+      PGHOST: timescaledb
+      PGUSER: ${POSTGRES_USER:-mm_bot}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      PGDATABASE: ${POSTGRES_DB:-mm_bot}
+      BACKUP_AT_UTC: ${MM_BACKUP_AT_UTC:-03:15}
+    volumes:
+      - ./scripts/backup.sh:/scripts/backup.sh:ro
+      - ./backups:/backups
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
   tsdb_data:
   redis_data:

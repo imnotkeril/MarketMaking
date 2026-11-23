@@ -247,10 +247,14 @@ impl Router {
             OrderCmd::CancelAllVenue(_) => match client.cancel_all().await {
                 Ok(n) => {
                     self.risk.untrack_all_on(venue);
-                    info!(venue = %venue, n, "cancelled all open orders");
-                    let mut ev = OrderEvent::new(venue, OrderEventKind::Cancel);
-                    ev.reason = Some(format!("cancel_all: {n} order(s)"));
-                    self.emit_best_effort(ev);
+                    // R-32: the engine cancel-alls every cycle while paused/stale;
+                    // an empty one is not an order event.
+                    if n > 0 {
+                        info!(venue = %venue, n, "cancelled all open orders");
+                        let mut ev = OrderEvent::new(venue, OrderEventKind::Cancel);
+                        ev.reason = Some(format!("cancel_all: {n} order(s)"));
+                        self.emit_best_effort(ev);
+                    }
                 }
                 Err(err) => self.report_venue_error(venue, &err),
             },
@@ -739,6 +743,24 @@ mod tests {
         let events = h.events.lock().unwrap();
         let cancel = events.iter().find(|e| e.kind == OrderEventKind::Cancel).expect("CANCEL row");
         assert_eq!(cancel.order_id.as_deref(), Some(order_id.as_str()));
+    }
+
+    /// R-32: a cancel-all that cancelled nothing (paused / stale loop) writes no CANCEL row.
+    #[tokio::test]
+    async fn should_not_log_cancel_event_when_cancel_all_affects_zero_orders() {
+        let mut h = harness(false);
+        h.router.handle_cmd(OrderCmd::CancelAllVenue(Venue::Binance)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(h.events.lock().unwrap().iter().all(|e| e.kind != OrderEventKind::Cancel));
+    }
+
+    /// R-32 counterpart: a cancel-all that did cancel orders still logs one row.
+    #[tokio::test]
+    async fn should_log_cancel_event_when_cancel_all_affects_orders() {
+        let mut h = harness(false);
+        h.router.handle_cmd(place_cmd(Venue::Binance, Side::Buy, dec!(1999), dec!(0.1))).await;
+        h.router.handle_cmd(OrderCmd::CancelAllVenue(Venue::Binance)).await;
+        wait_until(|| h.events.lock().unwrap().iter().any(|e| e.kind == OrderEventKind::Cancel)).await;
     }
 
     #[tokio::test]
