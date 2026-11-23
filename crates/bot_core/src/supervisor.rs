@@ -148,6 +148,7 @@ impl TradingFactory for AppTradingFactory {
                 },
             )
             .with_touch_margin_ticks(cfg.quoting.touch_margin_ticks)
+            .with_fair_value((&cfg.quoting).into())
             .run(),
         );
         let risk = build_risk_manager(cfg, &self.bus, state);

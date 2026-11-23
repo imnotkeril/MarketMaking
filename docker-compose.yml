@@ -53,6 +53,9 @@ services:
       MM_DEV_INSECURE: ${MM_DEV_INSECURE:-}
       # Clock-drift kill threshold in ms; empty = bot default (30000).
       MM_MAX_CLOCK_DRIFT_MS: ${MM_MAX_CLOCK_DRIFT_MS:-}
+      # S2-T03 A/B (ETH instance only; bot-btc keeps the config.yaml defaults = mid control).
+      MM_FAIR_VALUE: ${MM_FAIR_VALUE:-microprice}
+      MM_OFI_ALPHA_BPS: ${MM_OFI_ALPHA_BPS:-0.10}
     # Mount config read-only so pair/threshold changes only need a restart
     # (not an image rebuild).
     volumes:

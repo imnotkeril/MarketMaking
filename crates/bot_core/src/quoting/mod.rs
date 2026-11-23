@@ -2,11 +2,13 @@
 //! the cyclic [`engine::QuotingEngine`] task that ties them together.
 
 pub mod engine;
+pub mod fair_value;
 pub mod sizer;
 pub mod skew;
 pub mod spread;
 
 pub use engine::{QuotingEngine, QuotingEngineConfig, QuotingConfigValues};
+pub use fair_value::{microprice, FairValue, FairValueSettings};
 pub use sizer::quote_size;
 pub use skew::{inventory_skew_bps, skewed_quotes};
 pub use spread::effective_spread;

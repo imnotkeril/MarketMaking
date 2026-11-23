@@ -118,6 +118,47 @@ pub struct QuotingConfig {
     /// post-only side closer than this joins its own touch instead (R-25).
     #[serde(default = "default_touch_margin_ticks")]
     pub touch_margin_ticks: u32,
+    /// Reference price the quotes are centred on: the venue mid, or the mid
+    /// moved by the lead-venue (Binance) microprice offset (S2-T03).
+    #[serde(default)]
+    pub fair_value: FairValueMode,
+    /// Order-flow-imbalance shift of the fair value, in bps per unit of
+    /// normalised OFI (0 = off). Valid range 0..=1.
+    #[serde(default)]
+    pub ofi_alpha_bps: Decimal,
+    /// `ofi_norm` is clipped to +-this before it is multiplied by the alpha.
+    #[serde(default = "default_ofi_clip")]
+    pub ofi_clip: Decimal,
+    /// Hard cap on the OFI shift in bps (|shift| <= this).
+    #[serde(default = "default_ofi_max_shift_bps")]
+    pub ofi_max_shift_bps: Decimal,
+}
+
+/// `quoting.fair_value`: what the quotes are centred on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FairValueMode {
+    /// The venue's own mid (default).
+    #[default]
+    Mid,
+    /// The venue mid moved by the lead-venue size-weighted touch offset.
+    Microprice,
+}
+
+impl FairValueMode {
+    /// Parses the `MM_FAIR_VALUE` spelling (`mid` | `microprice`).
+    ///
+    /// # Errors
+    /// Returns a [`BotError::ConfigError`] for any other value.
+    pub fn parse(s: &str) -> Result<Self, BotError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mid" => Ok(Self::Mid),
+            "microprice" => Ok(Self::Microprice),
+            other => Err(BotError::ConfigError(format!(
+                "fair_value must be mid or microprice, got {other:?}"
+            ))),
+        }
+    }
 }
 
 impl QuotingConfig {
@@ -150,6 +191,14 @@ const fn default_max_quote_life_ms() -> u64 {
 
 const fn default_touch_margin_ticks() -> u32 {
     1
+}
+
+fn default_ofi_clip() -> Decimal {
+    Decimal::from(3)
+}
+
+fn default_ofi_max_shift_bps() -> Decimal {
+    Decimal::new(5, 1)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -600,6 +649,12 @@ impl AppConfig {
             cfg.apply_symbol(&symbol)?;
         }
 
+        // Per-instance A/B override (S2-T03): `MM_FAIR_VALUE`, `MM_OFI_ALPHA_BPS`.
+        cfg.apply_fair_value_override(
+            std::env::var("MM_FAIR_VALUE").ok().as_deref(),
+            std::env::var("MM_OFI_ALPHA_BPS").ok().as_deref(),
+        )?;
+
         let secrets = Self::load_secrets()?;
         let dev_insecure = std::env::var("MM_DEV_INSECURE").is_ok_and(|v| v == "1");
         for warning in check_secrets(&secrets.jwt_secret, &secrets.control_pin, cfg.execution.mode, dev_insecure)? {
@@ -608,6 +663,21 @@ impl AppConfig {
         cfg.secrets = Some(secrets);
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Overrides `quoting.fair_value` / `quoting.ofi_alpha_bps` (empty = keep
+    /// the file value). Validation of the range happens in `validate`.
+    fn apply_fair_value_override(&mut self, fair_value: Option<&str>, alpha: Option<&str>) -> Result<(), BotError> {
+        if let Some(v) = fair_value.filter(|v| !v.trim().is_empty()) {
+            self.quoting.fair_value = FairValueMode::parse(v)?;
+        }
+        if let Some(a) = alpha.filter(|a| !a.trim().is_empty()) {
+            self.quoting.ofi_alpha_bps = a
+                .trim()
+                .parse::<Decimal>()
+                .map_err(|e| BotError::ConfigError(format!("MM_OFI_ALPHA_BPS must be a decimal: {e}")))?;
+        }
+        Ok(())
     }
 
     /// Overrides the trading pair from a canonical `BASE/QUOTE` symbol (e.g.
@@ -724,6 +794,21 @@ impl AppConfig {
         if !(1..=3600).contains(&self.risk.order_rate_window_secs) {
             return Err(BotError::ConfigError(
                 "risk.order_rate_window_secs must be in 1..=3600".to_string(),
+            ));
+        }
+        if !(Decimal::ZERO..=Decimal::ONE).contains(&self.quoting.ofi_alpha_bps) {
+            return Err(BotError::ConfigError(
+                "quoting.ofi_alpha_bps must be in 0..=1".to_string(),
+            ));
+        }
+        if self.quoting.ofi_clip <= Decimal::ZERO || self.quoting.ofi_clip > Decimal::from(10) {
+            return Err(BotError::ConfigError(
+                "quoting.ofi_clip must be in (0, 10]".to_string(),
+            ));
+        }
+        if !(Decimal::ZERO..=Decimal::from(2)).contains(&self.quoting.ofi_max_shift_bps) {
+            return Err(BotError::ConfigError(
+                "quoting.ofi_max_shift_bps must be in 0..=2".to_string(),
             ));
         }
         if self.quoting.touch_margin_ticks > 20 {
@@ -1149,5 +1234,70 @@ reconciler:
             let err = load_err(&VALID_YAML.replace(from, to));
             assert!(err.contains(msg), "{to}: {err}");
         }
+    }
+
+    // ---- S2-T03: fair value / OFI keys ----
+
+    #[test]
+    fn fair_value_keys_default_to_mid_and_no_shift() {
+        set_env();
+        let file = TempFile::new(VALID_YAML);
+        let cfg = AppConfig::load_from(&file.path).expect("load config");
+        assert_eq!(cfg.quoting.fair_value, FairValueMode::Mid);
+        assert_eq!(cfg.quoting.ofi_alpha_bps, Decimal::ZERO);
+        assert_eq!(cfg.quoting.ofi_clip, Decimal::from(3));
+        assert_eq!(cfg.quoting.ofi_max_shift_bps, Decimal::new(5, 1));
+    }
+
+    #[test]
+    fn fair_value_keys_parse_and_validate() {
+        set_env();
+        let yaml = VALID_YAML.replace(
+            "risk_aversion_gamma: 0.1
+",
+            "risk_aversion_gamma: 0.1
+  fair_value: microprice
+  ofi_alpha_bps: \"0.10\"
+",
+        );
+        let file = TempFile::new(&yaml);
+        let cfg = AppConfig::load_from(&file.path).expect("load config");
+        assert_eq!(cfg.quoting.fair_value, FairValueMode::Microprice);
+        assert_eq!(cfg.quoting.ofi_alpha_bps, Decimal::new(10, 2));
+
+        for (extra, msg) in [
+            ("ofi_alpha_bps: \"1.5\"", "quoting.ofi_alpha_bps must be in 0..=1"),
+            ("ofi_alpha_bps: \"-0.1\"", "quoting.ofi_alpha_bps must be in 0..=1"),
+            ("ofi_clip: \"0\"", "quoting.ofi_clip must be in (0, 10]"),
+            ("ofi_clip: \"11\"", "quoting.ofi_clip must be in (0, 10]"),
+            ("ofi_max_shift_bps: \"2.5\"", "quoting.ofi_max_shift_bps must be in 0..=2"),
+            ("ofi_max_shift_bps: \"-1\"", "quoting.ofi_max_shift_bps must be in 0..=2"),
+        ] {
+            let err = load_err(&VALID_YAML.replace("risk_aversion_gamma: 0.1
+", &format!("risk_aversion_gamma: 0.1
+  {extra}
+")));
+            assert!(err.contains(msg), "{extra}: {err}");
+        }
+        let err = load_err(&VALID_YAML.replace("risk_aversion_gamma: 0.1
+", "risk_aversion_gamma: 0.1
+  fair_value: vwap
+"));
+        assert!(err.contains("failed to parse config"), "{err}");
+    }
+
+    #[test]
+    fn fair_value_env_override_parses_and_rejects_garbage() {
+        set_env();
+        let file = TempFile::new(VALID_YAML);
+        let mut cfg = AppConfig::load_from(&file.path).expect("load config");
+        cfg.apply_fair_value_override(Some("MicroPrice"), Some("0.10")).expect("override");
+        assert_eq!(cfg.quoting.fair_value, FairValueMode::Microprice);
+        assert_eq!(cfg.quoting.ofi_alpha_bps, Decimal::new(10, 2));
+        // empty = keep
+        cfg.apply_fair_value_override(Some(""), Some("")).expect("empty override");
+        assert_eq!(cfg.quoting.fair_value, FairValueMode::Microprice);
+        assert!(cfg.apply_fair_value_override(Some("vwap"), None).is_err());
+        assert!(cfg.apply_fair_value_override(None, Some("abc")).is_err());
     }
 }

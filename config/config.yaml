@@ -93,6 +93,16 @@ quoting:
   # touch joins its own touch instead (the book moves while the order is in
   # flight). 0 = only at or through the touch.
   touch_margin_ticks: 1
+  # Fair value the quotes are centred on (S2-T03): `mid` (venue mid) or
+  # `microprice` (venue mid moved by the Binance size-weighted touch offset).
+  # Per-instance override for the A/B: MM_FAIR_VALUE / MM_OFI_ALPHA_BPS env.
+  fair_value: mid
+  # OFI shift of the fair value in bps per unit of normalised 1 s Binance
+  # order-flow imbalance; 0 = off, valid 0..=1 (research fit ~0.10).
+  ofi_alpha_bps: "0"
+  # ofi_norm is clipped to +-ofi_clip, and |shift| is capped at ofi_max_shift_bps.
+  ofi_clip: "3"
+  ofi_max_shift_bps: "0.5"
   # Avellaneda & Stoikov risk-aversion parameter (§18.1 reference).
   risk_aversion_gamma: 0.1
 

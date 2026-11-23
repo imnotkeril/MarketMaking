@@ -30,15 +30,19 @@ use shared_core::types::{
     Alert, AlertKind, AlertSeverity, Fill, OrderCmd, Orderbook, PlaceOrderCmd, Quote, RegimeState, RunMode, Side,
     Venue,
 };
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::bus::{Bus, PlaceReject};
 use crate::config::{usd_to_base, QuotingConfig};
 
+use super::fair_value::{FairValue, FairValueSettings};
 use super::sizer::quote_size;
 use super::skew::{inventory_skew_bps, skewed_quotes};
 use super::spread::effective_spread;
+
+/// Lead venue for the fair value (microprice and OFI come from its book).
+const LEAD_VENUE: Venue = Venue::Binance;
 
 /// Configuration needed by the [`QuotingEngine`] beyond [`QuotingConfig`]:
 /// the capital and position fraction (for inventory skew, §8.2) and the
@@ -227,6 +231,9 @@ pub struct QuotingEngine {
     sent_ids: HashMap<(Venue, Side), Uuid>,
     /// Distance kept from the opposite touch, in price ticks (R-25).
     touch_margin_ticks: u32,
+    /// Fair-value reference (S2-T03): microprice offset and OFI shift of the
+    /// lead venue's book. Default = plain mid, no shift.
+    fair_value: FairValue,
 }
 
 impl QuotingEngine {
@@ -248,7 +255,30 @@ impl QuotingEngine {
             resting: HashMap::new(),
             sent_ids: HashMap::new(),
             touch_margin_ticks: 1,
+            fair_value: FairValue::new(FairValueSettings::default()),
         }
+    }
+
+    /// Sets `quoting.fair_value` / `ofi_*` (S2-T03).
+    #[must_use]
+    pub fn with_fair_value(mut self, settings: FairValueSettings) -> Self {
+        info!(
+            fair_value = ?settings.mode,
+            ofi_alpha_bps = %settings.ofi_alpha_bps,
+            ofi_clip = %settings.ofi_clip,
+            ofi_max_shift_bps = %settings.ofi_max_shift_bps,
+            "quoting fair value active"
+        );
+        self.fair_value = FairValue::new(settings);
+        self
+    }
+
+    /// Stores the latest book of a venue; lead-venue updates also feed the OFI tracker.
+    fn on_orderbook(&mut self, ob: Orderbook) {
+        if ob.venue == LEAD_VENUE {
+            self.fair_value.on_lead_book(&ob);
+        }
+        self.orderbooks.insert(ob.venue, ob);
     }
 
     /// Sets `quoting.touch_margin_ticks`.
@@ -297,7 +327,7 @@ impl QuotingEngine {
                     self.run_cycle().await;
                 }
                 Ok(ob) = orderbook_rx.recv() => {
-                    self.orderbooks.insert(ob.venue, ob);
+                    self.on_orderbook(ob);
                 }
                 Ok(regime) = regime_rx.recv() => {
                     self.regime = regime;
@@ -325,7 +355,7 @@ impl QuotingEngine {
         position_rx: &mut tokio::sync::broadcast::Receiver<shared_core::types::PositionState>,
     ) {
         while let Ok(ob) = orderbook_rx.try_recv() {
-            self.orderbooks.insert(ob.venue, ob);
+            self.on_orderbook(ob);
         }
         while let Ok(regime) = regime_rx.try_recv() {
             self.regime = regime;
@@ -374,6 +404,13 @@ impl QuotingEngine {
         (!fresh.is_empty()).then(|| fresh.iter().copied().sum::<Decimal>() / Decimal::from(fresh.len()))
     }
 
+    /// The lead venue's book when it is fresh at `now` (else fair value = mid).
+    fn fresh_lead_book(&self, now: DateTime<Utc>) -> Option<&Orderbook> {
+        self.orderbooks.get(&LEAD_VENUE).filter(|b| {
+            (now - b.timestamp).num_milliseconds() <= i64::try_from(self.cfg.stale_threshold_ms).unwrap_or(i64::MAX)
+        })
+    }
+
     /// Quotes a single venue, or cancels it if data is missing/stale.
     async fn quote_venue(&mut self, venue: Venue, now: chrono::DateTime<Utc>) {
         let Some(orderbook) = self.orderbooks.get(&venue) else {
@@ -406,7 +443,10 @@ impl QuotingEngine {
             effective_spread(mid, self.cfg.quoting.base_spread_bps, self.regime.spread_mult);
         let max_position = self.cfg.max_position_base(mid);
         let skew_bps = inventory_skew_bps(self.net_base, max_position, self.cfg.quoting.max_skew_bps);
-        let (desired_bid, desired_ask) = skewed_quotes(mid, half_spread, skew_bps);
+        // Only the centre moves (S2-T03): spread, skew and size stay on `mid`,
+        // and the touch clamps below bound the result as before.
+        let fair = self.fair_value.fair(mid, self.fresh_lead_book(now), now);
+        let (desired_bid, desired_ask) = skewed_quotes(fair, half_spread, skew_bps);
         // Post-only never crosses the touch: when |skew| exceeds the half
         // spread, join the best bid/ask instead of resting through it.
         let desired_bid = desired_bid.min(best_bid.price);
@@ -1115,5 +1155,84 @@ mod tests {
         assert!(engine.resting[&Venue::Binance].bid.is_some());
         engine.quote_venue(Venue::Binance, now).await;
         assert!(order_cmd_rx.try_recv().is_err(), "nothing re-sent");
+    }
+
+    // ---- S2-T03: fair value (microprice / OFI) ----
+
+    fn touch_book(venue: Venue, bid: (Decimal, Decimal), ask: (Decimal, Decimal), ts: DateTime<Utc>) -> Orderbook {
+        Orderbook {
+            venue,
+            bids: vec![Level::new(bid.0, bid.1)],
+            asks: vec![Level::new(ask.0, ask.1)],
+            timestamp: ts,
+            sequence: 1,
+        }
+    }
+
+    async fn quote_bid_ask(engine: &mut QuotingEngine, now: DateTime<Utc>) -> (Decimal, Decimal) {
+        let mut quote_rx = engine.bus.subscribe_quotes();
+        engine.quote_venue(Venue::Binance, now).await;
+        let q = quote_rx.try_recv().expect("quote sent");
+        (q.bid, q.ask)
+    }
+
+    #[tokio::test]
+    async fn microprice_mode_centres_the_quotes_on_the_size_weighted_touch() {
+        let now = Utc::now();
+        // mid 2000, micro (1999.5*3 + 2000.5*1)/4 = 1999.75: heavy ask pushes fair down.
+        let book = touch_book(Venue::Binance, (dec!(1999.5), dec!(1)), (dec!(2000.5), dec!(3)), now);
+        let settings = FairValueSettings { mode: crate::config::FairValueMode::Microprice, ..FairValueSettings::default() };
+        let (bus, _rx, _p) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg()).with_fair_value(settings);
+        engine.on_orderbook(book.clone());
+        let (bid, ask) = quote_bid_ask(&mut engine, now).await;
+        assert_eq!((bid, ask), (dec!(1998.75), dec!(2000.75)));
+        assert_eq!(ask - bid, dec!(2), "spread unchanged");
+
+        // default (mid) with the same book: centred on 2000
+        let (bus, _rx, _p) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg());
+        engine.on_orderbook(book);
+        assert_eq!(quote_bid_ask(&mut engine, now).await, (dec!(1999), dec!(2001)));
+    }
+
+    #[tokio::test]
+    async fn ofi_shift_moves_the_centre_but_keeps_spread_and_touch_bounds() {
+        let now = Utc::now();
+        for (bid_qty, ask_qty, sign) in [(dec!(500), dec!(5), 1), (dec!(5), dec!(500), -1)] {
+            let settings = FairValueSettings { ofi_alpha_bps: dec!(1), ..FairValueSettings::default() };
+            let (bus, _rx, _p) = Bus::new();
+            let mut engine = QuotingEngine::new(bus, cfg()).with_fair_value(settings);
+            // 31 s of a steady touch (depth 5), then one-sided flow at `now`.
+            let mut ms = 31_000;
+            while ms > 0 {
+                let ts = now - chrono::Duration::milliseconds(ms);
+                engine.on_orderbook(touch_book(Venue::Binance, (dec!(1999.5), dec!(5)), (dec!(2000.5), dec!(5)), ts));
+                ms -= 250;
+            }
+            engine.on_orderbook(touch_book(Venue::Binance, (dec!(1999.5), bid_qty), (dec!(2000.5), ask_qty), now));
+            let (bid, ask) = quote_bid_ask(&mut engine, now).await;
+            // |shift| capped at 0.5 bps of 2000 = 0.1
+            let shift = dec!(0.1) * Decimal::from(sign);
+            assert_eq!((bid, ask), (dec!(1999) + shift, dec!(2001) + shift));
+            assert!(bid < ask);
+            assert_eq!(ask - bid, dec!(2), "spread unchanged");
+            assert!(bid <= dec!(1999.5) && ask >= dec!(2000.5), "never through the touch");
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_lead_book_falls_back_to_mid() {
+        let now = Utc::now();
+        let settings = FairValueSettings { mode: crate::config::FairValueMode::Microprice, ..FairValueSettings::default() };
+        let (bus, _rx, _p) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg()).with_fair_value(settings);
+        // Coinbase is fresh; the Binance book is 2 s old (stale threshold 500 ms).
+        engine.on_orderbook(touch_book(Venue::Binance, (dec!(1999.5), dec!(1)), (dec!(2000.5), dec!(3)), now - chrono::Duration::seconds(2)));
+        engine.on_orderbook(touch_book(Venue::Coinbase, (dec!(1999.5), dec!(1)), (dec!(2000.5), dec!(1)), now));
+        let mut quote_rx = engine.bus.subscribe_quotes();
+        engine.quote_venue(Venue::Coinbase, now).await;
+        let q = quote_rx.try_recv().expect("quote sent");
+        assert_eq!((q.bid, q.ask), (dec!(1999), dec!(2001)));
     }
 }
