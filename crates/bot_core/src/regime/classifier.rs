@@ -33,7 +33,7 @@ impl GmmClassifier {
             return None;
         }
 
-        let module = Python::with_gil(|py| -> PyResult<Py<PyAny>> {
+        let module = Python::attach(|py| -> PyResult<Py<PyAny>> {
             let sys = py.import("sys")?;
             let path = sys.getattr("path")?;
             if let Some(parent) = model_path.parent() {
@@ -60,7 +60,7 @@ impl GmmClassifier {
 
 impl Classifier for GmmClassifier {
     fn classify(&self, features: &SignalFeatures) -> RegimeState {
-        let result = Python::with_gil(|py| -> PyResult<(String, f64, f64, f64)> {
+        let result = Python::attach(|py| -> PyResult<(String, f64, f64, f64)> {
             let args = (
                 features.spread_bps,
                 features.ofi,
