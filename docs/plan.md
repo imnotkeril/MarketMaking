@@ -304,7 +304,7 @@ Chosen by the orchestrator: the owner was away and asked agents to proceed; orde
   owns: migrations/2026*013*, crates/bot_core/src/**(markout module), crates/dashboard_api/src/**, dashboard/components/pnl/**, dashboard/components/microstructure/**, dashboard/types/index.ts
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: unit tests for markout math and attribution sum == net; cargo test/clippy; tsc/lint/build; screenshots pnl + microstructure 1440
-- [ ] S1-O08 · DEVOPS · Data lifecycle (O-08): Timescale compression (1 day) + retention (order_events 30 d, signals 30 d, alerts 90 d, fills kept) as an idempotent migration; skip zero-order CANCEL rows (R-32); daily pg_dump -Fc backup service/script keeping 7 + RUNBOOK lines.
+- [x] S1-O08 · DEVOPS · Data lifecycle (O-08): Timescale compression (1 day) + retention (order_events 30 d, signals 30 d, alerts 90 d, fills kept) as an idempotent migration; skip zero-order CANCEL rows (R-32); daily pg_dump -Fc backup service/script keeping 7 + RUNBOOK lines.
   owner: devops · model: sonnet · depends: S1-F05
   owns: migrations/2026*014*, docker-compose.yml (backup service), scripts/backup*, docs/RUNBOOK.md, crates/bot_core/src/routing/router.rs (R-32 only)
   uses: [skill:verification-before-completion]
