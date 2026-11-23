@@ -53,6 +53,10 @@ pub struct MarketDataConfig {
     pub stale_threshold_ms: u64,
     pub orderbook_depth: usize,
     pub tape_window_secs: u64,
+    /// A venue whose mid is farther than this from every other fresh venue
+    /// is not quoted (stuck or desynced book). 0 disables the check.
+    #[serde(default = "default_max_venue_divergence_bps")]
+    pub max_venue_divergence_bps: Decimal,
     pub reconnect: ReconnectConfig,
 }
 
@@ -303,6 +307,10 @@ fn default_requote_threshold_bps() -> Decimal {
 
 const fn default_max_quote_life_ms() -> u64 {
     30_000
+}
+
+fn default_max_venue_divergence_bps() -> Decimal {
+    Decimal::from(25)
 }
 
 const fn default_touch_margin_ticks() -> u32 {
@@ -1016,6 +1024,11 @@ impl AppConfig {
             ));
         }
         self.validate_order_path()?;
+        if self.market_data.max_venue_divergence_bps < Decimal::ZERO {
+            return Err(BotError::ConfigError(
+                "market_data.max_venue_divergence_bps must be >= 0".to_string(),
+            ));
+        }
         if self.market_data.orderbook_depth == 0 {
             return Err(BotError::ConfigError(
                 "market_data.orderbook_depth must be > 0".to_string(),

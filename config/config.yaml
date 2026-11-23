@@ -33,6 +33,10 @@ market_data:
   stale_threshold_ms: 500
   # L2 depth requested from each venue's public WS feed.
   orderbook_depth: 20
+  # A venue whose mid is farther than this from EVERY other fresh venue is not
+  # quoted (stuck / desynced book; 2026-11-23 Coinbase ETH sat 60 bps off).
+  # 0 disables.
+  max_venue_divergence_bps: 25
   # Rolling trade-tape window retained in memory for signal computation.
   tape_window_secs: 300
   reconnect:

@@ -10,6 +10,15 @@
 //! [`crate::market_data::orderbook_store`]'s delta-application logic
 //! (re-implemented locally here against the in-flight [`Orderbook`] since
 //! this task owns its own book state, not the shared [`super::OrderbookStore`]).
+//!
+//! `level2` deltas cover the FULL book, so the local book keeps every level
+//! and only the published copy is cut to `depth`: cutting the local book drops
+//! levels Coinbase never re-sends, and in a fast move the top of book drifts
+//! from the real market (2026-11-23: ETH book 60 bps off its own trades for
+//! minutes). Every envelope carries a per-connection `sequence_num`; a gap or
+//! a crossed book ends the connection so the reconnect re-snapshots.
+
+use std::collections::BTreeMap;
 
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
@@ -92,13 +101,7 @@ async fn run_once(bus: &Bus, product_id: &str, depth: usize) -> Result<(), Strin
         .await
         .map_err(|e| format!("ws send: {e}"))?;
 
-    let mut book = Orderbook {
-        venue: Venue::Coinbase,
-        bids: vec![],
-        asks: vec![],
-        timestamp: Utc::now(),
-        sequence: 0,
-    };
+    let mut state = FeedState::default();
 
     while let Some(msg) = read.next().await {
         if bus.is_shutdown() {
@@ -108,7 +111,7 @@ async fn run_once(bus: &Bus, product_id: &str, depth: usize) -> Result<(), Strin
         let msg = msg.map_err(|e| format!("ws read: {e}"))?;
         match msg {
             Message::Text(text) => {
-                handle_message(bus, &text, &mut book, depth);
+                handle_message(bus, &text, &mut state, depth)?;
             }
             Message::Ping(_) | Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => {}
             Message::Close(frame) => {
@@ -120,20 +123,74 @@ async fn run_once(bus: &Bus, product_id: &str, depth: usize) -> Result<(), Strin
     Ok(())
 }
 
-fn handle_message(bus: &Bus, text: &str, book: &mut Orderbook, depth: usize) {
+/// Per-connection feed state: the full local book, the last envelope
+/// sequence number and the published-book counter.
+#[derive(Debug, Default)]
+struct FeedState {
+    book: FullBook,
+    last_seq: Option<u64>,
+    published: u64,
+}
+
+/// Full-depth local book (price -> size); only published copies are cut.
+#[derive(Debug, Default)]
+struct FullBook {
+    bids: BTreeMap<Decimal, Decimal>,
+    asks: BTreeMap<Decimal, Decimal>,
+}
+
+impl FullBook {
+    fn clear(&mut self) {
+        self.bids.clear();
+        self.asks.clear();
+    }
+
+    /// `true` when the best bid is at or above the best ask.
+    fn is_crossed(&self) -> bool {
+        match (self.bids.keys().next_back(), self.asks.keys().next()) {
+            (Some(b), Some(a)) => b >= a,
+            _ => false,
+        }
+    }
+
+    /// Top `depth` levels per side as a publishable book.
+    fn top(&self, depth: usize, sequence: u64) -> Orderbook {
+        Orderbook {
+            venue: Venue::Coinbase,
+            bids: self.bids.iter().rev().take(depth).map(|(p, q)| Level::new(*p, *q)).collect(),
+            asks: self.asks.iter().take(depth).map(|(p, q)| Level::new(*p, *q)).collect(),
+            timestamp: Utc::now(),
+            sequence,
+        }
+    }
+}
+
+/// Handles one envelope; `Err` (sequence gap, crossed book) makes the caller
+/// reconnect and re-snapshot.
+fn handle_message(bus: &Bus, text: &str, state: &mut FeedState, depth: usize) -> Result<(), String> {
     let envelope: ChannelEnvelope = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(e) => {
             debug!(venue = %Venue::Coinbase, error = %e, "failed to parse message");
-            return;
+            return Ok(());
         }
     };
+    if let Some(seq) = envelope.sequence_num {
+        if let Some(prev) = state.last_seq {
+            let expected = prev.wrapping_add(1);
+            if seq != expected {
+                return Err(format!("sequence gap: expected {expected}, got {seq}"));
+            }
+        }
+        state.last_seq = Some(seq);
+    }
 
     match envelope.channel.as_str() {
         "market_trades" => handle_trades(bus, &envelope.events),
-        "l2_data" => handle_level2(bus, &envelope.events, book, depth),
+        "l2_data" => handle_level2(bus, &envelope.events, state, depth)?,
         _ => {}
     }
+    Ok(())
 }
 
 fn handle_trades(bus: &Bus, events: &[serde_json::Value]) {
@@ -173,7 +230,7 @@ fn handle_trades(bus: &Bus, events: &[serde_json::Value]) {
     }
 }
 
-fn handle_level2(bus: &Bus, events: &[serde_json::Value], book: &mut Orderbook, depth: usize) {
+fn handle_level2(bus: &Bus, events: &[serde_json::Value], state: &mut FeedState, depth: usize) -> Result<(), String> {
     for event in events {
         let Ok(l2_event) = serde_json::from_value::<L2Event>(event.clone()) else {
             continue;
@@ -181,24 +238,24 @@ fn handle_level2(bus: &Bus, events: &[serde_json::Value], book: &mut Orderbook, 
 
         match l2_event.event_type.as_str() {
             "snapshot" => {
-                book.bids.clear();
-                book.asks.clear();
-                apply_l2_updates(book, &l2_event.updates, depth);
+                state.book.clear();
+                apply_l2_updates(&mut state.book, &l2_event.updates);
             }
-            "update" => {
-                apply_l2_updates(book, &l2_event.updates, depth);
-            }
+            "update" => apply_l2_updates(&mut state.book, &l2_event.updates),
             _ => continue,
         }
-        book.timestamp = Utc::now();
-        book.sequence = book.sequence.wrapping_add(1);
-        let _ = bus.orderbook_tx.send(book.clone());
+        if state.book.is_crossed() {
+            return Err("crossed book: best bid >= best ask".to_string());
+        }
+        state.published = state.published.wrapping_add(1);
+        let _ = bus.orderbook_tx.send(state.book.top(depth, state.published));
     }
+    Ok(())
 }
 
-/// Applies a set of `(side, price_level, new_quantity)` updates to `book`.
-/// `new_quantity == 0` removes the level. Re-sorts and truncates to `depth`.
-fn apply_l2_updates(book: &mut Orderbook, updates: &[L2Update], depth: usize) {
+/// Applies a set of `(side, price_level, new_quantity)` updates to the full
+/// book. `new_quantity == 0` removes the level.
+fn apply_l2_updates(book: &mut FullBook, updates: &[L2Update]) {
     for upd in updates {
         let Ok(price) = upd.price_level.parse::<Decimal>() else { continue };
         let Ok(size) = upd.new_quantity.parse::<Decimal>() else { continue };
@@ -209,16 +266,12 @@ fn apply_l2_updates(book: &mut Orderbook, updates: &[L2Update], depth: usize) {
             _ => continue,
         };
 
-        side.retain(|lvl| lvl.price != price);
-        if !size.is_zero() {
-            side.push(Level::new(price, size));
+        if size.is_zero() {
+            side.remove(&price);
+        } else {
+            side.insert(price, size);
         }
     }
-
-    book.bids.sort_by_key(|l| std::cmp::Reverse(l.price));
-    book.asks.sort_by_key(|l| l.price);
-    book.bids.truncate(depth);
-    book.asks.truncate(depth);
 }
 
 #[derive(Debug, Serialize)]
@@ -233,6 +286,8 @@ struct SubscribeMessage {
 #[derive(Debug, Deserialize)]
 struct ChannelEnvelope {
     channel: String,
+    #[serde(default)]
+    sequence_num: Option<u64>,
     #[serde(default)]
     events: Vec<serde_json::Value>,
 }
@@ -274,55 +329,73 @@ mod tests {
 
     use super::*;
 
+    fn upd(side: &str, price: &str, qty: &str) -> L2Update {
+        L2Update { side: side.to_string(), price_level: price.to_string(), new_quantity: qty.to_string() }
+    }
+
     #[test]
     fn apply_l2_updates_inserts_and_sorts() {
-        let mut book = Orderbook {
-            venue: Venue::Coinbase,
-            bids: vec![],
-            asks: vec![],
-            timestamp: Utc::now(),
-            sequence: 0,
-        };
-        let updates = vec![
-            L2Update {
-                side: "bid".to_string(),
-                price_level: "2978.40".to_string(),
-                new_quantity: "1.5".to_string(),
-            },
-            L2Update {
-                side: "bid".to_string(),
-                price_level: "2978.50".to_string(),
-                new_quantity: "0.5".to_string(),
-            },
-            L2Update {
-                side: "offer".to_string(),
-                price_level: "2980.10".to_string(),
-                new_quantity: "2.0".to_string(),
-            },
-        ];
-        apply_l2_updates(&mut book, &updates, 20);
-
-        assert_eq!(book.bids[0].price, dec!(2978.50)); // highest first
-        assert_eq!(book.bids[1].price, dec!(2978.40));
-        assert_eq!(book.asks[0].price, dec!(2980.10));
+        let mut book = FullBook::default();
+        apply_l2_updates(
+            &mut book,
+            &[upd("bid", "2978.40", "1.5"), upd("bid", "2978.50", "0.5"), upd("offer", "2980.10", "2.0")],
+        );
+        let top = book.top(20, 1);
+        assert_eq!(top.bids[0].price, dec!(2978.50)); // highest first
+        assert_eq!(top.bids[1].price, dec!(2978.40));
+        assert_eq!(top.asks[0].price, dec!(2980.10));
     }
 
     #[test]
     fn apply_l2_updates_removes_zero_quantity_level() {
-        let mut book = Orderbook {
-            venue: Venue::Coinbase,
-            bids: vec![Level::new(dec!(2978.40), dec!(1.5))],
-            asks: vec![],
-            timestamp: Utc::now(),
-            sequence: 0,
-        };
-        let updates = vec![L2Update {
-            side: "bid".to_string(),
-            price_level: "2978.40".to_string(),
-            new_quantity: "0".to_string(),
-        }];
-        apply_l2_updates(&mut book, &updates, 20);
-        assert!(book.bids.is_empty());
+        let mut book = FullBook::default();
+        apply_l2_updates(&mut book, &[upd("bid", "2978.40", "1.5")]);
+        apply_l2_updates(&mut book, &[upd("bid", "2978.40", "0")]);
+        assert!(book.top(20, 1).bids.is_empty());
+    }
+
+    #[test]
+    fn should_keep_levels_beyond_the_published_depth() {
+        // Live 2026-11-23: the book was cut to `depth` after every delta, so
+        // once the top asks were lifted the deeper ones (never re-sent) were
+        // gone and the published top drifted 60 bps from the trades.
+        let mut book = FullBook::default();
+        apply_l2_updates(
+            &mut book,
+            &[upd("bid", "99", "1"), upd("offer", "100", "1"), upd("offer", "101", "1"), upd("offer", "102", "1")],
+        );
+        assert_eq!(book.top(2, 1).asks.len(), 2, "published copy is cut");
+        apply_l2_updates(&mut book, &[upd("offer", "100", "0"), upd("offer", "101", "0")]);
+        assert_eq!(book.top(2, 2).asks[0].price, dec!(102), "level 3 survives in the full book");
+    }
+
+    fn envelope(seq: u64, channel: &str, events: &serde_json::Value) -> String {
+        serde_json::json!({ "channel": channel, "sequence_num": seq, "events": events }).to_string()
+    }
+
+    #[test]
+    fn should_error_on_a_sequence_gap_so_the_feed_resnapshots() {
+        let (bus, _, _) = Bus::new();
+        let mut state = FeedState::default();
+        let none = serde_json::json!([]);
+        assert!(handle_message(&bus, &envelope(0, "subscriptions", &none), &mut state, 20).is_ok());
+        assert!(handle_message(&bus, &envelope(1, "l2_data", &none), &mut state, 20).is_ok());
+        let err = handle_message(&bus, &envelope(3, "l2_data", &none), &mut state, 20).unwrap_err();
+        assert!(err.contains("sequence gap"), "{err}");
+    }
+
+    #[test]
+    fn should_error_on_a_crossed_book() {
+        let (bus, _, _) = Bus::new();
+        let mut state = FeedState::default();
+        let snap = serde_json::json!([{ "type": "snapshot", "updates": [
+            { "side": "bid", "price_level": "100", "new_quantity": "1" },
+            { "side": "offer", "price_level": "101", "new_quantity": "1" } ] }]);
+        assert!(handle_message(&bus, &envelope(0, "l2_data", &snap), &mut state, 20).is_ok());
+        let cross = serde_json::json!([{ "type": "update", "updates": [
+            { "side": "bid", "price_level": "101.5", "new_quantity": "1" } ] }]);
+        let err = handle_message(&bus, &envelope(1, "l2_data", &cross), &mut state, 20).unwrap_err();
+        assert!(err.contains("crossed"), "{err}");
     }
 
     #[test]

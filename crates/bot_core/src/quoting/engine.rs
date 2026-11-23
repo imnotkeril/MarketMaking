@@ -246,6 +246,11 @@ pub struct QuotingEngine {
     price_collar_bps: Option<Decimal>,
     /// The collar clamp has been logged once.
     collar_clamp_logged: std::sync::atomic::AtomicBool,
+    /// Max distance (bps) of a venue mid from its nearest fresh peer before
+    /// the venue is paused; zero = off.
+    max_venue_divergence_bps: Decimal,
+    /// Venues paused for divergence (alert sent once per episode).
+    divergent: HashSet<Venue>,
 }
 
 /// Consecutive-reject state of one (venue, side).
@@ -289,6 +294,54 @@ impl QuotingEngine {
             reject_backoff: HashMap::new(),
             price_collar_bps: None,
             collar_clamp_logged: std::sync::atomic::AtomicBool::new(false),
+            max_venue_divergence_bps: Decimal::ZERO,
+            divergent: HashSet::new(),
+        }
+    }
+
+    /// Sets `market_data.max_venue_divergence_bps` (0 = off).
+    #[must_use]
+    pub fn with_max_venue_divergence_bps(mut self, bps: Decimal) -> Self {
+        self.max_venue_divergence_bps = bps.max(Decimal::ZERO);
+        self
+    }
+
+    /// Distance in bps from `mid` to the NEAREST other venue mid that is fresh
+    /// at `now`, when that distance exceeds the limit. A stuck or desynced
+    /// book drifts away from every peer, while a correct venue keeps at least
+    /// one peer close; with no fresh peer nothing can be judged (`None`).
+    fn divergence_bps(&self, venue: Venue, mid: Decimal, now: DateTime<Utc>) -> Option<Decimal> {
+        if self.max_venue_divergence_bps.is_zero() || mid <= Decimal::ZERO {
+            return None;
+        }
+        let stale_ms = i64::try_from(self.cfg.stale_threshold_ms).unwrap_or(i64::MAX);
+        let nearest = self
+            .orderbooks
+            .iter()
+            .filter(|(v, b)| **v != venue && (now - b.timestamp).num_milliseconds() <= stale_ms)
+            .filter_map(|(_, b)| b.mid_price())
+            .filter(|m| *m > Decimal::ZERO)
+            .map(|m| ((mid - m) / m).abs() * Decimal::from(10_000))
+            .min()?;
+        (nearest > self.max_venue_divergence_bps).then_some(nearest.round_dp(1))
+    }
+
+    /// Pulls a venue whose book diverges from every peer; alerts once.
+    async fn handle_divergent(&mut self, venue: Venue, bps: Decimal) {
+        self.cancel_venue(venue).await;
+        if self.divergent.insert(venue) {
+            warn!(venue = ?venue, divergence_bps = %bps, "venue mid diverges from every peer, pausing quoting for venue");
+            let alert = Alert {
+                severity: AlertSeverity::Warning,
+                kind: AlertKind::StaleData,
+                venue: Some(venue),
+                message: format!(
+                    "{venue:?} mid {bps} bps from the nearest venue (limit {} bps), quoting paused",
+                    self.max_venue_divergence_bps
+                ),
+                timestamp: Utc::now(),
+            };
+            let _ = self.bus.alert_tx.send(alert);
         }
     }
 
@@ -589,6 +642,14 @@ impl QuotingEngine {
         if mid <= Decimal::ZERO {
             self.handle_stale(venue, age_ms).await;
             return;
+        }
+
+        if let Some(bps) = self.divergence_bps(venue, mid, now) {
+            self.handle_divergent(venue, bps).await;
+            return;
+        }
+        if self.divergent.remove(&venue) {
+            info!(venue = ?venue, "venue mid back in line with peers, quoting resumed");
         }
 
         // Fresh data: clear any prior stale-alert flag for this venue.
@@ -1121,6 +1182,71 @@ mod tests {
             }
         }
         assert_eq!(mids, vec![Some(dec!(2001)), Some(dec!(2001))], "bid and ask carry the aggregated mid");
+    }
+
+    fn placed_count(rx: &mut crate::bus::OrderCmdReceiver) -> (usize, usize) {
+        let (mut places, mut cancels) = (0, 0);
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                OrderCmd::Place(_) => places += 1,
+                OrderCmd::CancelAllVenue(_) => cancels += 1,
+                OrderCmd::Cancel(_) => {}
+            }
+        }
+        (places, cancels)
+    }
+
+    #[tokio::test]
+    async fn should_not_quote_a_venue_whose_mid_is_far_from_every_peer() {
+        // Live 2026-11-23: Coinbase ETH book stuck 60 bps under Binance and
+        // Kraken; the bot sold there below the real market until the daily
+        // loss kill.
+        let (bus, mut order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut alerts = bus.subscribe_alerts();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_max_venue_divergence_bps(dec!(25));
+        let now = Utc::now();
+        engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(1800.5), now));
+        engine.orderbooks.insert(Venue::Kraken, orderbook(Venue::Kraken, dec!(1800.6), now));
+        engine.orderbooks.insert(Venue::Coinbase, orderbook(Venue::Coinbase, dec!(1789.7), now));
+
+        engine.quote_venue(Venue::Coinbase, now).await;
+        assert_eq!(placed_count(&mut order_cmd_rx), (0, 1), "diverged venue is pulled, not quoted");
+        let alert = alerts.try_recv().expect("one alert");
+        assert!(alert.message.contains("bps from the nearest venue"), "{}", alert.message);
+        engine.quote_venue(Venue::Coinbase, now).await;
+        assert!(alerts.try_recv().is_err(), "alert once per episode");
+
+        // The correct venues still quote: each has a close peer.
+        while order_cmd_rx.try_recv().is_ok() {}
+        engine.quote_venue(Venue::Binance, now).await;
+        assert_eq!(placed_count(&mut order_cmd_rx).0, 2);
+
+        // Book back in line: Coinbase quotes again.
+        engine.orderbooks.insert(Venue::Coinbase, orderbook(Venue::Coinbase, dec!(1800.4), now));
+        engine.quote_venue(Venue::Coinbase, now).await;
+        assert_eq!(placed_count(&mut order_cmd_rx).0, 2);
+    }
+
+    #[tokio::test]
+    async fn should_quote_when_no_fresh_peer_exists_or_the_check_is_off() {
+        let (bus, mut order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_max_venue_divergence_bps(dec!(25));
+        let now = Utc::now();
+        engine.orderbooks.insert(Venue::Coinbase, orderbook(Venue::Coinbase, dec!(1789.7), now));
+        // The only peer is stale: nothing to judge against.
+        engine.orderbooks.insert(
+            Venue::Binance,
+            orderbook(Venue::Binance, dec!(1800.5), now - chrono::Duration::seconds(30)),
+        );
+        engine.quote_venue(Venue::Coinbase, now).await;
+        assert_eq!(placed_count(&mut order_cmd_rx).0, 2);
+
+        let (bus, mut order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()); // default: off
+        engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(1800.5), now));
+        engine.orderbooks.insert(Venue::Coinbase, orderbook(Venue::Coinbase, dec!(1789.7), now));
+        engine.quote_venue(Venue::Coinbase, now).await;
+        assert_eq!(placed_count(&mut order_cmd_rx).0, 2);
     }
 
     fn book(bid: Decimal, ask: Decimal, timestamp: chrono::DateTime<Utc>) -> Orderbook {
