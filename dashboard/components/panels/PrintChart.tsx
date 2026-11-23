@@ -166,8 +166,9 @@ export function PrintChart() {
       b.lastTickAt = clientNow;
       // trades arrive newest tick first; push oldest first to keep near-order
       if (tick.trades.length) ingestTrades([...tick.trades].reverse());
-      // Halted = every quote cancelled: record "no quote" (0) instead of the stale levels.
-      const halted = usePositionStore.getState().current?.halted === true || useUiStore.getState().mode === "Killed";
+      // Halted or paused = no live quotes: record "no quote" (0) instead of the stale levels.
+      const uiMode = useUiStore.getState().mode;
+      const halted = usePositionStore.getState().current?.halted === true || uiMode === "Killed" || uiMode === "Paused";
       const lastS = b.samples[b.samples.length - 1];
       if (tick.mid > 0 && (!lastS || t > lastS.t)) {
         b.samples.push({

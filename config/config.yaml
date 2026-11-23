@@ -33,6 +33,10 @@ market_data:
   stale_threshold_ms: 500
   # L2 depth requested from each venue's public WS feed.
   orderbook_depth: 20
+  # A venue whose mid is farther than this from EVERY other fresh venue is not
+  # quoted (stuck / desynced book; 2026-11-23 Coinbase ETH sat 60 bps off).
+  # 0 disables.
+  max_venue_divergence_bps: 25
   # Rolling trade-tape window retained in memory for signal computation.
   tape_window_secs: 300
   reconnect:
@@ -89,6 +93,41 @@ quoting:
   requote_threshold_bps: "1"
   # Replace resting quotes older than this even if nothing moved.
   max_quote_life_ms: 30000
+  # A post-only side closer than this many price ticks to the venue's opposite
+  # touch joins its own touch instead (the book moves while the order is in
+  # flight). 0 = only at or through the touch.
+  touch_margin_ticks: 1
+  # Fair value the quotes are centred on (S2-T03): `mid` (venue mid) or
+  # `microprice` (venue mid moved by the Binance size-weighted touch offset).
+  # Per-instance override for the A/B: MM_FAIR_VALUE / MM_OFI_ALPHA_BPS env.
+  fair_value: mid
+  # OFI shift of the fair value in bps per unit of normalised 1 s Binance
+  # order-flow imbalance; 0 = off, valid 0..=1 (research fit ~0.10).
+  ofi_alpha_bps: "0"
+  # ofi_norm is clipped to +-ofi_clip, and |shift| is capped at ofi_max_shift_bps.
+  ofi_clip: "3"
+  ofi_max_shift_bps: "0.5"
+  # Toxicity-adaptive spread (S2-T02, formula in quoting/toxicity.rs). Off by
+  # default; per-instance override for the A/B: MM_TOXICITY_ENABLED=true|false.
+  # Both sides widen by factor = 1 + (max_factor - 1) * score, score in [0, 1]
+  # from the 5 s markout EWMA of our fills (0.5), VPIN (0.3), large-print tail
+  # (0.2). When |Binance OFI_norm| and |trade momentum| agree in sign, the side
+  # the flow runs into widens by dir_widen_mult more, held dir_hold_ms, then
+  # restored. A quote never moves inward and the inventory skew is unchanged.
+  toxicity:
+    enabled: false
+    max_factor: 2.0            # 1..=5
+    markout_ewma_alpha: 0.2    # (0, 1]
+    markout_decay_secs: 60     # EWMA half-life with no new fills
+    markout_ref_bps: 2.0       # adverse 5 s markout that saturates the component
+    vpin_bucket_usd: 50000     # USD volume per VPIN bucket
+    vpin_buckets: 20
+    vpin_low: 0.4              # VPIN at/below -> 0
+    vpin_high: 0.8             # VPIN at/above -> full weight
+    dir_ofi_threshold: 1.0     # |ofi_norm| (clipped like ofi_clip)
+    dir_momentum_threshold: 0.5
+    dir_widen_mult: 1.5        # 1..=3, extra widening of the hit side
+    dir_hold_ms: 3000          # hit side stays widened this long, then restored
   # Avellaneda & Stoikov risk-aversion parameter (§18.1 reference).
   risk_aversion_gamma: 0.1
 
@@ -108,6 +147,17 @@ risk:
   # Auto-kill (persisted, needs clear-kill) when EVERY venue has been Down (no
   # market data) for longer than this many seconds. Range 1..=3600.
   all_venues_down_kill_secs: 30
+  # Order-path caps (R-26). A Place beyond any of them is rejected pre-trade.
+  # Max notional of one order = capital x pct ($1,000 at 0.10; the quote is 5%).
+  max_order_notional_pct: "0.10"
+  # Max resting orders per venue (bid + ask, +2 while a requote is in flight)
+  # and across all venues.
+  max_open_orders_per_venue: 6
+  max_open_orders_total: 12
+  # Max orders sent to one venue per window: 45 / 10 s stays under Binance
+  # spot's 50 orders / 10 s. Normal quoting is ~1 order/s per venue.
+  max_orders_per_window: 45
+  order_rate_window_secs: 10
 
 paper:
   fees:
@@ -178,3 +228,6 @@ health:
 
 reconciler:
   interval_secs: 5
+  # An order the venue and the router disagree about on this many consecutive
+  # audits halts the bot (G5). One sighting is tolerated (in-flight orders).
+  mismatch_strikes: 3

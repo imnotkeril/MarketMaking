@@ -30,15 +30,20 @@ use shared_core::types::{
     Alert, AlertKind, AlertSeverity, Fill, OrderCmd, Orderbook, PlaceOrderCmd, Quote, RegimeState, RunMode, Side,
     Venue,
 };
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::bus::Bus;
+use crate::bus::{Bus, PlaceReject};
 use crate::config::{usd_to_base, QuotingConfig};
 
+use super::fair_value::{FairValue, FairValueSettings};
 use super::sizer::quote_size;
 use super::skew::{inventory_skew_bps, skewed_quotes};
 use super::spread::effective_spread;
+use super::toxicity::{ToxicitySettings, ToxicityState};
+
+/// Lead venue for the fair value (microprice and OFI come from its book).
+const LEAD_VENUE: Venue = Venue::Binance;
 
 /// Configuration needed by the [`QuotingEngine`] beyond [`QuotingConfig`]:
 /// the capital and position fraction (for inventory skew, §8.2) and the
@@ -174,6 +179,39 @@ pub fn clamp_to_touch(bid: Decimal, ask: Decimal, best_bid: Decimal, best_ask: D
     (bid, ask)
 }
 
+/// [`clamp_to_touch`] with a safety `margin` (price units): a side within
+/// `margin` of the opposite touch counts as crossing and joins its own touch
+/// instead, but never closer than `margin` to the other side. `margin == 0`
+/// is the plain rule (R-25: the book moves between the engine's decision and
+/// the venue seeing the order).
+#[must_use]
+pub fn clamp_to_touch_margin(
+    bid: Decimal,
+    ask: Decimal,
+    best_bid: Decimal,
+    best_ask: Decimal,
+    margin: Decimal,
+) -> (Decimal, Decimal) {
+    let bid = if bid + margin >= best_ask { best_bid.min(best_ask - margin) } else { bid };
+    let ask = if ask - margin <= best_bid { best_ask.max(best_bid + margin) } else { ask };
+    (bid, ask)
+}
+
+/// Smallest price step visible in the top of `book`: `10^-s` for the finest
+/// scale `s` among the best five levels per side (trailing zeros ignored).
+#[must_use]
+pub fn touch_tick(book: &Orderbook) -> Decimal {
+    let scale = book
+        .bids
+        .iter()
+        .take(5)
+        .chain(book.asks.iter().take(5))
+        .map(|l| l.price.normalize().scale())
+        .max()
+        .unwrap_or(0);
+    Decimal::new(1, scale)
+}
+
 /// Quoting Engine task (§5.4). Maintains the latest per-venue [`Orderbook`],
 /// [`RegimeState`], and net position from the bus, and on each cycle
 /// produces a [`Quote`] per venue (or cancels on stale data / non-running
@@ -189,7 +227,47 @@ pub struct QuotingEngine {
     stale_alerted: HashSet<Venue>,
     /// Orders we believe are resting per venue (cleared on cancel/fill).
     resting: HashMap<Venue, RestingQuote>,
+    /// Client id of the last Place sent per venue and side, so a router
+    /// reject only clears the side it belongs to (R-09).
+    sent_ids: HashMap<(Venue, Side), Uuid>,
+    /// Distance kept from the opposite touch, in price ticks (R-25).
+    touch_margin_ticks: u32,
+    /// Fair-value reference (S2-T03): microprice offset and OFI shift of the
+    /// lead venue's book. Default = plain mid, no shift.
+    fair_value: FairValue,
+    /// Toxicity-adaptive spread (S2-T02); inert unless enabled.
+    toxicity: ToxicityState,
+    /// Half-spread multipliers `(bid, ask)` of the current cycle; exactly
+    /// `(1, 1)` while the feature is off, which skips every adjustment.
+    tox_mults: (Decimal, Decimal),
+    /// Per (venue, side) re-post backoff after a router reject (S2R-02).
+    reject_backoff: HashMap<(Venue, Side), RejectBackoff>,
+    /// Risk price collar in bps (`risk.price_collar_bps`); `None` = no clamp.
+    price_collar_bps: Option<Decimal>,
+    /// The collar clamp has been logged once.
+    collar_clamp_logged: std::sync::atomic::AtomicBool,
+    /// Max distance (bps) of a venue mid from its nearest fresh peer before
+    /// the venue is paused; zero = off.
+    max_venue_divergence_bps: Decimal,
+    /// Venues paused for divergence (alert sent once per episode).
+    divergent: HashSet<Venue>,
 }
+
+/// Consecutive-reject state of one (venue, side).
+#[derive(Debug, Clone, Copy)]
+struct RejectBackoff {
+    streak: u32,
+    /// No re-post of the side before this instant.
+    until: DateTime<Utc>,
+}
+
+/// First backoff after a reject; doubles per consecutive reject.
+const REJECT_BACKOFF_BASE_MS: i64 = 1_000;
+/// Upper bound of the reject backoff.
+const REJECT_BACKOFF_MAX_MS: i64 = 30_000;
+/// Share of the price collar the widened quotes may use (the rest is margin
+/// for the fair-value offset, S2R-03).
+pub const COLLAR_USE_FRACTION: Decimal = Decimal::from_parts(9, 0, 0, false, 1);
 
 impl QuotingEngine {
     #[must_use]
@@ -208,7 +286,201 @@ impl QuotingEngine {
             net_base: Decimal::ZERO,
             stale_alerted: HashSet::new(),
             resting: HashMap::new(),
+            sent_ids: HashMap::new(),
+            touch_margin_ticks: 1,
+            fair_value: FairValue::new(FairValueSettings::default()),
+            toxicity: ToxicityState::new(ToxicitySettings::default()),
+            tox_mults: (Decimal::ONE, Decimal::ONE),
+            reject_backoff: HashMap::new(),
+            price_collar_bps: None,
+            collar_clamp_logged: std::sync::atomic::AtomicBool::new(false),
+            max_venue_divergence_bps: Decimal::ZERO,
+            divergent: HashSet::new(),
         }
+    }
+
+    /// Sets `market_data.max_venue_divergence_bps` (0 = off).
+    #[must_use]
+    pub fn with_max_venue_divergence_bps(mut self, bps: Decimal) -> Self {
+        self.max_venue_divergence_bps = bps.max(Decimal::ZERO);
+        self
+    }
+
+    /// Distance in bps from `mid` to the NEAREST other venue mid that is fresh
+    /// at `now`, when that distance exceeds the limit. A stuck or desynced
+    /// book drifts away from every peer, while a correct venue keeps at least
+    /// one peer close; with no fresh peer nothing can be judged (`None`).
+    fn divergence_bps(&self, venue: Venue, mid: Decimal, now: DateTime<Utc>) -> Option<Decimal> {
+        if self.max_venue_divergence_bps.is_zero() || mid <= Decimal::ZERO {
+            return None;
+        }
+        let stale_ms = i64::try_from(self.cfg.stale_threshold_ms).unwrap_or(i64::MAX);
+        let nearest = self
+            .orderbooks
+            .iter()
+            .filter(|(v, b)| **v != venue && (now - b.timestamp).num_milliseconds() <= stale_ms)
+            .filter_map(|(_, b)| b.mid_price())
+            .filter(|m| *m > Decimal::ZERO)
+            .map(|m| ((mid - m) / m).abs() * Decimal::from(10_000))
+            .min()?;
+        (nearest > self.max_venue_divergence_bps).then_some(nearest.round_dp(1))
+    }
+
+    /// Pulls a venue whose book diverges from every peer; alerts once.
+    async fn handle_divergent(&mut self, venue: Venue, bps: Decimal) {
+        self.cancel_venue(venue).await;
+        if self.divergent.insert(venue) {
+            warn!(venue = ?venue, divergence_bps = %bps, "venue mid diverges from every peer, pausing quoting for venue");
+            let alert = Alert {
+                severity: AlertSeverity::Warning,
+                kind: AlertKind::StaleData,
+                venue: Some(venue),
+                message: format!(
+                    "{venue:?} mid {bps} bps from the nearest venue (limit {} bps), quoting paused",
+                    self.max_venue_divergence_bps
+                ),
+                timestamp: Utc::now(),
+            };
+            let _ = self.bus.alert_tx.send(alert);
+        }
+    }
+
+    /// Sets the risk price collar (`risk.price_collar_bps`): the widened
+    /// quotes are kept within `COLLAR_USE_FRACTION` of it from the fair value
+    /// so the pre-trade check never rejects them (S2R-03).
+    #[must_use]
+    pub fn with_price_collar_bps(mut self, collar_bps: Decimal) -> Self {
+        self.price_collar_bps = Some(collar_bps).filter(|c| *c > Decimal::ZERO);
+        self
+    }
+
+    /// Sets `quoting.toxicity` (S2-T02). Disabled settings change nothing.
+    #[must_use]
+    pub fn with_toxicity(mut self, settings: ToxicitySettings) -> Self {
+        if settings.enabled {
+            info!(
+                max_factor = settings.max_factor,
+                dir_widen_mult = settings.dir_widen_mult,
+                dir_hold_ms = settings.dir_hold_ms,
+                "toxicity-adaptive spread active"
+            );
+            self.fair_value.set_track_ofi(true);
+        }
+        self.toxicity = ToxicityState::new(settings);
+        self
+    }
+
+    /// Sets `quoting.fair_value` / `ofi_*` (S2-T03).
+    #[must_use]
+    pub fn with_fair_value(mut self, settings: FairValueSettings) -> Self {
+        info!(
+            fair_value = ?settings.mode,
+            ofi_alpha_bps = %settings.ofi_alpha_bps,
+            ofi_clip = %settings.ofi_clip,
+            ofi_max_shift_bps = %settings.ofi_max_shift_bps,
+            "quoting fair value active"
+        );
+        self.fair_value = FairValue::new(settings);
+        self
+    }
+
+    /// Stores the latest book of a venue; lead-venue updates also feed the OFI tracker.
+    fn on_orderbook(&mut self, ob: Orderbook) {
+        if ob.venue == LEAD_VENUE {
+            self.fair_value.on_lead_book(&ob);
+        }
+        self.orderbooks.insert(ob.venue, ob);
+    }
+
+    /// Sets `quoting.touch_margin_ticks`.
+    #[must_use]
+    pub fn with_touch_margin_ticks(mut self, ticks: u32) -> Self {
+        self.touch_margin_ticks = ticks;
+        self
+    }
+
+    /// A Place the router did not put on the book: the side is no longer
+    /// resting, so the next cycle re-posts it (R-09). Rejects of orders that
+    /// were already replaced are ignored.
+    fn on_place_reject(&mut self, reject: &PlaceReject) {
+        self.on_place_reject_at(reject, Utc::now());
+    }
+
+    fn on_place_reject_at(&mut self, reject: &PlaceReject, now: DateTime<Utc>) {
+        if self.sent_ids.get(&(reject.venue, reject.side)) != Some(&reject.client_order_id) {
+            return;
+        }
+        if let Some(r) = self.resting.get_mut(&reject.venue) {
+            match reject.side {
+                Side::Buy => r.bid = None,
+                Side::Sell => r.ask = None,
+            }
+        }
+        // Exponential backoff (S2R-02): a persistent reject must not turn into
+        // a cancel/re-post of the whole venue every cycle. The streak restarts
+        // when the last backoff ended more than the maximum backoff ago.
+        let key = (reject.venue, reject.side);
+        let streak = match self.reject_backoff.get(&key) {
+            Some(b) if (now - b.until).num_milliseconds() <= REJECT_BACKOFF_MAX_MS => b.streak.saturating_add(1),
+            _ => 1,
+        };
+        let wait_ms = REJECT_BACKOFF_BASE_MS
+            .saturating_mul(1_i64 << streak.saturating_sub(1).min(20))
+            .min(REJECT_BACKOFF_MAX_MS)
+            .min(i64::try_from(self.cfg.quoting.max_quote_life_ms).unwrap_or(i64::MAX));
+        self.reject_backoff
+            .insert(key, RejectBackoff { streak, until: now + chrono::Duration::milliseconds(wait_ms) });
+        debug!(venue = ?reject.venue, side = ?reject.side, reason = %reject.reason, streak, wait_ms, "place rejected: side re-post backed off");
+    }
+
+    /// Keeps the widened quotes inside `COLLAR_USE_FRACTION` of the risk price
+    /// collar around the fair value (S2R-03); logs the first clamp.
+    fn clamp_to_collar(&self, venue: Venue, fair: Decimal, bid: Decimal, ask: Decimal) -> (Decimal, Decimal) {
+        let Some(collar) = self.price_collar_bps else {
+            return (bid, ask);
+        };
+        let max_dist = fair * shared_core::math::bps_to_fraction(collar * COLLAR_USE_FRACTION);
+        let (lo, hi) = (fair - max_dist, fair + max_dist);
+        if bid >= lo && ask <= hi {
+            return (bid, ask);
+        }
+        if !self.collar_clamp_logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            warn!(venue = ?venue, collar_bps = %collar, "quote distance clamped to the price collar (logged once)");
+        }
+        (bid.max(lo), ask.min(hi))
+    }
+
+    /// What to send for a requote of `(bid, ask)` after the reject backoff
+    /// (S2R-02): `(post bid, post ask, cancel resting first)`, or `None` when
+    /// nothing may be sent this cycle.
+    fn repost_action(
+        &self,
+        venue: Venue,
+        resting: Option<&RestingQuote>,
+        (bid, ask): (Decimal, Decimal),
+        now: DateTime<Utc>,
+    ) -> Option<(bool, bool, bool)> {
+        let (skip_bid, skip_ask) = (self.backed_off(venue, Side::Buy, now), self.backed_off(venue, Side::Sell, now));
+        let bid_held = resting.is_some_and(|r| r.bid == Some(bid));
+        let ask_held = resting.is_some_and(|r| r.ask == Some(ask));
+        let rej_bid = self.reject_backoff.contains_key(&(venue, Side::Buy));
+        let rej_ask = self.reject_backoff.contains_key(&(venue, Side::Sell));
+        let bid_missing = resting.is_some_and(|r| r.bid.is_none());
+        let ask_missing = resting.is_some_and(|r| r.ask.is_none());
+        match (skip_bid, skip_ask) {
+            (true, true) => None,
+            (true, false) => (!ask_held).then_some((false, true, true)),
+            (false, true) => (!bid_held).then_some((true, false, true)),
+            // Backoff over: re-post only the rejected side, leave the other resting.
+            (false, false) if rej_bid && bid_missing && ask_held => Some((true, false, false)),
+            (false, false) if rej_ask && ask_missing && bid_held => Some((false, true, false)),
+            (false, false) => Some((true, true, true)),
+        }
+    }
+
+    /// The side may not be re-posted yet after a reject.
+    fn backed_off(&self, venue: Venue, side: Side, now: DateTime<Utc>) -> bool {
+        self.reject_backoff.get(&(venue, side)).is_some_and(|b| b.until > now)
     }
 
     /// Runs the quoting loop until the kill switch is triggered. Intended to
@@ -218,6 +490,9 @@ impl QuotingEngine {
         let mut regime_rx = self.bus.subscribe_regime();
         let mut position_rx = self.bus.subscribe_positions();
         let mut fill_rx = self.bus.subscribe_fills();
+        let mut reject_rx = self.bus.subscribe_place_rejects();
+        let mut trade_rx = self.bus.subscribe_trades();
+        let tox_on = self.toxicity.enabled();
 
         let mut ticker = tokio::time::interval(Duration::from_millis(self.cfg.quoting.cycle_interval_ms));
 
@@ -233,7 +508,7 @@ impl QuotingEngine {
                     self.run_cycle().await;
                 }
                 Ok(ob) = orderbook_rx.recv() => {
-                    self.orderbooks.insert(ob.venue, ob);
+                    self.on_orderbook(ob);
                 }
                 Ok(regime) = regime_rx.recv() => {
                     self.regime = regime;
@@ -243,6 +518,14 @@ impl QuotingEngine {
                 }
                 Ok(fill) = fill_rx.recv() => {
                     self.on_fill(&fill);
+                }
+                Ok(reject) = reject_rx.recv() => {
+                    self.on_place_reject(&reject);
+                }
+                Ok(trade) = trade_rx.recv(), if tox_on => {
+                    if trade.venue == LEAD_VENUE {
+                        self.toxicity.on_trade(&trade, Utc::now());
+                    }
                 }
             }
         }
@@ -258,7 +541,7 @@ impl QuotingEngine {
         position_rx: &mut tokio::sync::broadcast::Receiver<shared_core::types::PositionState>,
     ) {
         while let Ok(ob) = orderbook_rx.try_recv() {
-            self.orderbooks.insert(ob.venue, ob);
+            self.on_orderbook(ob);
         }
         while let Ok(regime) = regime_rx.try_recv() {
             self.regime = regime;
@@ -270,6 +553,9 @@ impl QuotingEngine {
 
     /// A filled side is no longer resting; the next cycle re-places it.
     fn on_fill(&mut self, fill: &Fill) {
+        self.toxicity.on_fill(fill.side, fill.price, Utc::now());
+        // A fill proves the side's quotes are accepted.
+        self.reject_backoff.remove(&(fill.venue, fill.side));
         if let Some(r) = self.resting.get_mut(&fill.venue) {
             match fill.side {
                 Side::Buy => r.bid = None,
@@ -289,9 +575,28 @@ impl QuotingEngine {
         }
 
         let now = Utc::now();
+        self.refresh_toxicity(now);
         for venue in Venue::ALL {
             self.quote_venue(venue, now).await;
         }
+    }
+
+    /// Recomputes the toxicity multipliers once per cycle (S2-T02): takes the
+    /// 5 s markouts that came due, then evaluates factor and hit side.
+    fn refresh_toxicity(&mut self, now: DateTime<Utc>) {
+        if !self.toxicity.enabled() {
+            return;
+        }
+        let mid = self.aggregated_mid(now);
+        self.toxicity.poll_markouts(now, mid);
+        let ofi = self.fair_value.ofi_norm(now).map(shared_core::math::to_f64);
+        let view = self.toxicity.evaluate(now, ofi);
+        let dec = |m: f64| Decimal::try_from(m).map_or(Decimal::ONE, |d| d.max(Decimal::ONE));
+        let mults = (dec(view.bid_mult), dec(view.ask_mult));
+        if mults != self.tox_mults {
+            debug!(factor = view.factor, score = view.score, hit = ?view.hit_side, bid_mult = %mults.0, ask_mult = %mults.1, "toxicity multipliers changed");
+        }
+        self.tox_mults = mults;
     }
 
     /// Mean of the venues' mids whose book is fresh at `now` (same definition
@@ -305,6 +610,13 @@ impl QuotingEngine {
             .filter(|m| *m > Decimal::ZERO)
             .collect();
         (!fresh.is_empty()).then(|| fresh.iter().copied().sum::<Decimal>() / Decimal::from(fresh.len()))
+    }
+
+    /// The lead venue's book when it is fresh at `now` (else fair value = mid).
+    fn fresh_lead_book(&self, now: DateTime<Utc>) -> Option<&Orderbook> {
+        self.orderbooks.get(&LEAD_VENUE).filter(|b| {
+            (now - b.timestamp).num_milliseconds() <= i64::try_from(self.cfg.stale_threshold_ms).unwrap_or(i64::MAX)
+        })
     }
 
     /// Quotes a single venue, or cancels it if data is missing/stale.
@@ -332,6 +644,14 @@ impl QuotingEngine {
             return;
         }
 
+        if let Some(bps) = self.divergence_bps(venue, mid, now) {
+            self.handle_divergent(venue, bps).await;
+            return;
+        }
+        if self.divergent.remove(&venue) {
+            info!(venue = ?venue, "venue mid back in line with peers, quoting resumed");
+        }
+
         // Fresh data: clear any prior stale-alert flag for this venue.
         self.stale_alerted.remove(&venue);
 
@@ -339,7 +659,19 @@ impl QuotingEngine {
             effective_spread(mid, self.cfg.quoting.base_spread_bps, self.regime.spread_mult);
         let max_position = self.cfg.max_position_base(mid);
         let skew_bps = inventory_skew_bps(self.net_base, max_position, self.cfg.quoting.max_skew_bps);
-        let (desired_bid, desired_ask) = skewed_quotes(mid, half_spread, skew_bps);
+        // Only the centre moves (S2-T03): spread, skew and size stay on `mid`,
+        // and the touch clamps below bound the result as before.
+        let fair = self.fair_value.fair(mid, self.fresh_lead_book(now), now);
+        let (mut desired_bid, mut desired_ask) = skewed_quotes(fair, half_spread, skew_bps);
+        // Toxicity widening (S2-T02): sides only move away from the fair value.
+        let (bid_mult, ask_mult) = self.tox_mults;
+        if bid_mult > Decimal::ONE {
+            desired_bid -= half_spread * (bid_mult - Decimal::ONE);
+        }
+        if ask_mult > Decimal::ONE {
+            desired_ask += half_spread * (ask_mult - Decimal::ONE);
+        }
+        let (desired_bid, desired_ask) = self.clamp_to_collar(venue, fair, desired_bid, desired_ask);
         // Post-only never crosses the touch: when |skew| exceeds the half
         // spread, join the best bid/ask instead of resting through it.
         let desired_bid = desired_bid.min(best_bid.price);
@@ -356,20 +688,35 @@ impl QuotingEngine {
         };
         // Publish what actually rests in the (paper) book, not the target.
         let resting = self.resting.get(&venue).copied();
+        let margin = touch_tick(orderbook) * Decimal::from(self.touch_margin_ticks);
         let mut plan = plan_requote(&input, resting.as_ref());
         // A held side keeps its old price; after a gap that price can sit at or
         // through the new touch and `plan_requote` still says "keep". Re-post.
         if let (None, Some(r)) = (plan, resting.as_ref()) {
-            let crossing = r.bid.is_some_and(|b| b >= best_ask.price) || r.ask.is_some_and(|a| a <= best_bid.price);
+            let crossing = r.bid.is_some_and(|b| b + margin >= best_ask.price)
+                || r.ask.is_some_and(|a| a - margin <= best_bid.price);
             if crossing {
                 plan = Some((r.bid.unwrap_or(desired_bid), r.ask.unwrap_or(desired_ask)));
             }
         }
+        // `plan_requote` leaves a passive side where it rests; a widened side
+        // must move out at once (restoring is the normal "fell behind" rule).
+        if let Some(r) = resting.as_ref() {
+            let force_bid = bid_mult > Decimal::ONE && r.bid.is_some_and(|b| b > desired_bid + input.threshold);
+            let force_ask = ask_mult > Decimal::ONE && r.ask.is_some_and(|a| a < desired_ask - input.threshold);
+            if force_bid || force_ask {
+                let (kb, ka) = plan.unwrap_or((r.bid.unwrap_or(desired_bid), r.ask.unwrap_or(desired_ask)));
+                plan = Some((if force_bid { desired_bid } else { kb }, if force_ask { desired_ask } else { ka }));
+            }
+        }
         let (bid, ask) = if let Some((bid, ask)) = plan {
             // Final clamp on what is actually sent (held sides included).
-            let (bid, ask) = clamp_to_touch(bid, ask, best_bid.price, best_ask.price);
+            let (bid, ask) = clamp_to_touch_margin(bid, ask, best_bid.price, best_ask.price, margin);
             let mid_at_quote = self.aggregated_mid(now).unwrap_or(mid);
-            self.place_quote(venue, bid, ask, size, now, mid_at_quote).await;
+            let action = self.repost_action(venue, resting.as_ref(), (bid, ask), now);
+            if let Some(sides) = action {
+                self.place_quote(venue, (bid, ask), sides, size, now, mid_at_quote).await;
+            }
             (bid, ask)
         } else {
             let r = self.resting[&venue];
@@ -397,16 +744,17 @@ impl QuotingEngine {
     async fn place_quote(
         &mut self,
         venue: Venue,
-        bid: Decimal,
-        ask: Decimal,
+        (bid, ask): (Decimal, Decimal),
+        (post_bid, post_ask, cancel): (bool, bool, bool),
         size: Decimal,
         now: DateTime<Utc>,
         mid_at_quote: Decimal,
     ) {
         let tx = &self.bus.order_cmd_tx;
+        let (bid_id, ask_id) = (Uuid::new_v4(), Uuid::new_v4());
         let place = |side: Side, price: Decimal| {
             OrderCmd::Place(PlaceOrderCmd {
-                client_order_id: Uuid::new_v4(),
+                client_order_id: if side == Side::Buy { bid_id } else { ask_id },
                 venue,
                 side,
                 price,
@@ -418,21 +766,34 @@ impl QuotingEngine {
         // Always cancel first, even when `resting` has no entry: it is cleared
         // on stale/pause, and a cancel that did not land must not leave the old
         // pair next to the new one (double send).
-        if tx.send(OrderCmd::CancelAllVenue(venue)).await.is_err() {
+        if cancel && tx.send(OrderCmd::CancelAllVenue(venue)).await.is_err() {
             warn!(venue = ?venue, "order_cmd_tx closed, cannot requote");
             return;
         }
-        if tx.send(place(Side::Buy, bid)).await.is_err() || tx.send(place(Side::Sell, ask)).await.is_err() {
+        if post_bid && tx.send(place(Side::Buy, bid)).await.is_err() {
             warn!(venue = ?venue, "order_cmd_tx closed, cannot place quote");
             return;
         }
+        if post_ask && tx.send(place(Side::Sell, ask)).await.is_err() {
+            warn!(venue = ?venue, "order_cmd_tx closed, cannot place quote");
+            return;
+        }
+        if post_bid {
+            self.sent_ids.insert((venue, Side::Buy), bid_id);
+        }
+        if post_ask {
+            self.sent_ids.insert((venue, Side::Sell), ask_id);
+        }
+        // A side that is not posted stays as it was, unless the cancel swept it.
+        let prev = self.resting.get(&venue).copied();
+        let kept = |old: Option<Decimal>| if cancel { None } else { old };
         self.resting.insert(
             venue,
             RestingQuote {
-                bid: Some(bid),
-                ask: Some(ask),
+                bid: if post_bid { Some(bid) } else { kept(prev.and_then(|r| r.bid)) },
+                ask: if post_ask { Some(ask) } else { kept(prev.and_then(|r| r.ask)) },
                 size,
-                placed_at: now,
+                placed_at: if cancel { now } else { prev.map_or(now, |r| r.placed_at) },
             },
         );
     }
@@ -823,6 +1184,71 @@ mod tests {
         assert_eq!(mids, vec![Some(dec!(2001)), Some(dec!(2001))], "bid and ask carry the aggregated mid");
     }
 
+    fn placed_count(rx: &mut crate::bus::OrderCmdReceiver) -> (usize, usize) {
+        let (mut places, mut cancels) = (0, 0);
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                OrderCmd::Place(_) => places += 1,
+                OrderCmd::CancelAllVenue(_) => cancels += 1,
+                OrderCmd::Cancel(_) => {}
+            }
+        }
+        (places, cancels)
+    }
+
+    #[tokio::test]
+    async fn should_not_quote_a_venue_whose_mid_is_far_from_every_peer() {
+        // Live 2026-11-23: Coinbase ETH book stuck 60 bps under Binance and
+        // Kraken; the bot sold there below the real market until the daily
+        // loss kill.
+        let (bus, mut order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut alerts = bus.subscribe_alerts();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_max_venue_divergence_bps(dec!(25));
+        let now = Utc::now();
+        engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(1800.5), now));
+        engine.orderbooks.insert(Venue::Kraken, orderbook(Venue::Kraken, dec!(1800.6), now));
+        engine.orderbooks.insert(Venue::Coinbase, orderbook(Venue::Coinbase, dec!(1789.7), now));
+
+        engine.quote_venue(Venue::Coinbase, now).await;
+        assert_eq!(placed_count(&mut order_cmd_rx), (0, 1), "diverged venue is pulled, not quoted");
+        let alert = alerts.try_recv().expect("one alert");
+        assert!(alert.message.contains("bps from the nearest venue"), "{}", alert.message);
+        engine.quote_venue(Venue::Coinbase, now).await;
+        assert!(alerts.try_recv().is_err(), "alert once per episode");
+
+        // The correct venues still quote: each has a close peer.
+        while order_cmd_rx.try_recv().is_ok() {}
+        engine.quote_venue(Venue::Binance, now).await;
+        assert_eq!(placed_count(&mut order_cmd_rx).0, 2);
+
+        // Book back in line: Coinbase quotes again.
+        engine.orderbooks.insert(Venue::Coinbase, orderbook(Venue::Coinbase, dec!(1800.4), now));
+        engine.quote_venue(Venue::Coinbase, now).await;
+        assert_eq!(placed_count(&mut order_cmd_rx).0, 2);
+    }
+
+    #[tokio::test]
+    async fn should_quote_when_no_fresh_peer_exists_or_the_check_is_off() {
+        let (bus, mut order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_max_venue_divergence_bps(dec!(25));
+        let now = Utc::now();
+        engine.orderbooks.insert(Venue::Coinbase, orderbook(Venue::Coinbase, dec!(1789.7), now));
+        // The only peer is stale: nothing to judge against.
+        engine.orderbooks.insert(
+            Venue::Binance,
+            orderbook(Venue::Binance, dec!(1800.5), now - chrono::Duration::seconds(30)),
+        );
+        engine.quote_venue(Venue::Coinbase, now).await;
+        assert_eq!(placed_count(&mut order_cmd_rx).0, 2);
+
+        let (bus, mut order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()); // default: off
+        engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(1800.5), now));
+        engine.orderbooks.insert(Venue::Coinbase, orderbook(Venue::Coinbase, dec!(1789.7), now));
+        engine.quote_venue(Venue::Coinbase, now).await;
+        assert_eq!(placed_count(&mut order_cmd_rx).0, 2);
+    }
+
     fn book(bid: Decimal, ask: Decimal, timestamp: chrono::DateTime<Utc>) -> Orderbook {
         Orderbook {
             venue: Venue::Binance,
@@ -940,5 +1366,486 @@ mod tests {
         assert!(matches!(order_cmd_rx.try_recv(), Ok(OrderCmd::CancelAllVenue(Venue::Binance))));
         assert!(matches!(order_cmd_rx.try_recv(), Ok(OrderCmd::Place(p)) if p.side == Side::Buy));
         assert!(matches!(order_cmd_rx.try_recv(), Ok(OrderCmd::Place(p)) if p.side == Side::Sell));
+    }
+
+    // ---- B-01: venue-touch margin (R-25) and reject feedback (R-09) ----
+
+    fn tight_book(timestamp: chrono::DateTime<Utc>) -> Orderbook {
+        Orderbook {
+            venue: Venue::Binance,
+            bids: vec![Level::new(dec!(2000.00), dec!(1)), Level::new(dec!(1999.99), dec!(1))],
+            asks: vec![Level::new(dec!(2000.01), dec!(1)), Level::new(dec!(2000.02), dec!(1))],
+            timestamp,
+            sequence: 1,
+        }
+    }
+
+    fn drain_places(rx: &mut crate::bus::OrderCmdReceiver) -> Vec<PlaceOrderCmd> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let OrderCmd::Place(p) = cmd {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn touch_tick_is_the_finest_price_step_in_the_top_of_the_book() {
+        let now = Utc::now();
+        assert_eq!(touch_tick(&tight_book(now)), dec!(0.01));
+        assert_eq!(touch_tick(&book(dec!(1999.5), dec!(2000.5), now)), dec!(0.1));
+        assert_eq!(touch_tick(&book(dec!(60000), dec!(60001), now)), dec!(1));
+    }
+
+    #[test]
+    fn clamp_with_margin_keeps_both_sides_a_margin_off_the_opposite_touch() {
+        let (bb, ba, tick) = (dec!(1999.5), dec!(2000.5), dec!(0.1));
+        // A bid one tick under the ask is within the margin: join the bid instead.
+        assert_eq!(clamp_to_touch_margin(dec!(2000.4), dec!(2001), bb, ba, tick), (dec!(1999.5), dec!(2001)));
+        // ...two ticks under is fine.
+        assert_eq!(clamp_to_touch_margin(dec!(2000.3), dec!(2001), bb, ba, tick), (dec!(2000.3), dec!(2001)));
+        // An ask one tick over the bid is within the margin: join the ask instead.
+        assert_eq!(clamp_to_touch_margin(dec!(1999), dec!(1999.6), bb, ba, tick), (dec!(1999), dec!(2000.5)));
+        // Zero margin is the old rule: only at or through the touch.
+        assert_eq!(clamp_to_touch_margin(dec!(2000.4), dec!(1999.6), bb, ba, Decimal::ZERO), (dec!(2000.4), dec!(1999.6)));
+    }
+
+    #[tokio::test]
+    async fn quotes_keep_the_configured_margin_off_the_venues_own_touch() {
+        // One-tick spread 2000.00 / 2000.01, short at the limit (skew pushes the bid up).
+        let now = Utc::now();
+        for (margin, expected_bid) in [(1, dec!(2000.00)), (2, dec!(1999.99))] {
+            let (bus, mut order_cmd_rx, _fill_persist_rx) = Bus::new();
+            let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_touch_margin_ticks(margin);
+            engine.net_base = dec!(-2);
+            engine.orderbooks.insert(Venue::Binance, tight_book(now));
+            engine.quote_venue(Venue::Binance, now).await;
+            let bid = drain_places(&mut order_cmd_rx).into_iter().find(|p| p.side == Side::Buy).expect("bid").price;
+            assert_eq!(bid, expected_bid, "margin {margin} ticks");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_side_is_cleared_and_reposted_next_cycle() {
+        let (bus, mut order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg());
+        let now = Utc::now();
+        engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(2000), now));
+        engine.quote_venue(Venue::Binance, now).await;
+        let first = drain_places(&mut order_cmd_rx);
+        let bid_id = first.iter().find(|p| p.side == Side::Buy).expect("bid").client_order_id;
+
+        engine.on_place_reject(&PlaceReject {
+            venue: Venue::Binance,
+            side: Side::Buy,
+            client_order_id: bid_id,
+            reason: "post_only_cross".into(),
+        });
+        let r = engine.resting[&Venue::Binance];
+        assert_eq!((r.bid, r.ask.is_some()), (None, true), "only the rejected side is cleared");
+
+        // Same market, inside the 1 s backoff: nothing is sent, the resting ask stays.
+        engine.quote_venue(Venue::Binance, now).await;
+        assert!(order_cmd_rx.try_recv().is_err(), "backed off: no cancel, no place");
+        assert!(engine.resting[&Venue::Binance].ask.is_some());
+
+        // Backoff over: only the rejected side is re-posted, without a cancel.
+        let later = now + chrono::Duration::milliseconds(1_100);
+        engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(2000), later));
+        engine.quote_venue(Venue::Binance, later).await;
+        assert!(matches!(order_cmd_rx.try_recv(), Ok(OrderCmd::Place(p)) if p.side == Side::Buy));
+        assert!(order_cmd_rx.try_recv().is_err(), "no cancel, no ask re-post");
+        let r = engine.resting[&Venue::Binance];
+        assert!(r.bid.is_some() && r.ask.is_some());
+    }
+
+    fn reject_of(engine: &QuotingEngine, side: Side) -> PlaceReject {
+        PlaceReject {
+            venue: Venue::Binance,
+            side,
+            client_order_id: engine.sent_ids[&(Venue::Binance, side)],
+            reason: "price_collar".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_persistent_reject_backs_off_exponentially_up_to_30s_and_a_fill_resets_it() {
+        let (bus, mut rx, _p) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg());
+        let mut now = Utc::now();
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), now));
+        engine.quote_venue(Venue::Binance, now).await;
+        while rx.try_recv().is_ok() {}
+        let mut waits = Vec::new();
+        for i in 0..8 {
+            let rej = reject_of(&engine, Side::Buy);
+            engine.on_place_reject_at(&rej, now);
+            let until = engine.reject_backoff[&(Venue::Binance, Side::Buy)].until;
+            waits.push((until - now).num_milliseconds());
+            // the instant the backoff ends the bid is posted again (and rejected again)
+            now = until;
+            engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), now));
+            engine.quote_venue(Venue::Binance, now).await;
+            let places = drain_places(&mut rx);
+            assert!(places.iter().any(|p| p.side == Side::Buy), "the bid is re-posted");
+            if i < 4 {
+                assert_eq!(places.len(), 1, "only the bid is re-posted");
+            } // later the 30 s quote life also expires: a normal full requote
+        }
+        assert_eq!(waits, vec![1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000]);
+
+        // Within the wait the cycle sends nothing at all.
+        let rej = reject_of(&engine, Side::Buy);
+        engine.on_place_reject_at(&rej, now);
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), now));
+        engine.quote_venue(Venue::Binance, now).await;
+        assert!(rx.try_recv().is_err());
+
+        // A fill of that side resets the streak.
+        assert!(engine.reject_backoff.contains_key(&(Venue::Binance, Side::Buy)));
+        engine.on_fill(&Fill {
+            fill_id: "f1".into(),
+            order_id: "o1".into(),
+            venue: Venue::Binance,
+            side: Side::Buy,
+            size: dec!(0.1),
+            price: dec!(1999),
+            fee: Decimal::ZERO,
+            pnl: None,
+            timestamp: now,
+            mid_at_quote: None,
+            mid_at_fill: None,
+        });
+        assert!(!engine.reject_backoff.contains_key(&(Venue::Binance, Side::Buy)));
+    }
+
+    #[tokio::test]
+    async fn a_reject_streak_restarts_after_a_quiet_period() {
+        let (bus, _rx, _p) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg());
+        let now = Utc::now();
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), now));
+        engine.quote_venue(Venue::Binance, now).await;
+        let rej = reject_of(&engine, Side::Buy);
+        engine.on_place_reject_at(&rej, now);
+        engine.on_place_reject_at(&rej, now + chrono::Duration::seconds(1));
+        assert_eq!(engine.reject_backoff[&(Venue::Binance, Side::Buy)].streak, 2);
+        engine.on_place_reject_at(&rej, now + chrono::Duration::seconds(120));
+        assert_eq!(engine.reject_backoff[&(Venue::Binance, Side::Buy)].streak, 1);
+    }
+
+    #[tokio::test]
+    async fn both_sides_backed_off_sends_nothing_and_one_side_backed_off_leaves_it_out() {
+        let now = Utc::now();
+        let (bus, mut rx, _p) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg());
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), now));
+        engine.quote_venue(Venue::Binance, now).await;
+        while rx.try_recv().is_ok() {}
+        let (rb, ra) = (reject_of(&engine, Side::Buy), reject_of(&engine, Side::Sell));
+        engine.on_place_reject_at(&rb, now);
+        engine.on_place_reject_at(&ra, now);
+        engine.quote_venue(Venue::Binance, now).await;
+        assert!(rx.try_recv().is_err(), "both sides backed off");
+
+        // The market moves: the ask must follow but the bid stays out (backed off).
+        let (bus, mut rx, _p) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg());
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), now));
+        engine.quote_venue(Venue::Binance, now).await;
+        while rx.try_recv().is_ok() {}
+        let rb = reject_of(&engine, Side::Buy);
+        engine.on_place_reject_at(&rb, now);
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2010), now));
+        engine.quote_venue(Venue::Binance, now).await;
+        assert!(matches!(rx.try_recv(), Ok(OrderCmd::CancelAllVenue(_))));
+        assert!(matches!(rx.try_recv(), Ok(OrderCmd::Place(p)) if p.side == Side::Sell));
+        assert!(rx.try_recv().is_err(), "no bid while backed off");
+        assert!(engine.resting[&Venue::Binance].bid.is_none());
+    }
+
+    // ---- S2R-03: widening is clamped to the price collar ----
+
+    #[tokio::test]
+    async fn chaotic_regime_full_skew_and_max_toxicity_stay_inside_the_collar() {
+        // Review numbers: base 10 bps, chaotic x2.5 -> half-spread 12.5 bps;
+        // toxicity factor 2 x direction 1.5 = x3; long at the limit -> skew 25 bps.
+        // Unclamped the bid sits 62.5 bps under mid, past the 50 bps collar.
+        let now = Utc::now();
+        let setup = |collar: Option<Decimal>| {
+            let (bus, _rx, _p) = Bus::new();
+            let mut engine = QuotingEngine::new(bus, cfg());
+            if let Some(c) = collar {
+                engine = engine.with_price_collar_bps(c);
+            }
+            engine.regime.spread_mult = 2.5;
+            engine.net_base = dec!(2);
+            engine.tox_mults = (dec!(3), dec!(2));
+            engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), now));
+            engine
+        };
+        let (bid, _) = quote_bid_ask(&mut setup(None), now).await;
+        assert_eq!(bid, dec!(1987.5), "62.5 bps under mid without the clamp");
+        let (bid, ask) = quote_bid_ask(&mut setup(Some(dec!(50))), now).await;
+        assert_eq!(bid, dec!(1991), "clamped to 0.9 x 50 bps = 45 bps from fair");
+        assert!((dec!(2000) - bid) / dec!(2000) * dec!(10000) <= dec!(50));
+        assert!(ask >= dec!(2000.5));
+    }
+
+    #[tokio::test]
+    async fn the_collar_clamp_leaves_ordinary_quotes_alone() {
+        let now = Utc::now();
+        let (bus, _rx, _p) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg()).with_price_collar_bps(dec!(50));
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), now));
+        assert_eq!(quote_bid_ask(&mut engine, now).await, (dec!(1999), dec!(2001)));
+    }
+
+    #[tokio::test]
+    async fn a_reject_for_an_order_that_was_already_replaced_is_ignored() {
+        let (bus, mut order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg());
+        let now = Utc::now();
+        engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(2000), now));
+        engine.quote_venue(Venue::Binance, now).await;
+        while order_cmd_rx.try_recv().is_ok() {}
+
+        engine.on_place_reject(&PlaceReject {
+            venue: Venue::Binance,
+            side: Side::Buy,
+            client_order_id: Uuid::new_v4(), // not the bid we last sent
+            reason: "old".into(),
+        });
+        assert!(engine.resting[&Venue::Binance].bid.is_some());
+        engine.quote_venue(Venue::Binance, now).await;
+        assert!(order_cmd_rx.try_recv().is_err(), "nothing re-sent");
+    }
+
+    // ---- S2-T03: fair value (microprice / OFI) ----
+
+    fn touch_book(venue: Venue, bid: (Decimal, Decimal), ask: (Decimal, Decimal), ts: DateTime<Utc>) -> Orderbook {
+        Orderbook {
+            venue,
+            bids: vec![Level::new(bid.0, bid.1)],
+            asks: vec![Level::new(ask.0, ask.1)],
+            timestamp: ts,
+            sequence: 1,
+        }
+    }
+
+    async fn quote_bid_ask(engine: &mut QuotingEngine, now: DateTime<Utc>) -> (Decimal, Decimal) {
+        let mut quote_rx = engine.bus.subscribe_quotes();
+        engine.quote_venue(Venue::Binance, now).await;
+        let q = quote_rx.try_recv().expect("quote sent");
+        (q.bid, q.ask)
+    }
+
+    #[tokio::test]
+    async fn microprice_mode_centres_the_quotes_on_the_size_weighted_touch() {
+        let now = Utc::now();
+        // mid 2000, micro (1999.5*3 + 2000.5*1)/4 = 1999.75: heavy ask pushes fair down.
+        let book = touch_book(Venue::Binance, (dec!(1999.5), dec!(1)), (dec!(2000.5), dec!(3)), now);
+        let settings = FairValueSettings { mode: crate::config::FairValueMode::Microprice, ..FairValueSettings::default() };
+        let (bus, _rx, _p) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg()).with_fair_value(settings);
+        engine.on_orderbook(book.clone());
+        let (bid, ask) = quote_bid_ask(&mut engine, now).await;
+        assert_eq!((bid, ask), (dec!(1998.75), dec!(2000.75)));
+        assert_eq!(ask - bid, dec!(2), "spread unchanged");
+
+        // default (mid) with the same book: centred on 2000
+        let (bus, _rx, _p) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg());
+        engine.on_orderbook(book);
+        assert_eq!(quote_bid_ask(&mut engine, now).await, (dec!(1999), dec!(2001)));
+    }
+
+    #[tokio::test]
+    async fn ofi_shift_moves_the_centre_but_keeps_spread_and_touch_bounds() {
+        let now = Utc::now();
+        for (bid_qty, ask_qty, sign) in [(dec!(500), dec!(5), 1), (dec!(5), dec!(500), -1)] {
+            let settings = FairValueSettings { ofi_alpha_bps: dec!(1), ..FairValueSettings::default() };
+            let (bus, _rx, _p) = Bus::new();
+            let mut engine = QuotingEngine::new(bus, cfg()).with_fair_value(settings);
+            // 31 s of a steady touch (depth 5), then one-sided flow at `now`.
+            let mut ms = 31_000;
+            while ms > 0 {
+                let ts = now - chrono::Duration::milliseconds(ms);
+                engine.on_orderbook(touch_book(Venue::Binance, (dec!(1999.5), dec!(5)), (dec!(2000.5), dec!(5)), ts));
+                ms -= 250;
+            }
+            engine.on_orderbook(touch_book(Venue::Binance, (dec!(1999.5), bid_qty), (dec!(2000.5), ask_qty), now));
+            let (bid, ask) = quote_bid_ask(&mut engine, now).await;
+            // |shift| capped at 0.5 bps of 2000 = 0.1
+            let shift = dec!(0.1) * Decimal::from(sign);
+            assert_eq!((bid, ask), (dec!(1999) + shift, dec!(2001) + shift));
+            assert!(bid < ask);
+            assert_eq!(ask - bid, dec!(2), "spread unchanged");
+            assert!(bid <= dec!(1999.5) && ask >= dec!(2000.5), "never through the touch");
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_lead_book_falls_back_to_mid() {
+        let now = Utc::now();
+        let settings = FairValueSettings { mode: crate::config::FairValueMode::Microprice, ..FairValueSettings::default() };
+        let (bus, _rx, _p) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg()).with_fair_value(settings);
+        // Coinbase is fresh; the Binance book is 2 s old (stale threshold 500 ms).
+        engine.on_orderbook(touch_book(Venue::Binance, (dec!(1999.5), dec!(1)), (dec!(2000.5), dec!(3)), now - chrono::Duration::seconds(2)));
+        engine.on_orderbook(touch_book(Venue::Coinbase, (dec!(1999.5), dec!(1)), (dec!(2000.5), dec!(1)), now));
+        let mut quote_rx = engine.bus.subscribe_quotes();
+        engine.quote_venue(Venue::Coinbase, now).await;
+        let q = quote_rx.try_recv().expect("quote sent");
+        assert_eq!((q.bid, q.ask), (dec!(1999), dec!(2001)));
+    }
+
+    // ---- S2-T02: toxicity-adaptive spread ----
+
+    fn tox_on() -> ToxicitySettings {
+        ToxicitySettings { enabled: true, ..ToxicitySettings::default() }
+    }
+
+    fn flow_trade(side: Side) -> shared_core::types::Trade {
+        shared_core::types::Trade {
+            trade_id: "t".to_string(),
+            venue: Venue::Binance,
+            side,
+            size: dec!(0.1),
+            price: dec!(2000),
+            timestamp: Utc::now(),
+            is_our_fill: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn toxicity_off_leaves_quotes_and_orders_identical() {
+        let now = Utc::now();
+        let book = orderbook(Venue::Binance, dec!(2000), now);
+        let run = |engine: QuotingEngine, book: Orderbook| async move {
+            let mut engine = engine;
+            engine.on_orderbook(book);
+            let mut quote_rx = engine.bus.subscribe_quotes();
+            // heavy buy flow and a fill must not matter while disabled
+            for _ in 0..30 {
+                engine.toxicity.on_trade(&flow_trade(Side::Buy), now);
+            }
+            engine.refresh_toxicity(now);
+            engine.quote_venue(Venue::Binance, now).await;
+            let q = quote_rx.try_recv().expect("quote");
+            (q.bid, q.ask, q.bid_size, engine.tox_mults)
+        };
+        let (bus, mut rx_a, _p) = Bus::new();
+        let a = run(QuotingEngine::new(bus, cfg()), book.clone()).await;
+        let (bus, mut rx_b, _p) = Bus::new();
+        let b = run(QuotingEngine::new(bus, cfg()).with_toxicity(ToxicitySettings::default()), book).await;
+        assert_eq!(a, b);
+        assert_eq!((a.0, a.1), (dec!(1999), dec!(2001)));
+        assert_eq!(a.3, (Decimal::ONE, Decimal::ONE));
+        let (pa, pb) = (drain_places(&mut rx_a), drain_places(&mut rx_b));
+        assert_eq!(pa.len(), 2);
+        assert_eq!(
+            pa.iter().map(|p| (p.side, p.price, p.size)).collect::<Vec<_>>(),
+            pb.iter().map(|p| (p.side, p.price, p.size)).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn both_side_widening_moves_each_quote_away_from_fair_value() {
+        let now = Utc::now();
+        let (bus, _rx, _p) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg());
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), now));
+        engine.tox_mults = (dec!(1.5), dec!(1.5)); // half-spread 1.0 -> 1.5
+        let (bid, ask) = quote_bid_ask(&mut engine, now).await;
+        assert_eq!((bid, ask), (dec!(1998.5), dec!(2001.5)));
+    }
+
+    #[tokio::test]
+    async fn asymmetric_widening_moves_only_the_hit_side() {
+        let now = Utc::now();
+        let (bus, _rx, _p) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg());
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), now));
+        engine.tox_mults = (Decimal::ONE, dec!(2));
+        assert_eq!(quote_bid_ask(&mut engine, now).await, (dec!(1999), dec!(2002)));
+
+        let (bus, _rx, _p) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg());
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), now));
+        engine.tox_mults = (dec!(2), Decimal::ONE);
+        assert_eq!(quote_bid_ask(&mut engine, now).await, (dec!(1998), dec!(2001)));
+    }
+
+    #[tokio::test]
+    async fn widening_keeps_inventory_skew_and_never_goes_inside_the_touch() {
+        let now = Utc::now();
+        let (bus, _rx, _p) = Bus::new();
+        let mut plain = QuotingEngine::new(bus, cfg());
+        plain.net_base = dec!(0.1); // 5% of the limit: skew 1.25 bps = 0.25
+        plain.on_orderbook(orderbook(Venue::Binance, dec!(2000), now));
+        let (pb, pa) = quote_bid_ask(&mut plain, now).await;
+
+        let (bus, _rx, _p) = Bus::new();
+        let mut wide = QuotingEngine::new(bus, cfg());
+        wide.net_base = dec!(0.1);
+        wide.on_orderbook(orderbook(Venue::Binance, dec!(2000), now));
+        wide.tox_mults = (dec!(2), dec!(2));
+        let (wb, wa) = quote_bid_ask(&mut wide, now).await;
+        assert!(wb <= pb && wa >= pa, "never narrower: ({wb},{wa}) vs ({pb},{pa})");
+        assert_eq!((pb - wb, wa - pa), (dec!(1), dec!(1)), "one extra half-spread per side, skew intact");
+        assert!(wb <= dec!(1999.5) && wa >= dec!(2000.5), "never inside the touch");
+    }
+
+    #[tokio::test]
+    async fn a_resting_side_is_moved_out_when_widened_and_back_when_restored() {
+        let now = Utc::now();
+        let (bus, mut rx, _p) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg());
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), now));
+        engine.quote_venue(Venue::Binance, now).await;
+        let first = drain_places(&mut rx);
+        assert_eq!(first.iter().map(|p| p.price).collect::<Vec<_>>(), vec![dec!(1999), dec!(2001)]);
+
+        // same market, widened: the passive rule alone would keep the old prices
+        engine.tox_mults = (dec!(1.5), dec!(1.5));
+        engine.quote_venue(Venue::Binance, now).await;
+        let wide = drain_places(&mut rx);
+        assert_eq!(wide.iter().map(|p| p.price).collect::<Vec<_>>(), vec![dec!(1998.5), dec!(2001.5)]);
+
+        // restored: the quotes come back to the normal spread
+        engine.tox_mults = (Decimal::ONE, Decimal::ONE);
+        engine.quote_venue(Venue::Binance, now).await;
+        let back = drain_places(&mut rx);
+        assert_eq!(back.iter().map(|p| p.price).collect::<Vec<_>>(), vec![dec!(1999), dec!(2001)]);
+    }
+
+    #[tokio::test]
+    async fn directional_flow_widens_the_ask_via_the_engine_cycle_then_restores() {
+        let now = Utc::now();
+        let (bus, _rx, _p) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg()).with_toxicity(tox_on());
+        // 31 s of a steady touch (depth 5), then a bid-side surge: OFI_norm >> threshold.
+        let mut ms = 31_000;
+        while ms > 0 {
+            let ts = now - chrono::Duration::milliseconds(ms);
+            engine.on_orderbook(touch_book(Venue::Binance, (dec!(1999.5), dec!(5)), (dec!(2000.5), dec!(5)), ts));
+            ms -= 250;
+        }
+        engine.on_orderbook(touch_book(Venue::Binance, (dec!(1999.5), dec!(500)), (dec!(2000.5), dec!(5)), now));
+        for _ in 0..20 {
+            engine.toxicity.on_trade(&flow_trade(Side::Buy), now);
+        }
+        engine.refresh_toxicity(now);
+        assert_eq!(engine.tox_mults.0, Decimal::ONE);
+        assert_eq!(engine.tox_mults.1, dec!(1.5));
+        assert_eq!(quote_bid_ask(&mut engine, now).await, (dec!(1999), dec!(2001.5)));
+
+        // flow gone and the 3 s hold over: restored
+        let later = now + chrono::Duration::milliseconds(4_000);
+        engine.on_orderbook(touch_book(Venue::Binance, (dec!(1999.5), dec!(5)), (dec!(2000.5), dec!(5)), later));
+        engine.refresh_toxicity(later);
+        assert_eq!(engine.tox_mults, (Decimal::ONE, Decimal::ONE));
     }
 }

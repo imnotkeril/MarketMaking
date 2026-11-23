@@ -254,3 +254,28 @@ Walked on the running paper stack without killing or restarting anything:
 | Fills / order log | fills per symbol; `order_events` last 5 min | BTC 4205 / ETH 8367 fills; `CREATED` = `ACK` + `REJECT` exactly for both symbols (ETH 1726 = 1722 + 4, BTC 1292 = 1291 + 1) |
 | Alerts | `SELECT ... FROM alerts ORDER BY ts DESC` | rows present (regime changes, stale-data warnings) |
 | Kill, pause, clear-kill, restart, password rotation | not run here | state-changing; run on paper on 2026-11-22 in the QA drills (`docs/QA.md` section 5: kill, restart still halted, wrong PIN refused, clear-kill, trades again; BTC restart restores state) |
+
+## 14. Health checks and the watchdog (S2-O07)
+
+Two layers notice a dead bot. A killed or halted bot still answers `/api/health` with 200 (healthy by design; the halt shows in the JSON). Only a dead process, a hung runtime or a dead host fails these checks.
+
+| Layer | What | Where |
+|---|---|---|
+| Docker `healthcheck` | `bot`, `bot-btc`: bash `/dev/tcp` GET `/api/health` must return 200 (the image has no curl/wget; `Host: localhost:8080` is on `allowed_hosts`). `dashboard`: busybox `wget` of `/` (the dashboard has no `/api/health` route). Interval 15 s, 3 retries. `restart: unless-stopped` stays: Docker restarts a crashed container, a hung-but-running one is shown `unhealthy` (Docker does not restart it; the watchdog alerts instead). | `docker compose ps` shows `(healthy)` |
+| `watchdog` service | `scripts/watchdog.sh` polls both bots from inside the compose network every 15 s. Unreachable for >= 180 s -> ONE `CRITICAL` row (`kind=System`) per outage in `alerts`; when the bot answers again -> ONE `INFO` row. Rows are written under the dead bot's symbol AND mirrored under the other bot's symbol, because the dashboard shows alerts of the bot it talks to (a dead bot cannot show its own outage). | `docker compose logs watchdog` |
+
+Check it:
+
+```bash
+docker compose ps                      # bot, bot-btc, dashboard (healthy)
+docker compose stop bot-btc            # wait > 3 min
+docker compose exec -T timescaledb psql -U mm_bot -d mm_bot -c \
+  "select ts,severity,symbol,message from alerts where message like 'Watchdog%' order by ts desc"
+docker compose start bot-btc           # INFO recovery row follows within ~15 s
+```
+
+Tunables (`.env`, optional): `MM_WATCHDOG_THRESHOLD_S` (180), `MM_WATCHDOG_INTERVAL_S` (15), `MM_WATCHDOG_NOTIFY_CMD`. Targets are `WATCHDOG_TARGETS` in `scripts/watchdog.sh` (`name|base-url|Host-header|symbol`, default ETH + BTC); add a third bot there.
+
+Notifier hook (Telegram later, F-01): set `MM_WATCHDOG_NOTIFY_CMD` to a script mounted into the `watchdog` service. It is called as `<cmd> <SEVERITY> <name> <message>` after the DB write; the default is log-only. Put the bot token in `.env` and read it inside that script; the watchdog itself never handles tokens.
+
+Limits: outage state is in memory (`/tmp`), so restarting the watchdog during an outage restarts the 3-minute count and may alert once more. If the DB itself is down, the alert insert fails (logged as WARN, the notifier still runs). A dead host also kills the watchdog; an off-host heartbeat (healthchecks-style URL) is the remaining part of O-07 and needs the owner's choice of service.

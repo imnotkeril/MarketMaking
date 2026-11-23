@@ -37,6 +37,8 @@ export interface WidgetDef {
 interface WidgetGridProps {
   gridId: string;
   widgets: WidgetDef[];
+  /** Extra controls rendered at the start of the toolbar (e.g. a layout preset switch). */
+  toolbarExtra?: React.ReactNode;
 }
 
 const COLS = { lg: 12, md: 12, sm: 6 };
@@ -88,7 +90,7 @@ function mergeHidden(
   return out;
 }
 
-export function WidgetGrid({ gridId, widgets }: WidgetGridProps) {
+export function WidgetGrid({ gridId, widgets, toolbarExtra }: WidgetGridProps) {
   // Measure the real container (own observer: always tracks the actual width).
   const containerRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
@@ -146,6 +148,7 @@ export function WidgetGrid({ gridId, widgets }: WidgetGridProps) {
   return (
     <div className="p-2">
       <Toolbar
+        extra={toolbarExtra}
         widgets={widgets}
         hidden={hidden}
         locked={locked}
@@ -186,6 +189,7 @@ const BTN =
   "font-ui text-xs uppercase tracking-wide px-2.5 py-1 rounded-sm border transition-colors disabled:opacity-40 disabled:cursor-not-allowed";
 
 function Toolbar({
+  extra,
   widgets,
   hidden,
   locked,
@@ -193,6 +197,7 @@ function Toolbar({
   onToggleLock,
   onReset,
 }: {
+  extra?: React.ReactNode;
   widgets: WidgetDef[];
   hidden: string[];
   locked: boolean;
@@ -213,7 +218,8 @@ function Toolbar({
   }, [locked]);
 
   return (
-    <div className="relative mb-2 flex items-center gap-2">
+    <div className="relative mb-2 flex flex-wrap items-center gap-2">
+      {extra}
       {/* Lock toggle */}
       <button
         onClick={onToggleLock}

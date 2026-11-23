@@ -53,6 +53,9 @@ services:
       MM_DEV_INSECURE: ${MM_DEV_INSECURE:-}
       # Clock-drift kill threshold in ms; empty = bot default (30000).
       MM_MAX_CLOCK_DRIFT_MS: ${MM_MAX_CLOCK_DRIFT_MS:-}
+      # S2-T03 A/B (ETH instance only; bot-btc keeps the config.yaml defaults = mid control).
+      MM_FAIR_VALUE: ${MM_FAIR_VALUE:-microprice}
+      MM_OFI_ALPHA_BPS: ${MM_OFI_ALPHA_BPS:-0.10}
     # Mount config read-only so pair/threshold changes only need a restart
     # (not an image rebuild).
     volumes:
@@ -64,6 +67,15 @@ services:
         condition: service_healthy
       redis:
         condition: service_started
+    healthcheck:
+      # bash /dev/tcp probe: the runtime image has bash but no curl/wget. The
+      # Host header must be on the bot's allowed_hosts list. Healthy = HTTP 200
+      # (a halted/killed bot still answers 200 and stays healthy by design).
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /api/health HTTP/1.0\\r\\nHost: localhost:8080\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
     restart: unless-stopped
 
   # 2nd pair instance (multi-pair). Same image, different MM_SYMBOL + port.
@@ -86,6 +98,8 @@ services:
       MM_MAX_CLOCK_DRIFT_MS: ${MM_MAX_CLOCK_DRIFT_MS:-}
       # Per-instance pair override (derives venue spellings).
       MM_SYMBOL: "BTC/USDT"
+      # S2-T02 paper A/B switch for this instance only (default off).
+      MM_TOXICITY_ENABLED: ${MM_BTC_TOXICITY_ENABLED:-false}
     volumes:
       - ./config:/app/config:ro
     ports:
@@ -95,6 +109,12 @@ services:
         condition: service_healthy
       redis:
         condition: service_started
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /api/health HTTP/1.0\\r\\nHost: localhost:8080\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
     restart: unless-stopped
 
   dashboard:
@@ -112,6 +132,14 @@ services:
       - "127.0.0.1:${MM_DASHBOARD_PORT:-3300}:3000"
     depends_on:
       - bot
+    healthcheck:
+      # The dashboard has no /api/health route; GET / (200) proves Next serves.
+      # The standalone server binds the container hostname, not 127.0.0.1.
+      test: ["CMD-SHELL", "wget -q -T 5 -O /dev/null http://$$(hostname):3000/"]
+      interval: 15s
+      timeout: 6s
+      retries: 3
+      start_period: 30s
     restart: unless-stopped
 
   prometheus:
@@ -147,6 +175,27 @@ services:
     volumes:
       - ./scripts/backup.sh:/scripts/backup.sh:ro
       - ./backups:/backups
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Heartbeat watchdog (O-07): polls bot/bot-btc /api/health, writes ONE
+  # CRITICAL alerts row per outage > WATCHDOG_THRESHOLD_S. Notifier hook:
+  # WATCHDOG_NOTIFY_CMD. See docs/RUNBOOK.md section 14.
+  watchdog:
+    image: timescale/timescaledb:latest-pg16
+    entrypoint: ["sh", "/scripts/watchdog.sh"]
+    environment:
+      PGHOST: timescaledb
+      PGUSER: ${POSTGRES_USER:-mm_bot}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      PGDATABASE: ${POSTGRES_DB:-mm_bot}
+      WATCHDOG_THRESHOLD_S: ${MM_WATCHDOG_THRESHOLD_S:-180}
+      WATCHDOG_INTERVAL_S: ${MM_WATCHDOG_INTERVAL_S:-15}
+      WATCHDOG_NOTIFY_CMD: ${MM_WATCHDOG_NOTIFY_CMD:-}
+    volumes:
+      - ./scripts/watchdog.sh:/scripts/watchdog.sh:ro
     depends_on:
       timescaledb:
         condition: service_healthy

@@ -53,6 +53,10 @@ pub struct MarketDataConfig {
     pub stale_threshold_ms: u64,
     pub orderbook_depth: usize,
     pub tape_window_secs: u64,
+    /// A venue whose mid is farther than this from every other fresh venue
+    /// is not quoted (stuck or desynced book). 0 disables the check.
+    #[serde(default = "default_max_venue_divergence_bps")]
+    pub max_venue_divergence_bps: Decimal,
     pub reconnect: ReconnectConfig,
 }
 
@@ -114,6 +118,167 @@ pub struct QuotingConfig {
     /// even if nothing moved (refreshes skew/size, recovers rejected places).
     #[serde(default = "default_max_quote_life_ms")]
     pub max_quote_life_ms: u64,
+    /// Distance kept from the venue's opposite touch, in price ticks: a
+    /// post-only side closer than this joins its own touch instead (R-25).
+    #[serde(default = "default_touch_margin_ticks")]
+    pub touch_margin_ticks: u32,
+    /// Reference price the quotes are centred on: the venue mid, or the mid
+    /// moved by the lead-venue (Binance) microprice offset (S2-T03).
+    #[serde(default)]
+    pub fair_value: FairValueMode,
+    /// Order-flow-imbalance shift of the fair value, in bps per unit of
+    /// normalised OFI (0 = off). Valid range 0..=1.
+    #[serde(default)]
+    pub ofi_alpha_bps: Decimal,
+    /// `ofi_norm` is clipped to +-this before it is multiplied by the alpha.
+    #[serde(default = "default_ofi_clip")]
+    pub ofi_clip: Decimal,
+    /// Hard cap on the OFI shift in bps (|shift| <= this).
+    #[serde(default = "default_ofi_max_shift_bps")]
+    pub ofi_max_shift_bps: Decimal,
+    /// Toxicity-adaptive spread (S2-T02); default off.
+    #[serde(default)]
+    pub toxicity: ToxicityConfig,
+}
+
+/// `quoting.toxicity` (S2-T02): widens both sides from the markout EWMA, VPIN
+/// and the large-print tail, and the side flow runs into on a directional
+/// signal. Formula in `quoting::toxicity`. Every key is bounded in `validate`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ToxicityConfig {
+    /// Master switch; `false` leaves the quotes exactly as without the feature.
+    pub enabled: bool,
+    /// Upper bound of the both-sides factor (1.0..=5.0); the factor is in `[1, max_factor]`.
+    pub max_factor: f64,
+    /// EWMA weight of a new 5 s markout sample (0 < a <= 1).
+    pub markout_ewma_alpha: f64,
+    /// Half-life of the EWMA while no new fill arrives, seconds.
+    pub markout_decay_secs: f64,
+    /// Adverse 5 s markout (bps) at which the markout component saturates.
+    pub markout_ref_bps: f64,
+    /// Notional of one VPIN volume bucket, USD.
+    pub vpin_bucket_usd: f64,
+    /// Number of buckets averaged into VPIN.
+    pub vpin_buckets: usize,
+    /// VPIN at or below this contributes 0.
+    pub vpin_low: f64,
+    /// VPIN at or above this contributes the full VPIN weight.
+    pub vpin_high: f64,
+    /// |normalised 1 s Binance OFI| needed for a directional trigger.
+    pub dir_ofi_threshold: f64,
+    /// |trade momentum| needed for a directional trigger (same sign as OFI).
+    pub dir_momentum_threshold: f64,
+    /// Extra half-spread multiplier of the hit side (1.0..=3.0).
+    pub dir_widen_mult: f64,
+    /// The hit side stays widened this long after the last trigger, then is restored.
+    pub dir_hold_ms: u64,
+}
+
+impl Default for ToxicityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_factor: 2.0,
+            markout_ewma_alpha: 0.2,
+            markout_decay_secs: 60.0,
+            markout_ref_bps: 2.0,
+            vpin_bucket_usd: 50_000.0,
+            vpin_buckets: 20,
+            vpin_low: 0.4,
+            vpin_high: 0.8,
+            dir_ofi_threshold: 1.0,
+            dir_momentum_threshold: 0.5,
+            dir_widen_mult: 1.5,
+            dir_hold_ms: 3_000,
+        }
+    }
+}
+
+impl ToxicityConfig {
+    /// Parses the `MM_TOXICITY_ENABLED` spelling (`true`/`false`/`1`/`0`).
+    ///
+    /// # Errors
+    /// Returns a [`BotError::ConfigError`] for any other value.
+    pub fn parse_enabled(s: &str) -> Result<bool, BotError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Ok(true),
+            "false" | "0" => Ok(false),
+            other => Err(BotError::ConfigError(format!(
+                "MM_TOXICITY_ENABLED must be true or false, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Bounds of every key (checked even while disabled, so a typo cannot
+    /// wait for the day the switch is flipped).
+    ///
+    /// # Errors
+    /// Returns a [`BotError::ConfigError`] naming the first key out of range.
+    pub fn validate(&self) -> Result<(), BotError> {
+        let bad = |k: &str, r: &str| Err(BotError::ConfigError(format!("quoting.toxicity.{k} must be {r}")));
+        if !(1.0..=5.0).contains(&self.max_factor) {
+            return bad("max_factor", "in 1..=5");
+        }
+        if !(self.markout_ewma_alpha > 0.0 && self.markout_ewma_alpha <= 1.0) {
+            return bad("markout_ewma_alpha", "in (0, 1]");
+        }
+        if !(1.0..=3600.0).contains(&self.markout_decay_secs) {
+            return bad("markout_decay_secs", "in 1..=3600");
+        }
+        if !(0.1..=100.0).contains(&self.markout_ref_bps) {
+            return bad("markout_ref_bps", "in 0.1..=100");
+        }
+        if !(100.0..=100_000_000.0).contains(&self.vpin_bucket_usd) {
+            return bad("vpin_bucket_usd", "in 100..=100000000");
+        }
+        if !(2..=500).contains(&self.vpin_buckets) {
+            return bad("vpin_buckets", "in 2..=500");
+        }
+        if !(self.vpin_low >= 0.0 && self.vpin_low < self.vpin_high && self.vpin_high <= 1.0) {
+            return bad("vpin_low/vpin_high", "0 <= vpin_low < vpin_high <= 1");
+        }
+        if !(self.dir_ofi_threshold > 0.0 && self.dir_ofi_threshold <= 10.0) {
+            return bad("dir_ofi_threshold", "in (0, 10]");
+        }
+        if !(self.dir_momentum_threshold > 0.0 && self.dir_momentum_threshold <= 1.0) {
+            return bad("dir_momentum_threshold", "in (0, 1]");
+        }
+        if !(1.0..=3.0).contains(&self.dir_widen_mult) {
+            return bad("dir_widen_mult", "in 1..=3");
+        }
+        if self.dir_hold_ms > 60_000 {
+            return bad("dir_hold_ms", "in 0..=60000");
+        }
+        Ok(())
+    }
+}
+
+/// `quoting.fair_value`: what the quotes are centred on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FairValueMode {
+    /// The venue's own mid (default).
+    #[default]
+    Mid,
+    /// The venue mid moved by the lead-venue size-weighted touch offset.
+    Microprice,
+}
+
+impl FairValueMode {
+    /// Parses the `MM_FAIR_VALUE` spelling (`mid` | `microprice`).
+    ///
+    /// # Errors
+    /// Returns a [`BotError::ConfigError`] for any other value.
+    pub fn parse(s: &str) -> Result<Self, BotError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mid" => Ok(Self::Mid),
+            "microprice" => Ok(Self::Microprice),
+            other => Err(BotError::ConfigError(format!(
+                "fair_value must be mid or microprice, got {other:?}"
+            ))),
+        }
+    }
 }
 
 impl QuotingConfig {
@@ -144,6 +309,22 @@ const fn default_max_quote_life_ms() -> u64 {
     30_000
 }
 
+fn default_max_venue_divergence_bps() -> Decimal {
+    Decimal::from(25)
+}
+
+const fn default_touch_margin_ticks() -> u32 {
+    1
+}
+
+fn default_ofi_clip() -> Decimal {
+    Decimal::from(3)
+}
+
+fn default_ofi_max_shift_bps() -> Decimal {
+    Decimal::new(5, 1)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct RiskConfig {
     /// Paper notional capital (USD) per pair: the base every limit is a
@@ -164,6 +345,23 @@ pub struct RiskConfig {
     /// this many seconds (R-13). Must be in 1..=3600.
     #[serde(default = "default_all_venues_down_kill_secs")]
     pub all_venues_down_kill_secs: u64,
+    /// Max notional of one order as a fraction of `capital_usd` (R-26).
+    /// Must be in (0, 1] and at least `quoting.quote_notional_pct`.
+    #[serde(default = "default_max_order_notional_pct")]
+    pub max_order_notional_pct: Decimal,
+    /// Max resting orders on one venue (R-26). Must be in 2..=1000.
+    #[serde(default = "default_max_open_orders_per_venue")]
+    pub max_open_orders_per_venue: usize,
+    /// Max resting orders across all venues (R-26); >= the per-venue cap.
+    #[serde(default = "default_max_open_orders_total")]
+    pub max_open_orders_total: usize,
+    /// Max orders sent to one venue per `order_rate_window_secs` (R-26),
+    /// kept below the venues' own limits.
+    #[serde(default = "default_max_orders_per_window")]
+    pub max_orders_per_window: usize,
+    /// Length of the order-rate window in seconds. Must be in 1..=3600.
+    #[serde(default = "default_order_rate_window_secs")]
+    pub order_rate_window_secs: u64,
 }
 
 impl RiskConfig {
@@ -177,6 +375,18 @@ impl RiskConfig {
     #[must_use]
     pub fn daily_loss_limit_usd(&self) -> Decimal {
         self.capital_usd * self.daily_loss_pct
+    }
+
+    /// The order-path caps for the risk manager (R-26).
+    #[must_use]
+    pub fn order_caps(&self) -> crate::risk::OrderCaps {
+        crate::risk::OrderCaps {
+            max_order_notional_pct: self.max_order_notional_pct,
+            max_open_orders_per_venue: self.max_open_orders_per_venue,
+            max_open_orders_total: self.max_open_orders_total,
+            max_orders_per_window: self.max_orders_per_window,
+            rate_window: std::time::Duration::from_secs(self.order_rate_window_secs),
+        }
     }
 }
 
@@ -205,6 +415,28 @@ const fn default_all_venues_down_kill_secs() -> u64 {
 
 fn default_price_collar_bps() -> Decimal {
     Decimal::from(50)
+}
+
+/// Twice the default quote notional (5%): headroom for a regime size change.
+fn default_max_order_notional_pct() -> Decimal {
+    Decimal::new(10, 2)
+}
+
+const fn default_max_open_orders_per_venue() -> usize {
+    6
+}
+
+const fn default_max_open_orders_total() -> usize {
+    12
+}
+
+/// 4.5 orders/s per venue: under Binance spot's 50 orders / 10 s.
+const fn default_max_orders_per_window() -> usize {
+    45
+}
+
+const fn default_order_rate_window_secs() -> u64 {
+    10
 }
 
 fn default_capital_usd() -> Decimal {
@@ -361,6 +593,14 @@ pub struct HealthConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReconcilerConfig {
     pub interval_secs: u64,
+    /// Consecutive audits an order may disagree between router and venue
+    /// before the bot halts (R-29). Must be in 1..=100.
+    #[serde(default = "default_mismatch_strikes")]
+    pub mismatch_strikes: u32,
+}
+
+const fn default_mismatch_strikes() -> u32 {
+    3
 }
 
 /// Order-execution backend selector (§2, §7). `Paper` (default) routes orders
@@ -533,6 +773,16 @@ impl AppConfig {
             cfg.apply_symbol(&symbol)?;
         }
 
+        // Per-instance A/B override (S2-T03): `MM_FAIR_VALUE`, `MM_OFI_ALPHA_BPS`.
+        cfg.apply_fair_value_override(
+            std::env::var("MM_FAIR_VALUE").ok().as_deref(),
+            std::env::var("MM_OFI_ALPHA_BPS").ok().as_deref(),
+        )?;
+        // Per-instance A/B switch (S2-T02): `MM_TOXICITY_ENABLED=true|false`.
+        if let Some(v) = std::env::var("MM_TOXICITY_ENABLED").ok().filter(|v| !v.trim().is_empty()) {
+            cfg.quoting.toxicity.enabled = ToxicityConfig::parse_enabled(&v)?;
+        }
+
         let secrets = Self::load_secrets()?;
         let dev_insecure = std::env::var("MM_DEV_INSECURE").is_ok_and(|v| v == "1");
         for warning in check_secrets(&secrets.jwt_secret, &secrets.control_pin, cfg.execution.mode, dev_insecure)? {
@@ -541,6 +791,21 @@ impl AppConfig {
         cfg.secrets = Some(secrets);
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Overrides `quoting.fair_value` / `quoting.ofi_alpha_bps` (empty = keep
+    /// the file value). Validation of the range happens in `validate`.
+    fn apply_fair_value_override(&mut self, fair_value: Option<&str>, alpha: Option<&str>) -> Result<(), BotError> {
+        if let Some(v) = fair_value.filter(|v| !v.trim().is_empty()) {
+            self.quoting.fair_value = FairValueMode::parse(v)?;
+        }
+        if let Some(a) = alpha.filter(|a| !a.trim().is_empty()) {
+            self.quoting.ofi_alpha_bps = a
+                .trim()
+                .parse::<Decimal>()
+                .map_err(|e| BotError::ConfigError(format!("MM_OFI_ALPHA_BPS must be a decimal: {e}")))?;
+        }
+        Ok(())
     }
 
     /// Overrides the trading pair from a canonical `BASE/QUOTE` symbol (e.g.
@@ -625,6 +890,95 @@ impl AppConfig {
 
     /// Validates cross-field invariants not expressible via `serde`.
     /// (secrets strength is checked in `load_from` via [`check_secrets`])
+    /// Range checks for the order-path keys (R-25, R-26, R-29).
+    fn validate_order_path(&self) -> Result<(), BotError> {
+        let in_unit = |v: Decimal| v > Decimal::ZERO && v <= Decimal::ONE;
+        if !in_unit(self.risk.max_order_notional_pct) {
+            return Err(BotError::ConfigError(
+                "risk.max_order_notional_pct must be in (0, 1]".to_string(),
+            ));
+        }
+        if self.quoting.quote_notional_pct > self.risk.max_order_notional_pct {
+            return Err(BotError::ConfigError(
+                "quoting.quote_notional_pct must be <= risk.max_order_notional_pct (one quote would exceed the per-order cap)"
+                    .to_string(),
+            ));
+        }
+        if !(2..=1000).contains(&self.risk.max_open_orders_per_venue) {
+            return Err(BotError::ConfigError(
+                "risk.max_open_orders_per_venue must be in 2..=1000".to_string(),
+            ));
+        }
+        if self.risk.max_open_orders_total < self.risk.max_open_orders_per_venue {
+            return Err(BotError::ConfigError(
+                "risk.max_open_orders_total must be >= risk.max_open_orders_per_venue".to_string(),
+            ));
+        }
+        if !(1..=100_000).contains(&self.risk.max_orders_per_window) {
+            return Err(BotError::ConfigError(
+                "risk.max_orders_per_window must be in 1..=100000".to_string(),
+            ));
+        }
+        if !(1..=3600).contains(&self.risk.order_rate_window_secs) {
+            return Err(BotError::ConfigError(
+                "risk.order_rate_window_secs must be in 1..=3600".to_string(),
+            ));
+        }
+        self.quoting.toxicity.validate()?;
+        // Not an error: the engine clamps to the collar (S2R-03). Warn so the
+        // coupling is visible in the log at startup.
+        if self.quoting.toxicity.enabled {
+            let worst = self.worst_case_quote_distance_bps();
+            let limit = shared_core::math::to_f64(self.risk.price_collar_bps) * 0.9;
+            if worst > limit {
+                tracing::warn!(
+                    worst_case_bps = worst,
+                    collar_use_bps = limit,
+                    "toxicity widening can exceed 0.9 x risk.price_collar_bps; the quoting engine clamps the distance to it"
+                );
+            }
+        }
+        if !(Decimal::ZERO..=Decimal::ONE).contains(&self.quoting.ofi_alpha_bps) {
+            return Err(BotError::ConfigError(
+                "quoting.ofi_alpha_bps must be in 0..=1".to_string(),
+            ));
+        }
+        if self.quoting.ofi_clip <= Decimal::ZERO || self.quoting.ofi_clip > Decimal::from(10) {
+            return Err(BotError::ConfigError(
+                "quoting.ofi_clip must be in (0, 10]".to_string(),
+            ));
+        }
+        if !(Decimal::ZERO..=Decimal::from(2)).contains(&self.quoting.ofi_max_shift_bps) {
+            return Err(BotError::ConfigError(
+                "quoting.ofi_max_shift_bps must be in 0..=2".to_string(),
+            ));
+        }
+        if self.quoting.touch_margin_ticks > 20 {
+            return Err(BotError::ConfigError(
+                "quoting.touch_margin_ticks must be in 0..=20".to_string(),
+            ));
+        }
+        if !(1..=100).contains(&self.reconciler.mismatch_strikes) {
+            return Err(BotError::ConfigError(
+                "reconciler.mismatch_strikes must be in 1..=100".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Worst-case distance (bps) of a quote from the fair value when every
+    /// widening stacks: base half-spread x largest regime multiplier x
+    /// toxicity `max_factor` x `dir_widen_mult`, plus the full inventory skew.
+    #[must_use]
+    pub fn worst_case_quote_distance_bps(&self) -> f64 {
+        let m = &self.regime.multipliers;
+        let max_regime = m.ranging.spread_mult.max(m.trending.spread_mult).max(m.chaotic.spread_mult).max(1.0);
+        let t = &self.quoting.toxicity;
+        let half = shared_core::math::to_f64(self.quoting.base_spread_bps) / 2.0;
+        half * max_regime * t.max_factor.max(1.0) * t.dir_widen_mult.max(1.0)
+            + shared_core::math::to_f64(self.quoting.max_skew_bps)
+    }
+
     fn validate(&self) -> Result<(), BotError> {
         let in_unit = |v: Decimal| v > Decimal::ZERO && v <= Decimal::ONE;
         if self.risk.capital_usd <= Decimal::ZERO {
@@ -667,6 +1021,12 @@ impl AppConfig {
             return Err(BotError::ConfigError(
                 "quoting.quote_notional_pct must be <= risk.max_position_pct (one quote would exceed the position limit)"
                     .to_string(),
+            ));
+        }
+        self.validate_order_path()?;
+        if self.market_data.max_venue_divergence_bps < Decimal::ZERO {
+            return Err(BotError::ConfigError(
+                "market_data.max_venue_divergence_bps must be >= 0".to_string(),
             ));
         }
         if self.market_data.orderbook_depth == 0 {
@@ -851,6 +1211,16 @@ reconciler:
     }
 
     #[test]
+    fn default_stacked_widening_exceeds_the_collar_so_the_engine_clamp_is_needed() {
+        // S2R-03: 10/2 bps x chaotic 2.5 x max_factor 2 x dir 1.5 + skew 25 = 62.5 bps > 50.
+        set_env();
+        let file = TempFile::new(VALID_YAML);
+        let cfg = AppConfig::load_from(&file.path).expect("load config");
+        assert!((cfg.worst_case_quote_distance_bps() - 62.5).abs() < 1e-9);
+        assert!(cfg.worst_case_quote_distance_bps() > 0.9 * 50.0);
+    }
+
+    #[test]
     fn price_collar_defaults_to_50_bps_and_must_be_positive() {
         set_env();
         let file = TempFile::new(VALID_YAML);
@@ -999,5 +1369,173 @@ reconciler:
     fn missing_file_errors() {
         let result = AppConfig::load_from("does/not/exist.yaml");
         assert!(result.is_err());
+    }
+
+    // ---- B-01: order caps (R-26), touch margin (R-25), reconcile strikes (R-29) ----
+
+    #[test]
+    fn order_path_keys_have_conservative_defaults() {
+        set_env();
+        let file = TempFile::new(VALID_YAML);
+        let cfg = AppConfig::load_from(&file.path).expect("load config");
+        let caps = cfg.risk.order_caps();
+        assert_eq!(caps.max_order_notional_pct, Decimal::new(10, 2));
+        assert_eq!(caps.max_open_orders_per_venue, 6);
+        assert_eq!(caps.max_open_orders_total, 12);
+        assert_eq!(caps.max_orders_per_window, 45);
+        assert_eq!(caps.rate_window, std::time::Duration::from_secs(10));
+        assert_eq!(cfg.quoting.touch_margin_ticks, 1);
+        assert_eq!(cfg.reconciler.mismatch_strikes, 3);
+    }
+
+    #[test]
+    fn order_path_keys_are_validated() {
+        for (from, to, msg) in [
+            ("max_drawdown_pct: 0.2\n", "max_drawdown_pct: 0.2\n  max_order_notional_pct: \"0\"\n", "risk.max_order_notional_pct must be in (0, 1]"),
+            ("max_drawdown_pct: 0.2\n", "max_drawdown_pct: 0.2\n  max_order_notional_pct: \"1.5\"\n", "risk.max_order_notional_pct must be in (0, 1]"),
+            ("max_drawdown_pct: 0.2\n", "max_drawdown_pct: 0.2\n  max_order_notional_pct: \"0.04\"\n", "quote_notional_pct must be <= risk.max_order_notional_pct"),
+            ("max_drawdown_pct: 0.2\n", "max_drawdown_pct: 0.2\n  max_open_orders_per_venue: 1\n", "risk.max_open_orders_per_venue must be in 2..=1000"),
+            ("max_drawdown_pct: 0.2\n", "max_drawdown_pct: 0.2\n  max_open_orders_total: 5\n", "risk.max_open_orders_total must be >= risk.max_open_orders_per_venue"),
+            ("max_drawdown_pct: 0.2\n", "max_drawdown_pct: 0.2\n  max_orders_per_window: 0\n", "risk.max_orders_per_window must be in 1..=100000"),
+            ("max_drawdown_pct: 0.2\n", "max_drawdown_pct: 0.2\n  order_rate_window_secs: 0\n", "risk.order_rate_window_secs must be in 1..=3600"),
+            ("risk_aversion_gamma: 0.1\n", "risk_aversion_gamma: 0.1\n  touch_margin_ticks: 21\n", "quoting.touch_margin_ticks must be in 0..=20"),
+            ("interval_secs: 5\n", "interval_secs: 5\n  mismatch_strikes: 0\n", "reconciler.mismatch_strikes must be in 1..=100"),
+        ] {
+            let err = load_err(&VALID_YAML.replace(from, to));
+            assert!(err.contains(msg), "{to}: {err}");
+        }
+    }
+
+    // ---- S2-T03: fair value / OFI keys ----
+
+    #[test]
+    fn fair_value_keys_default_to_mid_and_no_shift() {
+        set_env();
+        let file = TempFile::new(VALID_YAML);
+        let cfg = AppConfig::load_from(&file.path).expect("load config");
+        assert_eq!(cfg.quoting.fair_value, FairValueMode::Mid);
+        assert_eq!(cfg.quoting.ofi_alpha_bps, Decimal::ZERO);
+        assert_eq!(cfg.quoting.ofi_clip, Decimal::from(3));
+        assert_eq!(cfg.quoting.ofi_max_shift_bps, Decimal::new(5, 1));
+    }
+
+    #[test]
+    fn fair_value_keys_parse_and_validate() {
+        set_env();
+        let yaml = VALID_YAML.replace(
+            "risk_aversion_gamma: 0.1
+",
+            "risk_aversion_gamma: 0.1
+  fair_value: microprice
+  ofi_alpha_bps: \"0.10\"
+",
+        );
+        let file = TempFile::new(&yaml);
+        let cfg = AppConfig::load_from(&file.path).expect("load config");
+        assert_eq!(cfg.quoting.fair_value, FairValueMode::Microprice);
+        assert_eq!(cfg.quoting.ofi_alpha_bps, Decimal::new(10, 2));
+
+        for (extra, msg) in [
+            ("ofi_alpha_bps: \"1.5\"", "quoting.ofi_alpha_bps must be in 0..=1"),
+            ("ofi_alpha_bps: \"-0.1\"", "quoting.ofi_alpha_bps must be in 0..=1"),
+            ("ofi_clip: \"0\"", "quoting.ofi_clip must be in (0, 10]"),
+            ("ofi_clip: \"11\"", "quoting.ofi_clip must be in (0, 10]"),
+            ("ofi_max_shift_bps: \"2.5\"", "quoting.ofi_max_shift_bps must be in 0..=2"),
+            ("ofi_max_shift_bps: \"-1\"", "quoting.ofi_max_shift_bps must be in 0..=2"),
+        ] {
+            let err = load_err(&VALID_YAML.replace("risk_aversion_gamma: 0.1
+", &format!("risk_aversion_gamma: 0.1
+  {extra}
+")));
+            assert!(err.contains(msg), "{extra}: {err}");
+        }
+        let err = load_err(&VALID_YAML.replace("risk_aversion_gamma: 0.1
+", "risk_aversion_gamma: 0.1
+  fair_value: vwap
+"));
+        assert!(err.contains("failed to parse config"), "{err}");
+    }
+
+    #[test]
+    fn fair_value_env_override_parses_and_rejects_garbage() {
+        set_env();
+        let file = TempFile::new(VALID_YAML);
+        let mut cfg = AppConfig::load_from(&file.path).expect("load config");
+        cfg.apply_fair_value_override(Some("MicroPrice"), Some("0.10")).expect("override");
+        assert_eq!(cfg.quoting.fair_value, FairValueMode::Microprice);
+        assert_eq!(cfg.quoting.ofi_alpha_bps, Decimal::new(10, 2));
+        // empty = keep
+        cfg.apply_fair_value_override(Some(""), Some("")).expect("empty override");
+        assert_eq!(cfg.quoting.fair_value, FairValueMode::Microprice);
+        assert!(cfg.apply_fair_value_override(Some("vwap"), None).is_err());
+        assert!(cfg.apply_fair_value_override(None, Some("abc")).is_err());
+    }
+
+    #[test]
+    fn toxicity_defaults_off_and_yaml_keys_load() {
+        set_env();
+        let file = TempFile::new(VALID_YAML);
+        let cfg = AppConfig::load_from(&file.path).expect("load config");
+        assert!(!cfg.quoting.toxicity.enabled);
+        assert!((cfg.quoting.toxicity.max_factor - 2.0).abs() < 1e-12);
+
+        let yaml = VALID_YAML.replace(
+            "risk_aversion_gamma: 0.1
+",
+            "risk_aversion_gamma: 0.1
+  toxicity:
+    enabled: true
+    max_factor: 3.0
+    dir_hold_ms: 1500
+",
+        );
+        let file = TempFile::new(&yaml);
+        let cfg = AppConfig::load_from(&file.path).expect("load config");
+        assert!(cfg.quoting.toxicity.enabled);
+        assert!((cfg.quoting.toxicity.max_factor - 3.0).abs() < 1e-12);
+        assert_eq!(cfg.quoting.toxicity.dir_hold_ms, 1500);
+        assert_eq!(cfg.quoting.toxicity.vpin_buckets, 20, "unset keys keep defaults");
+    }
+
+    #[test]
+    fn toxicity_bounds_are_validated_even_when_disabled() {
+        for (extra, msg) in [
+            ("max_factor: 0.9", "max_factor"),
+            ("max_factor: 5.1", "max_factor"),
+            ("markout_ewma_alpha: 0", "markout_ewma_alpha"),
+            ("markout_ewma_alpha: 1.5", "markout_ewma_alpha"),
+            ("markout_decay_secs: 0.5", "markout_decay_secs"),
+            ("markout_ref_bps: 0", "markout_ref_bps"),
+            ("vpin_bucket_usd: 10", "vpin_bucket_usd"),
+            ("vpin_buckets: 1", "vpin_buckets"),
+            ("vpin_low: 0.9", "vpin_low/vpin_high"),
+            ("vpin_high: 1.1", "vpin_low/vpin_high"),
+            ("dir_ofi_threshold: 0", "dir_ofi_threshold"),
+            ("dir_momentum_threshold: 1.5", "dir_momentum_threshold"),
+            ("dir_widen_mult: 0.5", "dir_widen_mult"),
+            ("dir_widen_mult: 3.5", "dir_widen_mult"),
+            ("dir_hold_ms: 60001", "dir_hold_ms"),
+        ] {
+            let yaml = VALID_YAML.replace(
+                "risk_aversion_gamma: 0.1
+",
+                &format!("risk_aversion_gamma: 0.1
+  toxicity:
+    {extra}
+"),
+            );
+            let err = load_err(&yaml);
+            assert!(err.contains(&format!("quoting.toxicity.{msg}")), "{extra}: {err}");
+        }
+    }
+
+    #[test]
+    fn toxicity_env_switch_parses_booleans_and_rejects_garbage() {
+        assert!(ToxicityConfig::parse_enabled("true").unwrap());
+        assert!(ToxicityConfig::parse_enabled(" TRUE ").unwrap());
+        assert!(ToxicityConfig::parse_enabled("1").unwrap());
+        assert!(!ToxicityConfig::parse_enabled("false").unwrap());
+        assert!(!ToxicityConfig::parse_enabled("0").unwrap());
+        assert!(ToxicityConfig::parse_enabled("yes").is_err());
     }
 }

@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use shared_core::types::{
     Alert, Fill, HealthSnapshot, OrderCmd, Orderbook, PnLState, PositionState, Quote,
-    RegimeState, RunMode, SignalState, Trade,
+    RegimeState, RunMode, Side, SignalState, Trade, Venue,
 };
 use tokio::sync::{broadcast, mpsc, RwLock};
 
@@ -42,6 +42,19 @@ const PNL_CAP: usize = 64;
 const ALERT_CAP: usize = 256;
 /// Capacity of the `health_tx` broadcast channel.
 const HEALTH_CAP: usize = 16;
+/// Capacity of the `place_reject_tx` broadcast channel.
+const PLACE_REJECT_CAP: usize = 256;
+
+/// A Place the router did not put on the book (pre-trade reject, duplicate id,
+/// venue refusal). Sent back so the quoting engine stops treating the side as
+/// resting and re-posts it next cycle (R-09).
+#[derive(Debug, Clone)]
+pub struct PlaceReject {
+    pub venue: Venue,
+    pub side: Side,
+    pub client_order_id: uuid::Uuid,
+    pub reason: String,
+}
 
 /// Central channel bus shared across all `bot_core` tasks and
 /// `dashboard_api`. Cloning a `Bus` is cheap (all fields are `Sender`s /
@@ -61,6 +74,8 @@ pub struct Bus {
     pub pnl_tx: broadcast::Sender<PnLState>,
     pub alert_tx: broadcast::Sender<Alert>,
     pub health_tx: broadcast::Sender<HealthSnapshot>,
+    /// Router -> engine feedback for rejected Places (R-09).
+    pub place_reject_tx: broadcast::Sender<PlaceReject>,
     /// Lock-free kill switch (§8.3): set by Risk/signals, read by all tasks.
     pub kill_switch: Arc<AtomicBool>,
     /// Current run mode (Running/Paused/Killed), written by control
@@ -162,6 +177,7 @@ impl Bus {
         let (pnl_tx, _) = broadcast::channel(PNL_CAP);
         let (alert_tx, _) = broadcast::channel(ALERT_CAP);
         let (health_tx, _) = broadcast::channel(HEALTH_CAP);
+        let (place_reject_tx, _) = broadcast::channel(PLACE_REJECT_CAP);
 
         let bus = Self {
             orderbook_tx,
@@ -176,6 +192,7 @@ impl Bus {
             pnl_tx,
             alert_tx,
             health_tx,
+            place_reject_tx,
             kill_switch: Arc::new(AtomicBool::new(false)),
             mode_state: Arc::new(RwLock::new(RunMode::default())),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -228,6 +245,11 @@ impl Bus {
     #[must_use]
     pub fn subscribe_pnl(&self) -> broadcast::Receiver<PnLState> {
         self.pnl_tx.subscribe()
+    }
+
+    #[must_use]
+    pub fn subscribe_place_rejects(&self) -> broadcast::Receiver<PlaceReject> {
+        self.place_reject_tx.subscribe()
     }
 
     #[must_use]

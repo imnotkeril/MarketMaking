@@ -151,6 +151,7 @@ async fn main() -> anyhow::Result<()> {
         order_cmd_rx: order_cmd_rx.clone(),
         clients: clients.clone(),
         events,
+        halt: halt.clone(),
     });
     let trading = supervisor::start_trading(&bus, &halt, startup_kill, &clients, factory.as_ref(), &restored).await;
 

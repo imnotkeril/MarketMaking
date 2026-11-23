@@ -329,3 +329,41 @@ Chosen by the orchestrator: the owner was away and asked agents to proceed; orde
   owns: migrations/2026*016*, crates/bot_core/src/restore.rs, crates/bot_core/src/routing/fill_pnl.rs, crates/bot_core/src/persistence/**, crates/dashboard_api/src/markouts.rs, crates/shared_core/src/math/attribution.rs, scripts/backfill_fill_pnl.sql, dashboard/components/layout/TopBar.tsx, dashboard/components/ui/ConfirmModal.tsx (text only)
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: failing tests first per finding; cargo test/clippy -D; tsc/lint; live: restart bot, sum(fills.pnl today) == risk realized
+
+## Sprint S2 (2026-11-23) - safety + attack adverse selection (decided, execute in order; no owner questions needed)
+Decided by the orchestrator in the S1 chat (owner asked for a ready plan, not a menu). Rationale: S1 measured adverse share ~2.4x vs the 0.10 goal, so strategy work (T-03, T-02) is the point of S2; B-01 and O-07 are cheap safety that must land before any strategy change; U-10 makes the new numbers visible. F-01 Telegram waits for the owner's token (do it as soon as TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID appear in .env). Commit locally after each task; push + PR develop -> main at sprint end (owner standing yes); merge + tag only with a fresh yes.
+
+- [x] S2-O00 · DEVOPS · Restore the baseline: Docker stack was down at the end of S1 (`docker compose ps` empty) and CI run 45125872347 on main (push of 9033e37) failed. Start the stack (`docker compose up -d`), confirm both healths halted:false, read the failed CI log (`gh run view 45125872347 --log-failed`), fix the cause on develop (likely the flaky order_path_fault_injection test: make it condition-based instead of sleep-based), confirm CI green on develop.
+  owner: devops · model: sonnet
+  owns: .github/workflows/ci.yml, crates/bot_core/tests/order_path_fault_injection.rs, docker-compose.yml (only if needed)
+  uses: [skill:systematic-debugging, skill:verification-before-completion]
+  check: both /api/health halted:false; the failing test passes 20/20 under `cargo test --workspace`; CI green on develop
+- [x] S2-B01 · BE · Order-path pack (PROPOSALS B-01): per-order max notional, max open orders per venue and total, order-rate throttle below venue limits (R-26); router ack/reject back to the engine so a rejected side is cleared and re-posted next cycle (R-09 / H-B23); verify respawned router drops pre-kill commands (R-24); price on the venue's own touch with one tick of margin (R-25); reconciler compares venue open orders with tracked exposure and halts on mismatch (R-29). New config keys validated in config.rs with conservative defaults.
+  owner: backend-dev · model: sonnet · depends: S2-O00
+  owns: crates/bot_core/src/risk/**, crates/bot_core/src/routing/**, crates/bot_core/src/quoting/engine.rs, crates/bot_core/src/config.rs, config/config.yaml
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: failing test first per item (cap exceeded rejected, throttle, reject clears side, venue-touch price, reconcile mismatch halts); cargo test/clippy -D; live 15 min: reject rate not higher than before, both bots halted:false
+- [x] S2-O07 · DEVOPS · Heartbeat / watchdog (PROPOSALS O-07, no token needed): Docker `healthcheck` on bot, bot-btc, dashboard using /api/health; `restart: unless-stopped` kept; a small watchdog compose service that writes a CRITICAL alert row when a bot's health is unreachable > 3 min, with a pluggable notifier (log-only now, Telegram once F-01 exists).
+  owner: devops · model: sonnet · depends: S2-O00
+  owns: docker-compose.yml, scripts/watchdog*, docs/RUNBOOK.md
+  uses: [skill:verification-before-completion]
+  check: `docker compose ps` shows healthy; stop bot-btc 4 min -> alert row in alerts table and on the dashboard; start it again, both halted:false
+- [~] S2-T03 · QUANT+BE · Fair value = microprice (PROPOSALS T-03): size-weighted touch of the lead venue (Binance) instead of plain mid, optional OFI alpha term (bps per unit OFI) fitted offline on md_trades/md_book (S1-F13 data); config `quoting.fair_value: mid | microprice` (default mid until the A/B), `quoting.ofi_alpha_bps`.
+  owner: quant-research (fit) then backend-dev (engine) · model: sonnet · depends: S2-B01
+  owns: crates/bot_core/src/quoting/**, crates/bot_core/src/config.rs, config/config.yaml, research/s2_microprice/**
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: unit tests microprice math + config; research/s2_microprice/REPORT.md with IC of microprice vs mid on next 1 s/5 s mid change; paper A/B >= 4 h (ETH microprice vs BTC mid, or alternating 2 h windows); adverse_share and markout_5s from /api/history/attribution recorded in STATE
+- [ ] S2-T02 · BE · Toxicity-adaptive spread (PROPOSALS T-02): widen both sides by a factor from an EWMA of 5 s markouts (fill_markouts), VPIN over volume buckets and the large-print flag; widen or pull the hit side when |OFI| and momentum exceed a threshold. Bounded config, default off; enable on paper after tests.
+  owner: backend-dev · model: sonnet · depends: S2-T03
+  owns: crates/bot_core/src/quoting/**, crates/bot_core/src/signals/**, crates/bot_core/src/markout/**, crates/bot_core/src/config.rs, config/config.yaml
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: unit tests (factor bounds, asymmetric widen, pull timer); paper >= 4 h with T-02 on: adverse_share and net bps vs S2-T03 baseline in STATE
+- [x] S2-U10 · FE · Live first screen like ref-2 (PROPOSALS U-10): row 1 = P&L tile (realized / unrealized / fees / net + sparkline) | Inventory & Risk (net, % max, skew, daily-loss and drawdown usage, kill tile) | Live Quotes (bid/mid/ask, spread bps, quote age, POSTED/PULLED/STALE per venue) + adverse-share KPI; row 2 = Print Chart (40 % height) + Orderbook aggregated; row 3 = Fills, Alerts, Per-exchange. Current grid kept as a "Debug" preset. Fix S1 follow-up: BOT bid/ask lines hidden while PAUSED.
+  owner: frontend-dev · model: sonnet · depends: S2-O00
+  owns: dashboard/app/page.tsx, dashboard/components/**, dashboard/stores/layoutStore.ts
+  uses: [skill:verification-before-completion]
+  check: tsc/lint/build; screenshots 1600x900 + 375 with bots up >= 5 min and page open >= 180 s, compared with docs/reference/ref-2-panels.jpg; docs/review/shots/s2-*.png
+- [x] S2-R · REVIEW · Sprint S2 review (reviewer opus; design-reviewer for U-10): order-path changes adversarially (caps, throttle, reconcile halt), strategy changes cannot widen risk (skew/spread bounds), A/B numbers honest. Fix P0/P1, then push develop + PR to main and report adverse_share before/after to the owner in Russian.
+  owner: reviewer · model: opus · depends: all S2 tasks
+  owns: docs/review/s2-review.md
+  check: P0 = P1 = 0; PR open with CI green
