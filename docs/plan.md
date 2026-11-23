@@ -363,7 +363,7 @@ Decided by the orchestrator in the S1 chat (owner asked for a ready plan, not a 
   owns: dashboard/app/page.tsx, dashboard/components/**, dashboard/stores/layoutStore.ts
   uses: [skill:verification-before-completion]
   check: tsc/lint/build; screenshots 1600x900 + 375 with bots up >= 5 min and page open >= 180 s, compared with docs/reference/ref-2-panels.jpg; docs/review/shots/s2-*.png
-- [ ] S2-R · REVIEW · Sprint S2 review (reviewer opus; design-reviewer for U-10): order-path changes adversarially (caps, throttle, reconcile halt), strategy changes cannot widen risk (skew/spread bounds), A/B numbers honest. Fix P0/P1, then push develop + PR to main and report adverse_share before/after to the owner in Russian.
+- [x] S2-R · REVIEW · Sprint S2 review (reviewer opus; design-reviewer for U-10): order-path changes adversarially (caps, throttle, reconcile halt), strategy changes cannot widen risk (skew/spread bounds), A/B numbers honest. Fix P0/P1, then push develop + PR to main and report adverse_share before/after to the owner in Russian.
   owner: reviewer · model: opus · depends: all S2 tasks
   owns: docs/review/s2-review.md
   check: P0 = P1 = 0; PR open with CI green

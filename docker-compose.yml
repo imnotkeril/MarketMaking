@@ -98,6 +98,8 @@ services:
       MM_MAX_CLOCK_DRIFT_MS: ${MM_MAX_CLOCK_DRIFT_MS:-}
       # Per-instance pair override (derives venue spellings).
       MM_SYMBOL: "BTC/USDT"
+      # S2-T02 paper A/B switch for this instance only (default off).
+      MM_TOXICITY_ENABLED: ${MM_BTC_TOXICITY_ENABLED:-false}
     volumes:
       - ./config:/app/config:ro
     ports:
