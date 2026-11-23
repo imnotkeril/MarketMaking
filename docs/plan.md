@@ -314,7 +314,7 @@ Chosen by the orchestrator: the owner was away and asked agents to proceed; orde
   owns: migrations/2026*015*, crates/bot_core/src/persistence/**, crates/bot_core/src/market_data/** (tap only), crates/bot_core/src/main.rs (spawn), docs/ARCHITECTURE.md
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: writer unit test (batching, back-pressure drops not blocks); live: rows grow for 3 venues; quote cycle unaffected
-- [ ] S1-U08 · FE · Halted/paused state UX (U-08) + empty/warm-up states (U-01): red HALTED dot, full-width banner (reason, UTC time, Clear kill), PAUSE/KILL disabled while killed, quoting panels greyed; amber PAUSED banner with Resume; KPI "-" with "needs >= N fills" below sample; Print Chart/heatmap warm-up label.
+- [x] S1-U08 · FE · Halted/paused state UX (U-08) + empty/warm-up states (U-01): red HALTED dot, full-width banner (reason, UTC time, Clear kill), PAUSE/KILL disabled while killed, quoting panels greyed; amber PAUSED banner with Resume; KPI "-" with "needs >= N fills" below sample; Print Chart/heatmap warm-up label.
   owner: frontend-dev · model: sonnet · depends: -
   owns: dashboard/components/layout/**, dashboard/components/ui/EmptyState.tsx, dashboard/components/analytics/**, dashboard/components/charts/** (warm-up label only), dashboard/lib/format.ts
   uses: [skill:verification-before-completion]
