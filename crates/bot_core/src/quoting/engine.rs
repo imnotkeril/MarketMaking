@@ -33,7 +33,7 @@ use shared_core::types::{
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::bus::Bus;
+use crate::bus::{Bus, PlaceReject};
 use crate::config::{usd_to_base, QuotingConfig};
 
 use super::sizer::quote_size;
@@ -174,6 +174,39 @@ pub fn clamp_to_touch(bid: Decimal, ask: Decimal, best_bid: Decimal, best_ask: D
     (bid, ask)
 }
 
+/// [`clamp_to_touch`] with a safety `margin` (price units): a side within
+/// `margin` of the opposite touch counts as crossing and joins its own touch
+/// instead, but never closer than `margin` to the other side. `margin == 0`
+/// is the plain rule (R-25: the book moves between the engine's decision and
+/// the venue seeing the order).
+#[must_use]
+pub fn clamp_to_touch_margin(
+    bid: Decimal,
+    ask: Decimal,
+    best_bid: Decimal,
+    best_ask: Decimal,
+    margin: Decimal,
+) -> (Decimal, Decimal) {
+    let bid = if bid + margin >= best_ask { best_bid.min(best_ask - margin) } else { bid };
+    let ask = if ask - margin <= best_bid { best_ask.max(best_bid + margin) } else { ask };
+    (bid, ask)
+}
+
+/// Smallest price step visible in the top of `book`: `10^-s` for the finest
+/// scale `s` among the best five levels per side (trailing zeros ignored).
+#[must_use]
+pub fn touch_tick(book: &Orderbook) -> Decimal {
+    let scale = book
+        .bids
+        .iter()
+        .take(5)
+        .chain(book.asks.iter().take(5))
+        .map(|l| l.price.normalize().scale())
+        .max()
+        .unwrap_or(0);
+    Decimal::new(1, scale)
+}
+
 /// Quoting Engine task (§5.4). Maintains the latest per-venue [`Orderbook`],
 /// [`RegimeState`], and net position from the bus, and on each cycle
 /// produces a [`Quote`] per venue (or cancels on stale data / non-running
@@ -189,6 +222,11 @@ pub struct QuotingEngine {
     stale_alerted: HashSet<Venue>,
     /// Orders we believe are resting per venue (cleared on cancel/fill).
     resting: HashMap<Venue, RestingQuote>,
+    /// Client id of the last Place sent per venue and side, so a router
+    /// reject only clears the side it belongs to (R-09).
+    sent_ids: HashMap<(Venue, Side), Uuid>,
+    /// Distance kept from the opposite touch, in price ticks (R-25).
+    touch_margin_ticks: u32,
 }
 
 impl QuotingEngine {
@@ -208,7 +246,32 @@ impl QuotingEngine {
             net_base: Decimal::ZERO,
             stale_alerted: HashSet::new(),
             resting: HashMap::new(),
+            sent_ids: HashMap::new(),
+            touch_margin_ticks: 1,
         }
+    }
+
+    /// Sets `quoting.touch_margin_ticks`.
+    #[must_use]
+    pub fn with_touch_margin_ticks(mut self, ticks: u32) -> Self {
+        self.touch_margin_ticks = ticks;
+        self
+    }
+
+    /// A Place the router did not put on the book: the side is no longer
+    /// resting, so the next cycle re-posts it (R-09). Rejects of orders that
+    /// were already replaced are ignored.
+    fn on_place_reject(&mut self, reject: &PlaceReject) {
+        if self.sent_ids.get(&(reject.venue, reject.side)) != Some(&reject.client_order_id) {
+            return;
+        }
+        if let Some(r) = self.resting.get_mut(&reject.venue) {
+            match reject.side {
+                Side::Buy => r.bid = None,
+                Side::Sell => r.ask = None,
+            }
+        }
+        debug!(venue = ?reject.venue, side = ?reject.side, reason = %reject.reason, "place rejected: side will be re-posted");
     }
 
     /// Runs the quoting loop until the kill switch is triggered. Intended to
@@ -218,6 +281,7 @@ impl QuotingEngine {
         let mut regime_rx = self.bus.subscribe_regime();
         let mut position_rx = self.bus.subscribe_positions();
         let mut fill_rx = self.bus.subscribe_fills();
+        let mut reject_rx = self.bus.subscribe_place_rejects();
 
         let mut ticker = tokio::time::interval(Duration::from_millis(self.cfg.quoting.cycle_interval_ms));
 
@@ -243,6 +307,9 @@ impl QuotingEngine {
                 }
                 Ok(fill) = fill_rx.recv() => {
                     self.on_fill(&fill);
+                }
+                Ok(reject) = reject_rx.recv() => {
+                    self.on_place_reject(&reject);
                 }
             }
         }
@@ -356,18 +423,20 @@ impl QuotingEngine {
         };
         // Publish what actually rests in the (paper) book, not the target.
         let resting = self.resting.get(&venue).copied();
+        let margin = touch_tick(orderbook) * Decimal::from(self.touch_margin_ticks);
         let mut plan = plan_requote(&input, resting.as_ref());
         // A held side keeps its old price; after a gap that price can sit at or
         // through the new touch and `plan_requote` still says "keep". Re-post.
         if let (None, Some(r)) = (plan, resting.as_ref()) {
-            let crossing = r.bid.is_some_and(|b| b >= best_ask.price) || r.ask.is_some_and(|a| a <= best_bid.price);
+            let crossing = r.bid.is_some_and(|b| b + margin >= best_ask.price)
+                || r.ask.is_some_and(|a| a - margin <= best_bid.price);
             if crossing {
                 plan = Some((r.bid.unwrap_or(desired_bid), r.ask.unwrap_or(desired_ask)));
             }
         }
         let (bid, ask) = if let Some((bid, ask)) = plan {
             // Final clamp on what is actually sent (held sides included).
-            let (bid, ask) = clamp_to_touch(bid, ask, best_bid.price, best_ask.price);
+            let (bid, ask) = clamp_to_touch_margin(bid, ask, best_bid.price, best_ask.price, margin);
             let mid_at_quote = self.aggregated_mid(now).unwrap_or(mid);
             self.place_quote(venue, bid, ask, size, now, mid_at_quote).await;
             (bid, ask)
@@ -404,9 +473,10 @@ impl QuotingEngine {
         mid_at_quote: Decimal,
     ) {
         let tx = &self.bus.order_cmd_tx;
+        let (bid_id, ask_id) = (Uuid::new_v4(), Uuid::new_v4());
         let place = |side: Side, price: Decimal| {
             OrderCmd::Place(PlaceOrderCmd {
-                client_order_id: Uuid::new_v4(),
+                client_order_id: if side == Side::Buy { bid_id } else { ask_id },
                 venue,
                 side,
                 price,
@@ -426,6 +496,8 @@ impl QuotingEngine {
             warn!(venue = ?venue, "order_cmd_tx closed, cannot place quote");
             return;
         }
+        self.sent_ids.insert((venue, Side::Buy), bid_id);
+        self.sent_ids.insert((venue, Side::Sell), ask_id);
         self.resting.insert(
             venue,
             RestingQuote {
@@ -940,5 +1012,108 @@ mod tests {
         assert!(matches!(order_cmd_rx.try_recv(), Ok(OrderCmd::CancelAllVenue(Venue::Binance))));
         assert!(matches!(order_cmd_rx.try_recv(), Ok(OrderCmd::Place(p)) if p.side == Side::Buy));
         assert!(matches!(order_cmd_rx.try_recv(), Ok(OrderCmd::Place(p)) if p.side == Side::Sell));
+    }
+
+    // ---- B-01: venue-touch margin (R-25) and reject feedback (R-09) ----
+
+    fn tight_book(timestamp: chrono::DateTime<Utc>) -> Orderbook {
+        Orderbook {
+            venue: Venue::Binance,
+            bids: vec![Level::new(dec!(2000.00), dec!(1)), Level::new(dec!(1999.99), dec!(1))],
+            asks: vec![Level::new(dec!(2000.01), dec!(1)), Level::new(dec!(2000.02), dec!(1))],
+            timestamp,
+            sequence: 1,
+        }
+    }
+
+    fn drain_places(rx: &mut crate::bus::OrderCmdReceiver) -> Vec<PlaceOrderCmd> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let OrderCmd::Place(p) = cmd {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn touch_tick_is_the_finest_price_step_in_the_top_of_the_book() {
+        let now = Utc::now();
+        assert_eq!(touch_tick(&tight_book(now)), dec!(0.01));
+        assert_eq!(touch_tick(&book(dec!(1999.5), dec!(2000.5), now)), dec!(0.1));
+        assert_eq!(touch_tick(&book(dec!(60000), dec!(60001), now)), dec!(1));
+    }
+
+    #[test]
+    fn clamp_with_margin_keeps_both_sides_a_margin_off_the_opposite_touch() {
+        let (bb, ba, tick) = (dec!(1999.5), dec!(2000.5), dec!(0.1));
+        // A bid one tick under the ask is within the margin: join the bid instead.
+        assert_eq!(clamp_to_touch_margin(dec!(2000.4), dec!(2001), bb, ba, tick), (dec!(1999.5), dec!(2001)));
+        // ...two ticks under is fine.
+        assert_eq!(clamp_to_touch_margin(dec!(2000.3), dec!(2001), bb, ba, tick), (dec!(2000.3), dec!(2001)));
+        // An ask one tick over the bid is within the margin: join the ask instead.
+        assert_eq!(clamp_to_touch_margin(dec!(1999), dec!(1999.6), bb, ba, tick), (dec!(1999), dec!(2000.5)));
+        // Zero margin is the old rule: only at or through the touch.
+        assert_eq!(clamp_to_touch_margin(dec!(2000.4), dec!(1999.6), bb, ba, Decimal::ZERO), (dec!(2000.4), dec!(1999.6)));
+    }
+
+    #[tokio::test]
+    async fn quotes_keep_the_configured_margin_off_the_venues_own_touch() {
+        // One-tick spread 2000.00 / 2000.01, short at the limit (skew pushes the bid up).
+        let now = Utc::now();
+        for (margin, expected_bid) in [(1, dec!(2000.00)), (2, dec!(1999.99))] {
+            let (bus, mut order_cmd_rx, _fill_persist_rx) = Bus::new();
+            let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_touch_margin_ticks(margin);
+            engine.net_base = dec!(-2);
+            engine.orderbooks.insert(Venue::Binance, tight_book(now));
+            engine.quote_venue(Venue::Binance, now).await;
+            let bid = drain_places(&mut order_cmd_rx).into_iter().find(|p| p.side == Side::Buy).expect("bid").price;
+            assert_eq!(bid, expected_bid, "margin {margin} ticks");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_side_is_cleared_and_reposted_next_cycle() {
+        let (bus, mut order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg());
+        let now = Utc::now();
+        engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(2000), now));
+        engine.quote_venue(Venue::Binance, now).await;
+        let first = drain_places(&mut order_cmd_rx);
+        let bid_id = first.iter().find(|p| p.side == Side::Buy).expect("bid").client_order_id;
+
+        engine.on_place_reject(&PlaceReject {
+            venue: Venue::Binance,
+            side: Side::Buy,
+            client_order_id: bid_id,
+            reason: "post_only_cross".into(),
+        });
+        let r = engine.resting[&Venue::Binance];
+        assert_eq!((r.bid, r.ask.is_some()), (None, true), "only the rejected side is cleared");
+
+        engine.quote_venue(Venue::Binance, now).await; // same market: only the reject forces a re-post
+        assert!(matches!(order_cmd_rx.try_recv(), Ok(OrderCmd::CancelAllVenue(Venue::Binance))));
+        assert!(matches!(order_cmd_rx.try_recv(), Ok(OrderCmd::Place(p)) if p.side == Side::Buy));
+        assert!(matches!(order_cmd_rx.try_recv(), Ok(OrderCmd::Place(p)) if p.side == Side::Sell));
+    }
+
+    #[tokio::test]
+    async fn a_reject_for_an_order_that_was_already_replaced_is_ignored() {
+        let (bus, mut order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg());
+        let now = Utc::now();
+        engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(2000), now));
+        engine.quote_venue(Venue::Binance, now).await;
+        while order_cmd_rx.try_recv().is_ok() {}
+
+        engine.on_place_reject(&PlaceReject {
+            venue: Venue::Binance,
+            side: Side::Buy,
+            client_order_id: Uuid::new_v4(), // not the bid we last sent
+            reason: "old".into(),
+        });
+        assert!(engine.resting[&Venue::Binance].bid.is_some());
+        engine.quote_venue(Venue::Binance, now).await;
+        assert!(order_cmd_rx.try_recv().is_err(), "nothing re-sent");
     }
 }

@@ -205,6 +205,78 @@ impl RiskLimits {
     }
 }
 
+/// Order-path caps (R-26, G1): size per order, open orders, order rate. Pure
+/// configuration; the counts come in through [`OrderCapInput`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrderCaps {
+    /// Max notional (price x size) of one order, as a fraction of capital.
+    pub max_order_notional_pct: Decimal,
+    /// Max resting orders on one venue.
+    pub max_open_orders_per_venue: usize,
+    /// Max resting orders across all venues.
+    pub max_open_orders_total: usize,
+    /// Max orders sent to one venue per `rate_window` (kept below the
+    /// venue's own limit).
+    pub max_orders_per_window: usize,
+    pub rate_window: std::time::Duration,
+}
+
+/// State a single [`OrderCaps::check`] needs.
+#[derive(Debug, Clone, Copy)]
+pub struct OrderCapInput {
+    pub capital_usd: Decimal,
+    /// Price x size of the order being checked.
+    pub notional_usd: Decimal,
+    /// Orders currently resting on the order's venue.
+    pub open_on_venue: usize,
+    /// Orders currently resting on all venues.
+    pub open_total: usize,
+    /// Orders already sent to the order's venue within the rate window.
+    pub placed_in_window: usize,
+}
+
+impl OrderCaps {
+    /// No cap binds (tests and callers that do not configure caps).
+    #[must_use]
+    pub fn unlimited() -> Self {
+        Self {
+            max_order_notional_pct: Decimal::MAX,
+            max_open_orders_per_venue: usize::MAX,
+            max_open_orders_total: usize::MAX,
+            max_orders_per_window: usize::MAX,
+            rate_window: std::time::Duration::from_secs(1),
+        }
+    }
+
+    /// Checks one new order against the caps.
+    ///
+    /// # Errors
+    /// [`BotError::RiskLimitBreached`] naming the first cap that binds.
+    pub fn check(&self, input: &OrderCapInput) -> Result<(), BotError> {
+        let breach = |limit: &str, value: f64, max: f64| {
+            Err(BotError::RiskLimitBreached { limit: limit.to_string(), value, max })
+        };
+        let max_notional = input.capital_usd.saturating_mul(self.max_order_notional_pct);
+        if input.notional_usd > max_notional {
+            return breach(
+                "max_order_notional",
+                shared_core::math::to_f64(input.notional_usd),
+                shared_core::math::to_f64(max_notional),
+            );
+        }
+        if input.open_on_venue >= self.max_open_orders_per_venue {
+            return breach("max_open_orders_per_venue", input.open_on_venue as f64, self.max_open_orders_per_venue as f64);
+        }
+        if input.open_total >= self.max_open_orders_total {
+            return breach("max_open_orders_total", input.open_total as f64, self.max_open_orders_total as f64);
+        }
+        if input.placed_in_window >= self.max_orders_per_window {
+            return breach("max_orders_per_window", input.placed_in_window as f64, self.max_orders_per_window as f64);
+        }
+        Ok(())
+    }
+}
+
 /// Helper for computing `data_age_ms` from a last-update timestamp.
 #[must_use]
 pub fn data_age_ms(last_update: DateTime<Utc>, now: DateTime<Utc>) -> u64 {
@@ -526,5 +598,82 @@ mod tests {
         let now = Utc::now();
         let later = now + chrono::Duration::milliseconds(100);
         assert_eq!(data_age_ms(later, now), 0);
+    }
+}
+
+/// R-26: per-order notional, open-order count and order-rate caps.
+#[cfg(test)]
+mod order_cap_tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    fn caps() -> OrderCaps {
+        OrderCaps {
+            max_order_notional_pct: dec!(0.10),
+            max_open_orders_per_venue: 4,
+            max_open_orders_total: 6,
+            max_orders_per_window: 3,
+            rate_window: std::time::Duration::from_secs(10),
+        }
+    }
+
+    fn input(notional: Decimal) -> OrderCapInput {
+        OrderCapInput {
+            capital_usd: dec!(10000),
+            notional_usd: notional,
+            open_on_venue: 0,
+            open_total: 0,
+            placed_in_window: 0,
+        }
+    }
+
+    fn limit_of(r: Result<(), BotError>) -> Option<String> {
+        match r {
+            Err(BotError::RiskLimitBreached { limit, .. }) => Some(limit),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn order_above_the_notional_cap_is_rejected_and_at_the_cap_passes() {
+        // 10% of $10k = $1000 per order.
+        assert!(caps().check(&input(dec!(1000))).is_ok());
+        assert_eq!(limit_of(caps().check(&input(dec!(1000.01)))).as_deref(), Some("max_order_notional"));
+    }
+
+    #[test]
+    fn venue_open_order_cap_rejects_the_fifth_order_on_a_venue() {
+        let mut i = input(dec!(100));
+        i.open_on_venue = 3;
+        assert!(caps().check(&i).is_ok());
+        i.open_on_venue = 4;
+        assert_eq!(limit_of(caps().check(&i)).as_deref(), Some("max_open_orders_per_venue"));
+    }
+
+    #[test]
+    fn total_open_order_cap_rejects_the_seventh_order() {
+        let mut i = input(dec!(100));
+        i.open_total = 5;
+        assert!(caps().check(&i).is_ok());
+        i.open_total = 6;
+        assert_eq!(limit_of(caps().check(&i)).as_deref(), Some("max_open_orders_total"));
+    }
+
+    #[test]
+    fn order_rate_cap_rejects_the_fourth_order_in_the_window() {
+        let mut i = input(dec!(100));
+        i.placed_in_window = 2;
+        assert!(caps().check(&i).is_ok());
+        i.placed_in_window = 3;
+        assert_eq!(limit_of(caps().check(&i)).as_deref(), Some("max_orders_per_window"));
+    }
+
+    #[test]
+    fn unlimited_caps_never_reject() {
+        let mut i = input(dec!(1_000_000));
+        i.open_on_venue = 10_000;
+        i.open_total = 10_000;
+        i.placed_in_window = 10_000;
+        assert!(OrderCaps::unlimited().check(&i).is_ok());
     }
 }

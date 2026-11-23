@@ -29,12 +29,13 @@ use tokio::sync::{broadcast, mpsc};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use crate::bus::{Bus, OrderCmdReceiver};
+use crate::bus::{Bus, OrderCmdReceiver, PlaceReject};
 use crate::market_data::OrderbookStore;
 use crate::markout::stamp_mids;
 use crate::persistence::order_events::{spawn_event_writer, OrderEvent, OrderEventKind, OrderEventSink, SinkError};
 use crate::risk::RiskManager;
 use super::fill_pnl::FillPnlTracker;
+use super::tracked::TrackedOrders;
 
 /// Order Router task state.
 pub struct Router {
@@ -53,6 +54,8 @@ pub struct Router {
     seen_order: VecDeque<Uuid>,
     /// Last alert time per (venue, reject class), to avoid alert floods.
     reject_alerts: HashMap<(Venue, String), Instant>,
+    /// Published after every change to the resting-order set (R-29).
+    tracked: Option<TrackedOrders>,
 }
 
 /// Remembered client order ids (oldest evicted first).
@@ -83,6 +86,7 @@ impl Router {
             seen_ids: HashSet::new(),
             seen_order: VecDeque::new(),
             reject_alerts: HashMap::new(),
+            tracked: None,
         }
     }
 
@@ -93,6 +97,43 @@ impl Router {
         self.event_tx = Some(spawn_event_writer(Arc::clone(&sink)));
         self.events = Some(sink);
         self
+    }
+
+    /// Publishes the tracked resting orders per venue into `tracked` after
+    /// every change, for the reconciler (R-29).
+    #[must_use]
+    pub fn with_tracked(mut self, tracked: TrackedOrders) -> Self {
+        self.tracked = Some(tracked);
+        self
+    }
+
+    /// Copies the venue's tracked order ids to the shared view.
+    fn publish_tracked(&self, venue: Venue) {
+        if let Some(tracked) = &self.tracked {
+            tracked.set(venue, self.risk.open_order_ids(venue));
+        }
+    }
+
+    /// Applies every pending book update, so a command is checked against the
+    /// newest book the bus has, not the one from the last `select` (R-25).
+    fn drain_books(&mut self, rx: &mut broadcast::Receiver<Orderbook>) {
+        loop {
+            match rx.try_recv() {
+                Ok(ob) => self.books.update(ob, Utc::now()),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Tells the engine this Place did not reach the book (R-09).
+    fn notify_reject(&self, place: &PlaceOrderCmd, reason: &str) {
+        let _ = self.bus.place_reject_tx.send(PlaceReject {
+            venue: place.venue,
+            side: place.side,
+            client_order_id: place.client_order_id,
+            reason: reason.to_string(),
+        });
     }
 
     /// Runs the router task until `bus.is_killed()`.
@@ -123,6 +164,7 @@ impl Router {
                     if self.bus.is_killed() {
                         break;
                     }
+                    self.drain_books(&mut orderbook_rx);
                     self.handle_cmd(cmd).await;
                 }
                 Ok(ob) = orderbook_rx.recv() => {
@@ -147,6 +189,7 @@ impl Router {
             Ok(fill) => {
                 let venue_mid = self.books.get(fill.venue).and_then(Orderbook::mid_price);
                 self.risk.on_fill(&fill, crate::restore::fill_mid(&fill, venue_mid));
+                self.publish_tracked(fill.venue);
                 true
             }
             Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -203,6 +246,9 @@ impl Router {
 
         let Some(client) = self.clients.get(&venue).cloned() else {
             error!(venue = %venue, "no venue client configured");
+            if let OrderCmd::Place(place) = &cmd {
+                self.notify_reject(place, "no venue client configured");
+            }
             return;
         };
 
@@ -214,6 +260,7 @@ impl Router {
                 {
                     Ok(order_id) => {
                         self.risk.track_open(venue, place.side, place.size, &order_id);
+                        self.publish_tracked(venue);
                         if let Some(mid) = place.mid_at_quote {
                             self.bus.order_mids.insert(&order_id, mid);
                         }
@@ -226,6 +273,7 @@ impl Router {
                         let mut ev = place_event(&place, OrderEventKind::Reject);
                         ev.reason = Some(err.to_string());
                         self.emit_best_effort(ev);
+                        self.notify_reject(&place, &err.to_string());
                         self.report_venue_error(venue, &err);
                     }
                 }
@@ -233,6 +281,7 @@ impl Router {
             OrderCmd::Cancel(cancel) => match client.cancel_order(&cancel.order_id).await {
                 Ok(()) => {
                     self.risk.untrack_order(&cancel.order_id);
+                    self.publish_tracked(venue);
                     let mut ev = OrderEvent::new(venue, OrderEventKind::Cancel);
                     ev.order_id = Some(cancel.order_id.clone());
                     self.emit_best_effort(ev);
@@ -241,6 +290,7 @@ impl Router {
                     // The order is gone either way when the venue does not know it.
                     if matches!(err, BotError::OrderNotFound { .. }) {
                         self.risk.untrack_order(&cancel.order_id);
+                        self.publish_tracked(venue);
                     }
                     self.report_venue_error(venue, &err);
                 }
@@ -248,6 +298,7 @@ impl Router {
             OrderCmd::CancelAllVenue(_) => match client.cancel_all().await {
                 Ok(n) => {
                     self.risk.untrack_all_on(venue);
+                    self.publish_tracked(venue);
                     // R-32: the engine cancel-alls every cycle while paused/stale;
                     // an empty one is not an order event.
                     if n > 0 {
@@ -283,6 +334,7 @@ impl Router {
                     Some(place.venue),
                     format!("order not sent: order event log unavailable ({err})"),
                 );
+                self.notify_reject(place, "order event log unavailable");
                 false
             }
         }
@@ -308,6 +360,7 @@ impl Router {
         let mut ev = place_event(place, OrderEventKind::Reject);
         ev.reason = Some(reason.to_string());
         self.emit_best_effort(ev);
+        self.notify_reject(place, reason);
 
         let key = (place.venue, class.unwrap_or_else(|| reason.to_string()));
         let now = Instant::now();
@@ -1139,6 +1192,109 @@ mod tests {
         let p_close = fill_persist_rx.0.recv().await.unwrap();
         assert_eq!(p_open.pnl, None);
         assert_eq!(p_close.pnl, Some(dec!(0.2)));
+    }
+
+    // ---- B-01: reject feedback (R-09), post-kill drop (R-24), fresh book (R-25), tracked set (R-29) ----
+
+    #[tokio::test]
+    async fn should_publish_a_place_reject_when_the_pre_trade_check_fails() {
+        let mut h = harness(false);
+        let mut rejects = h.router.bus.subscribe_place_rejects();
+        // 100 bps off the mid: refused by the 50 bps collar.
+        let cmd = place_cmd(Venue::Binance, Side::Buy, dec!(1980), dec!(0.1));
+        let OrderCmd::Place(p) = &cmd else { unreachable!() };
+        let id = p.client_order_id;
+        h.router.handle_cmd(cmd).await;
+        let rej = rejects.try_recv().expect("reject published to the engine");
+        assert_eq!((rej.venue, rej.side, rej.client_order_id), (Venue::Binance, Side::Buy, id));
+        assert!(rej.reason.contains("price_collar_bps"), "{}", rej.reason);
+    }
+
+    #[tokio::test]
+    async fn should_publish_a_place_reject_when_the_venue_refuses_the_order() {
+        let mut h = harness(false);
+        let mut rejects = h.router.bus.subscribe_place_rejects();
+        // Passes the pre-trade check; the paper venue only takes post-only orders.
+        let OrderCmd::Place(mut p) = place_cmd(Venue::Binance, Side::Sell, dec!(2002), dec!(0.1)) else { unreachable!() };
+        p.post_only = false;
+        h.router.handle_cmd(OrderCmd::Place(p)).await;
+        let rej = rejects.try_recv().expect("reject published");
+        assert_eq!((rej.venue, rej.side), (Venue::Binance, Side::Sell));
+    }
+
+    #[tokio::test]
+    async fn should_not_publish_a_reject_when_the_order_is_acknowledged() {
+        let mut h = harness(false);
+        let mut rejects = h.router.bus.subscribe_place_rejects();
+        h.router.handle_cmd(place_cmd(Venue::Binance, Side::Buy, dec!(1999), dec!(0.1))).await;
+        assert!(rejects.try_recv().is_err());
+    }
+
+    /// R-24 / f070825: a command that arrives after the kill flag rose while
+    /// the router waited in `select` never reaches a venue.
+    #[tokio::test]
+    async fn should_drop_a_command_that_arrives_after_the_kill_flag_rose() {
+        let (bus, order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let client: Arc<dyn VenueClient> =
+            Arc::new(PaperVenueClient::new(Venue::Binance, &bus.subscribe_orderbook(), bus.subscribe_trades()));
+        let mut clients = HashMap::new();
+        clients.insert(Venue::Binance, Arc::clone(&client));
+        let handle = tokio::spawn(make_router(bus.clone(), order_cmd_rx, clients).run());
+        let _ = bus.orderbook_tx.send(Orderbook {
+            venue: Venue::Binance,
+            bids: vec![shared_core::types::Level::new(dec!(2000), dec!(1))],
+            asks: vec![shared_core::types::Level::new(dec!(2001), dec!(1))],
+            timestamp: Utc::now(),
+            sequence: 1,
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await; // router parked in select with a fresh book
+
+        bus.trigger_kill_switch();
+        bus.order_cmd_tx
+            .send(place_cmd(Venue::Binance, Side::Buy, dec!(1999), dec!(0.1)))
+            .await
+            .expect("queue");
+        tokio::time::timeout(Duration::from_secs(1), handle).await.expect("router exits").unwrap();
+        assert!(client.get_open_orders().await.unwrap().is_empty(), "post-kill Place reached the venue");
+    }
+
+    /// R-25: the book is refreshed from the bus right before a command is checked.
+    #[tokio::test]
+    async fn should_use_the_newest_book_when_checking_a_command() {
+        let mut h = harness(false); // router book 2000 / 2001
+        let mut rx = h.router.bus.subscribe_orderbook();
+        let _ = h.router.bus.orderbook_tx.send(Orderbook {
+            venue: Venue::Binance,
+            bids: vec![shared_core::types::Level::new(dec!(2002), dec!(1))],
+            asks: vec![shared_core::types::Level::new(dec!(2003), dec!(1))],
+            timestamp: Utc::now(),
+            sequence: 2,
+        });
+        h.router.drain_books(&mut rx);
+        let mid = h.router.books.get(Venue::Binance).and_then(Orderbook::mid_price);
+        assert_eq!(mid, Some(dec!(2002.5)));
+    }
+
+    /// R-29: the router publishes the set of orders it believes rest per venue.
+    #[tokio::test]
+    async fn should_publish_tracked_order_ids_after_place_and_clear_them_on_cancel_all() {
+        let (bus, order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let inner = PaperVenueClient::new(Venue::Binance, &bus.subscribe_orderbook(), bus.subscribe_trades());
+        let client: Arc<dyn VenueClient> = Arc::new(inner);
+        let mut clients = HashMap::new();
+        clients.insert(Venue::Binance, Arc::clone(&client));
+        let tracked = TrackedOrders::default();
+        let mut router = make_router(bus, order_cmd_rx, clients).with_tracked(tracked.clone());
+        seed_book(&mut router, Venue::Binance, dec!(2000), dec!(2001));
+
+        router.handle_cmd(place_cmd(Venue::Binance, Side::Buy, dec!(1999), dec!(0.1))).await;
+        let at_venue: HashSet<String> =
+            client.get_open_orders().await.unwrap().into_iter().map(|o| o.order_id).collect();
+        assert_eq!(at_venue.len(), 1);
+        assert_eq!(tracked.get(Venue::Binance), at_venue);
+
+        router.handle_cmd(OrderCmd::CancelAllVenue(Venue::Binance)).await;
+        assert!(tracked.get(Venue::Binance).is_empty());
     }
 
     #[tokio::test]

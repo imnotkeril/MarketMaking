@@ -9,6 +9,7 @@
 //! and publishes [`PositionState`]/[`PnLState`] on their broadcast
 //! channels.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -17,7 +18,9 @@ use shared_core::types::{BotError, Fill, OrderCmd, PositionState, Side, Venue, V
 use tracing::{error, warn};
 
 use super::kill_switch::KillSwitch;
-use super::limits::{DEFAULT_PRICE_COLLAR_BPS, PreTradeCheckInput, RiskLimits, RiskLimitsConfig};
+use super::limits::{
+    OrderCapInput, OrderCaps, DEFAULT_PRICE_COLLAR_BPS, PreTradeCheckInput, RiskLimits, RiskLimitsConfig,
+};
 use super::pnl::PnLAccount;
 use super::position::PositionTracker;
 
@@ -114,6 +117,10 @@ pub struct RiskManager {
     open_orders: Vec<OpenExposure>,
     /// Max distance of an order price from the mid, in basis points (H-B15).
     price_collar_bps: Decimal,
+    /// Per-order size, open-order count and order-rate caps (R-26).
+    order_caps: OrderCaps,
+    /// Send times of the orders accepted per venue within the rate window.
+    placed: HashMap<Venue, VecDeque<DateTime<Utc>>>,
     /// UTC clock (injectable for tests) and the UTC day the daily window belongs to.
     clock: Clock,
     day: NaiveDate,
@@ -157,6 +164,8 @@ impl RiskManager {
             last_mid: Decimal::ZERO,
             open_orders: Vec::new(),
             price_collar_bps: DEFAULT_PRICE_COLLAR_BPS,
+            order_caps: OrderCaps::unlimited(),
+            placed: HashMap::new(),
             clock: Arc::new(Utc::now),
             day: Utc::now().date_naive(),
             pending_day_start: None,
@@ -201,6 +210,38 @@ impl RiskManager {
     pub fn with_price_collar_bps(mut self, bps: Decimal) -> Self {
         self.price_collar_bps = bps;
         self
+    }
+
+    /// Sets the order-path caps (`risk.max_order_notional_pct`, open-order and
+    /// order-rate limits).
+    #[must_use]
+    pub fn with_order_caps(mut self, caps: OrderCaps) -> Self {
+        self.order_caps = caps;
+        self
+    }
+
+    /// Ids of the orders tracked as resting on `venue` (the router's view, R-29).
+    #[must_use]
+    pub fn open_order_ids(&self, venue: Venue) -> HashSet<String> {
+        self.open_orders.iter().filter(|o| o.venue == venue).map(|o| o.order_id.clone()).collect()
+    }
+
+    /// Order-path caps (R-26) for `place`. Does not record anything.
+    fn check_caps(&mut self, place: &shared_core::types::PlaceOrderCmd) -> Result<(), BotError> {
+        let now = (self.clock)();
+        let window = chrono::Duration::from_std(self.order_caps.rate_window).unwrap_or(chrono::Duration::MAX);
+        let sent = self.placed.entry(place.venue).or_default();
+        while sent.front().is_some_and(|t| now - *t >= window) {
+            sent.pop_front();
+        }
+        let input = OrderCapInput {
+            capital_usd: self.capital_usd,
+            notional_usd: place.price * place.size,
+            open_on_venue: self.open_orders.iter().filter(|o| o.venue == place.venue).count(),
+            open_total: self.open_orders.len(),
+            placed_in_window: sent.len(),
+        };
+        self.order_caps.check(&input)
     }
 
     /// Price used to mark inventory: `mid` if known, else the last known
@@ -438,7 +479,14 @@ impl RiskManager {
             venue_status,
         };
 
-        let result = self.limits.check(&input);
+        let mut result = self.limits.check(&input);
+        if result.is_ok() {
+            result = self.check_caps(place);
+            if result.is_ok() {
+                let now = (self.clock)();
+                self.placed.entry(venue).or_default().push_back(now);
+            }
+        }
         if let Err(ref err) = result {
             match err {
                 BotError::KillSwitchActivated => {
@@ -1096,5 +1144,132 @@ mod tests {
         let result = mgr.check_order(&cmd, dec!(1000), 100, VenueStatus::Connected);
         assert!(result.is_err());
         assert!(mgr.kill_switch.is_triggered());
+    }
+}
+
+/// R-26 caps wired into the pre-trade check, with the router-visible open set.
+#[cfg(test)]
+mod order_cap_tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+    use shared_core::types::PlaceOrderCmd;
+    use std::sync::atomic::AtomicBool;
+    use uuid::Uuid;
+
+    type TestClock = Arc<std::sync::Mutex<DateTime<Utc>>>;
+
+    fn caps() -> OrderCaps {
+        OrderCaps {
+            max_order_notional_pct: dec!(0.10),
+            max_open_orders_per_venue: 2,
+            max_open_orders_total: 3,
+            max_orders_per_window: 3,
+            rate_window: std::time::Duration::from_secs(10),
+        }
+    }
+
+    fn manager(clock: &TestClock) -> RiskManager {
+        let handle = Arc::clone(clock);
+        RiskManager::new(
+            RiskLimitsConfig {
+                capital_usd: dec!(10000),
+                max_position_pct: dec!(0.50),
+                daily_loss_pct: dec!(0.03),
+                max_drawdown_pct: 0.20,
+                stale_threshold_ms: 500,
+            },
+            KillSwitch::new(Arc::new(AtomicBool::new(false))),
+        )
+        .with_clock(Arc::new(move || *handle.lock().unwrap()))
+        .with_order_caps(caps())
+    }
+
+    fn clock() -> TestClock {
+        Arc::new(std::sync::Mutex::new(
+            DateTime::parse_from_rfc3339("2026-11-20T12:00:00Z").unwrap().with_timezone(&Utc),
+        ))
+    }
+
+    fn place(venue: Venue, side: Side, size: Decimal) -> OrderCmd {
+        OrderCmd::Place(PlaceOrderCmd {
+            client_order_id: Uuid::new_v4(),
+            venue,
+            side,
+            price: dec!(2000),
+            size,
+            post_only: true,
+            mid_at_quote: None,
+        })
+    }
+
+    fn check(m: &mut RiskManager, cmd: &OrderCmd) -> Result<(), BotError> {
+        m.check_order(cmd, dec!(2000), 10, VenueStatus::Connected)
+    }
+
+    fn limit(r: Result<(), BotError>) -> Option<String> {
+        match r {
+            Err(BotError::RiskLimitBreached { limit, .. }) => Some(limit),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn should_reject_an_order_above_the_per_order_notional_cap() {
+        let c = clock();
+        let mut m = manager(&c);
+        // $1000 cap: 0.5 x 2000 = $1000 passes, 0.51 x 2000 = $1020 does not.
+        assert!(check(&mut m, &place(Venue::Binance, Side::Buy, dec!(0.5))).is_ok());
+        let r = check(&mut m, &place(Venue::Binance, Side::Buy, dec!(0.51)));
+        assert_eq!(limit(r).as_deref(), Some("max_order_notional"));
+    }
+
+    #[test]
+    fn should_reject_an_order_when_the_venue_already_holds_the_cap_of_open_orders() {
+        let c = clock();
+        let mut m = manager(&c);
+        m.track_open(Venue::Binance, Side::Buy, dec!(0.1), "a");
+        m.track_open(Venue::Binance, Side::Sell, dec!(0.1), "b");
+        let r = check(&mut m, &place(Venue::Binance, Side::Buy, dec!(0.1)));
+        assert_eq!(limit(r).as_deref(), Some("max_open_orders_per_venue"));
+        // Another venue still has room.
+        assert!(check(&mut m, &place(Venue::Kraken, Side::Buy, dec!(0.1))).is_ok());
+    }
+
+    #[test]
+    fn should_reject_an_order_when_all_venues_hold_the_total_cap_of_open_orders() {
+        let c = clock();
+        let mut m = manager(&c);
+        m.track_open(Venue::Binance, Side::Buy, dec!(0.1), "a");
+        m.track_open(Venue::Coinbase, Side::Buy, dec!(0.1), "b");
+        m.track_open(Venue::Kraken, Side::Buy, dec!(0.1), "c");
+        let r = check(&mut m, &place(Venue::Kraken, Side::Sell, dec!(0.1)));
+        assert_eq!(limit(r).as_deref(), Some("max_open_orders_total"));
+    }
+
+    #[test]
+    fn should_throttle_orders_per_venue_and_recover_when_the_window_passes() {
+        let c = clock();
+        let mut m = manager(&c);
+        for _ in 0..3 {
+            assert!(check(&mut m, &place(Venue::Binance, Side::Buy, dec!(0.1))).is_ok());
+        }
+        let r = check(&mut m, &place(Venue::Binance, Side::Buy, dec!(0.1)));
+        assert_eq!(limit(r).as_deref(), Some("max_orders_per_window"));
+        // The budget is per venue.
+        assert!(check(&mut m, &place(Venue::Coinbase, Side::Buy, dec!(0.1))).is_ok());
+        // A rejected order does not use budget; once the window passes it is free again.
+        *c.lock().unwrap() += chrono::Duration::seconds(11);
+        assert!(check(&mut m, &place(Venue::Binance, Side::Buy, dec!(0.1))).is_ok());
+    }
+
+    #[test]
+    fn should_report_tracked_order_ids_per_venue() {
+        let c = clock();
+        let mut m = manager(&c);
+        m.track_open(Venue::Binance, Side::Buy, dec!(0.1), "a");
+        m.track_open(Venue::Kraken, Side::Sell, dec!(0.1), "b");
+        assert_eq!(m.open_order_ids(Venue::Binance), ["a".to_string()].into_iter().collect());
+        m.untrack_all_on(Venue::Binance);
+        assert!(m.open_order_ids(Venue::Binance).is_empty());
     }
 }

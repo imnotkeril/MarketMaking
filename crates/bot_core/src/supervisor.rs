@@ -32,7 +32,7 @@ use crate::quoting::{QuotingEngine, QuotingEngineConfig};
 use crate::restore::{self, RestoredState};
 use crate::risk::{cancel_until_flat, CancelPolicy, FlatOutcome, KillSwitch, RiskLimitsConfig, RiskManager};
 use crate::routing::reconciler::startup_reconcile;
-use crate::routing::{Reconciler, Router};
+use crate::routing::{Reconciler, Router, TrackedOrders};
 
 /// How often the supervisor polls the kill flag.
 pub const KILL_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -116,7 +116,8 @@ pub fn build_risk_manager(cfg: &AppConfig, bus: &Bus, restored: &RestoredState) 
         },
         KillSwitch::new(Arc::clone(&bus.kill_switch)),
     )
-    .with_price_collar_bps(cfg.risk.price_collar_bps);
+    .with_price_collar_bps(cfg.risk.price_collar_bps)
+    .with_order_caps(cfg.risk.order_caps());
     restore::replay_state(&mut risk, restored);
     risk
 }
@@ -129,6 +130,8 @@ pub struct AppTradingFactory {
     pub order_cmd_rx: OrderCmdReceiver,
     pub clients: HashMap<Venue, Arc<dyn VenueClient>>,
     pub events: Option<Arc<dyn OrderEventSink>>,
+    /// Where the reconciler records a mismatch halt (R-29).
+    pub halt: HaltState,
 }
 
 impl TradingFactory for AppTradingFactory {
@@ -144,16 +147,19 @@ impl TradingFactory for AppTradingFactory {
                     stale_threshold_ms: cfg.market_data.stale_threshold_ms,
                 },
             )
+            .with_touch_margin_ticks(cfg.quoting.touch_margin_ticks)
             .run(),
         );
         let risk = build_risk_manager(cfg, &self.bus, state);
+        let tracked = TrackedOrders::default();
         let mut router = Router::new(
             self.bus.clone(),
             self.order_cmd_rx.clone(),
             risk,
             self.clients.clone(),
             cfg.market_data.stale_threshold_ms,
-        );
+        )
+        .with_tracked(tracked.clone());
         if let Some(sink) = &self.events {
             router = router.with_event_sink(Arc::clone(sink));
         }
@@ -165,6 +171,7 @@ impl TradingFactory for AppTradingFactory {
                 cfg.reconciler.interval_secs,
                 RECONCILER_MAX_ORDER_AGE_SECS,
             )
+            .with_mismatch_halt(tracked, self.halt.clone(), cfg.reconciler.mismatch_strikes)
             .run(),
         );
         TradingTasks::new(vec![quoting, router, reconciler])

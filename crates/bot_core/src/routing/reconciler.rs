@@ -12,8 +12,15 @@
 //! [`AlertKind::Reconciliation`](shared_core::types::AlertKind::Reconciliation)
 //! so the dashboard/ops can investigate a Router/venue desync (§7.4 "open
 //! orders the bot doesn't know about, or vice versa").
+//!
+//! With a [`TrackedOrders`] view attached (R-29) it also compares each venue's
+//! open order ids with what the router believes rests there. An order only one
+//! side knows about, still the same one on `strikes` consecutive audits,
+//! halts the bot (the router and the venue disagree about exposure). A single
+//! sighting is tolerated: an order can be on the venue a moment before the
+//! router has recorded it, and the other way round after a cancel.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -23,6 +30,10 @@ use tokio::time::{interval, MissedTickBehavior};
 use tracing::{debug, error, warn};
 
 use crate::bus::Bus;
+use crate::supervisor::trip_kill;
+
+use super::tracked::TrackedOrders;
+use dashboard_api::halt::HaltState;
 
 /// Startup reconciliation (G5): before the first quote, compares the venues'
 /// open orders with what the bot knows it has resting. `Err(reason)` on any
@@ -70,6 +81,17 @@ pub struct Reconciler {
     clients: HashMap<Venue, Arc<dyn VenueClient>>,
     interval_secs: u64,
     max_age_secs: i64,
+    mismatch: Option<MismatchGuard>,
+}
+
+/// R-29 state: the router's view, where to halt, and the running count of
+/// consecutive audits per mismatching order.
+struct MismatchGuard {
+    tracked: TrackedOrders,
+    halt: HaltState,
+    strikes: u32,
+    /// Audits in a row each (venue, order, kind of disagreement) was seen.
+    seen: HashMap<(Venue, String, &'static str), u32>,
 }
 
 impl Reconciler {
@@ -80,11 +102,20 @@ impl Reconciler {
             clients,
             interval_secs,
             max_age_secs,
+            mismatch: None,
         }
     }
 
+    /// Halts (kill + persisted reason) when a venue and the router disagree
+    /// about an open order on `strikes` consecutive audits (R-29).
+    #[must_use]
+    pub fn with_mismatch_halt(mut self, tracked: TrackedOrders, halt: HaltState, strikes: u32) -> Self {
+        self.mismatch = Some(MismatchGuard { tracked, halt, strikes: strikes.max(1), seen: HashMap::new() });
+        self
+    }
+
     /// Runs the reconciler loop until `bus.is_killed()`.
-    pub async fn run(self) {
+    pub async fn run(mut self) {
         let mut ticker = interval(std::time::Duration::from_secs(self.interval_secs.max(1)));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -103,8 +134,9 @@ impl Reconciler {
     }
 
     /// Audits open orders on every venue once.
-    async fn reconcile_once(&self) {
+    async fn reconcile_once(&mut self) {
         let now = Utc::now();
+        let mut at_venue: HashMap<Venue, HashSet<String>> = HashMap::new();
 
         for (venue, client) in &self.clients {
             let open_orders = match client.get_open_orders().await {
@@ -120,6 +152,7 @@ impl Reconciler {
             };
 
             debug!(venue = %venue, count = open_orders.len(), "reconciler: audited open orders");
+            at_venue.insert(*venue, open_orders.iter().map(|o| o.order_id.clone()).collect());
 
             for order in &open_orders {
                 let age_secs = (now - order.created_at).num_seconds();
@@ -155,6 +188,42 @@ impl Reconciler {
                 }
             }
         }
+
+        self.check_mismatch(&at_venue).await;
+    }
+
+    /// Compares the venues' open ids with the router's tracked ids and halts
+    /// on a persistent difference (R-29).
+    async fn check_mismatch(&mut self, at_venue: &HashMap<Venue, HashSet<String>>) {
+        let Some(guard) = self.mismatch.as_mut() else {
+            return;
+        };
+        let mut now_off: Vec<(Venue, String, &'static str)> = Vec::new();
+        for (venue, venue_ids) in at_venue {
+            let tracked = guard.tracked.get(*venue);
+            for id in venue_ids.difference(&tracked) {
+                now_off.push((*venue, id.clone(), "held by the venue, not tracked by the router"));
+            }
+            for id in tracked.difference(venue_ids) {
+                now_off.push((*venue, id.clone(), "tracked by the router, not open at the venue"));
+            }
+        }
+        // Only an order that stays off keeps its count; anything that resolved restarts.
+        guard.seen = now_off.into_iter().map(|k| { let n = guard.seen.get(&k).copied().unwrap_or(0) + 1; (k, n) }).collect();
+        let mut persistent: Vec<String> = guard
+            .seen
+            .iter()
+            .filter(|(_, n)| **n >= guard.strikes)
+            .map(|((venue, id, what), n)| format!("{venue} order {id} {what} ({n} audits)"))
+            .collect();
+        if persistent.is_empty() {
+            return;
+        }
+        persistent.sort();
+        let reason = format!("reconciliation mismatch: {}", persistent.join("; "));
+        error!(%reason, "periodic reconciliation found router/venue disagreement: halting");
+        let halt = guard.halt.clone();
+        trip_kill(&self.bus, &halt, reason, "Reconciliation mismatch - KILL").await;
     }
 
     fn publish_alert(&self, venue: Option<Venue>, message: String) {
@@ -193,7 +262,7 @@ mod tests {
         let mut clients = HashMap::new();
         clients.insert(Venue::Binance, make_client(Venue::Binance));
 
-        let reconciler = Reconciler::new(bus, clients, 5, 60);
+        let mut reconciler = Reconciler::new(bus, clients, 5, 60);
         reconciler.reconcile_once().await;
 
         assert!(alerts.try_recv().is_err());
@@ -279,5 +348,91 @@ mod tests {
             created_at: Utc::now(),
         };
         assert!(order.remaining_size > order.size);
+    }
+}
+
+/// R-29: periodic comparison of the venues' open orders with the router's
+/// tracked exposure; a persistent mismatch halts.
+#[cfg(test)]
+mod mismatch_tests {
+    use super::*;
+    use dashboard_api::halt::HaltState;
+    use rust_decimal_macros::dec;
+    use shared_core::types::Side;
+    use shared_core::venues::PaperVenueClient;
+
+    use crate::routing::tracked::TrackedOrders;
+
+    struct Rig {
+        bus: Bus,
+        client: Arc<dyn VenueClient>,
+        tracked: TrackedOrders,
+        halt: HaltState,
+        reconciler: Reconciler,
+    }
+
+    fn rig(strikes: u32) -> Rig {
+        let (bus, _, _) = Bus::new();
+        let client: Arc<dyn VenueClient> =
+            Arc::new(PaperVenueClient::new(Venue::Binance, &bus.subscribe_orderbook(), bus.subscribe_trades()));
+        let mut clients = HashMap::new();
+        clients.insert(Venue::Binance, Arc::clone(&client));
+        let tracked = TrackedOrders::default();
+        let halt = HaltState::new();
+        let reconciler = Reconciler::new(bus.clone(), clients, 5, 60).with_mismatch_halt(tracked.clone(), halt.clone(), strikes);
+        Rig { bus, client, tracked, halt, reconciler }
+    }
+
+    async fn rest(client: &Arc<dyn VenueClient>) -> String {
+        client
+            .place_limit_order(uuid::Uuid::new_v4(), Side::Buy, dec!(0.1), dec!(1999), true)
+            .await
+            .expect("rest")
+    }
+
+    #[tokio::test]
+    async fn should_halt_when_the_venue_holds_an_order_the_router_does_not_track() {
+        let mut r = rig(2);
+        let id = rest(&r.client).await;
+        r.reconciler.reconcile_once().await;
+        assert!(!r.bus.is_killed(), "one sighting is not yet a mismatch (the order may be in flight)");
+        r.reconciler.reconcile_once().await;
+        assert!(r.bus.is_killed(), "same unknown order on two audits halts");
+        let reason = r.halt.get().expect("halt reason recorded").reason;
+        assert!(reason.contains("reconciliation") && reason.contains(&id), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn should_halt_when_the_router_tracks_an_order_the_venue_no_longer_has() {
+        let mut r = rig(2);
+        r.tracked.set(Venue::Binance, ["ghost-1".to_string()].into_iter().collect());
+        r.reconciler.reconcile_once().await;
+        r.reconciler.reconcile_once().await;
+        assert!(r.bus.is_killed());
+        assert!(r.halt.get().expect("reason").reason.contains("ghost-1"));
+    }
+
+    #[tokio::test]
+    async fn should_not_halt_when_the_mismatch_clears_between_audits() {
+        let mut r = rig(2);
+        let id = rest(&r.client).await;
+        r.reconciler.reconcile_once().await; // unknown once
+        r.tracked.set(Venue::Binance, [id].into_iter().collect()); // router caught up
+        r.reconciler.reconcile_once().await;
+        r.reconciler.reconcile_once().await;
+        assert!(!r.bus.is_killed());
+    }
+
+    #[tokio::test]
+    async fn should_not_halt_when_orders_churn_between_audits() {
+        // A different order each audit (the engine replaces its quotes every cycle).
+        let mut r = rig(2);
+        for _ in 0..4 {
+            r.client.cancel_all().await.expect("cancel");
+            let id = rest(&r.client).await;
+            r.reconciler.reconcile_once().await;
+            r.tracked.set(Venue::Binance, [id].into_iter().collect());
+        }
+        assert!(!r.bus.is_killed(), "{:?}", r.halt.get());
     }
 }

@@ -89,6 +89,10 @@ quoting:
   requote_threshold_bps: "1"
   # Replace resting quotes older than this even if nothing moved.
   max_quote_life_ms: 30000
+  # A post-only side closer than this many price ticks to the venue's opposite
+  # touch joins its own touch instead (the book moves while the order is in
+  # flight). 0 = only at or through the touch.
+  touch_margin_ticks: 1
   # Avellaneda & Stoikov risk-aversion parameter (§18.1 reference).
   risk_aversion_gamma: 0.1
 
@@ -108,6 +112,17 @@ risk:
   # Auto-kill (persisted, needs clear-kill) when EVERY venue has been Down (no
   # market data) for longer than this many seconds. Range 1..=3600.
   all_venues_down_kill_secs: 30
+  # Order-path caps (R-26). A Place beyond any of them is rejected pre-trade.
+  # Max notional of one order = capital x pct ($1,000 at 0.10; the quote is 5%).
+  max_order_notional_pct: "0.10"
+  # Max resting orders per venue (bid + ask, +2 while a requote is in flight)
+  # and across all venues.
+  max_open_orders_per_venue: 6
+  max_open_orders_total: 12
+  # Max orders sent to one venue per window: 45 / 10 s stays under Binance
+  # spot's 50 orders / 10 s. Normal quoting is ~1 order/s per venue.
+  max_orders_per_window: 45
+  order_rate_window_secs: 10
 
 paper:
   fees:
@@ -178,3 +193,6 @@ health:
 
 reconciler:
   interval_secs: 5
+  # An order the venue and the router disagree about on this many consecutive
+  # audits halts the bot (G5). One sighting is tolerated (in-flight orders).
+  mismatch_strikes: 3

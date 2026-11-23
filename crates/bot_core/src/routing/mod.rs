@@ -12,7 +12,9 @@
 pub mod fill_pnl;
 pub mod reconciler;
 pub mod router;
+pub mod tracked;
 
 pub use fill_pnl::FillPnlTracker;
 pub use reconciler::Reconciler;
 pub use router::Router;
+pub use tracked::TrackedOrders;

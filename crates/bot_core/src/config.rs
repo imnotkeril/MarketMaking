@@ -114,6 +114,10 @@ pub struct QuotingConfig {
     /// even if nothing moved (refreshes skew/size, recovers rejected places).
     #[serde(default = "default_max_quote_life_ms")]
     pub max_quote_life_ms: u64,
+    /// Distance kept from the venue's opposite touch, in price ticks: a
+    /// post-only side closer than this joins its own touch instead (R-25).
+    #[serde(default = "default_touch_margin_ticks")]
+    pub touch_margin_ticks: u32,
 }
 
 impl QuotingConfig {
@@ -144,6 +148,10 @@ const fn default_max_quote_life_ms() -> u64 {
     30_000
 }
 
+const fn default_touch_margin_ticks() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct RiskConfig {
     /// Paper notional capital (USD) per pair: the base every limit is a
@@ -164,6 +172,23 @@ pub struct RiskConfig {
     /// this many seconds (R-13). Must be in 1..=3600.
     #[serde(default = "default_all_venues_down_kill_secs")]
     pub all_venues_down_kill_secs: u64,
+    /// Max notional of one order as a fraction of `capital_usd` (R-26).
+    /// Must be in (0, 1] and at least `quoting.quote_notional_pct`.
+    #[serde(default = "default_max_order_notional_pct")]
+    pub max_order_notional_pct: Decimal,
+    /// Max resting orders on one venue (R-26). Must be in 2..=1000.
+    #[serde(default = "default_max_open_orders_per_venue")]
+    pub max_open_orders_per_venue: usize,
+    /// Max resting orders across all venues (R-26); >= the per-venue cap.
+    #[serde(default = "default_max_open_orders_total")]
+    pub max_open_orders_total: usize,
+    /// Max orders sent to one venue per `order_rate_window_secs` (R-26),
+    /// kept below the venues' own limits.
+    #[serde(default = "default_max_orders_per_window")]
+    pub max_orders_per_window: usize,
+    /// Length of the order-rate window in seconds. Must be in 1..=3600.
+    #[serde(default = "default_order_rate_window_secs")]
+    pub order_rate_window_secs: u64,
 }
 
 impl RiskConfig {
@@ -177,6 +202,18 @@ impl RiskConfig {
     #[must_use]
     pub fn daily_loss_limit_usd(&self) -> Decimal {
         self.capital_usd * self.daily_loss_pct
+    }
+
+    /// The order-path caps for the risk manager (R-26).
+    #[must_use]
+    pub fn order_caps(&self) -> crate::risk::OrderCaps {
+        crate::risk::OrderCaps {
+            max_order_notional_pct: self.max_order_notional_pct,
+            max_open_orders_per_venue: self.max_open_orders_per_venue,
+            max_open_orders_total: self.max_open_orders_total,
+            max_orders_per_window: self.max_orders_per_window,
+            rate_window: std::time::Duration::from_secs(self.order_rate_window_secs),
+        }
     }
 }
 
@@ -205,6 +242,28 @@ const fn default_all_venues_down_kill_secs() -> u64 {
 
 fn default_price_collar_bps() -> Decimal {
     Decimal::from(50)
+}
+
+/// Twice the default quote notional (5%): headroom for a regime size change.
+fn default_max_order_notional_pct() -> Decimal {
+    Decimal::new(10, 2)
+}
+
+const fn default_max_open_orders_per_venue() -> usize {
+    6
+}
+
+const fn default_max_open_orders_total() -> usize {
+    12
+}
+
+/// 4.5 orders/s per venue: under Binance spot's 50 orders / 10 s.
+const fn default_max_orders_per_window() -> usize {
+    45
+}
+
+const fn default_order_rate_window_secs() -> u64 {
+    10
 }
 
 fn default_capital_usd() -> Decimal {
@@ -361,6 +420,14 @@ pub struct HealthConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReconcilerConfig {
     pub interval_secs: u64,
+    /// Consecutive audits an order may disagree between router and venue
+    /// before the bot halts (R-29). Must be in 1..=100.
+    #[serde(default = "default_mismatch_strikes")]
+    pub mismatch_strikes: u32,
+}
+
+const fn default_mismatch_strikes() -> u32 {
+    3
 }
 
 /// Order-execution backend selector (§2, §7). `Paper` (default) routes orders
@@ -625,6 +692,53 @@ impl AppConfig {
 
     /// Validates cross-field invariants not expressible via `serde`.
     /// (secrets strength is checked in `load_from` via [`check_secrets`])
+    /// Range checks for the order-path keys (R-25, R-26, R-29).
+    fn validate_order_path(&self) -> Result<(), BotError> {
+        let in_unit = |v: Decimal| v > Decimal::ZERO && v <= Decimal::ONE;
+        if !in_unit(self.risk.max_order_notional_pct) {
+            return Err(BotError::ConfigError(
+                "risk.max_order_notional_pct must be in (0, 1]".to_string(),
+            ));
+        }
+        if self.quoting.quote_notional_pct > self.risk.max_order_notional_pct {
+            return Err(BotError::ConfigError(
+                "quoting.quote_notional_pct must be <= risk.max_order_notional_pct (one quote would exceed the per-order cap)"
+                    .to_string(),
+            ));
+        }
+        if !(2..=1000).contains(&self.risk.max_open_orders_per_venue) {
+            return Err(BotError::ConfigError(
+                "risk.max_open_orders_per_venue must be in 2..=1000".to_string(),
+            ));
+        }
+        if self.risk.max_open_orders_total < self.risk.max_open_orders_per_venue {
+            return Err(BotError::ConfigError(
+                "risk.max_open_orders_total must be >= risk.max_open_orders_per_venue".to_string(),
+            ));
+        }
+        if !(1..=100_000).contains(&self.risk.max_orders_per_window) {
+            return Err(BotError::ConfigError(
+                "risk.max_orders_per_window must be in 1..=100000".to_string(),
+            ));
+        }
+        if !(1..=3600).contains(&self.risk.order_rate_window_secs) {
+            return Err(BotError::ConfigError(
+                "risk.order_rate_window_secs must be in 1..=3600".to_string(),
+            ));
+        }
+        if self.quoting.touch_margin_ticks > 20 {
+            return Err(BotError::ConfigError(
+                "quoting.touch_margin_ticks must be in 0..=20".to_string(),
+            ));
+        }
+        if !(1..=100).contains(&self.reconciler.mismatch_strikes) {
+            return Err(BotError::ConfigError(
+                "reconciler.mismatch_strikes must be in 1..=100".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), BotError> {
         let in_unit = |v: Decimal| v > Decimal::ZERO && v <= Decimal::ONE;
         if self.risk.capital_usd <= Decimal::ZERO {
@@ -669,6 +783,7 @@ impl AppConfig {
                     .to_string(),
             ));
         }
+        self.validate_order_path()?;
         if self.market_data.orderbook_depth == 0 {
             return Err(BotError::ConfigError(
                 "market_data.orderbook_depth must be > 0".to_string(),
@@ -999,5 +1114,40 @@ reconciler:
     fn missing_file_errors() {
         let result = AppConfig::load_from("does/not/exist.yaml");
         assert!(result.is_err());
+    }
+
+    // ---- B-01: order caps (R-26), touch margin (R-25), reconcile strikes (R-29) ----
+
+    #[test]
+    fn order_path_keys_have_conservative_defaults() {
+        set_env();
+        let file = TempFile::new(VALID_YAML);
+        let cfg = AppConfig::load_from(&file.path).expect("load config");
+        let caps = cfg.risk.order_caps();
+        assert_eq!(caps.max_order_notional_pct, Decimal::new(10, 2));
+        assert_eq!(caps.max_open_orders_per_venue, 6);
+        assert_eq!(caps.max_open_orders_total, 12);
+        assert_eq!(caps.max_orders_per_window, 45);
+        assert_eq!(caps.rate_window, std::time::Duration::from_secs(10));
+        assert_eq!(cfg.quoting.touch_margin_ticks, 1);
+        assert_eq!(cfg.reconciler.mismatch_strikes, 3);
+    }
+
+    #[test]
+    fn order_path_keys_are_validated() {
+        for (from, to, msg) in [
+            ("max_drawdown_pct: 0.2\n", "max_drawdown_pct: 0.2\n  max_order_notional_pct: \"0\"\n", "risk.max_order_notional_pct must be in (0, 1]"),
+            ("max_drawdown_pct: 0.2\n", "max_drawdown_pct: 0.2\n  max_order_notional_pct: \"1.5\"\n", "risk.max_order_notional_pct must be in (0, 1]"),
+            ("max_drawdown_pct: 0.2\n", "max_drawdown_pct: 0.2\n  max_order_notional_pct: \"0.04\"\n", "quote_notional_pct must be <= risk.max_order_notional_pct"),
+            ("max_drawdown_pct: 0.2\n", "max_drawdown_pct: 0.2\n  max_open_orders_per_venue: 1\n", "risk.max_open_orders_per_venue must be in 2..=1000"),
+            ("max_drawdown_pct: 0.2\n", "max_drawdown_pct: 0.2\n  max_open_orders_total: 5\n", "risk.max_open_orders_total must be >= risk.max_open_orders_per_venue"),
+            ("max_drawdown_pct: 0.2\n", "max_drawdown_pct: 0.2\n  max_orders_per_window: 0\n", "risk.max_orders_per_window must be in 1..=100000"),
+            ("max_drawdown_pct: 0.2\n", "max_drawdown_pct: 0.2\n  order_rate_window_secs: 0\n", "risk.order_rate_window_secs must be in 1..=3600"),
+            ("risk_aversion_gamma: 0.1\n", "risk_aversion_gamma: 0.1\n  touch_margin_ticks: 21\n", "quoting.touch_margin_ticks must be in 0..=20"),
+            ("interval_secs: 5\n", "interval_secs: 5\n  mismatch_strikes: 0\n", "reconciler.mismatch_strikes must be in 1..=100"),
+        ] {
+            let err = load_err(&VALID_YAML.replace(from, to));
+            assert!(err.contains(msg), "{to}: {err}");
+        }
     }
 }
