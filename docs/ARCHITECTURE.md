@@ -245,9 +245,35 @@ CREATE INDEX ON venue_health (ts DESC, venue);
 | `kill_state` | 009 | Durable kill switch, one row per symbol (`symbol` PK, `reason`, `killed_at`); present = halted. Written before the cancel-all, read at startup before any trading task is spawned (unreadable store = start halted), deleted only by `clear-kill` | `dashboard_api::halt` (`PgKillStore`) |
 | `order_events` | 010 | Append-only order lifecycle: `CREATED` (before the venue call), `ACK`, `REJECT` (+ reason), `CANCEL`; partial unique index on `client_order_id` for `CREATED`. Plain table: a Timescale unique index must include the partition column | router (via `OrderEventSink`) |
 | `risk_state` | 011 | Daily-loss / drawdown baselines per symbol: `day`, `day_start_equity`, `peak_equity`, `capital_usd`; restored on restart and on clear-kill | risk publisher / restore |
+| `md_trades`, `md_book` | 015 | Market-data recorder (F-13): raw public trades and top-20 book snapshots per venue; see §4.2 | `persistence::recorder` / research queries |
 | `fills_archive`, `pnl_snapshots_archive` | none (manual, `docs/ops/`) | Paper history moved aside by hand with `archived_at` / `archive_reason`; never read by the bot | operator |
 
 Symbol isolation (migration 007): every row of `fills`, `signals`, `quotes_sent`, `pnl_snapshots` carries its `symbol`; ETH and BTC instances share one database.
+
+### 4.2 Market-data recorder (F-13)
+
+`bot_core::persistence::recorder` records public market data for replay and microstructure research. It is an observer: two broadcast taps (`trade_tx`, `orderbook_tx`) feed a bounded queue (`recorder.queue_cap`, 8192 rows) with `try_send`; a full queue drops the row and counts it, nothing on the quoting path ever waits. One writer task flushes by size (`flush_max_rows` 1000) or time (`flush_interval_ms` 500) with one multi-row INSERT per table. A failed or timed-out (5 s) batch is dropped and counted, not retried. The counters (written, dropped, write errors per minute) are logged once a minute (`recorder last minute`); a non-zero `dropped` logs at WARN.
+
+- `md_trades(ts, recv_ts, symbol, venue, price, size, side, trade_id)`: `ts` exchange time, `recv_ts` local arrival, `side` = aggressor. Our own paper fills (`is_our_fill`) are excluded.
+- `md_book(ts, recv_ts, symbol, venue, bid_px[], bid_sz[], ask_px[], ask_sz[])`: best level first (bids descending, asks ascending), `recorder.depth` (20) levels, one snapshot per venue every `recorder.snapshot_interval_ms` (250), only if the book changed since the last snapshot (forward-fill gaps).
+- 1-day chunks, compression after 1 day (segmentby `symbol, venue`), retention 30 days; index `(symbol, venue, ts DESC)`. Compressed chunks reject UPDATE/DELETE (never needed here).
+- Config: `recorder.enabled` (default true), `snapshot_interval_ms` 50..=60000, `depth` 1..=100, `flush_interval_ms`, `flush_max_rows`, `queue_cap` (>= `flush_max_rows`); validated at startup.
+
+Measured sizing (2026-11-23, ETH/USDT + BTC/USDT bots on 3 venues, 10 min, 0 rows dropped, 0 write errors):
+
+| Table / venue | Rows per minute |
+|---|---|
+| `md_book`, each of 3 venues, each pair | about 240 (4 per second, as configured) |
+| `md_trades` binance ETH / BTC | 1335 / 4307 |
+| `md_trades` coinbase, kraken (USDT pairs are thin) | 0 to 5 |
+
+| Table | Bytes per row | MB per hour (both pairs) |
+|---|---|---|
+| `md_trades` uncompressed (with index) | about 115 | about 39 |
+| `md_book` uncompressed (with index) | about 1250 | about 107 |
+| both, after compression (measured on a copy: 7.4x trades, 6.1x books) | 12 / 189 | about 4 / 16, total about 20 |
+
+So about 145 MB/h while a chunk is open and about 20 MB/h (0.5 GB/day) once compressed: 30 days of both pairs is about 15 GB, plus up to one uncompressed day (about 3.5 GB). Quote cycle unchanged by the recorder: `order_events` and `quotes_sent` per 10 min before / after were ETH 13358 / 14091 and 3577 / 3596, BTC 12172 / 12079 and 3568 / 3594. Quiet markets record fewer trades; busy markets more.
 
 ---
 

@@ -365,6 +365,8 @@ async fn process_trade(
             pnl: None,
             order_id: order.order_id.clone(),
             timestamp: trade.timestamp,
+            mid_at_quote: None,
+            mid_at_fill: None,
         };
 
         fill_seq.fetch_add(1, Ordering::Relaxed);

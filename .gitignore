@@ -8,3 +8,6 @@ __pycache__/
 # Trained regime models — regenerable via python/train_regime.py
 python/models/
 *.joblib
+
+# Daily pg_dump output (docker-compose backup service)
+backups/

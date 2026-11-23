@@ -301,6 +301,8 @@ fn parse_executions(text: &str) -> Vec<Fill> {
             pnl: None,
             order_id,
             timestamp: Utc::now(),
+            mid_at_quote: None,
+            mid_at_fill: None,
         });
     }
     out

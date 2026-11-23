@@ -9,8 +9,10 @@
 //! across all venues, publishing [`shared_core::types::Alert`]s with
 //! [`shared_core::types::AlertKind::Reconciliation`] on any mismatch.
 
+pub mod fill_pnl;
 pub mod reconciler;
 pub mod router;
 
+pub use fill_pnl::FillPnlTracker;
 pub use reconciler::Reconciler;
 pub use router::Router;

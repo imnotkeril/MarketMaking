@@ -23,7 +23,8 @@ use bot_core::regime::{build_classifier, Classifier};
 use bot_core::restore::{self, RestoredState};
 use bot_core::risk::manager::RiskBaselines;
 use bot_core::risk::{breach_reason, DailyLossLimit, KillSwitch};
-use bot_core::routing::router::spawn_fill_forwarder;
+use bot_core::routing::router::spawn_fill_forwarder_with;
+use bot_core::routing::FillPnlTracker;
 use bot_core::signals::SignalEngine;
 use bot_core::supervisor::{
     self, build_risk_manager, persist_kill_in_background, trip_kill, AppTradingFactory,
@@ -109,12 +110,29 @@ async fn main() -> anyhow::Result<()> {
     let startup_kill = halt::load_initial(kill_store.as_ref(), &cfg.trading.symbol).await;
 
     spawn_persistence(&cfg, pool.clone(), bus.clone(), fill_persist_rx);
+    // F-13: market-data recorder (trades + top-N books); observer only, drops
+    // rows rather than ever blocking a producer.
+    let _recorder = pool.clone().and_then(|p| {
+        bot_core::persistence::recorder::spawn(p, &bus, &cfg.recorder, &cfg.trading.symbol)
+    });
 
     // 4. Venue clients — paper (SPEC §2) or live (§7), per execution.mode.
     let clients = build_venue_clients(&cfg, &bus);
     // 4b. Venue fills -> bus + persistence for the whole process, also while
     //     a kill has stopped the router (R-20).
-    let _fill_forwarders = spawn_fill_forwarder(&bus, &clients);
+    //     Realized P&L is stamped on each fill (B-05); the FIFO queue is seeded
+    //     with every persisted fill so closes after a restart match old lots.
+    let fill_pnl = Arc::new(FillPnlTracker::seeded(
+        &restored.carryover.iter().chain(&restored.today).cloned().collect::<Vec<_>>(),
+    ));
+    // F-05: aggregated mid + history for mid_at_fill and the markout job
+    // (fed from the orderbook stream; nothing on the quoting path waits on it).
+    bus.agg_mid.set_stale_ms(cfg.market_data.stale_threshold_ms);
+    let _agg_mid = bot_core::markout::spawn_agg_mid(&bus);
+    if let Some(pool) = &pool {
+        let _markout_job = bot_core::markout::job::spawn(pool.clone(), cfg.trading.symbol.clone(), &bus);
+    }
+    let _fill_forwarders = spawn_fill_forwarder_with(&bus, &clients, &fill_pnl);
 
     // 5. Market data feeds (§5.1)
     spawn_feeds(&cfg, &bus);
@@ -518,7 +536,7 @@ fn spawn_risk_publisher(
                 }
                 Ok(fill) = fill_rx.recv() => {
                     let now = Utc::now();
-                    let mid = mids.fresh_mid(fill.venue, now, stale_ms).unwrap_or(fill.price);
+                    let mid = bot_core::restore::fill_mid(&fill, mids.fresh_mid(fill.venue, now, stale_ms));
                     risk.on_fill(&fill, mid);
                     let _ = risk.update_drawdown(mids.aggregate(now, stale_ms).max(mid));
                     let _ = bus.position_tx.send(risk.position_snapshot());

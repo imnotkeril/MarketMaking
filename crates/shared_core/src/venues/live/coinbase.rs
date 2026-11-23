@@ -271,6 +271,8 @@ fn parse_user_fills(text: &str, product_id: &str) -> Vec<Fill> {
                     .unwrap_or_default()
                     .to_string(),
                 timestamp: Utc::now(),
+                mid_at_quote: None,
+                mid_at_fill: None,
             });
         }
     }

@@ -127,6 +127,17 @@ persistence:
   flush_interval_ms: 100
   flush_max_rows: 500
 
+recorder:
+  # F-13 market-data recorder: public trades + top-N book snapshots into
+  # md_trades / md_book (30 d retention, compressed after 1 d). Never blocks
+  # quoting: rows are dropped (and counted) when the writer falls behind.
+  enabled: true
+  snapshot_interval_ms: 250   # per venue, only when the book changed. 50..=60000
+  depth: 20                   # levels per side. 1..=100
+  flush_interval_ms: 500
+  flush_max_rows: 1000
+  queue_cap: 8192
+
 dashboard:
   host: "0.0.0.0"
   port: 8080

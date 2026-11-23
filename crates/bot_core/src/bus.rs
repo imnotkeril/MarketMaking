@@ -16,6 +16,8 @@ use shared_core::types::{
 };
 use tokio::sync::{broadcast, mpsc, RwLock};
 
+use crate::markout::{AggMid, OrderMids};
+
 /// Capacity of the `orderbook_tx` broadcast channel (per ARCHITECTURE §3).
 const ORDERBOOK_CAP: usize = 1024;
 /// Capacity of the `trade_tx` broadcast channel.
@@ -69,6 +71,12 @@ pub struct Bus {
     /// signals, risk/P&L, persistence and the dashboard API keep running so
     /// the operator can still see the halted state (§8.3).
     pub shutdown: Arc<AtomicBool>,
+    /// Cross-venue aggregated mid, its short history and fill arrival times
+    /// (F-05 markouts); fed by [`crate::markout::spawn_agg_mid`].
+    pub agg_mid: AggMid,
+    /// Aggregated mid at quote time per venue order id (F-05); written by the
+    /// router, read by the fill forwarder.
+    pub order_mids: OrderMids,
 }
 
 /// Shared handle on the order-command `mpsc::Receiver` (H-B16). The router
@@ -171,6 +179,8 @@ impl Bus {
             kill_switch: Arc::new(AtomicBool::new(false)),
             mode_state: Arc::new(RwLock::new(RunMode::default())),
             shutdown: Arc::new(AtomicBool::new(false)),
+            agg_mid: AggMid::new(),
+            order_mids: OrderMids::new(),
         };
 
         (

@@ -95,6 +95,7 @@ fn place(venue: Venue, side: Side, price: Decimal, size: Decimal) -> OrderCmd {
         price,
         size,
         post_only: true,
+        mid_at_quote: None,
     })
 }
 
@@ -109,6 +110,8 @@ fn fill(venue: Venue, side: Side, size: Decimal, price: Decimal, ts: DateTime<Ut
         pnl: None,
         order_id: Uuid::new_v4().to_string(),
         timestamp: ts,
+        mid_at_quote: None,
+        mid_at_fill: None,
     }
 }
 
@@ -548,6 +551,7 @@ async fn should_leave_exactly_one_order_at_the_venue_when_a_client_order_id_is_r
         price: dec!(1999),
         size: dec!(0.1),
         post_only: true,
+        mid_at_quote: None,
     });
 
     let first = tokio::spawn(mk_router(&sink).run());

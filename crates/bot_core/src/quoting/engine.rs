@@ -294,6 +294,19 @@ impl QuotingEngine {
         }
     }
 
+    /// Mean of the venues' mids whose book is fresh at `now` (same definition
+    /// as the mark in `main`, R-08): the reference mid of the F-05 edge.
+    fn aggregated_mid(&self, now: chrono::DateTime<Utc>) -> Option<Decimal> {
+        let fresh: Vec<Decimal> = self
+            .orderbooks
+            .values()
+            .filter(|b| (now - b.timestamp).num_milliseconds() <= i64::try_from(self.cfg.stale_threshold_ms).unwrap_or(i64::MAX))
+            .filter_map(Orderbook::mid_price)
+            .filter(|m| *m > Decimal::ZERO)
+            .collect();
+        (!fresh.is_empty()).then(|| fresh.iter().copied().sum::<Decimal>() / Decimal::from(fresh.len()))
+    }
+
     /// Quotes a single venue, or cancels it if data is missing/stale.
     async fn quote_venue(&mut self, venue: Venue, now: chrono::DateTime<Utc>) {
         let Some(orderbook) = self.orderbooks.get(&venue) else {
@@ -355,7 +368,8 @@ impl QuotingEngine {
         let (bid, ask) = if let Some((bid, ask)) = plan {
             // Final clamp on what is actually sent (held sides included).
             let (bid, ask) = clamp_to_touch(bid, ask, best_bid.price, best_ask.price);
-            self.place_quote(venue, bid, ask, size, now).await;
+            let mid_at_quote = self.aggregated_mid(now).unwrap_or(mid);
+            self.place_quote(venue, bid, ask, size, now, mid_at_quote).await;
             (bid, ask)
         } else {
             let r = self.resting[&venue];
@@ -380,7 +394,15 @@ impl QuotingEngine {
     /// Replaces this venue's orders: cancel everything resting, then post a
     /// post-only bid and ask. The paper venue has no queue position, so
     /// re-posting an unchanged side at the same price loses nothing.
-    async fn place_quote(&mut self, venue: Venue, bid: Decimal, ask: Decimal, size: Decimal, now: DateTime<Utc>) {
+    async fn place_quote(
+        &mut self,
+        venue: Venue,
+        bid: Decimal,
+        ask: Decimal,
+        size: Decimal,
+        now: DateTime<Utc>,
+        mid_at_quote: Decimal,
+    ) {
         let tx = &self.bus.order_cmd_tx;
         let place = |side: Side, price: Decimal| {
             OrderCmd::Place(PlaceOrderCmd {
@@ -390,6 +412,7 @@ impl QuotingEngine {
                 price,
                 size,
                 post_only: true,
+                mid_at_quote: Some(mid_at_quote),
             })
         };
         // Always cancel first, even when `resting` has no entry: it is cleared
@@ -776,6 +799,30 @@ mod tests {
         assert!(order_cmd_rx.try_recv().is_err());
     }
 
+    #[tokio::test]
+    async fn f05_orders_carry_the_aggregated_mid_of_the_fresh_venues() {
+        let (bus, mut order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg());
+        let now = Utc::now();
+        engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(2000), now));
+        engine.orderbooks.insert(Venue::Coinbase, orderbook(Venue::Coinbase, dec!(2002), now));
+        // A dead feed must not drag the aggregated mid.
+        engine.orderbooks.insert(
+            Venue::Kraken,
+            orderbook(Venue::Kraken, dec!(3000), now - chrono::Duration::seconds(30)),
+        );
+
+        engine.quote_venue(Venue::Binance, now).await;
+
+        let mut mids = Vec::new();
+        while let Ok(cmd) = order_cmd_rx.try_recv() {
+            if let OrderCmd::Place(p) = cmd {
+                mids.push(p.mid_at_quote);
+            }
+        }
+        assert_eq!(mids, vec![Some(dec!(2001)), Some(dec!(2001))], "bid and ask carry the aggregated mid");
+    }
+
     fn book(bid: Decimal, ask: Decimal, timestamp: chrono::DateTime<Utc>) -> Orderbook {
         Orderbook {
             venue: Venue::Binance,
@@ -885,6 +932,8 @@ mod tests {
             fee: Decimal::ZERO,
             pnl: None,
             timestamp: now,
+            mid_at_quote: None,
+            mid_at_fill: None,
         });
         engine.quote_venue(Venue::Binance, now).await;
 

@@ -42,3 +42,4 @@ sysinfo = { version = "0.40.4", default-features = false, features = ["system"] 
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+rust_decimal_macros.workspace = true

@@ -71,10 +71,12 @@ All shots are 1600x900, taken headless from a local Docker run against live publ
 |---|---|
 | ![Live view for ETH/USDT: print chart with quotes and fills, orderbook heatmap, indicators, tape](docs/img/live-eth.png) | ![Live view for BTC/USDT with its own quotes, heatmap and tape](docs/img/live-btc.png) |
 | **Live (ETH/USDT).** Print chart with our quotes and fills, heatmap, indicators, tape. | **Live (BTC/USDT).** Second bot instance, same terminal, pair switch in the top bar. |
-| ![Microstructure page: OFI, cumulative delta, regime transitions, autocorrelation](docs/img/microstructure.png) | ![P&L page: waterfall of gross spread, fees, inventory and adverse selection](docs/img/pnl.png) |
-| **Microstructure.** OFI, cumulative delta, regime transitions, trade autocorrelation. | **P&amp;L.** Waterfall splits net P&amp;L into spread, fees, inventory and adverse selection. |
+| ![Microstructure page: markout curve, adverse share vs goal, autocorrelation, cross-venue divergence](docs/img/microstructure.png) | ![P&L page: waterfall of gross spread, fees, inventory and adverse selection](docs/img/pnl.png) |
+| **Microstructure.** Markout curve by venue, adverse share vs goal, autocorrelation, cross-venue divergence. | **P&amp;L.** Waterfall splits net P&amp;L into edge, adverse selection, inventory and fees. |
 | ![Replay page: session cumulative delta with fills and a playback bar](docs/img/replay.png) | ![Health page: component status, venue latency, data quality, resource usage](docs/img/health.png) |
 | **Replay.** Step through a session with signals and fills. | **Health.** Component status, venue latency, data gaps, CPU and memory. |
+| ![Analytics page: fills, win rate, profit factor, P&L by hour, rolling Sharpe](docs/img/analytics.png) | |
+| **Analytics.** Session KPIs, P&amp;L by hour, rolling Sharpe, venue performance. | |
 
 ## Quickstart
 

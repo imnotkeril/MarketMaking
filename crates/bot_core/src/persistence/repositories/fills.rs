@@ -17,7 +17,7 @@ pub async fn insert_batch(pool: &PgPool, symbol: &str, fills: &[Fill]) -> Result
     let mut tx = pool.begin().await?;
 
     let mut qb = sqlx::QueryBuilder::new(
-        "INSERT INTO fills (fill_id, venue, side, size, price, fee, pnl, order_id, ts, symbol) ",
+        "INSERT INTO fills (fill_id, venue, side, size, price, fee, pnl, order_id, ts, symbol, mid_at_quote, mid_at_fill) ",
     );
     qb.push_values(fills, |mut b, fill| {
         let venue: &str = fill.venue.as_str();
@@ -32,7 +32,9 @@ pub async fn insert_batch(pool: &PgPool, symbol: &str, fills: &[Fill]) -> Result
             .push_bind(pnl)
             .push_bind(&fill.order_id)
             .push_bind(fill.timestamp)
-            .push_bind(symbol);
+            .push_bind(symbol)
+            .push_bind(fill.mid_at_quote)
+            .push_bind(fill.mid_at_fill);
     });
 
     qb.build().execute(&mut *tx).await?;

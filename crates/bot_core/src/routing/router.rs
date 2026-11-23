@@ -31,8 +31,10 @@ use uuid::Uuid;
 
 use crate::bus::{Bus, OrderCmdReceiver};
 use crate::market_data::OrderbookStore;
+use crate::markout::stamp_mids;
 use crate::persistence::order_events::{spawn_event_writer, OrderEvent, OrderEventKind, OrderEventSink, SinkError};
 use crate::risk::RiskManager;
+use super::fill_pnl::FillPnlTracker;
 
 /// Order Router task state.
 pub struct Router {
@@ -138,12 +140,8 @@ impl Router {
     fn handle_fill_result(&mut self, result: Result<Fill, broadcast::error::RecvError>) -> bool {
         match result {
             Ok(fill) => {
-                let mid_price = self
-                    .books
-                    .get(fill.venue)
-                    .and_then(Orderbook::mid_price)
-                    .unwrap_or(fill.price);
-                self.risk.on_fill(&fill, mid_price);
+                let venue_mid = self.books.get(fill.venue).and_then(Orderbook::mid_price);
+                self.risk.on_fill(&fill, crate::restore::fill_mid(&fill, venue_mid));
                 true
             }
             Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -211,6 +209,9 @@ impl Router {
                 {
                     Ok(order_id) => {
                         self.risk.track_open(venue, place.side, place.size, &order_id);
+                        if let Some(mid) = place.mid_at_quote {
+                            self.bus.order_mids.insert(&order_id, mid);
+                        }
                         info!(venue = %venue, order_id, "order placed");
                         let mut ev = place_event(&place, OrderEventKind::Ack);
                         ev.order_id = Some(order_id);
@@ -242,10 +243,14 @@ impl Router {
             OrderCmd::CancelAllVenue(_) => match client.cancel_all().await {
                 Ok(n) => {
                     self.risk.untrack_all_on(venue);
-                    info!(venue = %venue, n, "cancelled all open orders");
-                    let mut ev = OrderEvent::new(venue, OrderEventKind::Cancel);
-                    ev.reason = Some(format!("cancel_all: {n} order(s)"));
-                    self.emit_best_effort(ev);
+                    // R-32: the engine cancel-alls every cycle while paused/stale;
+                    // an empty one is not an order event.
+                    if n > 0 {
+                        info!(venue = %venue, n, "cancelled all open orders");
+                        let mut ev = OrderEvent::new(venue, OrderEventKind::Cancel);
+                        ev.reason = Some(format!("cancel_all: {n} order(s)"));
+                        self.emit_best_effort(ev);
+                    }
                 }
                 Err(err) => self.report_venue_error(venue, &err),
             },
@@ -397,11 +402,26 @@ fn reject_class(err: &BotError) -> String {
 /// Forwards every venue's fills to `bus.fill_tx` and `bus.fill_persist_tx`
 /// for the whole process lifetime, independent of the router (R-20).
 /// One task per venue; each ends when its venue's fill stream closes.
+/// Starts from an empty lot queue; use [`spawn_fill_forwarder_with`] to carry
+/// restored lots over a restart.
 #[must_use]
 #[allow(clippy::implicit_hasher)] // concrete std maps are the only callers
 pub fn spawn_fill_forwarder(
     bus: &Bus,
     clients: &HashMap<Venue, Arc<dyn VenueClient>>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    spawn_fill_forwarder_with(bus, clients, &Arc::new(FillPnlTracker::new()))
+}
+
+/// [`spawn_fill_forwarder`] with a caller-supplied FIFO tracker (seeded from
+/// the persisted fills). Every fill leaves here with `pnl` stamped (B-05) and
+/// the aggregated mids at quote and fill time (F-05).
+#[must_use]
+#[allow(clippy::implicit_hasher)] // concrete std maps are the only callers
+pub fn spawn_fill_forwarder_with(
+    bus: &Bus,
+    clients: &HashMap<Venue, Arc<dyn VenueClient>>,
+    pnl: &Arc<FillPnlTracker>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     clients
         .values()
@@ -409,10 +429,14 @@ pub fn spawn_fill_forwarder(
             let venue = client.name();
             let mut rx = client.subscribe_fills();
             let bus = bus.clone();
+            let pnl = Arc::clone(pnl);
             tokio::spawn(async move {
                 loop {
                     match rx.recv().await {
-                        Ok(fill) => forward_fill(&bus, fill),
+                        Ok(fill) => {
+                            let fill = stamp_mids(&bus, fill);
+                            pnl.stamp_with(fill, |fill| forward_fill(&bus, fill));
+                        }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             error!(venue = %venue, skipped = n, "fill forwarder lagged: fills skipped");
                         }
@@ -717,6 +741,24 @@ mod tests {
         assert_eq!(cancel.order_id.as_deref(), Some(order_id.as_str()));
     }
 
+    /// R-32: a cancel-all that cancelled nothing (paused / stale loop) writes no CANCEL row.
+    #[tokio::test]
+    async fn should_not_log_cancel_event_when_cancel_all_affects_zero_orders() {
+        let mut h = harness(false);
+        h.router.handle_cmd(OrderCmd::CancelAllVenue(Venue::Binance)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(h.events.lock().unwrap().iter().all(|e| e.kind != OrderEventKind::Cancel));
+    }
+
+    /// R-32 counterpart: a cancel-all that did cancel orders still logs one row.
+    #[tokio::test]
+    async fn should_log_cancel_event_when_cancel_all_affects_orders() {
+        let mut h = harness(false);
+        h.router.handle_cmd(place_cmd(Venue::Binance, Side::Buy, dec!(1999), dec!(0.1))).await;
+        h.router.handle_cmd(OrderCmd::CancelAllVenue(Venue::Binance)).await;
+        wait_until(|| h.events.lock().unwrap().iter().any(|e| e.kind == OrderEventKind::Cancel)).await;
+    }
+
     #[tokio::test]
     async fn handle_cmd_rejects_when_venue_book_unknown() {
         let (bus, order_cmd_rx, _fill_persist_rx) = Bus::new();
@@ -730,6 +772,7 @@ mod tests {
             price: dec!(2000),
             size: dec!(0.1),
             post_only: true,
+            mid_at_quote: None,
         });
 
         // No orderbook ever received -> OrderbookStore::is_stale() == true
@@ -794,6 +837,7 @@ mod tests {
             price: dec!(1999),
             size: dec!(0.1),
             post_only: true,
+            mid_at_quote: None,
         });
 
         router.handle_cmd(cmd).await;
@@ -801,6 +845,38 @@ mod tests {
         let client = router.clients.get(&Venue::Binance).expect("client present");
         let open = client.get_open_orders().await.expect("open orders");
         assert_eq!(open.len(), 1);
+    }
+
+    /// F-05: the aggregated mid of the quote decision travels order -> fill,
+    /// and the forwarder adds the aggregated mid at fill time.
+    #[tokio::test]
+    async fn should_carry_mid_at_quote_from_the_order_onto_its_fill() {
+        let (bus, order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut bus_fills = bus.subscribe_fills();
+        let client: Arc<dyn VenueClient> =
+            Arc::new(PaperVenueClient::new(Venue::Binance, &bus.subscribe_orderbook(), bus.subscribe_trades()));
+        let mut clients = HashMap::new();
+        clients.insert(Venue::Binance, Arc::clone(&client));
+        let _forwarders = spawn_fill_forwarder(&bus, &clients);
+        let mut router = make_router(bus.clone(), order_cmd_rx, clients);
+        seed_book(&mut router, Venue::Binance, dec!(2000), dec!(2001));
+        bus.agg_mid.update(Venue::Binance, dec!(2000.5), Utc::now());
+
+        let cmd = OrderCmd::Place(PlaceOrderCmd {
+            client_order_id: Uuid::new_v4(),
+            venue: Venue::Binance,
+            side: Side::Buy,
+            price: dec!(1999),
+            size: dec!(0.1),
+            post_only: true,
+            mid_at_quote: Some(dec!(2000.25)),
+        });
+        router.handle_cmd(cmd).await;
+
+        let _ = bus.trade_tx.send(sell_print(Venue::Binance, dec!(1998)));
+        let fill = tokio::time::timeout(Duration::from_millis(500), bus_fills.recv()).await.unwrap().unwrap();
+        assert_eq!(fill.mid_at_quote, Some(dec!(2000.25)), "carried from the order");
+        assert_eq!(fill.mid_at_fill, Some(dec!(2000.5)), "aggregated mid when the fill was seen");
     }
 
     fn seed_book(router: &mut Router, venue: Venue, bid: Decimal, ask: Decimal) {
@@ -822,6 +898,7 @@ mod tests {
             price,
             size,
             post_only: true,
+            mid_at_quote: None,
         })
     }
 
@@ -957,6 +1034,8 @@ mod tests {
             pnl: None,
             order_id: "o1".to_string(),
             timestamp: Utc::now(),
+            mid_at_quote: None,
+            mid_at_fill: None,
         }
     }
 
@@ -1025,6 +1104,36 @@ mod tests {
         assert!(matches!(forwarded, Ok(Ok(_))), "fill reaches fill_tx (position/P&L): {forwarded:?}");
         let persisted = tokio::time::timeout(Duration::from_millis(500), fill_persist_rx.0.recv()).await;
         assert!(matches!(persisted, Ok(Some(_))), "fill reaches fill_persist_tx: {persisted:?}");
+    }
+
+    /// B-05: a fill that closes (part of) a position leaves the forwarder with
+    /// the FIFO realized P&L on it, on both the broadcast and the persistence
+    /// path; opening fills stay `None` ("no realized result yet").
+    #[tokio::test]
+    async fn should_stamp_fifo_realized_pnl_on_forwarded_fills() {
+        let (bus, _order_cmd_rx, mut fill_persist_rx) = Bus::new();
+        let mut bus_fills = bus.subscribe_fills();
+        let client: Arc<dyn VenueClient> =
+            Arc::new(PaperVenueClient::new(Venue::Binance, &bus.subscribe_orderbook(), bus.subscribe_trades()));
+        client.place_limit_order(Uuid::new_v4(), Side::Buy, dec!(0.1), dec!(1999), true).await.expect("bid");
+        client.place_limit_order(Uuid::new_v4(), Side::Sell, dec!(0.1), dec!(2001), true).await.expect("ask");
+        let mut clients = HashMap::new();
+        clients.insert(Venue::Binance, Arc::clone(&client));
+        let _forwarders = spawn_fill_forwarder(&bus, &clients);
+
+        // Our bid fills first (opens a long), then our ask closes it at +2.
+        let _ = bus.trade_tx.send(sell_print(Venue::Binance, dec!(1998)));
+        let open = tokio::time::timeout(Duration::from_millis(500), bus_fills.recv()).await.unwrap().unwrap();
+        assert_eq!((open.side, open.pnl), (Side::Buy, None), "opening fill carries no realized P&L");
+        let _ = bus.trade_tx.send(shared_core::types::Trade { side: Side::Buy, ..sell_print(Venue::Binance, dec!(2002)) });
+        let close = tokio::time::timeout(Duration::from_millis(500), bus_fills.recv()).await.unwrap().unwrap();
+        assert_eq!((close.side, close.pnl), (Side::Sell, Some(dec!(0.2))), "(2001-1999) x 0.1");
+
+        // The persistence path sees the same values.
+        let p_open = fill_persist_rx.0.recv().await.unwrap();
+        let p_close = fill_persist_rx.0.recv().await.unwrap();
+        assert_eq!(p_open.pnl, None);
+        assert_eq!(p_close.pnl, Some(dec!(0.2)));
     }
 
     #[tokio::test]

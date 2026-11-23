@@ -1,0 +1,3 @@
+DROP TABLE IF EXISTS fill_markouts;
+ALTER TABLE fills DROP COLUMN IF EXISTS mid_at_fill;
+ALTER TABLE fills DROP COLUMN IF EXISTS mid_at_quote;

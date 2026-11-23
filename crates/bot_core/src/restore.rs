@@ -24,13 +24,23 @@ pub struct FillTotals {
     pub fees_per_venue: HashMap<Venue, Decimal>,
 }
 
-/// Replays `fills` (oldest first) through `risk`. The mid at fill time is not
-/// persisted, so the fill price is used (spread-capture attribution of
-/// restored fills is therefore zero; position/realized/fees are exact).
+/// Replays `fills` (oldest first) through `risk`. The aggregated mid at fill
+/// time is persisted since F-05 (`fills.mid_at_fill`); rows from before that
+/// have none and fall back to the fill price (zero spread capture for them;
+/// position/realized/fees are exact either way).
 pub fn replay_fills(risk: &mut RiskManager, fills: &[Fill]) {
     for fill in fills {
-        risk.on_fill(fill, fill.price);
+        risk.on_fill(fill, fill_mid(fill, None));
     }
+}
+
+/// The mid a fill is accounted against (spread capture), shared by the live
+/// router/publisher and the replay so a restart cannot move the number
+/// (S1R-04): the persisted aggregated `mid_at_fill` first, then the fill
+/// venue's own mid (live only; a replay has none), then the fill price.
+#[must_use]
+pub fn fill_mid(fill: &Fill, venue_mid: Option<Decimal>) -> Decimal {
+    fill.mid_at_fill.or(venue_mid).unwrap_or(fill.price)
 }
 
 /// Persisted fills split at the UTC day boundary (R-10): everything before
@@ -80,7 +90,7 @@ pub fn utc_midnight(now: DateTime<Utc>) -> DateTime<Utc> {
     now.date_naive().and_time(chrono::NaiveTime::MIN).and_utc()
 }
 
-fn parse_venue(s: &str) -> Option<Venue> {
+pub(crate) fn parse_venue(s: &str) -> Option<Venue> {
     match s.to_ascii_lowercase().as_str() {
         "binance" => Some(Venue::Binance),
         "coinbase" => Some(Venue::Coinbase),
@@ -89,13 +99,19 @@ fn parse_venue(s: &str) -> Option<Venue> {
     }
 }
 
-fn parse_side(s: &str) -> Option<Side> {
+pub(crate) fn parse_side(s: &str) -> Option<Side> {
     match s.to_ascii_uppercase().as_str() {
         "BUY" => Some(Side::Buy),
         "SELL" => Some(Side::Sell),
         _ => None,
     }
 }
+
+/// Arrival order (S1R-01): `seq` is assigned when the fill is persisted, which
+/// is the order the FIFO tracker published (and stamped) them in. Ordering by
+/// the exchange `ts` would not be deterministic: paper fills share a ts, and
+/// venue clocks are not in arrival order.
+pub(crate) const RESTORE_FILLS_SQL: &str = "SELECT fill_id, venue, side, size, price, fee,      round(pnl, 18) AS pnl, order_id, ts, mid_at_quote, mid_at_fill      FROM fills WHERE symbol = $1 ORDER BY seq ASC";
 
 /// Loads this symbol's persisted fills (all days, oldest first) and splits
 /// them at today's UTC midnight (R-10). Rows with an unknown venue/side are
@@ -104,12 +120,7 @@ fn parse_side(s: &str) -> Option<Side> {
 /// # Errors
 /// Returns the underlying [`sqlx::Error`] if the query fails.
 pub async fn load_restored_state(pool: &PgPool, symbol: &str) -> Result<RestoredState, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT fill_id, venue, side, size, price, fee, pnl, order_id, ts          FROM fills WHERE symbol = $1 ORDER BY ts ASC",
-    )
-    .bind(symbol)
-    .fetch_all(pool)
-    .await?;
+    let rows = sqlx::query(RESTORE_FILLS_SQL).bind(symbol).fetch_all(pool).await?;
 
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
@@ -128,6 +139,8 @@ pub async fn load_restored_state(pool: &PgPool, symbol: &str) -> Result<Restored
             pnl: r.try_get::<Option<Decimal>, _>("pnl")?,
             order_id: r.try_get("order_id")?,
             timestamp: r.try_get("ts")?,
+            mid_at_quote: r.try_get::<Option<Decimal>, _>("mid_at_quote")?,
+            mid_at_fill: r.try_get::<Option<Decimal>, _>("mid_at_fill")?,
         });
     }
     let mut state = RestoredState::from_fills(out, utc_midnight(Utc::now()));
@@ -171,6 +184,8 @@ mod tests {
             pnl: None,
             order_id: format!("o-{id}"),
             timestamp: Utc::now(),
+            mid_at_quote: None,
+            mid_at_fill: None,
         }
     }
 
@@ -188,6 +203,25 @@ mod tests {
         let pnl = risk.pnl_snapshot(dec!(2000));
         assert_eq!(pnl.realized, dec!(10));
         assert_eq!(pnl.fees_paid, dec!(0.6));
+    }
+
+    #[test]
+    fn replay_uses_the_persisted_mid_at_fill_for_spread_capture() {
+        // Buy 1 @ 1999 while the aggregated mid was 2000: spread capture is
+        // (1999 - 2000) * +1 * 1 = -1 in the account's convention.
+        let with_mid = Fill { mid_at_fill: Some(dec!(2000)), ..fill("1", Venue::Binance, Side::Buy, dec!(1), dec!(1999), dec!(0)) };
+        let mut risk = manager();
+        replay_fills(&mut risk, &[with_mid]);
+        assert_eq!(risk.pnl_snapshot(dec!(2000)).spread_capture, dec!(-1));
+    }
+
+    #[test]
+    fn replay_falls_back_to_the_fill_price_for_rows_without_a_mid() {
+        let old_row = fill("1", Venue::Binance, Side::Buy, dec!(1), dec!(1999), dec!(0));
+        assert_eq!(old_row.mid_at_fill, None);
+        let mut risk = manager();
+        replay_fills(&mut risk, &[old_row]);
+        assert_eq!(risk.pnl_snapshot(dec!(2000)).spread_capture, Decimal::ZERO);
     }
 
     #[test]
@@ -327,5 +361,34 @@ mod tests {
         let mut risk = manager();
         replay_state(&mut risk, &state);
         assert_eq!(risk.daily_pnl(dec!(1890)), dec!(-10), "only today's move from the 1900 mark");
+    }
+
+    /// S1R-01: the persisted arrival sequence (not the exchange ts, which
+    /// paper fills often share) orders the replay, so FIFO lots match in the
+    /// order the live tracker stamped them.
+    #[test]
+    fn should_order_restored_fills_by_arrival_sequence() {
+        let sql = RESTORE_FILLS_SQL.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(sql.ends_with("ORDER BY seq ASC"), "restore order: {sql}");
+    }
+
+    /// S1R-04: live accounting and the replay use the same spread reference:
+    /// the persisted aggregated mid first, then the venue's own mid, then the
+    /// fill price.
+    #[test]
+    fn should_use_the_same_spread_reference_live_and_on_replay() {
+        let f = Fill { mid_at_fill: Some(dec!(2000)), ..fill("1", Venue::Binance, Side::Buy, dec!(1), dec!(1999), dec!(0)) };
+        // Live: the venue's own book mid differs (2001) but the fill carries the aggregated mid.
+        let live_mid = fill_mid(&f, Some(dec!(2001)));
+        let mut live = manager();
+        live.on_fill(&f, live_mid);
+        let mut replayed = manager();
+        replay_fills(&mut replayed, std::slice::from_ref(&f));
+        assert_eq!(live.pnl_snapshot(dec!(2000)).spread_capture, replayed.pnl_snapshot(dec!(2000)).spread_capture);
+
+        // Without a stamped mid the venue mid, then the price, is used.
+        let bare = fill("2", Venue::Binance, Side::Buy, dec!(1), dec!(1999), dec!(0));
+        assert_eq!(fill_mid(&bare, Some(dec!(2001))), dec!(2001));
+        assert_eq!(fill_mid(&bare, None), dec!(1999));
     }
 }

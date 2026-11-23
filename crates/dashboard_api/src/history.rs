@@ -149,6 +149,8 @@ pub struct FillRow {
     pub pnl: Option<f64>,
     pub order_id: String,
     pub timestamp: String,
+    pub mid_at_quote: Option<f64>,
+    pub mid_at_fill: Option<f64>,
 }
 
 pub async fn history_fills(
@@ -163,7 +165,7 @@ pub async fn history_fills(
     // Newest FILLS_LIMIT within the window, returned ascending.
     let rows = sqlx::query(
         "SELECT * FROM ( \
-           SELECT fill_id, venue, side, size, price, fee, pnl, order_id, ts \
+           SELECT fill_id, venue, side, size, price, fee, round(pnl, 18) AS pnl, order_id, ts, mid_at_quote, mid_at_fill \
            FROM fills WHERE symbol = $1 AND ts > now() - make_interval(hours => $2) \
            ORDER BY ts DESC LIMIT $3 \
          ) newest ORDER BY ts ASC",
@@ -192,6 +194,8 @@ pub async fn history_fills(
             pnl: fopt(r.try_get("pnl").ok()),
             order_id: r.try_get("order_id").unwrap_or_default(),
             timestamp: ts_str(r),
+            mid_at_quote: fopt(r.try_get("mid_at_quote").ok()),
+            mid_at_fill: fopt(r.try_get("mid_at_fill").ok()),
         })
         .collect();
     Ok(Json(out))

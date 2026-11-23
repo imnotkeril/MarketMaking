@@ -8,6 +8,7 @@
 pub mod bus;
 pub mod config;
 pub mod market_data;
+pub mod markout;
 pub mod monitors;
 pub mod persistence;
 pub mod quoting;

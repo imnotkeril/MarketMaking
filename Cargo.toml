@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.96"
 license = "MIT"
@@ -72,7 +72,7 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 # PyO3 (only behind `ml` feature)
-pyo3 = { version = "0.23" }
+pyo3 = { version = "0.29" }
 
 # Logging / metrics
 tracing = { version = "0.1" }
