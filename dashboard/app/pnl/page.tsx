@@ -7,11 +7,11 @@
 
 import { WidgetGrid, type WidgetDef } from "@/components/layout/WidgetGrid";
 import { FillsGate } from "@/components/ui/FillsGate";
-import { PnlWaterfall } from "@/components/panels/analyticsPanels";
+import { EdgeWaterfall } from "@/components/pnl/EdgeWaterfall";
 import { FeeAnalysis, CumulativeFees, SpreadCaptureDist, DailyPerformanceTable } from "@/components/panels/pnlAttributionPanels";
 
 const WIDGETS: WidgetDef[] = [
-  { key: "pnl-waterfall", title: "P&L Waterfall", node: <PnlWaterfall />, default: { i: "pnl-waterfall", x: 0, y: 0, w: 6, h: 6, minW: 3, minH: 4 } },
+  { key: "pnl-waterfall", title: "P&L Waterfall", node: <EdgeWaterfall />, default: { i: "pnl-waterfall", x: 0, y: 0, w: 6, h: 6, minW: 3, minH: 4 } },
   { key: "fee-analysis", title: "Fee Analysis", node: <FillsGate><FeeAnalysis /></FillsGate>, default: { i: "fee-analysis", x: 6, y: 0, w: 6, h: 6, minW: 3, minH: 4 } },
   { key: "cumulative-fees", title: "Cumulative Fees vs P&L", node: <FillsGate><CumulativeFees /></FillsGate>, default: { i: "cumulative-fees", x: 0, y: 6, w: 6, h: 6, minW: 3, minH: 4 } },
   { key: "spread-capture-dist", title: "Spread Capture Distribution", node: <FillsGate><SpreadCaptureDist /></FillsGate>, default: { i: "spread-capture-dist", x: 6, y: 6, w: 6, h: 6, minW: 3, minH: 4 } },
