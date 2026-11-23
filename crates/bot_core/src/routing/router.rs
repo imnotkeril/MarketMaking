@@ -118,6 +118,11 @@ impl Router {
             }
             tokio::select! {
                 Some(cmd) = self.order_cmd_rx.0.recv() => {
+                    // The kill flag can rise while this task waits in select;
+                    // a command received after it must never reach a venue.
+                    if self.bus.is_killed() {
+                        break;
+                    }
                     self.handle_cmd(cmd).await;
                 }
                 Ok(ob) = orderbook_rx.recv() => {
