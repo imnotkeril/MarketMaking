@@ -319,7 +319,7 @@ Chosen by the orchestrator: the owner was away and asked agents to proceed; orde
   owns: dashboard/components/layout/**, dashboard/components/ui/EmptyState.tsx, dashboard/components/analytics/**, dashboard/components/charts/** (warm-up label only), dashboard/lib/format.ts
   uses: [skill:verification-before-completion]
   check: tsc/lint/build; screenshots 1440 + 375 of running, paused and halted (real kill drill on the ETH paper bot, then clear-kill, both halted:false after) in docs/review/shots/s1-*.png
-- [ ] S1-G2 · FE · README visuals refresh (owner: earlier shots were taken too early and the banner looked generated): retake docs/img/*.png at 1600x900 after the bots have run >= 5 min and each page stayed open >= 180 s; banner and social preview built from a real crop of the running Live page (not generated art); README image references unchanged or updated.
+- [x] S1-G2 · FE · README visuals refresh (owner: earlier shots were taken too early and the banner looked generated): retake docs/img/*.png at 1600x900 after the bots have run >= 5 min and each page stayed open >= 180 s; banner and social preview built from a real crop of the running Live page (not generated art); README image references unchanged or updated.
   owner: frontend-dev · model: sonnet · depends: S1-F05
   owns: docs/img/**, README.md (images section only)
   uses: [skill:verification-before-completion]
