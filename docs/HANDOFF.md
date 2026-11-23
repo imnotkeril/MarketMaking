@@ -1,37 +1,37 @@
 # Handoff
-status: consumed
+status: active
 date: 2026-11-23
-from-chat-tokens: 300000
+from-chat-tokens: 175000
 
 ## Goal
-MM bot (Rust paper market maker + Next.js terminal). v0.3.0 released (sprint S1). NOW: execute sprint S2 exactly as written in docs/plan.md "Sprint S2". The scope is decided - do NOT ask the owner to pick a scope. Paper only, never live.
+Finish sprint S2 (docs/plan.md "Sprint S2") for the MM bot, paper only. Owner (this chat) asked: after all tasks run code tests + a browser click-through QA of the dashboard, then continue per spec, then commit, push develop, open PR develop -> main (push + PR approved by the owner in chat). Merge + tag still need a fresh yes. Use the coding-brain workflow (step-brief before each task).
 
 ## State
-- Done: v0.2.0 and v0.3.0 released; sprint S1 fully done (see docs/STATE.md tail).
-- Running: NOTHING - at the end of the S1 chat `docker compose ps` was empty (stack down) and CI run 45125872347 on main (9033e37) failed. Both are task S2-O00.
-- Branch/commit: develop = working branch, main 9033e37 (tag v0.3.0).
+- Done: S2-O00 (f070825, router drops cmds received after kill), S2-O07 (689d1e9 healthchecks + watchdog), S2-U10 (4a6fc00 Live Trading/Debug presets), S2-B01 (507ab77 order caps, reject feedback, touch margin, reconcile-mismatch halt), S2-T03 research half (8d1f4d1, 7ac7cca, 0493829 research/s2_microprice/REPORT.md).
+- Running: docker stack up. ETH bot (8080) HALTED by clock-drift kill at 13:05Z (see Next 1); BTC bot halted:false.
+- Branch/commit: develop @ 507ab77, nothing pushed this sprint (CI on develop not yet seen green).
 
 ## Decisions
-- S2 scope (decided by orchestrator, owner asked for a ready plan): S2-O00 baseline fix, S2-B01 order-path pack, S2-O07 watchdog, S2-T03 microprice, S2-T02 toxicity spread, S2-U10 Live first screen, S2-R review.
-- Owner wants work done by agents without menus; commit locally after each task; push develop + PR to main at sprint end is pre-approved; merge + tag need a fresh yes.
-- F-01 Telegram only after the owner puts TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID in .env.
+- T-03: keep `quoting.fair_value: mid` default; add `microprice` option; `ofi_alpha_bps` fitted 0.10 (default 0 until A/B), clip ofi_norm ±3, hard cap |shift| 0.5 bps, warm-up 30 s. Exact formulas in REPORT.md "Definitions".
+- Baseline before strategy work: adverse_share ETH 24h = 220 % (dashboard tile), S1 note 2.4x ETH / 2.6x BTC.
+- B01 reject rate 15 min: before 0.89 % -> after 0.15 % combined.
 
 ## Next
-1. `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --task S2-O00`, then do S2-O00: `docker compose up -d`, health check, `gh run view 45125872347 --log-failed`, fix on develop.
-2. After S2-O00, run S2-B01, S2-O07 and S2-U10 in parallel via agents (disjoint owns), then S2-T03 -> S2-T02 -> S2-R; step-brief before each task, tick plan + STATE line + `git commit -- <paths>` after each.
-3. Sprint end: push develop, PR develop -> main, report to the owner in Russian with adverse_share before (~2.4x) and after.
+1. Fix clock-drift false kill: one venue (Coinbase) briefly reported offset ~3.3e6 ms (stale exchange ts, likely snapshot/heartbeat time after reconnect) while Binance was -860 ms; the ETH bot tripped at 1692665 ms. Make the estimator robust (ignore per-venue outliers / use the median of venues / ignore non-live message types), TDD in bot_core monitors, then clear-kill the ETH bot (dev creds in CLAUDE.md) and confirm both halted:false.
+2. S2-T03 engine part (backend-dev agent): fair_value mid|microprice + OFI shift per REPORT.md, config keys, unit tests, then paper A/B >= 4 h; record adverse_share + markout_5s in STATE. Then S2-T02 toxicity spread (same flow).
+3. QA (owner request): cargo test/clippy, dashboard tsc/lint/build, browser click-through of every page (Live Trading/Debug, Analytics, Microstructure, P&L, Replay, Health, Audit, Config, pause/resume, kill tile) with the built-in browser; fix the quote-age bug (Live Quotes shows 50-72 s ages for POSTED quotes). Then S2-R review (opus), push develop, PR develop -> main, report in Russian with adverse_share before/after.
 
 ## Open questions
-- none for scope. Owner items: Telegram token, rotate PIN/password + drop MM_DEV_INSECURE, Dependabot PRs #2-#4.
+- none. Owner items unchanged: Telegram token, rotate PIN/password + drop MM_DEV_INSECURE, Dependabot PRs #2-#4.
 
 ## Traps
-- Parallel agents share one git index: always `git commit -- <paths>`.
-- rust_decimal max scale 28: round(x, 18) in SQL for computed numerics.
-- Screenshots: bots up >= 5 min, page open >= 180 s; app shell scrolls internally (no full_page).
-- order_path_fault_injection flaky under parallel load; Kaspersky os error 5 -> docker rust:1-bookworm CARGO_TARGET_DIR=/t.
-- Bash heredocs with apostrophes inside a multi-heredoc command can break; write long text via a file.
+- `git push` was blocked by the auto-mode classifier earlier; owner has now approved push + PR in chat - if blocked again, ask the owner to allow it.
+- Subagents cannot Write report files sometimes; save their text yourself.
+- Reconcile mismatch counter must be keyed by disagreement kind too (venue-only vs router-only).
+- Parallel agents share one git index: `git commit -- <paths>`; new files need `git add` first.
+- Kaspersky os error 5: run cargo in docker rust:1-bookworm with volumes mm-cargo-reg + mm-t, CARGO_TARGET_DIR=/t, SQLX_OFFLINE=true.
 
 ## Verify
-- `docker compose ps` (expect all services up after S2-O00)
-- `curl -s localhost:8080/api/health` and `:8081` -> halted:false
-- `gh run list --branch main --limit 3`
+- `docker compose ps` (bot, bot-btc, dashboard healthy; watchdog up)
+- `curl -s localhost:8080/api/health` and `curl -s localhost:8081/api/health`
+- `git log --oneline -8`
