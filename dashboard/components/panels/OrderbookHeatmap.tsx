@@ -10,7 +10,7 @@
  */
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   createChart,
   LineStyle,
@@ -20,9 +20,14 @@ import {
 import { CHART_OPTIONS, COLORS } from "@/components/charts/chartTheme";
 import { HeatmapSeries, type HeatmapColumn } from "@/components/charts/heatmapSeries";
 import { useMarketStore } from "@/stores/marketStore";
+import { usePositionStore } from "@/stores/positionStore";
+import { useUiStore } from "@/stores/uiStore";
+import { WARMUP_WINDOW_S } from "@/lib/format";
 
 export function OrderbookHeatmap() {
   const containerRef = useRef<HTMLDivElement>(null);
+  /** seconds of columns collected; null once the window is full */
+  const [warm, setWarm] = useState<number | null>(0);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -41,6 +46,8 @@ export function OrderbookHeatmap() {
     let askLine: IPriceLine | null = null;
     let midLine: IPriceLine | null = null;
     let lastSec = -1;
+    let firstSec = -1;
+    let shownWarm = -1;
 
     const buildColumn = (sec: UTCTimestamp): HeatmapColumn | null => {
       const ob = useMarketStore.getState().orderbook;
@@ -74,6 +81,15 @@ export function OrderbookHeatmap() {
       if (midLine) midLine.applyOptions(midOpts);
       else midLine = series.createPriceLine(midOpts);
 
+      const halted = usePositionStore.getState().current?.halted === true || useUiStore.getState().mode === "Killed";
+      if (halted) {
+        // no live quotes while halted: drop our BID/ASK lines instead of showing stale levels
+        if (bidLine) series.removePriceLine(bidLine);
+        if (askLine) series.removePriceLine(askLine);
+        bidLine = null;
+        askLine = null;
+        return;
+      }
       if (ob.our_bid !== undefined) {
         const opts = { price: ob.our_bid, color: COLORS.buy, lineWidth: 1 as const, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: "BID" };
         if (bidLine) bidLine.applyOptions(opts);
@@ -93,6 +109,13 @@ export function OrderbookHeatmap() {
       const sec = Math.floor(Date.now() / 1000) as UTCTimestamp;
       const col = buildColumn(sec);
       if (col) {
+        if (firstSec < 0) firstSec = sec;
+        const collected = sec - firstSec;
+        const key = collected >= WARMUP_WINDOW_S ? -2 : collected;
+        if (key !== shownWarm) {
+          shownWarm = key;
+          setWarm(key === -2 ? null : collected);
+        }
         series.update(col);
         if (sec !== lastSec) {
           lastSec = sec;
@@ -121,6 +144,14 @@ export function OrderbookHeatmap() {
         <span className="font-ui text-xs text-text-muted">Volume at Price</span>
       </div>
       <div className="panel-body p-0 relative" ref={containerRef}>
+        {warm !== null && (
+          <div
+            role="status"
+            className="absolute top-1 left-2 z-10 font-data text-xs text-warn border border-warn/40 bg-bg-secondary/90 rounded-sm px-2 py-0.5 pointer-events-none"
+          >
+            collecting {warm}s / {WARMUP_WINDOW_S}s
+          </div>
+        )}
         <div className="absolute top-1 right-[84px] z-10 flex flex-col items-end gap-0.5 pointer-events-none text-xs font-data">
           <Legend />
         </div>

@@ -5,7 +5,9 @@
  * Fills: 847 | Net PnL: +$110.52 | Position: -0.847 ETH (42%) |
  * Hedge Δ: -0.21                          [PAUSE]  [KILL]
  *
- * Status dot: green=RUNNING, yellow=PAUSED, red=KILLED.
+ * Status dot: green=RUNNING, yellow=PAUSED, red=HALTED. A full-width banner
+ * under the bar (role=alert, aria-live assertive) states the halt/pause with
+ * its reason, UTC time and the Clear kill / Resume control.
  * PnL: green if >0, red if <0. Position bar color per ProgressBar thresholds.
  * CLEAR KILL (shown only while halted) lifts the kill switch.
  * PAUSE/KILL/CLEAR KILL require PIN confirmation modal (SPEC §3).
@@ -13,7 +15,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { useHalt } from "@/stores/uiStore";
+import { useHalt, useUiStore } from "@/stores/uiStore";
 import { useRegimeStore } from "@/stores/regimeStore";
 import { usePnlStore } from "@/stores/pnlStore";
 import { usePositionStore } from "@/stores/positionStore";
@@ -29,6 +31,7 @@ import { StatusDot, type StatusKind } from "@/components/ui/StatusDot";
 import { ConfirmModal } from "@/components/ui/ConfirmModal";
 import { postControl } from "@/lib/controlApi";
 import { cn, fmtUptime, fmtUsd } from "@/lib/utils";
+import { fmtUtc } from "@/lib/format";
 import type { RunMode } from "@/types";
 
 const REGIME_LABEL_CLASS: Record<string, string> = {
@@ -99,6 +102,30 @@ export function TopBar() {
   const setPair = usePairStore((s) => s.setSelected);
   const base = useBaseAsset();
 
+  // The WS stream carries no run mode, so a pause made elsewhere (or before a page
+  // reload) would show RUNNING. Poll the public /api/health mode every 5 s.
+  const apiUrl = selectedPair.api;
+  useEffect(() => {
+    if ((process.env.NEXT_PUBLIC_DATA_MODE ?? "mock") === "mock") return;
+    let alive = true;
+    const poll = async () => {
+      try {
+        const res = await fetch(`${apiUrl}/api/health`, { cache: "no-store" });
+        if (!res.ok || !alive) return;
+        const h = (await res.json()) as { mode?: string };
+        if (h.mode === "Paused" || h.mode === "Running") useUiStore.getState().setMode(h.mode);
+      } catch {
+        /* offline: keep the last known mode */
+      }
+    };
+    void poll();
+    const id = setInterval(poll, 5000);
+    return () => {
+      alive = false;
+      clearInterval(id);
+    };
+  }, [apiUrl]);
+
   const [modal, setModal] = useState<"pause" | "kill" | "clear" | null>(null);
 
   const netPnl = pnl?.net ?? 0;
@@ -133,15 +160,6 @@ export function TopBar() {
     <>
       <header className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1 min-h-9 bg-bg-secondary border-b border-bg-border font-data text-sm shrink-0">
         <StatusDot status={MODE_STATUS[mode]} pulse={mode !== "Running"} label={halted ? "HALTED" : mode.toUpperCase()} />
-        {halted && (
-          <span
-            title={haltReason ?? "Trading halted by the kill switch"}
-            className="font-ui text-xs font-semibold text-sell border border-sell/40 bg-sell/10 rounded-sm px-1.5 py-0.5 max-w-full break-words"
-          >
-            KILL SWITCH ON{haltReason ? `: ${haltReason}` : ""}
-            {haltAt ? ` (${haltAt.slice(11, 19)} UTC)` : ""}
-          </span>
-        )}
         {PAPER_MODE && (
           <span className="font-ui text-xs uppercase tracking-wide text-info border border-info/40 bg-info/10 rounded-sm px-1.5 py-0.5">
             PAPER
@@ -205,31 +223,61 @@ export function TopBar() {
         </Stat>
 
         <div className="flex items-center gap-2 ml-auto shrink-0">
-          {halted && (
-            <button
-              onClick={() => setModal("clear")}
-              title="Lift the kill switch and resume trading (PIN required)"
-              className="font-ui text-xs uppercase tracking-wide font-semibold px-3 py-1 rounded-sm border border-info text-info bg-info/10 hover:bg-info/20 transition-colors whitespace-nowrap"
-            >
-              Clear kill
-            </button>
-          )}
           <button
             onClick={() => setModal("pause")}
-            disabled={mode === "Killed"}
+            disabled={halted}
+            title={halted ? "Disabled while the kill switch is on" : undefined}
             className="font-ui text-xs uppercase tracking-wide font-semibold px-3 py-1 rounded-sm border border-warn text-warn bg-warn/10 hover:bg-warn/20 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
           >
             {mode === "Paused" ? "Unpause" : "Pause"}
           </button>
           <button
             onClick={() => setModal("kill")}
-            disabled={mode === "Killed"}
+            disabled={halted}
+            title={halted ? "Already halted: use Clear kill" : undefined}
             className="font-ui text-xs uppercase tracking-wide font-semibold px-3 py-1 rounded-sm border border-sell text-sell bg-sell/10 hover:bg-sell/20 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
           >
             Kill
           </button>
         </div>
       </header>
+
+      {halted && (
+        <div
+          role="alert"
+          aria-live="assertive"
+          className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1.5 bg-sell/20 border-b border-sell text-sell font-data text-sm shrink-0"
+        >
+          <span className="font-ui text-xs font-bold uppercase tracking-wide">Trading halted</span>
+          <span className="text-text-primary break-words min-w-0 flex-1">
+            {haltReason ?? "kill switch active"}
+            {haltAt ? <span className="text-text-secondary"> ({fmtUtc(haltAt)})</span> : null}
+          </span>
+          <button
+            onClick={() => setModal("clear")}
+            title="Lift the kill switch and resume trading (PIN required)"
+            className="font-ui text-xs uppercase tracking-wide font-semibold px-3 py-1 rounded-sm border border-info text-info bg-bg-secondary hover:bg-info/20 transition-colors whitespace-nowrap ml-auto"
+          >
+            Clear kill
+          </button>
+        </div>
+      )}
+      {!halted && mode === "Paused" && (
+        <div
+          role="status"
+          aria-live="assertive"
+          className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1.5 bg-warn/15 border-b border-warn text-warn font-data text-sm shrink-0"
+        >
+          <span className="font-ui text-xs font-bold uppercase tracking-wide">Paused</span>
+          <span className="text-text-primary min-w-0 flex-1">No new quotes are placed. Resting orders were cancelled.</span>
+          <button
+            onClick={() => setModal("pause")}
+            className="font-ui text-xs uppercase tracking-wide font-semibold px-3 py-1 rounded-sm border border-warn text-warn bg-bg-secondary hover:bg-warn/20 transition-colors whitespace-nowrap ml-auto"
+          >
+            Resume
+          </button>
+        </div>
+      )}
 
       <ConfirmModal
         open={modal === "pause"}

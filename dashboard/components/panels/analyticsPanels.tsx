@@ -29,6 +29,8 @@ import { useFillStore } from "@/stores/fillStore";
 import { usePnlStore } from "@/stores/pnlStore";
 import type { Fill, Venue } from "@/types";
 import { cn, fmtNum, fmtUsd } from "@/lib/utils";
+import { EmptyState } from "@/components/ui/EmptyState";
+import { MIN_FILLS_KPI, MIN_SHARPE_DAYS } from "@/lib/format";
 
 const TOOLTIP = {
   contentStyle: { background: "#141b26", border: "1px solid #1e2633", fontSize: 11, fontFamily: "var(--font-jetbrains-mono)" },
@@ -38,6 +40,13 @@ const AXIS_TICK = { fill: "#888888", fontSize: 10, fontFamily: "var(--font-jetbr
 
 function hourOf(ts: string): number {
   return new Date(ts).getHours();
+}
+
+/** EmptyState reason for charts built from realized per-fill P&L, or null when there is enough. */
+function closedReason(fills: Fill[], min: number): string | null {
+  const n = fills.reduce((a, f) => a + (f.pnl !== null ? 1 : 0), 0);
+  if (n >= min) return null;
+  return `No realized P&L yet: needs >= ${min} closed fills (${n} so far)`;
 }
 
 // --- 2.1 KPI Cards ----------------------------------------------------------
@@ -68,25 +77,36 @@ export function KpiCards() {
     };
   }, [fills, pnl]);
 
-  const cards: { label: string; value: string; tone?: string }[] = [
+  // Realized per-fill P&L is null until the backend books it (S1-B05): null is "no data", never 0.
+  const closed = useMemo(() => fills.filter((f) => f.pnl !== null).length, [fills]);
+  const enough = closed >= MIN_FILLS_KPI;
+  const need = `needs >= ${MIN_FILLS_KPI} closed fills (${closed} so far)`;
+  const cards: { label: string; value: string; tone?: string; hint?: string }[] = [
     { label: "Total Fills", value: k.total.toLocaleString() },
-    { label: "Win Rate", value: `${fmtNum(k.winRate, 1)}%`, tone: k.winRate >= 50 ? "text-buy" : "text-sell" },
-    { label: "Avg P&L", value: fmtUsd(k.avgPnl), tone: k.avgPnl >= 0 ? "text-buy" : "text-sell" },
-    { label: "Profit Factor", value: Number.isFinite(k.profitFactor) ? fmtNum(k.profitFactor, 2) : "∞", tone: k.profitFactor >= 1 ? "text-buy" : "text-sell" },
-    { label: "Sharpe", value: fmtNum(k.sharpe, 2), tone: k.sharpe >= 1 ? "text-buy" : "text-text-primary" },
-    { label: "Net P&L", value: fmtUsd(k.net), tone: k.net >= 0 ? "text-buy" : "text-sell" },
-    { label: "Max Fill P&L", value: fmtUsd(k.maxFill) },
+    enough
+      ? { label: "Win Rate", value: `${fmtNum(k.winRate, 1)}%`, tone: k.winRate >= 50 ? "text-buy" : "text-sell" }
+      : { label: "Win Rate", value: "-", hint: need },
+    enough
+      ? { label: "Avg P&L", value: fmtUsd(k.avgPnl), tone: k.avgPnl >= 0 ? "text-buy" : "text-sell" }
+      : { label: "Avg P&L", value: "-", hint: need },
+    enough
+      ? { label: "Profit Factor", value: Number.isFinite(k.profitFactor) ? fmtNum(k.profitFactor, 2) : "∞", tone: k.profitFactor >= 1 ? "text-buy" : "text-sell" }
+      : { label: "Profit Factor", value: "-", hint: need },
+    { label: "Sharpe", value: "-", hint: `needs >= ${MIN_SHARPE_DAYS} days of daily P&L` },
+    { label: "Net P&L", value: fmtUsd(k.net), tone: k.net > 0 ? "text-buy" : k.net < 0 ? "text-sell" : undefined },
+    enough ? { label: "Max Fill P&L", value: fmtUsd(k.maxFill) } : { label: "Max Fill P&L", value: "-", hint: need },
     { label: "Fills (session)", value: k.total.toLocaleString() },
   ];
 
   return (
     <div className="panel">
       <div className="panel-header"><h3 className="panel-title">KPI</h3></div>
-      <div className="panel-body grid grid-cols-2 sm:grid-cols-4 gap-2 p-2">
+      <div className="panel-body grid grid-cols-2 sm:grid-cols-4 gap-2 p-2 overflow-y-auto content-start">
         {cards.map((c) => (
           <div key={c.label} className="flex flex-col gap-0.5 rounded-sm border border-bg-border bg-bg-tertiary/40 px-2 py-1.5">
             <span className="font-ui text-[10px] uppercase tracking-wide text-text-muted">{c.label}</span>
             <span className={cn("font-data text-lg font-semibold", c.tone ?? "text-text-primary")}>{c.value}</span>
+            {c.hint && <span className="font-data text-[10px] leading-tight text-text-muted">{c.hint}</span>}
           </div>
         ))}
       </div>
@@ -111,7 +131,7 @@ export function PnlByHour() {
   }, [fills]);
 
   return (
-    <Frame title="P&L by Hour">
+    <Frame title="P&L by Hour" empty={closedReason(fills, 1)}>
       <ResponsiveContainer width="100%" height="100%" initialDimension={RC_INIT}>
         <ComposedChart data={data} margin={{ top: 6, right: 6, left: 0, bottom: 0 }}>
           <CartesianGrid strokeDasharray="2 2" stroke="#141b26" vertical={false} />
@@ -152,7 +172,7 @@ export function WinRateBySize() {
   }, [fills]);
 
   return (
-    <Frame title="Win Rate by Fill Size">
+    <Frame title="Win Rate by Fill Size" empty={closedReason(fills, MIN_FILLS_KPI)}>
       <ResponsiveContainer width="100%" height="100%" initialDimension={RC_INIT}>
         <BarChart data={data} margin={{ top: 6, right: 6, left: 0, bottom: 0 }}>
           <CartesianGrid strokeDasharray="2 2" stroke="#141b26" vertical={false} />
@@ -233,7 +253,7 @@ export function FillClustering() {
   );
 
   return (
-    <Frame title="Fill Clustering">
+    <Frame title="Fill Clustering" empty={closedReason(fills, 1)}>
       <ResponsiveContainer width="100%" height="100%" initialDimension={RC_INIT}>
         <ScatterChart margin={{ top: 6, right: 6, left: 0, bottom: 0 }}>
           <CartesianGrid strokeDasharray="2 2" stroke="#141b26" />
@@ -295,7 +315,7 @@ export function RollingSharpe() {
   }, [fills]);
 
   return (
-    <Frame title="Rolling Sharpe (30 fills)">
+    <Frame title="Rolling Sharpe (30 fills)" empty={closedReason(fills, 30)}>
       <div ref={containerRef} className="absolute inset-0" />
     </Frame>
   );
@@ -423,14 +443,32 @@ export function FillActivityHeatmap() {
 }
 
 // shared frame for chart panels (absolute body for ResponsiveContainer/canvas)
-function Frame({ title, header, children }: { title: string; header?: React.ReactNode; children: React.ReactNode }) {
+function Frame({
+  title,
+  header,
+  children,
+  empty,
+}: {
+  title: string;
+  header?: React.ReactNode;
+  children: React.ReactNode;
+  /** reason text: when set, the chart body is replaced by an EmptyState with this reason */
+  empty?: string | null;
+}) {
   return (
     <div className="panel">
       <div className="panel-header">
         <h3 className="panel-title">{title}</h3>
         {header}
       </div>
-      <div className="panel-body p-1 relative">{children}</div>
+      <div className="panel-body p-1 relative">
+        {children}
+        {empty && (
+          <div className="absolute inset-0 z-10 bg-bg-secondary">
+            <EmptyState label={empty} />
+          </div>
+        )}
+      </div>
     </div>
   );
 }

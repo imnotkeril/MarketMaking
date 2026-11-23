@@ -27,10 +27,12 @@ import {
 } from "@/components/charts/printChartRender";
 import { useMarketStore } from "@/stores/marketStore";
 import { useFillStore } from "@/stores/fillStore";
+import { usePositionStore } from "@/stores/positionStore";
 import { LARGE_PRINT_USD_OPTIONS, fmtUsdCompact, useUiStore } from "@/stores/uiStore";
 import { useBaseAsset } from "@/hooks/usePair";
 import { Badge } from "@/components/ui/Badge";
 import { cn } from "@/lib/utils";
+import { WARMUP_WINDOW_S } from "@/lib/format";
 import type { Fill, TickData, Trade } from "@/types";
 
 const WINDOW_OPTIONS = ["1m", "3m", "5m", "10m"] as const;
@@ -96,6 +98,8 @@ export function PrintChart() {
   const largeUsd = useUiStore((s) => s.largePrintUsd);
   const setLargeUsd = useUiStore((s) => s.setLargePrintUsd);
   const [stale, setStale] = useState(false);
+  /** seconds of history collected since mount/restart; null once the window is full */
+  const [warm, setWarm] = useState<number | null>(0);
   const [tail, setTail] = useState(false);
   /** panel narrower than the full legend -> drop legend from the header */
   const [wide, setWide] = useState(false);
@@ -114,7 +118,7 @@ export function PrintChart() {
   settings.current = { windowMs: WINDOW_MS[windowKey], showBand, largeUsd, base };
   const mouseRef = useRef<{ x: number; y: number } | null>(null);
   const yRangeRef = useRef<YRange | null>(null);
-  const flags = useRef({ stale: false, tail: false });
+  const flags = useRef({ stale: false, tail: false, warm: -1 });
 
   // ---- ingest: marketStore ticks -> sample + print buffers ------------------
   useEffect(() => {
@@ -162,6 +166,8 @@ export function PrintChart() {
       b.lastTickAt = clientNow;
       // trades arrive newest tick first; push oldest first to keep near-order
       if (tick.trades.length) ingestTrades([...tick.trades].reverse());
+      // Halted = every quote cancelled: record "no quote" (0) instead of the stale levels.
+      const halted = usePositionStore.getState().current?.halted === true || useUiStore.getState().mode === "Killed";
       const lastS = b.samples[b.samples.length - 1];
       if (tick.mid > 0 && (!lastS || t > lastS.t)) {
         b.samples.push({
@@ -169,8 +175,8 @@ export function PrintChart() {
           mid: tick.mid,
           up: tick.vol_band_upper,
           lo: tick.vol_band_lower,
-          bid: tick.bot_bid,
-          ask: tick.bot_ask,
+          bid: halted ? 0 : tick.bot_bid,
+          ask: halted ? 0 : tick.bot_ask,
         });
       }
       trim(t);
@@ -253,6 +259,15 @@ export function PrintChart() {
         flags.current.stale = isStale;
         setStale(isStale);
       }
+      const first = b.samples.length ? b.samples[0].t : now;
+      const collected = Math.max(0, Math.floor((now - first) / 1000));
+      const wantS = Math.min(WARMUP_WINDOW_S, Math.round(s.windowMs / 1000));
+      const warmVal = collected >= wantS ? null : collected;
+      const warmKey = warmVal === null ? -2 : warmVal;
+      if (warmKey !== flags.current.warm) {
+        flags.current.warm = warmKey;
+        setWarm(warmVal);
+      }
       const isTail = b.largeTimes.filter((t) => t >= now - TAIL_WINDOW_MS).length >= TAIL_COUNT;
       if (isTail !== flags.current.tail) {
         flags.current.tail = isTail;
@@ -322,6 +337,14 @@ export function PrintChart() {
             mouseRef.current = null;
           }}
         />
+        {warm !== null && (
+          <div
+            role="status"
+            className="absolute left-[70px] top-2 z-10 font-data text-xs text-warn border border-warn/40 bg-bg-secondary/90 rounded-sm px-2 py-0.5 pointer-events-none"
+          >
+            collecting {warm}s / {Math.min(WARMUP_WINDOW_S, Math.round(WINDOW_MS[windowKey] / 1000))}s
+          </div>
+        )}
         <div className="absolute left-[70px] bottom-[26px] flex items-center gap-3 font-data text-xs pointer-events-none">
           <button
             type="button"
