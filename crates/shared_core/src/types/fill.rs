@@ -18,6 +18,15 @@ pub struct Fill {
     pub pnl: Option<Decimal>,
     pub order_id: String,
     pub timestamp: DateTime<Utc>,
+    /// Aggregated (cross-venue) mid when the order was decided (F-05); the
+    /// reference of the edge in the P&L attribution. `None` for rows from
+    /// before F-05 or when the order id was not known to the forwarder.
+    #[serde(default)]
+    pub mid_at_quote: Option<Decimal>,
+    /// Aggregated mid at fill time (F-05); replayed on restart instead of
+    /// the fill price. `None` for older rows.
+    #[serde(default)]
+    pub mid_at_fill: Option<Decimal>,
 }
 
 /// A quote (bid+ask) produced by the Quoting Engine for one venue (§5.4).
@@ -164,6 +173,8 @@ mod tests {
             pnl: Some(Decimal::new(123, 2)),
             order_id: "o-1".into(),
             timestamp: Utc::now(),
+            mid_at_quote: None,
+            mid_at_fill: None,
         };
 
         let bytes = to_vec(&fill).expect("encode");

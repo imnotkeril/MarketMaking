@@ -68,6 +68,10 @@ pub struct PlaceOrderCmd {
     pub price: Decimal,
     pub size: Decimal,
     pub post_only: bool,
+    /// Aggregated (cross-venue) mid when the quote was decided (F-05);
+    /// carried from the order to its fills.
+    #[serde(default)]
+    pub mid_at_quote: Option<Decimal>,
 }
 
 /// Request to cancel a previously placed order.

@@ -541,6 +541,7 @@ dependencies = [
  "jsonwebtoken",
  "rmp-serde",
  "rust_decimal",
+ "rust_decimal_macros",
  "serde",
  "serde_json",
  "shared_core",

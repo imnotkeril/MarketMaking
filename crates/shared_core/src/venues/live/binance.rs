@@ -317,6 +317,8 @@ fn parse_execution_report(text: &str, symbol: &str) -> Option<Fill> {
         pnl: None,
         order_id,
         timestamp: ts,
+        mid_at_quote: None,
+        mid_at_fill: None,
     })
 }
 

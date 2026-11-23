@@ -120,6 +120,8 @@ mod tests {
             pnl: None,
             order_id: "o1".to_string(),
             timestamp: Utc::now(),
+            mid_at_quote: None,
+            mid_at_fill: None,
         }
     }
 

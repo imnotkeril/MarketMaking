@@ -99,6 +99,68 @@ export interface Fill {
   pnl: number | null;
   order_id: string;
   timestamp: string;
+  /** Aggregated mid when the order was decided (F-05); null/absent on old fills. */
+  mid_at_quote?: number | null;
+  /** Aggregated mid when the fill was seen (F-05); null/absent on old fills. */
+  mid_at_fill?: number | null;
+}
+
+/**
+ * F-05 `GET /api/history/markouts?symbol=&since=`: mean markout of one slice
+ * (venue x side; "all" = not split) at one horizon. Positive = good for us.
+ */
+export interface MarkoutPoint {
+  /** Same spelling as `Venue`, or "all". */
+  venue: Venue | "all";
+  side: "Buy" | "Sell" | "all";
+  horizon_s: 1 | 5 | 30 | 60;
+  mean_bps: number;
+  mean_usd: number;
+  /** Fills in the mean. */
+  count: number;
+}
+
+export interface MarkoutCurve {
+  symbol: string;
+  /** RFC3339 window start. */
+  since: string;
+  /** Distinct fills with at least one markout in the window. */
+  fills: number;
+  /** Every venue x side combination incl. the venue "all" / side "all" total. */
+  points: MarkoutPoint[];
+}
+
+/**
+ * F-05 `GET /api/history/attribution?symbol=&since=`: edge + adverse +
+ * inventory + fees == net (USD); fees_usd is negative. `since` is an RFC3339
+ * timestamp or a relative window ("30m", "24h", "7d"; default 24h, max 7d).
+ */
+export interface Attribution {
+  symbol: string;
+  since: string;
+  until: string;
+  fills: number;
+  /** Fills with a reference mid (edge known). */
+  fills_with_edge: number;
+  /** Fills with a 5 s markout (adverse known). */
+  fills_with_markout: number;
+  notional_usd: number;
+  edge_usd: number;
+  adverse_usd: number;
+  inventory_usd: number;
+  fees_usd: number;
+  net_usd: number;
+  /** Same parts in bps of traded notional; null when nothing traded. */
+  edge_bps: number | null;
+  adverse_bps: number | null;
+  inventory_bps: number | null;
+  fees_bps: number | null;
+  net_bps: number | null;
+  /** -adverse / edge; null while edge is not positive. Goal: below adverse_share_goal. */
+  adverse_share: number | null;
+  /** 0.10 */
+  adverse_share_goal: number;
+  net_source: string;
 }
 
 export interface Quote {

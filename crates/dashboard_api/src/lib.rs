@@ -6,6 +6,7 @@
 pub mod auth;
 pub mod halt;
 pub mod history;
+pub mod markouts;
 pub mod rest_handlers;
 pub mod serializers;
 pub mod state;
@@ -184,6 +185,8 @@ pub fn router(deps: Arc<ApiDeps>) -> Router {
         )
         .route("/api/history/alerts", get(history::history_alerts))
         .route("/api/history/pnl", get(history::history_pnl))
+        .route("/api/history/markouts", get(markouts::history_markouts))
+        .route("/api/history/attribution", get(markouts::history_attribution))
         .route("/api/config", get(rest_handlers::config))
         .route("/ws", get(ws_handler::ws_upgrade))
         .layer(cors)

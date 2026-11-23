@@ -493,6 +493,8 @@ mod tests {
             pnl: None,
             order_id: "o".to_string(),
             timestamp: Utc::now(),
+            mid_at_quote: None,
+            mid_at_fill: None,
         }
     }
 
@@ -791,6 +793,7 @@ mod tests {
             price,
             size,
             post_only: true,
+            mid_at_quote: None,
         })
     }
 
@@ -883,6 +886,8 @@ mod tests {
             pnl: None,
             order_id: "o1".to_string(),
             timestamp: Utc::now(),
+            mid_at_quote: None,
+            mid_at_fill: None,
         };
         mgr.on_fill(&fill, dec!(2000));
         let snap = mgr.position_snapshot();
@@ -916,6 +921,7 @@ mod tests {
                 price,
                 size,
                 post_only: true,
+                mid_at_quote: None,
             };
             (OrderCmd::Place(p.clone()), p)
         }
@@ -1080,6 +1086,8 @@ mod tests {
             pnl: None,
             order_id: "o1".to_string(),
             timestamp: Utc::now(),
+            mid_at_quote: None,
+            mid_at_fill: None,
         };
         mgr.on_fill(&buy, dec!(2000));
         // net_usd = -2000, net_base = 1. At mid=1000, equity = 10000 - 2000 + 1000 = 9000

@@ -74,6 +74,70 @@ pub struct FillDto {
     pub pnl: Option<f64>,
     pub order_id: String,
     pub timestamp: String,
+    /// Aggregated mid when the order was decided (F-05); `None` for old fills.
+    pub mid_at_quote: Option<f64>,
+    /// Aggregated mid when the fill was seen (F-05); `None` for old fills.
+    pub mid_at_fill: Option<f64>,
+}
+
+/// Mean markout of one slice (venue x side, `"all"` = not split) at one
+/// horizon. Positive = good for us. `GET /api/history/markouts`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MarkoutPointDto {
+    /// Venue name, or `"all"`.
+    pub venue: String,
+    /// `"Buy"`, `"Sell"`, or `"all"`.
+    pub side: String,
+    pub horizon_s: i32,
+    pub mean_bps: f64,
+    pub mean_usd: f64,
+    /// Number of fills in the mean.
+    pub count: i64,
+}
+
+/// Markout curve response: every `(venue, side)` combination, including the
+/// `all`/`all` total, at each horizon (1, 5, 30, 60 s).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MarkoutCurveDto {
+    pub symbol: String,
+    /// RFC3339 start of the window.
+    pub since: String,
+    /// Distinct fills with at least one markout in the window.
+    pub fills: i64,
+    pub points: Vec<MarkoutPointDto>,
+}
+
+/// P&L attribution over a window (F-05): `edge_usd + adverse_usd +
+/// inventory_usd + fees_usd == net_usd` (fees are negative). `*_bps` are the
+/// same parts as basis points of traded notional. `GET /api/history/attribution`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AttributionDto {
+    pub symbol: String,
+    pub since: String,
+    pub until: String,
+    pub fills: i64,
+    /// Fills with a reference mid (edge known).
+    pub fills_with_edge: i64,
+    /// Fills with a 5 s markout (adverse known).
+    pub fills_with_markout: i64,
+    pub notional_usd: f64,
+    pub edge_usd: f64,
+    pub adverse_usd: f64,
+    pub inventory_usd: f64,
+    pub fees_usd: f64,
+    pub net_usd: f64,
+    /// Parts in bps of traded notional; `None` when nothing traded.
+    pub edge_bps: Option<f64>,
+    pub adverse_bps: Option<f64>,
+    pub inventory_bps: Option<f64>,
+    pub fees_bps: Option<f64>,
+    pub net_bps: Option<f64>,
+    /// `-adverse / edge`; `None` while edge is not positive.
+    pub adverse_share: Option<f64>,
+    /// Business goal for `adverse_share` (vision section 1.2).
+    pub adverse_share_goal: f64,
+    /// Where `net_usd` came from (`"fills+snapshots"`).
+    pub net_source: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -315,6 +379,8 @@ impl From<&Fill> for FillDto {
             pnl: fill.pnl.map(to_f64),
             order_id: fill.order_id.clone(),
             timestamp: fill.timestamp.to_rfc3339(),
+            mid_at_quote: fill.mid_at_quote.map(to_f64),
+            mid_at_fill: fill.mid_at_fill.map(to_f64),
         }
     }
 }

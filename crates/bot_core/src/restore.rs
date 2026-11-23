@@ -24,14 +24,13 @@ pub struct FillTotals {
     pub fees_per_venue: HashMap<Venue, Decimal>,
 }
 
-/// Replays `fills` (oldest first) through `risk`. The mid at fill time is not
-/// persisted (the `fills` table has no such column), so the fill price is
-/// used (spread-capture attribution of restored fills is therefore zero;
-/// position/realized/fees are exact). Persisting it needs a migration plus a
-/// `mid_at_fill` field on `Fill`; tracked with F-05 (`mid_at_quote`).
+/// Replays `fills` (oldest first) through `risk`. The aggregated mid at fill
+/// time is persisted since F-05 (`fills.mid_at_fill`); rows from before that
+/// have none and fall back to the fill price (zero spread capture for them;
+/// position/realized/fees are exact either way).
 pub fn replay_fills(risk: &mut RiskManager, fills: &[Fill]) {
     for fill in fills {
-        risk.on_fill(fill, fill.price);
+        risk.on_fill(fill, fill.mid_at_fill.unwrap_or(fill.price));
     }
 }
 
@@ -82,7 +81,7 @@ pub fn utc_midnight(now: DateTime<Utc>) -> DateTime<Utc> {
     now.date_naive().and_time(chrono::NaiveTime::MIN).and_utc()
 }
 
-fn parse_venue(s: &str) -> Option<Venue> {
+pub(crate) fn parse_venue(s: &str) -> Option<Venue> {
     match s.to_ascii_lowercase().as_str() {
         "binance" => Some(Venue::Binance),
         "coinbase" => Some(Venue::Coinbase),
@@ -91,7 +90,7 @@ fn parse_venue(s: &str) -> Option<Venue> {
     }
 }
 
-fn parse_side(s: &str) -> Option<Side> {
+pub(crate) fn parse_side(s: &str) -> Option<Side> {
     match s.to_ascii_uppercase().as_str() {
         "BUY" => Some(Side::Buy),
         "SELL" => Some(Side::Sell),
@@ -107,7 +106,7 @@ fn parse_side(s: &str) -> Option<Side> {
 /// Returns the underlying [`sqlx::Error`] if the query fails.
 pub async fn load_restored_state(pool: &PgPool, symbol: &str) -> Result<RestoredState, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT fill_id, venue, side, size, price, fee, pnl, order_id, ts          FROM fills WHERE symbol = $1 ORDER BY ts ASC",
+        "SELECT fill_id, venue, side, size, price, fee, round(pnl, 18) AS pnl, order_id, ts, mid_at_quote, mid_at_fill          FROM fills WHERE symbol = $1 ORDER BY ts ASC",
     )
     .bind(symbol)
     .fetch_all(pool)
@@ -130,6 +129,8 @@ pub async fn load_restored_state(pool: &PgPool, symbol: &str) -> Result<Restored
             pnl: r.try_get::<Option<Decimal>, _>("pnl")?,
             order_id: r.try_get("order_id")?,
             timestamp: r.try_get("ts")?,
+            mid_at_quote: r.try_get::<Option<Decimal>, _>("mid_at_quote")?,
+            mid_at_fill: r.try_get::<Option<Decimal>, _>("mid_at_fill")?,
         });
     }
     let mut state = RestoredState::from_fills(out, utc_midnight(Utc::now()));
@@ -173,6 +174,8 @@ mod tests {
             pnl: None,
             order_id: format!("o-{id}"),
             timestamp: Utc::now(),
+            mid_at_quote: None,
+            mid_at_fill: None,
         }
     }
 
@@ -190,6 +193,25 @@ mod tests {
         let pnl = risk.pnl_snapshot(dec!(2000));
         assert_eq!(pnl.realized, dec!(10));
         assert_eq!(pnl.fees_paid, dec!(0.6));
+    }
+
+    #[test]
+    fn replay_uses_the_persisted_mid_at_fill_for_spread_capture() {
+        // Buy 1 @ 1999 while the aggregated mid was 2000: spread capture is
+        // (1999 - 2000) * +1 * 1 = -1 in the account's convention.
+        let with_mid = Fill { mid_at_fill: Some(dec!(2000)), ..fill("1", Venue::Binance, Side::Buy, dec!(1), dec!(1999), dec!(0)) };
+        let mut risk = manager();
+        replay_fills(&mut risk, &[with_mid]);
+        assert_eq!(risk.pnl_snapshot(dec!(2000)).spread_capture, dec!(-1));
+    }
+
+    #[test]
+    fn replay_falls_back_to_the_fill_price_for_rows_without_a_mid() {
+        let old_row = fill("1", Venue::Binance, Side::Buy, dec!(1), dec!(1999), dec!(0));
+        assert_eq!(old_row.mid_at_fill, None);
+        let mut risk = manager();
+        replay_fills(&mut risk, &[old_row]);
+        assert_eq!(risk.pnl_snapshot(dec!(2000)).spread_capture, Decimal::ZERO);
     }
 
     #[test]

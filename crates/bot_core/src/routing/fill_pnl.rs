@@ -91,6 +91,8 @@ mod tests {
             pnl: None,
             order_id: "o".into(),
             timestamp: Utc::now(),
+            mid_at_quote: None,
+            mid_at_fill: None,
         }
     }
 

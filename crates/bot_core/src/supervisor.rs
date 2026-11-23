@@ -548,6 +548,7 @@ mod tests {
             price: dec!(1999),
             size: dec!(0.1),
             post_only: true,
+            mid_at_quote: None,
         })
     }
 

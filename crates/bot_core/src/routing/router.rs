@@ -31,6 +31,7 @@ use uuid::Uuid;
 
 use crate::bus::{Bus, OrderCmdReceiver};
 use crate::market_data::OrderbookStore;
+use crate::markout::stamp_mids;
 use crate::persistence::order_events::{spawn_event_writer, OrderEvent, OrderEventKind, OrderEventSink, SinkError};
 use crate::risk::RiskManager;
 use super::fill_pnl::FillPnlTracker;
@@ -212,6 +213,9 @@ impl Router {
                 {
                     Ok(order_id) => {
                         self.risk.track_open(venue, place.side, place.size, &order_id);
+                        if let Some(mid) = place.mid_at_quote {
+                            self.bus.order_mids.insert(&order_id, mid);
+                        }
                         info!(venue = %venue, order_id, "order placed");
                         let mut ev = place_event(&place, OrderEventKind::Ack);
                         ev.order_id = Some(order_id);
@@ -410,7 +414,8 @@ pub fn spawn_fill_forwarder(
 }
 
 /// [`spawn_fill_forwarder`] with a caller-supplied FIFO tracker (seeded from
-/// the persisted fills). Every fill leaves here with `pnl` stamped (B-05).
+/// the persisted fills). Every fill leaves here with `pnl` stamped (B-05) and
+/// the aggregated mids at quote and fill time (F-05).
 #[must_use]
 #[allow(clippy::implicit_hasher)] // concrete std maps are the only callers
 pub fn spawn_fill_forwarder_with(
@@ -428,7 +433,10 @@ pub fn spawn_fill_forwarder_with(
             tokio::spawn(async move {
                 loop {
                     match rx.recv().await {
-                        Ok(fill) => pnl.stamp_with(fill, |fill| forward_fill(&bus, fill)),
+                        Ok(fill) => {
+                            let fill = stamp_mids(&bus, fill);
+                            pnl.stamp_with(fill, |fill| forward_fill(&bus, fill));
+                        }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             error!(venue = %venue, skipped = n, "fill forwarder lagged: fills skipped");
                         }
@@ -746,6 +754,7 @@ mod tests {
             price: dec!(2000),
             size: dec!(0.1),
             post_only: true,
+            mid_at_quote: None,
         });
 
         // No orderbook ever received -> OrderbookStore::is_stale() == true
@@ -810,6 +819,7 @@ mod tests {
             price: dec!(1999),
             size: dec!(0.1),
             post_only: true,
+            mid_at_quote: None,
         });
 
         router.handle_cmd(cmd).await;
@@ -817,6 +827,38 @@ mod tests {
         let client = router.clients.get(&Venue::Binance).expect("client present");
         let open = client.get_open_orders().await.expect("open orders");
         assert_eq!(open.len(), 1);
+    }
+
+    /// F-05: the aggregated mid of the quote decision travels order -> fill,
+    /// and the forwarder adds the aggregated mid at fill time.
+    #[tokio::test]
+    async fn should_carry_mid_at_quote_from_the_order_onto_its_fill() {
+        let (bus, order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut bus_fills = bus.subscribe_fills();
+        let client: Arc<dyn VenueClient> =
+            Arc::new(PaperVenueClient::new(Venue::Binance, &bus.subscribe_orderbook(), bus.subscribe_trades()));
+        let mut clients = HashMap::new();
+        clients.insert(Venue::Binance, Arc::clone(&client));
+        let _forwarders = spawn_fill_forwarder(&bus, &clients);
+        let mut router = make_router(bus.clone(), order_cmd_rx, clients);
+        seed_book(&mut router, Venue::Binance, dec!(2000), dec!(2001));
+        bus.agg_mid.update(Venue::Binance, dec!(2000.5), Utc::now());
+
+        let cmd = OrderCmd::Place(PlaceOrderCmd {
+            client_order_id: Uuid::new_v4(),
+            venue: Venue::Binance,
+            side: Side::Buy,
+            price: dec!(1999),
+            size: dec!(0.1),
+            post_only: true,
+            mid_at_quote: Some(dec!(2000.25)),
+        });
+        router.handle_cmd(cmd).await;
+
+        let _ = bus.trade_tx.send(sell_print(Venue::Binance, dec!(1998)));
+        let fill = tokio::time::timeout(Duration::from_millis(500), bus_fills.recv()).await.unwrap().unwrap();
+        assert_eq!(fill.mid_at_quote, Some(dec!(2000.25)), "carried from the order");
+        assert_eq!(fill.mid_at_fill, Some(dec!(2000.5)), "aggregated mid when the fill was seen");
     }
 
     fn seed_book(router: &mut Router, venue: Venue, bid: Decimal, ask: Decimal) {
@@ -838,6 +880,7 @@ mod tests {
             price,
             size,
             post_only: true,
+            mid_at_quote: None,
         })
     }
 
@@ -973,6 +1016,8 @@ mod tests {
             pnl: None,
             order_id: "o1".to_string(),
             timestamp: Utc::now(),
+            mid_at_quote: None,
+            mid_at_fill: None,
         }
     }
 

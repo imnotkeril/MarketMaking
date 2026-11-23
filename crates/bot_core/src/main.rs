@@ -120,6 +120,13 @@ async fn main() -> anyhow::Result<()> {
     let fill_pnl = Arc::new(FillPnlTracker::seeded(
         &restored.carryover.iter().chain(&restored.today).cloned().collect::<Vec<_>>(),
     ));
+    // F-05: aggregated mid + history for mid_at_fill and the markout job
+    // (fed from the orderbook stream; nothing on the quoting path waits on it).
+    bus.agg_mid.set_stale_ms(cfg.market_data.stale_threshold_ms);
+    let _agg_mid = bot_core::markout::spawn_agg_mid(&bus);
+    if let Some(pool) = &pool {
+        let _markout_job = bot_core::markout::job::spawn(pool.clone(), cfg.trading.symbol.clone(), &bus);
+    }
     let _fill_forwarders = spawn_fill_forwarder_with(&bus, &clients, &fill_pnl);
 
     // 5. Market data feeds (§5.1)
