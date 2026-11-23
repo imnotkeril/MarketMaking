@@ -358,7 +358,7 @@ Decided by the orchestrator in the S1 chat (owner asked for a ready plan, not a 
   owns: crates/bot_core/src/quoting/**, crates/bot_core/src/signals/**, crates/bot_core/src/markout/**, crates/bot_core/src/config.rs, config/config.yaml
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: unit tests (factor bounds, asymmetric widen, pull timer); paper >= 4 h with T-02 on: adverse_share and net bps vs S2-T03 baseline in STATE
-- [ ] S2-U10 · FE · Live first screen like ref-2 (PROPOSALS U-10): row 1 = P&L tile (realized / unrealized / fees / net + sparkline) | Inventory & Risk (net, % max, skew, daily-loss and drawdown usage, kill tile) | Live Quotes (bid/mid/ask, spread bps, quote age, POSTED/PULLED/STALE per venue) + adverse-share KPI; row 2 = Print Chart (40 % height) + Orderbook aggregated; row 3 = Fills, Alerts, Per-exchange. Current grid kept as a "Debug" preset. Fix S1 follow-up: BOT bid/ask lines hidden while PAUSED.
+- [x] S2-U10 · FE · Live first screen like ref-2 (PROPOSALS U-10): row 1 = P&L tile (realized / unrealized / fees / net + sparkline) | Inventory & Risk (net, % max, skew, daily-loss and drawdown usage, kill tile) | Live Quotes (bid/mid/ask, spread bps, quote age, POSTED/PULLED/STALE per venue) + adverse-share KPI; row 2 = Print Chart (40 % height) + Orderbook aggregated; row 3 = Fills, Alerts, Per-exchange. Current grid kept as a "Debug" preset. Fix S1 follow-up: BOT bid/ask lines hidden while PAUSED.
   owner: frontend-dev · model: sonnet · depends: S2-O00
   owns: dashboard/app/page.tsx, dashboard/components/**, dashboard/stores/layoutStore.ts
   uses: [skill:verification-before-completion]

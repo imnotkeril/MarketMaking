@@ -20,6 +20,8 @@ import { useRegimeStore } from "@/stores/regimeStore";
 import { useQuoteStore } from "@/stores/quoteStore";
 import { useFillStore } from "@/stores/fillStore";
 import { useAlertStore } from "@/stores/alertStore";
+import { useLayoutStore } from "@/stores/layoutStore";
+import { cn } from "@/lib/utils";
 
 import { PrintChart } from "@/components/panels/PrintChart";
 import { OrderbookHeatmap } from "@/components/panels/OrderbookHeatmap";
@@ -36,6 +38,7 @@ import { OrderbookAggregated } from "@/components/panels/OrderbookAggregated";
 import { PerExchangeStats } from "@/components/panels/PerExchangeStats";
 import { FillsFeed } from "@/components/panels/FillsFeed";
 import { AlertLog } from "@/components/panels/AlertLog";
+import { AdverseShareKpi } from "@/components/microstructure/MarkoutPanels";
 
 
 type Ready = () => boolean;
@@ -87,9 +90,63 @@ const WIDGETS: WidgetDef[] = [
   { key: "price-chart", title: "Price Chart (TF)", node: <PriceChart />, default: { i: "price-chart", x: 0, y: 33, w: 12, h: 7, minW: 4, minH: 5 } },
 ];
 
+/**
+ * "Trading" preset (U-10, the default): the ref-2 first screen. Row 1 = P&L |
+ * Inventory & Risk | Live Quotes | adverse-share KPI; row 2 = Print Chart (~40 %
+ * of a 900 px screen) + aggregated book; row 3 = Fills, Alerts, Per-Exchange.
+ */
+const TRADING_WIDGETS: WidgetDef[] = [
+  { key: "pnl", title: "P&L", node: gated(useReadyPnl, <PnLPanel />), default: { i: "pnl", x: 0, y: 0, w: 4, h: 6, minW: 3, minH: 4 } },
+  { key: "inventory-risk", title: "Inventory & Risk", node: gated(useReadyPos, <InventoryRisk />), default: { i: "inventory-risk", x: 4, y: 0, w: 3, h: 6, minW: 3, minH: 4 } },
+  { key: "live-quotes", title: "Live Quotes", node: gated(useReadyQuotes, <LiveQuotes />), default: { i: "live-quotes", x: 7, y: 0, w: 3, h: 6, minW: 3, minH: 4 } },
+  { key: "adverse-share", title: "Adverse Share vs Goal", node: <AdverseShareKpi />, default: { i: "adverse-share", x: 10, y: 0, w: 2, h: 6, minW: 2, minH: 4 } },
+  { key: "print-chart", title: "Print Chart", node: gated(useReadyTick, <PrintChart />), default: { i: "print-chart", x: 0, y: 6, w: 8, h: 6, minW: 4, minH: 4 } },
+  { key: "orderbook-aggregated", title: "Orderbook Aggregated", node: gated(useReadyBook, <OrderbookAggregated />), default: { i: "orderbook-aggregated", x: 8, y: 6, w: 4, h: 6, minW: 3, minH: 4 } },
+  { key: "fills-feed", title: "Fills Feed", node: gated(useReadyFills, <FillsFeed />), default: { i: "fills-feed", x: 0, y: 12, w: 4, h: 6, minW: 3, minH: 4 } },
+  { key: "alert-log", title: "Alert Log", node: gated(useReadyAlerts, <AlertLog />), default: { i: "alert-log", x: 4, y: 12, w: 4, h: 6, minW: 2, minH: 4 } },
+  { key: "per-exchange-stats", title: "Per-Exchange Stats", node: gated(useReadyPerEx, <PerExchangeStats />), default: { i: "per-exchange-stats", x: 8, y: 12, w: 4, h: 6, minW: 3, minH: 4 } },
+];
+
 /** Bump when the default geometry changes so saved v1 layouts don't hide it. */
-const GRID_ID = "live-trading-v2";
+const PRESETS = {
+  trading: { label: "Trading", gridId: "live-trading-v3-trading", widgets: TRADING_WIDGETS },
+  debug: { label: "Debug", gridId: "live-trading-v2", widgets: WIDGETS },
+} as const;
+type PresetKey = keyof typeof PRESETS;
+const PAGE_ID = "live";
+
+function PresetSwitch({ value, onChange }: { value: PresetKey; onChange: (k: PresetKey) => void }) {
+  return (
+    <div role="group" aria-label="Layout preset" className="flex overflow-hidden rounded-sm border border-bg-border">
+      {(Object.keys(PRESETS) as PresetKey[]).map((k) => (
+        <button
+          key={k}
+          type="button"
+          aria-pressed={value === k}
+          onClick={() => onChange(k)}
+          className={cn(
+            "px-2.5 py-1 font-ui text-xs uppercase tracking-wide transition-colors",
+            value === k ? "bg-bg-tertiary text-text-primary" : "text-text-muted hover:text-text-secondary",
+          )}
+        >
+          {PRESETS[k].label}
+        </button>
+      ))}
+    </div>
+  );
+}
 
 export default function LiveTradingPage() {
-  return <WidgetGrid gridId={GRID_ID} widgets={WIDGETS} />;
+  const stored = useLayoutStore((s) => s.presets[PAGE_ID]);
+  const setPreset = useLayoutStore((s) => s.setPreset);
+  const key: PresetKey = stored === "debug" ? "debug" : "trading";
+  const p = PRESETS[key];
+  return (
+    <WidgetGrid
+      key={p.gridId}
+      gridId={p.gridId}
+      widgets={p.widgets}
+      toolbarExtra={<PresetSwitch value={key} onChange={(k) => setPreset(PAGE_ID, k)} />}
+    />
+  );
 }

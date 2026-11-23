@@ -24,6 +24,9 @@ export interface GridState {
 
 interface LayoutStore {
   grids: Record<string, GridState>;
+  /** Selected named layout preset per page (e.g. live: "trading" | "debug"). */
+  presets: Record<string, string>;
+  setPreset: (pageId: string, preset: string) => void;
   /** Create the grid entry from defaults if it doesn't exist yet. No-op otherwise. */
   ensureGrid: (gridId: string, init: GridState) => void;
   setLayouts: (gridId: string, layouts: ResponsiveLayouts) => void;
@@ -37,6 +40,9 @@ export const useLayoutStore = create<LayoutStore>()(
   persist(
     (set, get) => ({
       grids: {},
+      presets: {},
+
+      setPreset: (pageId, preset) => set((s) => ({ presets: { ...s.presets, [pageId]: preset } })),
 
       ensureGrid: (gridId, init) => {
         if (get().grids[gridId]) return;
@@ -77,7 +83,7 @@ export const useLayoutStore = create<LayoutStore>()(
     {
       name: "mm-dashboard-grids-v3",
       version: 4, // bump to drop older saved layouts once (new default layout)
-      migrate: () => ({ grids: {} }),
+      migrate: () => ({ grids: {}, presets: {} }),
       storage: createJSONStorage(() => localStorage),
       skipHydration: true,
     },

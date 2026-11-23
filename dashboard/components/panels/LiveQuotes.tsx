@@ -11,9 +11,19 @@ import { useQuoteStore } from "@/stores/quoteStore";
 import { useRegimeStore } from "@/stores/regimeStore";
 import { useBaseAsset } from "@/hooks/usePair";
 import { Tile } from "@/components/ui/Tile";
-import { useHalt } from "@/stores/uiStore";
+import { useHalt, useUiStore } from "@/stores/uiStore";
 import { cn, fmtBps } from "@/lib/utils";
-import type { OrderStatus } from "@/types";
+import type { OrderStatus, Quote } from "@/types";
+
+/** Per-venue quote state: STALE beats everything; ACK/PARTIAL = POSTED, otherwise PULLED. */
+function venueState(q: Quote, paused: boolean): { text: string; cls: string } {
+  if (q.stale) return { text: "STALE", cls: "text-sell" };
+  if (paused) return { text: "PULLED", cls: "text-warn" };
+  const live = (s: OrderStatus) => s === "ACK" || s === "PARTIALLY_FILLED";
+  if (live(q.bid_status) && live(q.ask_status)) return { text: "POSTED", cls: "text-buy" };
+  if (live(q.bid_status) || live(q.ask_status)) return { text: "ONE SIDE", cls: "text-warn" };
+  return { text: "PULLED", cls: "text-warn" };
+}
 
 function StatusBadge({ status }: { status: OrderStatus }) {
   const ok = status === "ACK" || status === "FILLED";
@@ -31,6 +41,7 @@ export function LiveQuotes() {
   const primary = quotes.Binance ?? Object.values(quotes)[0];
 
   const { halted } = useHalt();
+  const paused = useUiStore((s) => s.mode) === "Paused";
   const anyStale = Object.values(quotes).some((q) => q?.stale);
 
   if (!primary) {
@@ -103,6 +114,21 @@ export function LiveQuotes() {
           <Tile label="Ask Status">
             {halted ? <span className="text-text-muted">-</span> : <StatusBadge status={primary.ask_status} />}
           </Tile>
+        </div>
+        <div className="flex flex-col gap-0.5 text-[11px]" aria-label="Quote state per venue">
+          {Object.values(quotes).map((q) => {
+            if (!q) return null;
+            const st = halted ? { text: "HALTED", cls: "text-sell" } : venueState(q, paused);
+            return (
+              <div key={q.venue} className="flex items-center justify-between gap-2">
+                <span className="text-text-secondary w-16 truncate">{q.venue}</span>
+                <span className="text-text-muted whitespace-nowrap">
+                  {halted ? "-" : `${q.spread_bps.toFixed(1)} bps · ${Math.max(q.bid_age_ms, q.ask_age_ms)}ms`}
+                </span>
+                <span className={cn("w-14 text-right font-semibold", st.cls)}>{st.text}</span>
+              </div>
+            );
+          })}
         </div>
         <div
           className={cn(
