@@ -309,7 +309,7 @@ Chosen by the orchestrator: the owner was away and asked agents to proceed; orde
   owns: migrations/2026*014*, docker-compose.yml (backup service), scripts/backup*, docs/RUNBOOK.md, crates/bot_core/src/routing/router.rs (R-32 only)
   uses: [skill:verification-before-completion]
   check: migration applied twice no error; timescaledb_information.jobs shows policies; backup file produced and listed; cargo test green
-- [ ] S1-F13 · BE · Market-data recorder (F-13): trades + top-20 book snapshot per venue every 250 ms into hypertables with compression/retention (30 d); batched writer off the trading path; measure MB/hour and record in ARCHITECTURE.
+- [x] S1-F13 · BE · Market-data recorder (F-13): trades + top-20 book snapshot per venue every 250 ms into hypertables with compression/retention (30 d); batched writer off the trading path; measure MB/hour and record in ARCHITECTURE.
   owner: backend-dev · model: sonnet · depends: S1-O08
   owns: migrations/2026*015*, crates/bot_core/src/persistence/**, crates/bot_core/src/market_data/** (tap only), crates/bot_core/src/main.rs (spawn), docs/ARCHITECTURE.md
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
@@ -319,3 +319,8 @@ Chosen by the orchestrator: the owner was away and asked agents to proceed; orde
   owns: dashboard/components/layout/**, dashboard/components/ui/EmptyState.tsx, dashboard/components/analytics/**, dashboard/components/charts/** (warm-up label only), dashboard/lib/format.ts
   uses: [skill:verification-before-completion]
   check: tsc/lint/build; screenshots 1440 + 375 of running, paused and halted (real kill drill on the ETH paper bot, then clear-kill, both halted:false after) in docs/review/shots/s1-*.png
+- [ ] S1-G2 · FE · README visuals refresh (owner: earlier shots were taken too early and the banner looked generated): retake docs/img/*.png at 1600x900 after the bots have run >= 5 min and each page stayed open >= 180 s; banner and social preview built from a real crop of the running Live page (not generated art); README image references unchanged or updated.
+  owner: frontend-dev · model: sonnet · depends: S1-F05
+  owns: docs/img/**, README.md (images section only)
+  uses: [skill:verification-before-completion]
+  check: every PNG viewed: filled charts, no cropped panels; README renders the new images
