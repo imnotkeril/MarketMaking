@@ -21,11 +21,16 @@ use shared_core::types::Venue;
 const WINDOW: usize = 200;
 /// Samples a venue needs before its median counts.
 const MIN_SAMPLES: usize = 20;
+/// A venue whose newest sample is older than this (relative to the newest
+/// sample of any venue) is ignored by the halt rule: a disconnected or quiet
+/// venue keeps its last offsets forever and must not veto a real drift.
+const FRESH_MS: i64 = 60_000;
 
 /// Rolling estimator of `local - exchange` clock offset.
 #[derive(Debug, Default)]
 pub struct ClockOffsetEstimator {
     samples: HashMap<Venue, VecDeque<i64>>,
+    last_seen: HashMap<Venue, DateTime<Utc>>,
 }
 
 impl ClockOffsetEstimator {
@@ -42,6 +47,7 @@ impl ClockOffsetEstimator {
             q.pop_front();
         }
         q.push_back((received_at - exchange_ts).num_milliseconds());
+        self.last_seen.insert(venue, received_at);
     }
 
     /// Median offset in ms (`local - exchange`), or `None` until at least one
@@ -74,23 +80,34 @@ impl ClockOffsetEstimator {
         out
     }
 
-    /// `Some(reason)` when every venue's offset exceeds `max_abs_ms` on the
-    /// same side. A real local-clock drift shows on all venues, while a venue
-    /// that delivers old event times (backfill after a reconnect) only makes
-    /// its own samples larger, so the venue closest to zero decides. With two
-    /// venues a median is their mean and one bad venue alone could halt.
+    /// `Some(reason)` when the local clock is provably off by more than
+    /// `max_abs_ms`, judged over FRESH venues only (newest sample within
+    /// `FRESH_MS` of the newest sample overall).
+    ///
+    /// Latency, queueing and replayed history only ever make a sample larger,
+    /// never smaller, so:
+    /// * behind: the SMALLEST venue offset below `-max_abs_ms` is proof on
+    ///   its own (no delay can produce it), whatever other venues report;
+    /// * ahead: every fresh venue must be above `+max_abs_ms`, because one
+    ///   venue delivering old event times (backfill after a reconnect) looks
+    ///   exactly like a local clock ahead. The smallest offset is reported.
     #[must_use]
     pub fn drift_breach(&self, max_abs_ms: i64) -> Option<String> {
-        let offsets = self.venue_offsets();
-        let all_ahead = offsets.iter().all(|(_, o)| *o > max_abs_ms);
-        let all_behind = offsets.iter().all(|(_, o)| *o < -max_abs_ms);
-        if offsets.is_empty() || !(all_ahead || all_behind) {
-            return None;
-        }
-        let offset = offsets.iter().map(|(_, o)| *o).min_by_key(|o| o.abs())?;
-        (offset.abs() > max_abs_ms).then(|| {
-            let side = if offset < 0 { "behind" } else { "ahead of" };
-            format!("clock drift {offset} ms: local clock is {side} the exchanges (limit {max_abs_ms} ms)")
+        let newest = self.last_seen.values().max()?;
+        let fresh: Vec<i64> = self
+            .samples
+            .iter()
+            .filter(|(v, q)| {
+                q.len() >= MIN_SAMPLES
+                    && self.last_seen.get(*v).is_some_and(|t| (*newest - *t).num_milliseconds() <= FRESH_MS)
+            })
+            .map(|(_, q)| low_quantile(q))
+            .collect();
+        let min = *fresh.iter().min()?;
+        let breach = min < -max_abs_ms || min > max_abs_ms;
+        breach.then(|| {
+            let side = if min < 0 { "behind" } else { "ahead of" };
+            format!("clock drift {min} ms: local clock is {side} the exchanges (limit {max_abs_ms} ms)")
         })
     }
 }
@@ -201,6 +218,36 @@ mod tests {
         feed(&mut est, Venue::Binance, 30, -860);
         feed(&mut est, Venue::Coinbase, 30, 3_310_202);
         assert_eq!(est.drift_breach(30_000), None);
+    }
+
+    fn feed_at(est: &mut ClockOffsetEstimator, venue: Venue, n: usize, offset_ms: i64, at: DateTime<Utc>) {
+        for _ in 0..n {
+            est.observe(venue, at - Duration::milliseconds(offset_ms), at);
+        }
+    }
+
+    #[test]
+    fn should_halt_when_a_frozen_venue_would_otherwise_veto_a_real_drift() {
+        // S2R-01: Kraken disconnects at -200 ms; later the local clock runs
+        // 45 s ahead on the venues that still publish.
+        let mut est = ClockOffsetEstimator::new();
+        let t0 = Utc::now();
+        feed_at(&mut est, Venue::Kraken, 30, -200, t0);
+        let later = t0 + Duration::seconds(120);
+        feed_at(&mut est, Venue::Binance, 30, 45_000, later);
+        feed_at(&mut est, Venue::Coinbase, 30, 45_000, later);
+        let reason = est.drift_breach(30_000).expect("stale venue must not veto");
+        assert!(reason.contains("ahead"), "{reason}");
+    }
+
+    #[test]
+    fn should_halt_behind_even_when_another_venue_replays_old_trades() {
+        // S2R-01: local clock 60 s behind while one venue backfills history.
+        let mut est = ClockOffsetEstimator::new();
+        feed(&mut est, Venue::Binance, 30, -60_000);
+        feed(&mut est, Venue::Coinbase, 30, 3_310_202);
+        let reason = est.drift_breach(30_000).expect("behind is provable by one venue");
+        assert!(reason.contains("behind") && reason.contains("-60000"), "{reason}");
     }
 
     #[test]
