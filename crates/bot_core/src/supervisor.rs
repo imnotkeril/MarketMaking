@@ -28,7 +28,7 @@ use tracing::{error, info, warn};
 use crate::bus::{Bus, OrderCmdReceiver};
 use crate::config::AppConfig;
 use crate::persistence::order_events::OrderEventSink;
-use crate::quoting::{QuotingEngine, QuotingEngineConfig};
+use crate::quoting::{QuotingEngine, QuotingEngineConfig, ToxicitySettings};
 use crate::restore::{self, RestoredState};
 use crate::risk::{cancel_until_flat, CancelPolicy, FlatOutcome, KillSwitch, RiskLimitsConfig, RiskManager};
 use crate::routing::reconciler::startup_reconcile;
@@ -149,6 +149,7 @@ impl TradingFactory for AppTradingFactory {
             )
             .with_touch_margin_ticks(cfg.quoting.touch_margin_ticks)
             .with_fair_value((&cfg.quoting).into())
+            .with_toxicity(ToxicitySettings::from_config(&cfg.quoting.toxicity, &cfg.signals))
             .run(),
         );
         let risk = build_risk_manager(cfg, &self.bus, state);

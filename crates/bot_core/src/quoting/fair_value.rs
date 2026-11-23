@@ -204,12 +204,15 @@ fn ofi_event(prev: &Touch, cur: &Touch) -> Decimal {
 pub struct FairValue {
     settings: FairValueSettings,
     ofi: OfiTracker,
+    /// Keep the OFI tracker running although `ofi_alpha_bps` is 0 (the
+    /// toxicity layer reads `ofi_norm`, S2-T02).
+    track_ofi: bool,
 }
 
 impl FairValue {
     #[must_use]
     pub fn new(settings: FairValueSettings) -> Self {
-        Self { settings, ofi: OfiTracker::default() }
+        Self { settings, ofi: OfiTracker::default(), track_ofi: false }
     }
 
     #[must_use]
@@ -217,11 +220,23 @@ impl FairValue {
         &self.settings
     }
 
+    /// Keeps the OFI tracker fed even with `ofi_alpha_bps == 0` (the fair
+    /// value itself is unaffected: the shift still uses alpha).
+    pub fn set_track_ofi(&mut self, on: bool) {
+        self.track_ofi = on;
+    }
+
     /// Feeds a lead-venue book update (no-op when OFI is off).
     pub fn on_lead_book(&mut self, book: &Orderbook) {
-        if !self.settings.ofi_alpha_bps.is_zero() {
+        if self.track_ofi || !self.settings.ofi_alpha_bps.is_zero() {
             self.ofi.on_book(book);
         }
+    }
+
+    /// Normalised 1 s lead-venue OFI at `now` (`None` in warm-up or when not tracked).
+    #[must_use]
+    pub fn ofi_norm(&self, now: DateTime<Utc>) -> Option<Decimal> {
+        self.ofi.ofi_norm(now)
     }
 
     /// OFI shift in bps at `now` (0 in warm-up, with alpha 0, or no flow).

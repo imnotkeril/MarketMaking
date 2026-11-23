@@ -103,6 +103,27 @@ quoting:
   # ofi_norm is clipped to +-ofi_clip, and |shift| is capped at ofi_max_shift_bps.
   ofi_clip: "3"
   ofi_max_shift_bps: "0.5"
+  # Toxicity-adaptive spread (S2-T02, formula in quoting/toxicity.rs). Off by
+  # default; per-instance override for the A/B: MM_TOXICITY_ENABLED=true|false.
+  # Both sides widen by factor = 1 + (max_factor - 1) * score, score in [0, 1]
+  # from the 5 s markout EWMA of our fills (0.5), VPIN (0.3), large-print tail
+  # (0.2). When |Binance OFI_norm| and |trade momentum| agree in sign, the side
+  # the flow runs into widens by dir_widen_mult more, held dir_hold_ms, then
+  # restored. A quote never moves inward and the inventory skew is unchanged.
+  toxicity:
+    enabled: false
+    max_factor: 2.0            # 1..=5
+    markout_ewma_alpha: 0.2    # (0, 1]
+    markout_decay_secs: 60     # EWMA half-life with no new fills
+    markout_ref_bps: 2.0       # adverse 5 s markout that saturates the component
+    vpin_bucket_usd: 50000     # USD volume per VPIN bucket
+    vpin_buckets: 20
+    vpin_low: 0.4              # VPIN at/below -> 0
+    vpin_high: 0.8             # VPIN at/above -> full weight
+    dir_ofi_threshold: 1.0     # |ofi_norm| (clipped like ofi_clip)
+    dir_momentum_threshold: 0.5
+    dir_widen_mult: 1.5        # 1..=3, extra widening of the hit side
+    dir_hold_ms: 3000          # hit side stays widened this long, then restored
   # Avellaneda & Stoikov risk-aversion parameter (§18.1 reference).
   risk_aversion_gamma: 0.1
 

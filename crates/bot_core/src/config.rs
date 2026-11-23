@@ -132,6 +132,122 @@ pub struct QuotingConfig {
     /// Hard cap on the OFI shift in bps (|shift| <= this).
     #[serde(default = "default_ofi_max_shift_bps")]
     pub ofi_max_shift_bps: Decimal,
+    /// Toxicity-adaptive spread (S2-T02); default off.
+    #[serde(default)]
+    pub toxicity: ToxicityConfig,
+}
+
+/// `quoting.toxicity` (S2-T02): widens both sides from the markout EWMA, VPIN
+/// and the large-print tail, and the side flow runs into on a directional
+/// signal. Formula in `quoting::toxicity`. Every key is bounded in `validate`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ToxicityConfig {
+    /// Master switch; `false` leaves the quotes exactly as without the feature.
+    pub enabled: bool,
+    /// Upper bound of the both-sides factor (1.0..=5.0); the factor is in `[1, max_factor]`.
+    pub max_factor: f64,
+    /// EWMA weight of a new 5 s markout sample (0 < a <= 1).
+    pub markout_ewma_alpha: f64,
+    /// Half-life of the EWMA while no new fill arrives, seconds.
+    pub markout_decay_secs: f64,
+    /// Adverse 5 s markout (bps) at which the markout component saturates.
+    pub markout_ref_bps: f64,
+    /// Notional of one VPIN volume bucket, USD.
+    pub vpin_bucket_usd: f64,
+    /// Number of buckets averaged into VPIN.
+    pub vpin_buckets: usize,
+    /// VPIN at or below this contributes 0.
+    pub vpin_low: f64,
+    /// VPIN at or above this contributes the full VPIN weight.
+    pub vpin_high: f64,
+    /// |normalised 1 s Binance OFI| needed for a directional trigger.
+    pub dir_ofi_threshold: f64,
+    /// |trade momentum| needed for a directional trigger (same sign as OFI).
+    pub dir_momentum_threshold: f64,
+    /// Extra half-spread multiplier of the hit side (1.0..=3.0).
+    pub dir_widen_mult: f64,
+    /// The hit side stays widened this long after the last trigger, then is restored.
+    pub dir_hold_ms: u64,
+}
+
+impl Default for ToxicityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_factor: 2.0,
+            markout_ewma_alpha: 0.2,
+            markout_decay_secs: 60.0,
+            markout_ref_bps: 2.0,
+            vpin_bucket_usd: 50_000.0,
+            vpin_buckets: 20,
+            vpin_low: 0.4,
+            vpin_high: 0.8,
+            dir_ofi_threshold: 1.0,
+            dir_momentum_threshold: 0.5,
+            dir_widen_mult: 1.5,
+            dir_hold_ms: 3_000,
+        }
+    }
+}
+
+impl ToxicityConfig {
+    /// Parses the `MM_TOXICITY_ENABLED` spelling (`true`/`false`/`1`/`0`).
+    ///
+    /// # Errors
+    /// Returns a [`BotError::ConfigError`] for any other value.
+    pub fn parse_enabled(s: &str) -> Result<bool, BotError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Ok(true),
+            "false" | "0" => Ok(false),
+            other => Err(BotError::ConfigError(format!(
+                "MM_TOXICITY_ENABLED must be true or false, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Bounds of every key (checked even while disabled, so a typo cannot
+    /// wait for the day the switch is flipped).
+    ///
+    /// # Errors
+    /// Returns a [`BotError::ConfigError`] naming the first key out of range.
+    pub fn validate(&self) -> Result<(), BotError> {
+        let bad = |k: &str, r: &str| Err(BotError::ConfigError(format!("quoting.toxicity.{k} must be {r}")));
+        if !(1.0..=5.0).contains(&self.max_factor) {
+            return bad("max_factor", "in 1..=5");
+        }
+        if !(self.markout_ewma_alpha > 0.0 && self.markout_ewma_alpha <= 1.0) {
+            return bad("markout_ewma_alpha", "in (0, 1]");
+        }
+        if !(1.0..=3600.0).contains(&self.markout_decay_secs) {
+            return bad("markout_decay_secs", "in 1..=3600");
+        }
+        if !(0.1..=100.0).contains(&self.markout_ref_bps) {
+            return bad("markout_ref_bps", "in 0.1..=100");
+        }
+        if !(100.0..=100_000_000.0).contains(&self.vpin_bucket_usd) {
+            return bad("vpin_bucket_usd", "in 100..=100000000");
+        }
+        if !(2..=500).contains(&self.vpin_buckets) {
+            return bad("vpin_buckets", "in 2..=500");
+        }
+        if !(self.vpin_low >= 0.0 && self.vpin_low < self.vpin_high && self.vpin_high <= 1.0) {
+            return bad("vpin_low/vpin_high", "0 <= vpin_low < vpin_high <= 1");
+        }
+        if !(self.dir_ofi_threshold > 0.0 && self.dir_ofi_threshold <= 10.0) {
+            return bad("dir_ofi_threshold", "in (0, 10]");
+        }
+        if !(self.dir_momentum_threshold > 0.0 && self.dir_momentum_threshold <= 1.0) {
+            return bad("dir_momentum_threshold", "in (0, 1]");
+        }
+        if !(1.0..=3.0).contains(&self.dir_widen_mult) {
+            return bad("dir_widen_mult", "in 1..=3");
+        }
+        if self.dir_hold_ms > 60_000 {
+            return bad("dir_hold_ms", "in 0..=60000");
+        }
+        Ok(())
+    }
 }
 
 /// `quoting.fair_value`: what the quotes are centred on.
@@ -654,6 +770,10 @@ impl AppConfig {
             std::env::var("MM_FAIR_VALUE").ok().as_deref(),
             std::env::var("MM_OFI_ALPHA_BPS").ok().as_deref(),
         )?;
+        // Per-instance A/B switch (S2-T02): `MM_TOXICITY_ENABLED=true|false`.
+        if let Some(v) = std::env::var("MM_TOXICITY_ENABLED").ok().filter(|v| !v.trim().is_empty()) {
+            cfg.quoting.toxicity.enabled = ToxicityConfig::parse_enabled(&v)?;
+        }
 
         let secrets = Self::load_secrets()?;
         let dev_insecure = std::env::var("MM_DEV_INSECURE").is_ok_and(|v| v == "1");
@@ -796,6 +916,7 @@ impl AppConfig {
                 "risk.order_rate_window_secs must be in 1..=3600".to_string(),
             ));
         }
+        self.quoting.toxicity.validate()?;
         if !(Decimal::ZERO..=Decimal::ONE).contains(&self.quoting.ofi_alpha_bps) {
             return Err(BotError::ConfigError(
                 "quoting.ofi_alpha_bps must be in 0..=1".to_string(),
@@ -1299,5 +1420,73 @@ reconciler:
         assert_eq!(cfg.quoting.fair_value, FairValueMode::Microprice);
         assert!(cfg.apply_fair_value_override(Some("vwap"), None).is_err());
         assert!(cfg.apply_fair_value_override(None, Some("abc")).is_err());
+    }
+
+    #[test]
+    fn toxicity_defaults_off_and_yaml_keys_load() {
+        set_env();
+        let file = TempFile::new(VALID_YAML);
+        let cfg = AppConfig::load_from(&file.path).expect("load config");
+        assert!(!cfg.quoting.toxicity.enabled);
+        assert!((cfg.quoting.toxicity.max_factor - 2.0).abs() < 1e-12);
+
+        let yaml = VALID_YAML.replace(
+            "risk_aversion_gamma: 0.1
+",
+            "risk_aversion_gamma: 0.1
+  toxicity:
+    enabled: true
+    max_factor: 3.0
+    dir_hold_ms: 1500
+",
+        );
+        let file = TempFile::new(&yaml);
+        let cfg = AppConfig::load_from(&file.path).expect("load config");
+        assert!(cfg.quoting.toxicity.enabled);
+        assert!((cfg.quoting.toxicity.max_factor - 3.0).abs() < 1e-12);
+        assert_eq!(cfg.quoting.toxicity.dir_hold_ms, 1500);
+        assert_eq!(cfg.quoting.toxicity.vpin_buckets, 20, "unset keys keep defaults");
+    }
+
+    #[test]
+    fn toxicity_bounds_are_validated_even_when_disabled() {
+        for (extra, msg) in [
+            ("max_factor: 0.9", "max_factor"),
+            ("max_factor: 5.1", "max_factor"),
+            ("markout_ewma_alpha: 0", "markout_ewma_alpha"),
+            ("markout_ewma_alpha: 1.5", "markout_ewma_alpha"),
+            ("markout_decay_secs: 0.5", "markout_decay_secs"),
+            ("markout_ref_bps: 0", "markout_ref_bps"),
+            ("vpin_bucket_usd: 10", "vpin_bucket_usd"),
+            ("vpin_buckets: 1", "vpin_buckets"),
+            ("vpin_low: 0.9", "vpin_low/vpin_high"),
+            ("vpin_high: 1.1", "vpin_low/vpin_high"),
+            ("dir_ofi_threshold: 0", "dir_ofi_threshold"),
+            ("dir_momentum_threshold: 1.5", "dir_momentum_threshold"),
+            ("dir_widen_mult: 0.5", "dir_widen_mult"),
+            ("dir_widen_mult: 3.5", "dir_widen_mult"),
+            ("dir_hold_ms: 60001", "dir_hold_ms"),
+        ] {
+            let yaml = VALID_YAML.replace(
+                "risk_aversion_gamma: 0.1
+",
+                &format!("risk_aversion_gamma: 0.1
+  toxicity:
+    {extra}
+"),
+            );
+            let err = load_err(&yaml);
+            assert!(err.contains(&format!("quoting.toxicity.{msg}")), "{extra}: {err}");
+        }
+    }
+
+    #[test]
+    fn toxicity_env_switch_parses_booleans_and_rejects_garbage() {
+        assert!(ToxicityConfig::parse_enabled("true").unwrap());
+        assert!(ToxicityConfig::parse_enabled(" TRUE ").unwrap());
+        assert!(ToxicityConfig::parse_enabled("1").unwrap());
+        assert!(!ToxicityConfig::parse_enabled("false").unwrap());
+        assert!(!ToxicityConfig::parse_enabled("0").unwrap());
+        assert!(ToxicityConfig::parse_enabled("yes").is_err());
     }
 }

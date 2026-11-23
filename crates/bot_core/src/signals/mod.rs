@@ -9,6 +9,7 @@ pub mod cumulative_delta;
 pub mod large_print;
 pub mod order_flow_imbalance;
 pub mod trade_momentum;
+pub mod vpin;
 pub mod vol_acceleration;
 
 use shared_core::types::{Orderbook, SignalState, Trade};

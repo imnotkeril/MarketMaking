@@ -40,6 +40,7 @@ use super::fair_value::{FairValue, FairValueSettings};
 use super::sizer::quote_size;
 use super::skew::{inventory_skew_bps, skewed_quotes};
 use super::spread::effective_spread;
+use super::toxicity::{ToxicitySettings, ToxicityState};
 
 /// Lead venue for the fair value (microprice and OFI come from its book).
 const LEAD_VENUE: Venue = Venue::Binance;
@@ -234,6 +235,11 @@ pub struct QuotingEngine {
     /// Fair-value reference (S2-T03): microprice offset and OFI shift of the
     /// lead venue's book. Default = plain mid, no shift.
     fair_value: FairValue,
+    /// Toxicity-adaptive spread (S2-T02); inert unless enabled.
+    toxicity: ToxicityState,
+    /// Half-spread multipliers `(bid, ask)` of the current cycle; exactly
+    /// `(1, 1)` while the feature is off, which skips every adjustment.
+    tox_mults: (Decimal, Decimal),
 }
 
 impl QuotingEngine {
@@ -256,7 +262,25 @@ impl QuotingEngine {
             sent_ids: HashMap::new(),
             touch_margin_ticks: 1,
             fair_value: FairValue::new(FairValueSettings::default()),
+            toxicity: ToxicityState::new(ToxicitySettings::default()),
+            tox_mults: (Decimal::ONE, Decimal::ONE),
         }
+    }
+
+    /// Sets `quoting.toxicity` (S2-T02). Disabled settings change nothing.
+    #[must_use]
+    pub fn with_toxicity(mut self, settings: ToxicitySettings) -> Self {
+        if settings.enabled {
+            info!(
+                max_factor = settings.max_factor,
+                dir_widen_mult = settings.dir_widen_mult,
+                dir_hold_ms = settings.dir_hold_ms,
+                "toxicity-adaptive spread active"
+            );
+            self.fair_value.set_track_ofi(true);
+        }
+        self.toxicity = ToxicityState::new(settings);
+        self
     }
 
     /// Sets `quoting.fair_value` / `ofi_*` (S2-T03).
@@ -312,6 +336,8 @@ impl QuotingEngine {
         let mut position_rx = self.bus.subscribe_positions();
         let mut fill_rx = self.bus.subscribe_fills();
         let mut reject_rx = self.bus.subscribe_place_rejects();
+        let mut trade_rx = self.bus.subscribe_trades();
+        let tox_on = self.toxicity.enabled();
 
         let mut ticker = tokio::time::interval(Duration::from_millis(self.cfg.quoting.cycle_interval_ms));
 
@@ -341,6 +367,11 @@ impl QuotingEngine {
                 Ok(reject) = reject_rx.recv() => {
                     self.on_place_reject(&reject);
                 }
+                Ok(trade) = trade_rx.recv(), if tox_on => {
+                    if trade.venue == LEAD_VENUE {
+                        self.toxicity.on_trade(&trade, Utc::now());
+                    }
+                }
             }
         }
     }
@@ -367,6 +398,7 @@ impl QuotingEngine {
 
     /// A filled side is no longer resting; the next cycle re-places it.
     fn on_fill(&mut self, fill: &Fill) {
+        self.toxicity.on_fill(fill.side, fill.price, Utc::now());
         if let Some(r) = self.resting.get_mut(&fill.venue) {
             match fill.side {
                 Side::Buy => r.bid = None,
@@ -386,9 +418,28 @@ impl QuotingEngine {
         }
 
         let now = Utc::now();
+        self.refresh_toxicity(now);
         for venue in Venue::ALL {
             self.quote_venue(venue, now).await;
         }
+    }
+
+    /// Recomputes the toxicity multipliers once per cycle (S2-T02): takes the
+    /// 5 s markouts that came due, then evaluates factor and hit side.
+    fn refresh_toxicity(&mut self, now: DateTime<Utc>) {
+        if !self.toxicity.enabled() {
+            return;
+        }
+        let mid = self.aggregated_mid(now);
+        self.toxicity.poll_markouts(now, mid);
+        let ofi = self.fair_value.ofi_norm(now).map(shared_core::math::to_f64);
+        let view = self.toxicity.evaluate(now, ofi);
+        let dec = |m: f64| Decimal::try_from(m).map_or(Decimal::ONE, |d| d.max(Decimal::ONE));
+        let mults = (dec(view.bid_mult), dec(view.ask_mult));
+        if mults != self.tox_mults {
+            debug!(factor = view.factor, score = view.score, hit = ?view.hit_side, bid_mult = %mults.0, ask_mult = %mults.1, "toxicity multipliers changed");
+        }
+        self.tox_mults = mults;
     }
 
     /// Mean of the venues' mids whose book is fresh at `now` (same definition
@@ -446,7 +497,15 @@ impl QuotingEngine {
         // Only the centre moves (S2-T03): spread, skew and size stay on `mid`,
         // and the touch clamps below bound the result as before.
         let fair = self.fair_value.fair(mid, self.fresh_lead_book(now), now);
-        let (desired_bid, desired_ask) = skewed_quotes(fair, half_spread, skew_bps);
+        let (mut desired_bid, mut desired_ask) = skewed_quotes(fair, half_spread, skew_bps);
+        // Toxicity widening (S2-T02): sides only move away from the fair value.
+        let (bid_mult, ask_mult) = self.tox_mults;
+        if bid_mult > Decimal::ONE {
+            desired_bid -= half_spread * (bid_mult - Decimal::ONE);
+        }
+        if ask_mult > Decimal::ONE {
+            desired_ask += half_spread * (ask_mult - Decimal::ONE);
+        }
         // Post-only never crosses the touch: when |skew| exceeds the half
         // spread, join the best bid/ask instead of resting through it.
         let desired_bid = desired_bid.min(best_bid.price);
@@ -472,6 +531,16 @@ impl QuotingEngine {
                 || r.ask.is_some_and(|a| a - margin <= best_bid.price);
             if crossing {
                 plan = Some((r.bid.unwrap_or(desired_bid), r.ask.unwrap_or(desired_ask)));
+            }
+        }
+        // `plan_requote` leaves a passive side where it rests; a widened side
+        // must move out at once (restoring is the normal "fell behind" rule).
+        if let Some(r) = resting.as_ref() {
+            let force_bid = bid_mult > Decimal::ONE && r.bid.is_some_and(|b| b > desired_bid + input.threshold);
+            let force_ask = ask_mult > Decimal::ONE && r.ask.is_some_and(|a| a < desired_ask - input.threshold);
+            if force_bid || force_ask {
+                let (kb, ka) = plan.unwrap_or((r.bid.unwrap_or(desired_bid), r.ask.unwrap_or(desired_ask)));
+                plan = Some((if force_bid { desired_bid } else { kb }, if force_ask { desired_ask } else { ka }));
             }
         }
         let (bid, ask) = if let Some((bid, ask)) = plan {
@@ -1234,5 +1303,153 @@ mod tests {
         engine.quote_venue(Venue::Coinbase, now).await;
         let q = quote_rx.try_recv().expect("quote sent");
         assert_eq!((q.bid, q.ask), (dec!(1999), dec!(2001)));
+    }
+
+    // ---- S2-T02: toxicity-adaptive spread ----
+
+    fn tox_on() -> ToxicitySettings {
+        ToxicitySettings { enabled: true, ..ToxicitySettings::default() }
+    }
+
+    fn flow_trade(side: Side) -> shared_core::types::Trade {
+        shared_core::types::Trade {
+            trade_id: "t".to_string(),
+            venue: Venue::Binance,
+            side,
+            size: dec!(0.1),
+            price: dec!(2000),
+            timestamp: Utc::now(),
+            is_our_fill: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn toxicity_off_leaves_quotes_and_orders_identical() {
+        let now = Utc::now();
+        let book = orderbook(Venue::Binance, dec!(2000), now);
+        let run = |engine: QuotingEngine, book: Orderbook| async move {
+            let mut engine = engine;
+            engine.on_orderbook(book);
+            let mut quote_rx = engine.bus.subscribe_quotes();
+            // heavy buy flow and a fill must not matter while disabled
+            for _ in 0..30 {
+                engine.toxicity.on_trade(&flow_trade(Side::Buy), now);
+            }
+            engine.refresh_toxicity(now);
+            engine.quote_venue(Venue::Binance, now).await;
+            let q = quote_rx.try_recv().expect("quote");
+            (q.bid, q.ask, q.bid_size, engine.tox_mults)
+        };
+        let (bus, mut rx_a, _p) = Bus::new();
+        let a = run(QuotingEngine::new(bus, cfg()), book.clone()).await;
+        let (bus, mut rx_b, _p) = Bus::new();
+        let b = run(QuotingEngine::new(bus, cfg()).with_toxicity(ToxicitySettings::default()), book).await;
+        assert_eq!(a, b);
+        assert_eq!((a.0, a.1), (dec!(1999), dec!(2001)));
+        assert_eq!(a.3, (Decimal::ONE, Decimal::ONE));
+        let (pa, pb) = (drain_places(&mut rx_a), drain_places(&mut rx_b));
+        assert_eq!(pa.len(), 2);
+        assert_eq!(
+            pa.iter().map(|p| (p.side, p.price, p.size)).collect::<Vec<_>>(),
+            pb.iter().map(|p| (p.side, p.price, p.size)).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn both_side_widening_moves_each_quote_away_from_fair_value() {
+        let now = Utc::now();
+        let (bus, _rx, _p) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg());
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), now));
+        engine.tox_mults = (dec!(1.5), dec!(1.5)); // half-spread 1.0 -> 1.5
+        let (bid, ask) = quote_bid_ask(&mut engine, now).await;
+        assert_eq!((bid, ask), (dec!(1998.5), dec!(2001.5)));
+    }
+
+    #[tokio::test]
+    async fn asymmetric_widening_moves_only_the_hit_side() {
+        let now = Utc::now();
+        let (bus, _rx, _p) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg());
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), now));
+        engine.tox_mults = (Decimal::ONE, dec!(2));
+        assert_eq!(quote_bid_ask(&mut engine, now).await, (dec!(1999), dec!(2002)));
+
+        let (bus, _rx, _p) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg());
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), now));
+        engine.tox_mults = (dec!(2), Decimal::ONE);
+        assert_eq!(quote_bid_ask(&mut engine, now).await, (dec!(1998), dec!(2001)));
+    }
+
+    #[tokio::test]
+    async fn widening_keeps_inventory_skew_and_never_goes_inside_the_touch() {
+        let now = Utc::now();
+        let (bus, _rx, _p) = Bus::new();
+        let mut plain = QuotingEngine::new(bus, cfg());
+        plain.net_base = dec!(0.1); // 5% of the limit: skew 1.25 bps = 0.25
+        plain.on_orderbook(orderbook(Venue::Binance, dec!(2000), now));
+        let (pb, pa) = quote_bid_ask(&mut plain, now).await;
+
+        let (bus, _rx, _p) = Bus::new();
+        let mut wide = QuotingEngine::new(bus, cfg());
+        wide.net_base = dec!(0.1);
+        wide.on_orderbook(orderbook(Venue::Binance, dec!(2000), now));
+        wide.tox_mults = (dec!(2), dec!(2));
+        let (wb, wa) = quote_bid_ask(&mut wide, now).await;
+        assert!(wb <= pb && wa >= pa, "never narrower: ({wb},{wa}) vs ({pb},{pa})");
+        assert_eq!((pb - wb, wa - pa), (dec!(1), dec!(1)), "one extra half-spread per side, skew intact");
+        assert!(wb <= dec!(1999.5) && wa >= dec!(2000.5), "never inside the touch");
+    }
+
+    #[tokio::test]
+    async fn a_resting_side_is_moved_out_when_widened_and_back_when_restored() {
+        let now = Utc::now();
+        let (bus, mut rx, _p) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg());
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), now));
+        engine.quote_venue(Venue::Binance, now).await;
+        let first = drain_places(&mut rx);
+        assert_eq!(first.iter().map(|p| p.price).collect::<Vec<_>>(), vec![dec!(1999), dec!(2001)]);
+
+        // same market, widened: the passive rule alone would keep the old prices
+        engine.tox_mults = (dec!(1.5), dec!(1.5));
+        engine.quote_venue(Venue::Binance, now).await;
+        let wide = drain_places(&mut rx);
+        assert_eq!(wide.iter().map(|p| p.price).collect::<Vec<_>>(), vec![dec!(1998.5), dec!(2001.5)]);
+
+        // restored: the quotes come back to the normal spread
+        engine.tox_mults = (Decimal::ONE, Decimal::ONE);
+        engine.quote_venue(Venue::Binance, now).await;
+        let back = drain_places(&mut rx);
+        assert_eq!(back.iter().map(|p| p.price).collect::<Vec<_>>(), vec![dec!(1999), dec!(2001)]);
+    }
+
+    #[tokio::test]
+    async fn directional_flow_widens_the_ask_via_the_engine_cycle_then_restores() {
+        let now = Utc::now();
+        let (bus, _rx, _p) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg()).with_toxicity(tox_on());
+        // 31 s of a steady touch (depth 5), then a bid-side surge: OFI_norm >> threshold.
+        let mut ms = 31_000;
+        while ms > 0 {
+            let ts = now - chrono::Duration::milliseconds(ms);
+            engine.on_orderbook(touch_book(Venue::Binance, (dec!(1999.5), dec!(5)), (dec!(2000.5), dec!(5)), ts));
+            ms -= 250;
+        }
+        engine.on_orderbook(touch_book(Venue::Binance, (dec!(1999.5), dec!(500)), (dec!(2000.5), dec!(5)), now));
+        for _ in 0..20 {
+            engine.toxicity.on_trade(&flow_trade(Side::Buy), now);
+        }
+        engine.refresh_toxicity(now);
+        assert_eq!(engine.tox_mults.0, Decimal::ONE);
+        assert_eq!(engine.tox_mults.1, dec!(1.5));
+        assert_eq!(quote_bid_ask(&mut engine, now).await, (dec!(1999), dec!(2001.5)));
+
+        // flow gone and the 3 s hold over: restored
+        let later = now + chrono::Duration::milliseconds(4_000);
+        engine.on_orderbook(touch_book(Venue::Binance, (dec!(1999.5), dec!(5)), (dec!(2000.5), dec!(5)), later));
+        engine.refresh_toxicity(later);
+        assert_eq!(engine.tox_mults, (Decimal::ONE, Decimal::ONE));
     }
 }
