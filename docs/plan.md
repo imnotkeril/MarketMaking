@@ -286,3 +286,36 @@ Run in order; `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . 
   owner: devops + tech-writer · model: sonnet · owns: README.md, docs/img/, community files, CHANGELOG.md
   uses: [skill:repo-polish, skill:verification-before-completion]
   check: `node E:/Main/Dev/coding-brain/scripts/repo-audit.mjs --project .` 0 FAIL
+
+## Sprint S1 (2026-11-23) - measure first (docs/PROPOSALS.md section 7)
+Chosen by the orchestrator: the owner was away and asked agents to proceed; order follows PROPOSALS section 7. F-01/O-07 (Telegram) left out: needs the owner's bot token. U-10 and B-01 next sprint.
+
+- [ ] S1-O05 · DEVOPS · `cargo update` for the semver-compatible RustSec fixes (quinn-proto, quinn-udp, rustls, rustls-webpki, url, webpki-roots, tokio, anyhow, event-listener, crossbeam-epoch); `cargo tree -i` for pyo3/rsa/rkyv/libsqlite3-sys and disable unused sqlx/optional features if that removes them; record before/after `cargo audit` in docs/RELEASE.md G-2.
+  owner: devops · model: sonnet · owns: Cargo.lock, Cargo.toml (features only), crates/*/Cargo.toml (features only), docs/RELEASE.md
+  uses: [skill:verification-before-completion]
+  check: cargo audit (docker) vuln count lower, cargo test --workspace + clippy -D green on host 1.96
+- [ ] S1-B05 · BE · Per-fill realized P&L (B-05): `fill.pnl = Some(realized_delta)` from the position tracker before persist/broadcast; restore keeps real `mid_at_fill`; idempotent backfill SQL/script recomputing `fills.pnl` FIFO per symbol for existing rows (run on the live DB only after a pg_dump).
+  owner: backend-dev · model: sonnet · depends: S1-O05
+  owns: crates/bot_core/src/routing/**, crates/bot_core/src/risk/**, crates/bot_core/src/restore.rs, crates/bot_core/src/persistence/**, crates/shared_core/src/venues/paper.rs, scripts/backfill_fill_pnl.sql
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: failing test first (fill persisted with pnl None) then green; cargo test/clippy -D; live: new fills have non-null pnl, Analytics win rate non-zero
+- [ ] S1-F05 · BE+FE · Markouts and attribution (F-05): carry `mid_at_quote` on orders/fills; background job writes `fill_markouts` (+1/5/30/60 s from aggregated mid); attribution edge / adverse (markout 5 s - edge) / inventory / fees; REST + WS fields (serializers.rs <-> types/index.ts in sync); P&L waterfall uses it; markout curve panel on Microstructure; adverse-share KPI vs 10 % goal.
+  owner: backend-dev then frontend-dev · model: sonnet · depends: S1-B05
+  owns: migrations/2026*013*, crates/bot_core/src/**(markout module), crates/dashboard_api/src/**, dashboard/components/pnl/**, dashboard/components/microstructure/**, dashboard/types/index.ts
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: unit tests for markout math and attribution sum == net; cargo test/clippy; tsc/lint/build; screenshots pnl + microstructure 1440
+- [ ] S1-O08 · DEVOPS · Data lifecycle (O-08): Timescale compression (1 day) + retention (order_events 30 d, signals 30 d, alerts 90 d, fills kept) as an idempotent migration; skip zero-order CANCEL rows (R-32); daily pg_dump -Fc backup service/script keeping 7 + RUNBOOK lines.
+  owner: devops · model: sonnet · depends: S1-F05
+  owns: migrations/2026*014*, docker-compose.yml (backup service), scripts/backup*, docs/RUNBOOK.md, crates/bot_core/src/routing/router.rs (R-32 only)
+  uses: [skill:verification-before-completion]
+  check: migration applied twice no error; timescaledb_information.jobs shows policies; backup file produced and listed; cargo test green
+- [ ] S1-F13 · BE · Market-data recorder (F-13): trades + top-20 book snapshot per venue every 250 ms into hypertables with compression/retention (30 d); batched writer off the trading path; measure MB/hour and record in ARCHITECTURE.
+  owner: backend-dev · model: sonnet · depends: S1-O08
+  owns: migrations/2026*015*, crates/bot_core/src/persistence/**, crates/bot_core/src/market_data/** (tap only), crates/bot_core/src/main.rs (spawn), docs/ARCHITECTURE.md
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: writer unit test (batching, back-pressure drops not blocks); live: rows grow for 3 venues; quote cycle unaffected
+- [ ] S1-U08 · FE · Halted/paused state UX (U-08) + empty/warm-up states (U-01): red HALTED dot, full-width banner (reason, UTC time, Clear kill), PAUSE/KILL disabled while killed, quoting panels greyed; amber PAUSED banner with Resume; KPI "-" with "needs >= N fills" below sample; Print Chart/heatmap warm-up label.
+  owner: frontend-dev · model: sonnet · depends: -
+  owns: dashboard/components/layout/**, dashboard/components/ui/EmptyState.tsx, dashboard/components/analytics/**, dashboard/components/charts/** (warm-up label only), dashboard/lib/format.ts
+  uses: [skill:verification-before-completion]
+  check: tsc/lint/build; screenshots 1440 + 375 of running, paused and halted (real kill drill on the ETH paper bot, then clear-kill, both halted:false after) in docs/review/shots/s1-*.png
