@@ -53,9 +53,9 @@ services:
       MM_DEV_INSECURE: ${MM_DEV_INSECURE:-}
       # Clock-drift kill threshold in ms; empty = bot default (30000).
       MM_MAX_CLOCK_DRIFT_MS: ${MM_MAX_CLOCK_DRIFT_MS:-}
-      # S2-T03 A/B (ETH instance only; bot-btc keeps the config.yaml defaults = mid control).
-      MM_FAIR_VALUE: ${MM_FAIR_VALUE:-microprice}
-      MM_OFI_ALPHA_BPS: ${MM_OFI_ALPHA_BPS:-0.10}
+      # S2-T03 swapped A/B: ETH = mid control, bot-btc = microprice + OFI.
+      MM_FAIR_VALUE: ${MM_FAIR_VALUE:-mid}
+      MM_OFI_ALPHA_BPS: ${MM_OFI_ALPHA_BPS:-0}
     # Mount config read-only so pair/threshold changes only need a restart
     # (not an image rebuild).
     volumes:
@@ -100,6 +100,9 @@ services:
       MM_SYMBOL: "BTC/USDT"
       # S2-T02 paper A/B switch for this instance only (default off).
       MM_TOXICITY_ENABLED: ${MM_BTC_TOXICITY_ENABLED:-false}
+      # S2-T03 swapped A/B: this instance runs microprice + OFI 0.10.
+      MM_FAIR_VALUE: ${MM_BTC_FAIR_VALUE:-microprice}
+      MM_OFI_ALPHA_BPS: ${MM_BTC_OFI_ALPHA_BPS:-0.10}
     volumes:
       - ./config:/app/config:ro
     ports:
