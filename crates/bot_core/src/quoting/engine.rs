@@ -207,6 +207,39 @@ pub fn round_to_tick(bid: Decimal, ask: Decimal, tick: Decimal) -> (Decimal, Dec
     ((bid / tick).floor() * tick, (ask / tick).ceil() * tick)
 }
 
+/// Smallest size step visible in the top of `book` (same rule as
+/// [`touch_tick`], on level sizes): venue sizes sit on the lot grid, so this is
+/// always a whole multiple of the venue lot step.
+#[must_use]
+pub fn book_lot_step(book: &Orderbook) -> Decimal {
+    let scale = book
+        .bids
+        .iter()
+        .take(5)
+        .chain(book.asks.iter().take(5))
+        .map(|l| l.size.normalize().scale())
+        .max()
+        .unwrap_or(0);
+    Decimal::new(1, scale)
+}
+
+/// Rounds a quote size down to `step`. The step is estimated from the book and
+/// can be coarser than the venue lot (a book showing only whole sizes says 1),
+/// so a rounding that would cut more than 1% of the size is not trusted and the
+/// size is returned unchanged: rounding never grows a quote or shrinks it much.
+#[must_use]
+pub fn round_size_to_step(size: Decimal, step: Decimal) -> Decimal {
+    if step <= Decimal::ZERO || size <= Decimal::ZERO {
+        return size;
+    }
+    let rounded = (size / step).floor() * step;
+    if rounded < size * Decimal::new(99, 2) {
+        size
+    } else {
+        rounded
+    }
+}
+
 /// Smallest price step visible in the top of `book`: `10^-s` for the finest
 /// scale `s` among the best five levels per side (trailing zeros ignored).
 #[must_use]
@@ -630,6 +663,11 @@ impl QuotingEngine {
     }
 
     /// Quotes a single venue, or cancels it if data is missing/stale.
+    /// Quote size in base units before lot rounding (notional x regime mult).
+    fn raw_quote_size(&self, mid: Decimal) -> Decimal {
+        quote_size(self.cfg.quote_notional_usd(), mid, self.regime.size_mult)
+    }
+
     async fn quote_venue(&mut self, venue: Venue, now: chrono::DateTime<Utc>) {
         let Some(orderbook) = self.orderbooks.get(&venue) else {
             self.handle_stale(venue, u64::MAX).await;
@@ -686,7 +724,7 @@ impl QuotingEngine {
         // spread, join the best bid/ask instead of resting through it.
         let desired_bid = desired_bid.min(best_bid.price);
         let desired_ask = desired_ask.max(best_ask.price);
-        let size = quote_size(self.cfg.quote_notional_usd(), mid, self.regime.size_mult);
+        let size = round_size_to_step(self.raw_quote_size(mid), book_lot_step(orderbook));
         let input = RequoteInput {
             desired_bid,
             desired_ask,
@@ -1423,6 +1461,19 @@ mod tests {
         assert_eq!(round_to_tick(dec!(1.2345), dec!(1.2355), Decimal::ZERO), (dec!(1.2345), dec!(1.2355)));
     }
 
+    #[test]
+    fn should_round_the_size_down_to_the_book_lot_step() {
+        let now = Utc::now();
+        let mut b = book(dec!(1999.5), dec!(2000.5), now);
+        b.bids[0].size = dec!(1.2345);
+        assert_eq!(book_lot_step(&b), dec!(0.0001));
+        assert_eq!(round_size_to_step(dec!(0.24999918273645), dec!(0.0001)), dec!(0.2499));
+        // a coarse estimated step would cut >1% (0.25 -> 0 at step 1): left as is
+        assert_eq!(round_size_to_step(dec!(0.25), dec!(1)), dec!(0.25));
+        assert_eq!(round_size_to_step(dec!(0.25), dec!(0.1)), dec!(0.25));
+        assert_eq!(round_size_to_step(dec!(0.5), Decimal::ZERO), dec!(0.5));
+    }
+
     #[tokio::test]
     async fn should_send_quote_prices_on_the_book_tick_grid() {
         let (bus, mut order_cmd_rx, _fill_persist_rx) = Bus::new();
@@ -1430,11 +1481,13 @@ mod tests {
         let now = Utc::now();
         engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(1800.5), now));
         let tick = touch_tick(&engine.orderbooks[&Venue::Binance]);
+        let lot = book_lot_step(&engine.orderbooks[&Venue::Binance]);
         engine.quote_venue(Venue::Binance, now).await;
         let mut placed = 0;
         while let Ok(cmd) = order_cmd_rx.try_recv() {
             if let OrderCmd::Place(p) = cmd {
                 assert_eq!(p.price % tick, Decimal::ZERO, "{} not on the {tick} grid", p.price);
+                assert!(p.size > Decimal::ZERO && p.size <= dec!(1), "size {} vs lot {lot}", p.size);
                 placed += 1;
             }
         }
