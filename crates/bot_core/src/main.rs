@@ -19,6 +19,7 @@ use bot_core::persistence::order_events::{OrderEventSink, PgOrderEventSink};
 use bot_core::persistence::repositories::risk_state;
 use bot_core::persistence::PersistenceWriter;
 use bot_core::regime::features::SignalFeatures;
+use bot_core::regime::debounce::RegimeDebouncer;
 use bot_core::regime::{build_classifier, Classifier};
 use bot_core::restore::{self, RestoredState};
 use bot_core::risk::manager::RiskBaselines;
@@ -438,13 +439,14 @@ fn spawn_signal_and_regime(cfg: &AppConfig, bus: &Bus, classifier: Box<dyn Class
         cfg.signals.large_print_tail_window_secs,
         cfg.signals.large_print_tail_threshold,
     );
+    let regime_confirm_ticks = cfg.regime.confirm_ticks;
     let bus = bus.clone();
     tokio::spawn(async move {
         let mut trade_rx = bus.subscribe_trades();
         let mut orderbook_rx = bus.subscribe_orderbook();
         let mut regime_timer = tokio::time::interval(Duration::from_millis(REGIME_INTERVAL_MS));
         let mut latest_signal: Option<shared_core::types::SignalState> = None;
-        let mut last_regime: Option<shared_core::types::Regime> = None;
+        let mut debouncer = RegimeDebouncer::new(regime_confirm_ticks);
 
         loop {
             if bus.is_shutdown() {
@@ -467,9 +469,7 @@ fn spawn_signal_and_regime(cfg: &AppConfig, bus: &Bus, classifier: Box<dyn Class
                             engine.realized_vol(),
                             CUM_DELTA_NORMALIZATION,
                         );
-                        let state = classifier.classify(&features);
-                        let changed = last_regime != Some(state.regime);
-                        last_regime = Some(state.regime);
+                        let (state, changed) = debouncer.update(classifier.classify(&features));
                         // Publish every second; aggregator/dashboard treat
                         // it as a refresh, regime *changes* get an alert.
                         if changed {

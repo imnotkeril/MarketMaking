@@ -73,6 +73,9 @@ regime:
   # Confidence heuristic: distance-from-threshold normalized to [0.5, 1.0].
   min_confidence: 0.5
   max_confidence: 1.0
+  # A new regime must be classified on this many consecutive 1 s ticks before
+  # it is published (stops threshold flapping); CHAOTIC escalation is immediate.
+  confirm_ticks: 5
   # Regime multiplier table (§5.3).
   multipliers:
     ranging:  { spread_mult: 1.0, size_mult: 1.0 }

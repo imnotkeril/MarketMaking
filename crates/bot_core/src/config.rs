@@ -98,6 +98,14 @@ pub struct RegimeConfig {
     /// is used; otherwise the rule-based fallback (§5.3). Defaults to `None`.
     #[serde(default)]
     pub model_path: Option<String>,
+    /// Consecutive classifier ticks (1 s each) a new regime must hold before
+    /// it is published; CHAOTIC escalation is immediate. 0/1 = off.
+    #[serde(default = "default_regime_confirm_ticks")]
+    pub confirm_ticks: u32,
+}
+
+fn default_regime_confirm_ticks() -> u32 {
+    5
 }
 
 #[derive(Debug, Clone, Deserialize)]
