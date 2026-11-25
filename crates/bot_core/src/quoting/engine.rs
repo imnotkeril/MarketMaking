@@ -197,6 +197,16 @@ pub fn clamp_to_touch_margin(
     (bid, ask)
 }
 
+/// Puts a quote on the price grid: the bid rounds down and the ask up, so
+/// rounding only ever moves a side away from the touch. `tick <= 0` is a no-op.
+#[must_use]
+pub fn round_to_tick(bid: Decimal, ask: Decimal, tick: Decimal) -> (Decimal, Decimal) {
+    if tick <= Decimal::ZERO {
+        return (bid, ask);
+    }
+    ((bid / tick).floor() * tick, (ask / tick).ceil() * tick)
+}
+
 /// Smallest price step visible in the top of `book`: `10^-s` for the finest
 /// scale `s` among the best five levels per side (trailing zeros ignored).
 #[must_use]
@@ -712,6 +722,9 @@ impl QuotingEngine {
         let (bid, ask) = if let Some((bid, ask)) = plan {
             // Final clamp on what is actually sent (held sides included).
             let (bid, ask) = clamp_to_touch_margin(bid, ask, best_bid.price, best_ask.price, margin);
+            // Venues reject off-grid prices; the book's finest visible step is
+            // always a multiple of the venue tick, so this stays valid.
+            let (bid, ask) = round_to_tick(bid, ask, touch_tick(orderbook));
             let mid_at_quote = self.aggregated_mid(now).unwrap_or(mid);
             let action = self.repost_action(venue, resting.as_ref(), (bid, ask), now);
             if let Some(sides) = action {
@@ -1399,6 +1412,36 @@ mod tests {
     }
 
     #[test]
+    fn should_round_the_bid_down_and_the_ask_up_to_the_tick() {
+        let (bid, ask) = round_to_tick(dec!(61535.428336123456789), dec!(61560.000000000000001), dec!(0.01));
+        assert_eq!((bid, ask), (dec!(61535.42), dec!(61560.01)));
+        // already on the grid: unchanged
+        assert_eq!(round_to_tick(dec!(2000.10), dec!(2000.30), dec!(0.1)), (dec!(2000.1), dec!(2000.3)));
+        // whole-dollar tick
+        assert_eq!(round_to_tick(dec!(60000.9), dec!(60001.1), dec!(1)), (dec!(60000), dec!(60002)));
+        // a non-positive tick is a no-op
+        assert_eq!(round_to_tick(dec!(1.2345), dec!(1.2355), Decimal::ZERO), (dec!(1.2345), dec!(1.2355)));
+    }
+
+    #[tokio::test]
+    async fn should_send_quote_prices_on_the_book_tick_grid() {
+        let (bus, mut order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg());
+        let now = Utc::now();
+        engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(1800.5), now));
+        let tick = touch_tick(&engine.orderbooks[&Venue::Binance]);
+        engine.quote_venue(Venue::Binance, now).await;
+        let mut placed = 0;
+        while let Ok(cmd) = order_cmd_rx.try_recv() {
+            if let OrderCmd::Place(p) = cmd {
+                assert_eq!(p.price % tick, Decimal::ZERO, "{} not on the {tick} grid", p.price);
+                placed += 1;
+            }
+        }
+        assert_eq!(placed, 2);
+    }
+
+    #[test]
     fn clamp_with_margin_keeps_both_sides_a_margin_off_the_opposite_touch() {
         let (bb, ba, tick) = (dec!(1999.5), dec!(2000.5), dec!(0.1));
         // A bid one tick under the ask is within the margin: join the bid instead.
@@ -1651,8 +1694,10 @@ mod tests {
         let mut engine = QuotingEngine::new(bus, cfg()).with_fair_value(settings);
         engine.on_orderbook(book.clone());
         let (bid, ask) = quote_bid_ask(&mut engine, now).await;
-        assert_eq!((bid, ask), (dec!(1998.75), dec!(2000.75)));
-        assert_eq!(ask - bid, dec!(2), "spread unchanged");
+        // raw 1998.75 / 2000.75 on the book's 0.1 grid: bid down, ask up,
+        // centre still the microprice
+        assert_eq!((bid, ask), (dec!(1998.7), dec!(2000.8)));
+        assert_eq!((bid + ask) / dec!(2), dec!(1999.75), "centred on the microprice");
 
         // default (mid) with the same book: centred on 2000
         let (bus, _rx, _p) = Bus::new();
