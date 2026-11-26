@@ -16,7 +16,13 @@ for v in "$from" "$to"; do
     exit 2
   fi
 done
-docker compose exec -T timescaledb sh -c 'psql -U "$POSTGRES_USER" -d "${POSTGRES_DB:-$POSTGRES_USER}" -v ON_ERROR_STOP=1' <<SQL
+# Optional AB_DB=<database> reads a multi-variant A/B database instead of the main one.
+db="${AB_DB:-}"
+if [ -n "$db" ] && ! [[ "$db" =~ ^mm_ab_[a-z0-9_]+$ ]]; then
+  echo "error: AB_DB must match mm_ab_[a-z0-9_]+" >&2
+  exit 2
+fi
+docker compose exec -T -e AB_DB="$db" timescaledb sh -c 'psql -U "$POSTGRES_USER" -d "${AB_DB:-${POSTGRES_DB:-$POSTGRES_USER}}" -v ON_ERROR_STOP=1' <<SQL
 WITH x AS (
   SELECT f.symbol, CASE upper(f.side) WHEN 'BUY' THEN 1 ELSE -1 END AS sgn, f.size, f.price, f.fee, f.pnl,
          COALESCE(f.mid_at_quote, f.mid_at_fill) AS ref_mid, m5.markout_usd

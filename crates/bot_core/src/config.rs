@@ -830,6 +830,9 @@ impl AppConfig {
             cfg.quoting.toxicity.enabled = ToxicityConfig::parse_enabled(&v)?;
         }
 
+        // Multi-variant paper A/B: knobs per instance (empty = keep the file).
+        cfg.apply_variant_overrides(|k| std::env::var(k).ok())?;
+
         let secrets = Self::load_secrets()?;
         let dev_insecure = std::env::var("MM_DEV_INSECURE").is_ok_and(|v| v == "1");
         for warning in check_secrets(&secrets.jwt_secret, &secrets.control_pin, cfg.execution.mode, dev_insecure)? {
@@ -838,6 +841,42 @@ impl AppConfig {
         cfg.secrets = Some(secrets);
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Per-instance overrides for the multi-variant paper A/B; `get` reads an
+    /// env var, an empty or missing value keeps the file value:
+    /// `MM_RECORDER_ENABLED=true|false`, `MM_INVENTORY_AGE_SECS`,
+    /// `MM_INVENTORY_AGE_MIN_FRAC`, `MM_VENUE_SPREAD_OFFSET_BPS=kraken=2,coinbase=1`.
+    /// Ranges are checked in `validate`.
+    fn apply_variant_overrides(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<(), BotError> {
+        let get = |k: &str| get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let bad = |k: &str, e: &dyn std::fmt::Display| BotError::ConfigError(format!("{k}: {e}"));
+        if let Some(v) = get("MM_RECORDER_ENABLED") {
+            self.recorder.enabled = v.parse::<bool>().map_err(|e| bad("MM_RECORDER_ENABLED", &e))?;
+        }
+        if let Some(v) = get("MM_INVENTORY_AGE_SECS") {
+            self.quoting.inventory_age_secs = v.parse::<u64>().map_err(|e| bad("MM_INVENTORY_AGE_SECS", &e))?;
+        }
+        if let Some(v) = get("MM_INVENTORY_AGE_MIN_FRAC") {
+            self.quoting.inventory_age_min_frac =
+                v.parse::<Decimal>().map_err(|e| bad("MM_INVENTORY_AGE_MIN_FRAC", &e))?;
+        }
+        if let Some(v) = get("MM_VENUE_SPREAD_OFFSET_BPS") {
+            for pair in v.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                let (venue, bps) = pair
+                    .split_once('=')
+                    .ok_or_else(|| bad("MM_VENUE_SPREAD_OFFSET_BPS", &format!("expected venue=bps, got {pair:?}")))?;
+                let bps = bps.trim().parse::<Decimal>().map_err(|e| bad("MM_VENUE_SPREAD_OFFSET_BPS", &e))?;
+                let off = &mut self.quoting.venue_spread_offset_bps;
+                match venue.trim().to_ascii_lowercase().as_str() {
+                    "binance" => off.binance = bps,
+                    "coinbase" => off.coinbase = bps,
+                    "kraken" => off.kraken = bps,
+                    other => return Err(bad("MM_VENUE_SPREAD_OFFSET_BPS", &format!("unknown venue {other:?}"))),
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Overrides `quoting.fair_value` / `quoting.ofi_alpha_bps` (empty = keep
@@ -1543,6 +1582,35 @@ reconciler:
         assert_eq!(cfg.quoting.fair_value, FairValueMode::Microprice);
         assert!(cfg.apply_fair_value_override(Some("vwap"), None).is_err());
         assert!(cfg.apply_fair_value_override(None, Some("abc")).is_err());
+    }
+
+    #[test]
+    fn variant_env_overrides_apply_and_reject_garbage() {
+        set_env();
+        let file = TempFile::new(VALID_YAML);
+        let mut cfg = AppConfig::load_from(&file.path).expect("load config");
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_string())
+        };
+        cfg.apply_variant_overrides(env(&[
+            ("MM_RECORDER_ENABLED", "false"),
+            ("MM_INVENTORY_AGE_SECS", "300"),
+            ("MM_INVENTORY_AGE_MIN_FRAC", "0.4"),
+            ("MM_VENUE_SPREAD_OFFSET_BPS", "Kraken=2, coinbase=1"),
+        ]))
+        .expect("overrides");
+        assert!(!cfg.recorder.enabled);
+        assert_eq!(cfg.quoting.inventory_age_secs, 300);
+        assert_eq!(cfg.quoting.inventory_age_min_frac, Decimal::new(4, 1));
+        assert_eq!(cfg.quoting.venue_spread_offset_bps.kraken, Decimal::from(2));
+        assert_eq!(cfg.quoting.venue_spread_offset_bps.coinbase, Decimal::ONE);
+        assert_eq!(cfg.quoting.venue_spread_offset_bps.binance, Decimal::ZERO);
+        // empty / missing = keep
+        cfg.apply_variant_overrides(env(&[("MM_INVENTORY_AGE_SECS", " ")])).expect("empty");
+        assert_eq!(cfg.quoting.inventory_age_secs, 300);
+        assert!(cfg.apply_variant_overrides(env(&[("MM_RECORDER_ENABLED", "maybe")])).is_err());
+        assert!(cfg.apply_variant_overrides(env(&[("MM_VENUE_SPREAD_OFFSET_BPS", "bitmex=1")])).is_err());
+        assert!(cfg.apply_variant_overrides(env(&[("MM_VENUE_SPREAD_OFFSET_BPS", "kraken")])).is_err());
     }
 
     #[test]
