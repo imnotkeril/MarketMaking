@@ -149,6 +149,7 @@ impl TradingFactory for AppTradingFactory {
             )
             .with_touch_margin_ticks(cfg.quoting.touch_margin_ticks)
             .with_inventory_age(cfg.quoting.inventory_age_secs, cfg.quoting.inventory_age_min_frac)
+            .with_venue_spread_offsets(cfg.quoting.venue_spread_offset_bps.clone())
             .with_price_collar_bps(cfg.risk.price_collar_bps)
             .with_max_venue_divergence_bps(cfg.market_data.max_venue_divergence_bps)
             .with_fair_value((&cfg.quoting).into())

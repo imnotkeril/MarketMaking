@@ -115,6 +115,14 @@ quoting:
   # joins its own touch until the position shrinks or flips. 0 = off.
   inventory_age_secs: 0
   inventory_age_min_frac: "0.5"
+  # Per-venue economics (T-06): extra bps added to each side on that venue
+  # (maker fee + measured adverse), not scaled by the regime. 0..=20.
+  # 48 h paper 5 s markout net of fees: binance -1.2, coinbase -2.4..-3.2,
+  # kraken -4.2..-4.8 bps (2026-11-26). Off until an A/B.
+  venue_spread_offset_bps:
+    binance: "0"
+    coinbase: "0"
+    kraken: "0"
   # Toxicity-adaptive spread (S2-T02, formula in quoting/toxicity.rs). Off by
   # default; per-instance override for the A/B: MM_TOXICITY_ENABLED=true|false.
   # Both sides widen by factor = 1 + (max_factor - 1) * score, score in [0, 1]

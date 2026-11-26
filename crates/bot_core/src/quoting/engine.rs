@@ -34,7 +34,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::bus::{Bus, PlaceReject};
-use crate::config::{usd_to_base, QuotingConfig};
+use crate::config::{usd_to_base, QuotingConfig, VenueSpreadOffsets};
 
 use super::fair_value::{FairValue, FairValueSettings};
 use super::inventory_age::InventoryAge;
@@ -299,6 +299,8 @@ pub struct QuotingEngine {
     inventory_age: InventoryAge,
     /// The aged-inventory mode is on (logged once per episode).
     inventory_aged: bool,
+    /// Per-venue extra distance per side in bps (T-06); zero = none.
+    venue_spread_offsets: VenueSpreadOffsets,
 }
 
 /// Inventory age limit (T-09): an aged position's reducing side joins its
@@ -374,7 +376,22 @@ impl QuotingEngine {
             divergent: HashSet::new(),
             inventory_age: InventoryAge::new(0, Decimal::ONE),
             inventory_aged: false,
+            venue_spread_offsets: VenueSpreadOffsets::default(),
         }
+    }
+
+    /// Sets `quoting.venue_spread_offset_bps` (T-06).
+    #[must_use]
+    pub fn with_venue_spread_offsets(mut self, offsets: VenueSpreadOffsets) -> Self {
+        self.venue_spread_offsets = offsets;
+        self
+    }
+
+    /// Half-spread of one venue: regime-scaled base spread plus the venue's
+    /// fixed offset (T-06).
+    fn venue_half_spread(&self, venue: Venue, mid: Decimal) -> Decimal {
+        let (half, _full_bps) = effective_spread(mid, self.cfg.quoting.base_spread_bps, self.regime.spread_mult);
+        half + mid * shared_core::math::bps_to_fraction(self.venue_spread_offsets.get(venue))
     }
 
     /// Sets `quoting.inventory_age_secs` / `inventory_age_min_frac` (0 s = off).
@@ -750,8 +767,7 @@ impl QuotingEngine {
         // Fresh data: clear any prior stale-alert flag for this venue.
         self.stale_alerted.remove(&venue);
 
-        let (half_spread, _full_spread_bps) =
-            effective_spread(mid, self.cfg.quoting.base_spread_bps, self.regime.spread_mult);
+        let half_spread = self.venue_half_spread(venue, mid);
         let max_position = self.cfg.max_position_base(mid);
         let skew_bps = inventory_skew_bps(self.net_base, max_position, self.cfg.quoting.max_skew_bps);
         // Only the centre moves (S2-T03): spread, skew and size stay on `mid`,
@@ -1145,6 +1161,24 @@ mod tests {
         let q = quote_rx.try_recv().expect("quote sent");
         assert_eq!(q.ask, dec!(2000.5), "aged long: ask joins the best ask");
         assert_eq!(q.bid, young_bid, "the increasing side is unchanged");
+    }
+
+    #[tokio::test]
+    async fn should_widen_only_the_venue_with_a_spread_offset() {
+        let (bus, _order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let offsets = VenueSpreadOffsets { kraken: dec!(2), ..VenueSpreadOffsets::default() };
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_venue_spread_offsets(offsets);
+        let mut quote_rx = bus.subscribe_quotes();
+        let now = Utc::now();
+        engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(2000), now));
+        engine.orderbooks.insert(Venue::Kraken, orderbook(Venue::Kraken, dec!(2000), now));
+        engine.quote_venue(Venue::Binance, now).await;
+        let plain = quote_rx.try_recv().expect("binance quote");
+        engine.quote_venue(Venue::Kraken, now).await;
+        let wide = quote_rx.try_recv().expect("kraken quote");
+        // 2 bps of 2000 = 0.4 per side
+        assert_eq!(plain.bid - wide.bid, dec!(0.4));
+        assert_eq!(wide.ask - plain.ask, dec!(0.4));
     }
 
     #[tokio::test]

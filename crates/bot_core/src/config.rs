@@ -155,6 +155,33 @@ pub struct QuotingConfig {
     /// Share of the max position (0, 1] above which the age clock runs.
     #[serde(default = "default_inventory_age_min_frac")]
     pub inventory_age_min_frac: Decimal,
+    /// Per-venue economics (T-06): extra distance in bps added to each side
+    /// on that venue (maker fee + measured adverse). Not scaled by the
+    /// regime multiplier. 0..=20 each; default 0.
+    #[serde(default)]
+    pub venue_spread_offset_bps: VenueSpreadOffsets,
+}
+
+/// `quoting.venue_spread_offset_bps` (T-06).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct VenueSpreadOffsets {
+    pub binance: Decimal,
+    pub coinbase: Decimal,
+    pub kraken: Decimal,
+}
+
+impl VenueSpreadOffsets {
+    /// Offset of one venue in bps.
+    #[must_use]
+    pub fn get(&self, venue: shared_core::types::Venue) -> Decimal {
+        use shared_core::types::Venue;
+        match venue {
+            Venue::Binance => self.binance,
+            Venue::Coinbase => self.coinbase,
+            Venue::Kraken => self.kraken,
+        }
+    }
 }
 
 /// `quoting.toxicity` (S2-T02): widens both sides from the markout EWMA, VPIN
@@ -973,6 +1000,15 @@ impl AppConfig {
                 "quoting.ofi_max_shift_bps must be in 0..=2".to_string(),
             ));
         }
+        let off = &self.quoting.venue_spread_offset_bps;
+        if [off.binance, off.coinbase, off.kraken]
+            .iter()
+            .any(|v| !(Decimal::ZERO..=Decimal::from(20)).contains(v))
+        {
+            return Err(BotError::ConfigError(
+                "quoting.venue_spread_offset_bps values must be in 0..=20".to_string(),
+            ));
+        }
         if self.quoting.inventory_age_secs > 86_400 {
             return Err(BotError::ConfigError(
                 "quoting.inventory_age_secs must be in 0..=86400".to_string(),
@@ -1475,6 +1511,8 @@ reconciler:
             ("ofi_clip: \"11\"", "quoting.ofi_clip must be in (0, 10]"),
             ("ofi_max_shift_bps: \"2.5\"", "quoting.ofi_max_shift_bps must be in 0..=2"),
             ("inventory_age_secs: 90000", "quoting.inventory_age_secs must be in 0..=86400"),
+            ("venue_spread_offset_bps: { kraken: \"25\" }", "quoting.venue_spread_offset_bps values must be in 0..=20"),
+            ("venue_spread_offset_bps: { coinbase: \"-1\" }", "quoting.venue_spread_offset_bps values must be in 0..=20"),
             ("inventory_age_min_frac: \"0\"", "quoting.inventory_age_min_frac must be in (0, 1]"),
             ("inventory_age_min_frac: \"1.5\"", "quoting.inventory_age_min_frac must be in (0, 1]"),
             ("ofi_max_shift_bps: \"-1\"", "quoting.ofi_max_shift_bps must be in 0..=2"),
