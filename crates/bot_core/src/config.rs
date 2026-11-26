@@ -1010,9 +1010,10 @@ impl AppConfig {
                 "risk.all_venues_down_kill_secs must be in 1..=3600".to_string(),
             ));
         }
-        if !(0.0..=1.0).contains(&self.risk.max_drawdown_pct) {
+        // R-19: 0 used to validate and kill on the first dip.
+        if !(self.risk.max_drawdown_pct > 0.0 && self.risk.max_drawdown_pct <= 1.0) {
             return Err(BotError::ConfigError(
-                "risk.max_drawdown_pct must be in [0.0, 1.0]".to_string(),
+                "risk.max_drawdown_pct must be in (0.0, 1.0]".to_string(),
             ));
         }
         if self.quoting.cycle_interval_ms == 0 {
@@ -1399,6 +1400,8 @@ reconciler:
     #[test]
     fn order_path_keys_are_validated() {
         for (from, to, msg) in [
+            ("max_drawdown_pct: 0.2\n", "max_drawdown_pct: 0.0\n", "risk.max_drawdown_pct must be in (0.0, 1.0]"),
+            ("max_drawdown_pct: 0.2\n", "max_drawdown_pct: 1.5\n", "risk.max_drawdown_pct must be in (0.0, 1.0]"),
             ("max_drawdown_pct: 0.2\n", "max_drawdown_pct: 0.2\n  max_order_notional_pct: \"0\"\n", "risk.max_order_notional_pct must be in (0, 1]"),
             ("max_drawdown_pct: 0.2\n", "max_drawdown_pct: 0.2\n  max_order_notional_pct: \"1.5\"\n", "risk.max_order_notional_pct must be in (0, 1]"),
             ("max_drawdown_pct: 0.2\n", "max_drawdown_pct: 0.2\n  max_order_notional_pct: \"0.04\"\n", "quote_notional_pct must be <= risk.max_order_notional_pct"),

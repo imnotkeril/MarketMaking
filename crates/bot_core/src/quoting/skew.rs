@@ -25,13 +25,16 @@ use shared_core::math::bps_to_fraction;
 /// Computes the inventory skew in basis points (§8.2):
 /// `skew_bps = (net_base / max_base) * max_skew_bps`.
 ///
-/// Returns `0` if `max_base` is zero (avoids division by zero).
+/// Returns `0` if `max_base` is zero (avoids division by zero). Clamped to
+/// `+-max_skew_bps` (R-19): over the position limit the skew used to grow
+/// without bound and only the touch clamp stopped it.
 #[must_use]
 pub fn inventory_skew_bps(net_base: Decimal, max_base: Decimal, max_skew_bps: Decimal) -> Decimal {
     if max_base.is_zero() {
         return Decimal::ZERO;
     }
-    (net_base / max_base) * max_skew_bps
+    let cap = max_skew_bps.abs();
+    ((net_base / max_base) * max_skew_bps).clamp(-cap, cap)
 }
 
 /// Applies the half-spread and inventory skew to a mid price, returning
@@ -71,6 +74,12 @@ mod tests {
         // net = +1.0, max = 2.0, max_skew = 25bps -> skew = +12.5bps
         let skew = inventory_skew_bps(dec!(1.0), dec!(2.0), dec!(25));
         assert_eq!(skew, dec!(12.5));
+    }
+
+    #[test]
+    fn skew_is_clamped_to_max_skew_over_the_limit() {
+        assert_eq!(inventory_skew_bps(dec!(3.0), dec!(2.0), dec!(25)), dec!(25));
+        assert_eq!(inventory_skew_bps(dec!(-5.0), dec!(2.0), dec!(25)), dec!(-25));
     }
 
     #[test]
