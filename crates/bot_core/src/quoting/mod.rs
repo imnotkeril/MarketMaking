@@ -3,6 +3,7 @@
 
 pub mod engine;
 pub mod fair_value;
+pub mod inventory_age;
 pub mod sizer;
 pub mod skew;
 pub mod spread;

@@ -37,6 +37,7 @@ use crate::bus::{Bus, PlaceReject};
 use crate::config::{usd_to_base, QuotingConfig};
 
 use super::fair_value::{FairValue, FairValueSettings};
+use super::inventory_age::InventoryAge;
 use super::sizer::quote_size;
 use super::skew::{inventory_skew_bps, skewed_quotes};
 use super::spread::effective_spread;
@@ -294,6 +295,38 @@ pub struct QuotingEngine {
     max_venue_divergence_bps: Decimal,
     /// Venues paused for divergence (alert sent once per episode).
     divergent: HashSet<Venue>,
+    /// Inventory age limit (T-09); inert unless configured.
+    inventory_age: InventoryAge,
+    /// The aged-inventory mode is on (logged once per episode).
+    inventory_aged: bool,
+}
+
+/// Inventory age limit (T-09): an aged position's reducing side joins its
+/// own touch; the increasing side is left alone.
+#[must_use]
+pub fn aged_quotes(
+    aged: Option<Side>,
+    (bid, ask): (Decimal, Decimal),
+    (best_bid, best_ask): (Decimal, Decimal),
+) -> (Decimal, Decimal) {
+    match aged {
+        Some(Side::Sell) => (bid, ask.min(best_ask)),
+        Some(Side::Buy) => (bid.max(best_bid), ask),
+        None => (bid, ask),
+    }
+}
+
+/// Logs entering / leaving the aged-inventory mode once per episode.
+fn note_inventory_age(flag: &mut bool, aged: Option<Side>, net: Decimal) {
+    if aged.is_some() == *flag {
+        return;
+    }
+    *flag = aged.is_some();
+    if *flag {
+        warn!(net = %net, "inventory held past the age limit, reducing side joins the touch");
+    } else {
+        info!(net = %net, "inventory age limit cleared");
+    }
 }
 
 /// Consecutive-reject state of one (venue, side).
@@ -339,8 +372,22 @@ impl QuotingEngine {
             collar_clamp_logged: std::sync::atomic::AtomicBool::new(false),
             max_venue_divergence_bps: Decimal::ZERO,
             divergent: HashSet::new(),
+            inventory_age: InventoryAge::new(0, Decimal::ONE),
+            inventory_aged: false,
         }
     }
+
+    /// Sets `quoting.inventory_age_secs` / `inventory_age_min_frac` (0 s = off).
+    #[must_use]
+    pub fn with_inventory_age(mut self, secs: u64, min_frac: Decimal) -> Self {
+        self.inventory_age = InventoryAge::new(secs, min_frac);
+        if secs > 0 {
+            info!(secs, min_frac = %min_frac, "inventory age limit active");
+        }
+        self
+    }
+
+
 
     /// Sets `market_data.max_venue_divergence_bps` (0 = off).
     #[must_use]
@@ -722,8 +769,10 @@ impl QuotingEngine {
         let (desired_bid, desired_ask) = self.clamp_to_collar(venue, fair, desired_bid, desired_ask);
         // Post-only never crosses the touch: when |skew| exceeds the half
         // spread, join the best bid/ask instead of resting through it.
-        let desired_bid = desired_bid.min(best_bid.price);
-        let desired_ask = desired_ask.max(best_ask.price);
+        let clamped = (desired_bid.min(best_bid.price), desired_ask.max(best_ask.price));
+        let aged = self.inventory_age.update(self.net_base, max_position, now);
+        note_inventory_age(&mut self.inventory_aged, aged, self.net_base);
+        let (desired_bid, desired_ask) = aged_quotes(aged, clamped, (best_bid.price, best_ask.price));
         let size = round_size_to_step(self.raw_quote_size(mid), book_lot_step(orderbook));
         let input = RequoteInput {
             desired_bid,
@@ -1073,6 +1122,29 @@ mod tests {
         assert!(quote.ask > dec!(2001));
         // ...but the bid never crosses the touch (book 1999.5 / 2000.5)
         assert!(quote.bid <= dec!(1999.5));
+    }
+
+    #[tokio::test]
+    async fn should_move_the_reducing_side_to_the_touch_after_the_age_limit() {
+        let (bus, _order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_inventory_age(60, dec!(0.05));
+        let mut quote_rx = bus.subscribe_quotes();
+        engine.net_base = dec!(0.1); // 5% of max 2.0, skew 1.25 bps
+
+        let t0 = Utc::now();
+        engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(2000), t0));
+        engine.quote_venue(Venue::Binance, t0).await;
+        let q = quote_rx.try_recv().expect("quote sent");
+        assert!(q.ask > dec!(2000.5), "ask {} already at the touch", q.ask);
+        let young_bid = q.bid;
+
+        let t1 = t0 + chrono::Duration::seconds(61);
+        engine.resting.clear();
+        engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(2000), t1));
+        engine.quote_venue(Venue::Binance, t1).await;
+        let q = quote_rx.try_recv().expect("quote sent");
+        assert_eq!(q.ask, dec!(2000.5), "aged long: ask joins the best ask");
+        assert_eq!(q.bid, young_bid, "the increasing side is unchanged");
     }
 
     #[tokio::test]

@@ -110,6 +110,11 @@ quoting:
   # ofi_norm is clipped to +-ofi_clip, and |shift| is capped at ofi_max_shift_bps.
   ofi_clip: "3"
   ofi_max_shift_bps: "0.5"
+  # Inventory age limit (T-09): once |net| >= inventory_age_min_frac x max
+  # position has stayed on one side for inventory_age_secs, the reducing side
+  # joins its own touch until the position shrinks or flips. 0 = off.
+  inventory_age_secs: 0
+  inventory_age_min_frac: "0.5"
   # Toxicity-adaptive spread (S2-T02, formula in quoting/toxicity.rs). Off by
   # default; per-instance override for the A/B: MM_TOXICITY_ENABLED=true|false.
   # Both sides widen by factor = 1 + (max_factor - 1) * score, score in [0, 1]
