@@ -353,7 +353,7 @@ Decided by the orchestrator in the S1 chat (owner asked for a ready plan, not a 
   owns: crates/bot_core/src/quoting/**, crates/bot_core/src/config.rs, config/config.yaml, research/s2_microprice/**
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: unit tests microprice math + config; research/s2_microprice/REPORT.md with IC of microprice vs mid on next 1 s/5 s mid change; paper A/B >= 4 h (ETH microprice vs BTC mid, or alternating 2 h windows); adverse_share and markout_5s from /api/history/attribution recorded in STATE
-- [~] S2-T02 · BE · Toxicity-adaptive spread (PROPOSALS T-02): widen both sides by a factor from an EWMA of 5 s markouts (fill_markouts), VPIN over volume buckets and the large-print flag; widen or pull the hit side when |OFI| and momentum exceed a threshold. Bounded config, default off; enable on paper after tests.
+- [x] S2-T02 · BE · (done, NOT adopted after 2 paper A/Bs - see STATE) Toxicity-adaptive spread (PROPOSALS T-02): widen both sides by a factor from an EWMA of 5 s markouts (fill_markouts), VPIN over volume buckets and the large-print flag; widen or pull the hit side when |OFI| and momentum exceed a threshold. Bounded config, default off; enable on paper after tests.
   owner: backend-dev · model: sonnet · depends: S2-T03
   owns: crates/bot_core/src/quoting/**, crates/bot_core/src/signals/**, crates/bot_core/src/markout/**, crates/bot_core/src/config.rs, config/config.yaml
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]

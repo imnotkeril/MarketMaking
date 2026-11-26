@@ -99,8 +99,8 @@ services:
       # Per-instance pair override (derives venue spellings).
       MM_SYMBOL: "BTC/USDT"
       # S2-T02 paper A/B switch for this instance only (default off).
-      # S2-T02 rerun (softer config.yaml tuning): BTC toxicity on, ETH control.
-      MM_TOXICITY_ENABLED: ${MM_BTC_TOXICITY_ENABLED:-true}
+      # S2-T02 not adopted (two runs, quotes pushed off the touch); default off.
+      MM_TOXICITY_ENABLED: ${MM_BTC_TOXICITY_ENABLED:-false}
       MM_FAIR_VALUE: ${MM_BTC_FAIR_VALUE:-mid}
       MM_OFI_ALPHA_BPS: ${MM_BTC_OFI_ALPHA_BPS:-0}
     volumes:
