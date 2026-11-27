@@ -367,3 +367,74 @@ Decided by the orchestrator in the S1 chat (owner asked for a ready plan, not a 
   owner: reviewer · model: opus · depends: all S2 tasks
   owns: docs/review/s2-review.md
   check: P0 = P1 = 0; PR open with CI green
+
+## Sprint S3 (2026-11-27) - beat adverse selection, then a research loop that takes minutes, not hours
+
+Why: after S2 the bot is stable on paper but loses ~1-1.5 bps per fill. Edge at the fill is ~+2 bps, the 5 s markout ~-3 bps (adverse selection), worst on the slower venues (5 s markout net of fees, 48 h: Binance -1.2, Coinbase -2.4..-3.2, Kraken -4.2..-4.8 bps). Parameter knobs (microprice, toxicity widening, venue offsets, inventory age) moved results by <= 0.5 bps, inside the instance noise. Two structural causes are visible in the code:
+1. Quotes are recomputed only on a 500 ms timer (`quoting.cycle_interval_ms`, `quoting/engine.rs` run loop); book updates are only stored. A quote stays stale for up to 500 ms after the market moves.
+2. Coinbase and Kraken are quoted around their own (lagging) books, not around Binance, which usually moves first.
+
+Order: wave A is the fast live wins, each measured on the multi-variant stand (`docker-compose.ab.yml`). Wave B is the research loop (backtest) and runs alongside wave A. Wave C needs B.
+
+A/B rule for this sprint (from the S2 lesson): judge a variant against the A/A copy of the control on the same symbol, not against the control itself. Run >= 6 h on both ETH and BTC. Adopt only if the gain beats the A/A gap and has the same sign on both symbols. Record fills, net bps, adverse bps and markout_5s per variant in STATE.
+
+### Wave 0 - close S2
+- [ ] S3-O00 · OWNER+DEVOPS · Owner merges PR #7 (develop -> main). Read the A/A run (`bash scripts/ab_variants.sh report 2026-11-27T06:30:00Z 2026-11-27T12:30:00Z`) and record the noise floor (|C - control| per symbol) in STATE. That number is the bar for every S3 A/B.
+  owner: devops · model: haiku
+  check: STATE has the A/A gap per symbol; PR #7 merged (owner)
+
+### Wave A - attack adverse selection live (paper)
+- [ ] S3-E01 · BE · Event-driven requote. On every book update of a venue, re-run `quote_venue` for that venue when the desired bid/ask moved >= `requote_threshold_bps` from what rests. Keep the timer as the fallback, for refresh, max life and stale checks. Guard: `quoting.min_requote_ms` per venue (default 100), and stay under the existing order-rate cap (45 orders / 10 s per venue). Never exceed it; log and skip when the budget is spent. Config `quoting.event_driven: bool` (default false until the A/B).
+  owner: backend-dev · model: sonnet · depends: S3-O00
+  owns: crates/bot_core/src/quoting/engine.rs, crates/bot_core/src/config.rs, config/config.yaml, docker-compose.ab.yml
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: unit tests: a book move triggers a requote; min_requote_ms is respected; the order budget is never exceeded; no requote when nothing moved. Clippy and tests pass. A/B on the stand (variant = event_driven on) vs A/A >= 6 h: markout_5s and net bps per symbol; order rate per venue stays below the cap.
+- [ ] S3-E02 · BE · Lead-move side pull (T-04 part 1). When the Binance mid moves >= `pull_move_bps` within `pull_window_ms`, cancel at once the side on Coinbase and Kraken that the move runs into: asks on an up-move, bids on a down-move. Hold it until that venue's mid has caught up to within `pull_catchup_bps` of Binance, or for `pull_max_ms`. The other side keeps quoting. This is an instant pull, not continuous widening (S2-T02 showed widening kills fills). Default off. Also a Binance-only variant: pull its own side on a large-print / OFI spike.
+  owner: backend-dev · model: sonnet · depends: S3-E01
+  owns: crates/bot_core/src/quoting/**, crates/bot_core/src/config.rs, config/config.yaml
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: unit tests: an up-move pulls the asks on lagging venues, the side is restored on catch-up or after max_ms, and Binance is unaffected. A/B vs A/A >= 6 h: Coinbase and Kraken markout_5s improve and the fill count stays >= 70 % of A/A.
+- [ ] S3-E03 · BE · Lead-venue fair value (T-04 part 2). Quote Coinbase and Kraken around `binance_mid + basis(venue)`, where basis is an EWMA (`basis_halflife_s`) of venue_mid - binance_mid while both books are fresh. Fall back to the venue's own mid when Binance is stale. Spread, skew and size are unchanged. Config `quoting.lead_fair_value: bool`, default off.
+  owner: backend-dev · model: sonnet · depends: S3-E01
+  owns: crates/bot_core/src/quoting/fair_value.rs, crates/bot_core/src/quoting/engine.rs, crates/bot_core/src/config.rs, config/config.yaml
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: unit tests: basis EWMA, the fallback on a stale lead, Binance quotes unchanged. A/B vs A/A (and E02 + E03 together) >= 6 h on both symbols.
+
+### Wave B - research loop (backtest), alongside wave A
+- [ ] S3-B01 · QUANT+BE · Backtest engine (F-15). Replay `md_book` and `md_trades` (recorded since 2026-11-23, gaps where the host was down) through the same `QuotingEngine`, risk layer and paper fill matcher in simulated time. Needs a clock abstraction: the engine calls `Utc::now()` ~28 times in `quoting/engine.rs`; inject a `Clock` and keep the live behaviour identical. Binary `bot_core --bin backtest --from --to --config` writes fills and markouts to a scratch DB or CSV, plus the same attribution table as `ab_attribution.sh`. Skip data gaps: no fills across a gap.
+  owner: backend-dev (engine/clock) + quant-research (replay, report) · model: opus (clock refactor touches the live path)
+  owns: crates/bot_core/src/clock.rs, crates/bot_core/src/bin/backtest.rs, crates/bot_core/src/quoting/engine.rs, crates/shared_core/src/venues/paper.rs, research/s3_backtest/**
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: Parity: replay 2026-11-26 10:00-16:00Z with the control config; fills count and net bps within +-15 % / +-0.3 bps of the live control (bot, bot-btc). One 6 h replay runs in < 5 min. Live tests unchanged and green; clippy clean.
+- [ ] S3-B02 · BE · Queue-aware paper fills (F-02). Our order joins the back of the queue at its price level. It fills only after the traded volume at that price exceeds the queue ahead (book size at post time) plus our size. Report both lines, optimistic (today) and queue-aware, in paper and backtest.
+  owner: backend-dev · model: sonnet · depends: S3-B01
+  owns: crates/shared_core/src/venues/paper.rs, crates/bot_core/src/bin/backtest.rs
+  check: unit tests for queue depletion and partial fills; backtest shows both P&L lines; the queue-aware fill count is lower and explained.
+- [ ] S3-B03 · QUANT · Wave A in the backtest. Replay E01, E02 and E03 (alone and together) on all recorded days and compare with the live A/B results. Agreement validates the backtest as the gate for later work.
+  owner: quant-research · model: sonnet · depends: S3-B01, S3-E01..E03
+  owns: research/s3_backtest/**
+  check: research/s3_backtest/REPORT.md: per config net, adverse and markout_5s by symbol and venue, and the live vs backtest delta.
+
+### Wave C - models and tuning (needs the backtest)
+- [ ] S3-T01 · QUANT+BE · Avellaneda-Stoikov quoting (T-01) as `quoting.model: as`; `linear_skew` stays the default. Sigma comes from realised vol, k is fitted per venue from fills, tau is fixed (60 s); clamp to [min, max] spread. Uses or removes the dead `risk_aversion_gamma` knob.
+  owner: quant-research (fit) + backend-dev · model: sonnet · depends: S3-B01
+  owns: crates/bot_core/src/quoting/**, crates/bot_core/src/config.rs, config/config.yaml, research/s3_as/**
+  check: unit tests for the reservation price and half-spread; backtest on all days vs the best wave-A config; live A/B vs A/A only if the backtest wins.
+- [ ] S3-B04 · QUANT · Parameter tuning (F-14). Grid or Bayesian search over base spread, max skew, size, requote threshold, quote life and the wave-A knobs. Objective: queue-aware net P&L with a drawdown penalty. Walk-forward folds plus a hold-out day; report the deflated Sharpe for the number of trials.
+  owner: quant-research · model: sonnet · depends: S3-B02, S3-B03
+  owns: research/s3_tuning/**
+  check: REPORT.md with the chosen params, hold-out result and deflated Sharpe; the chosen set A/B'd live vs A/A >= 6 h before it becomes the default.
+
+### Wave R
+- [ ] S3-R · REVIEW · Sprint S3 review (reviewer opus). Check adversarially:
+  - the event-driven path: order budget, no requote storm on a reconnect burst;
+  - the pull logic cannot leave both sides pulled forever;
+  - the clock refactor keeps live behaviour;
+  - the A/B and backtest numbers are honest.
+
+  Fix P0/P1, push develop and open a PR to main.
+  owner: reviewer · model: opus · depends: all S3 tasks
+  owns: docs/review/s3-review.md
+  check: P0 = P1 = 0; PR open with CI green
+
+Owner-only alongside S3: F-01 Telegram (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID in .env), SEC-1 (rotate PIN/password, drop MM_DEV_INSECURE). Live trading stays out of scope (gates G0-G11).
