@@ -384,7 +384,7 @@ A/B rule for this sprint (from the S2 lesson): judge a variant against the A/A c
   check: STATE has the A/A gap per symbol; PR #7 merged (owner)
 
 ### Wave A - attack adverse selection live (paper)
-- [ ] S3-E01 · BE · Event-driven requote. On every book update of a venue, re-run `quote_venue` for that venue when the desired bid/ask moved >= `requote_threshold_bps` from what rests. Keep the timer as the fallback, for refresh, max life and stale checks. Guard: `quoting.min_requote_ms` per venue (default 100), and stay under the existing order-rate cap (45 orders / 10 s per venue). Never exceed it; log and skip when the budget is spent. Config `quoting.event_driven: bool` (default false until the A/B).
+- [x] S3-E01 · (not adopted: A/B = noise, see STATE) BE · Event-driven requote. On every book update of a venue, re-run `quote_venue` for that venue when the desired bid/ask moved >= `requote_threshold_bps` from what rests. Keep the timer as the fallback, for refresh, max life and stale checks. Guard: `quoting.min_requote_ms` per venue (default 100), and stay under the existing order-rate cap (45 orders / 10 s per venue). Never exceed it; log and skip when the budget is spent. Config `quoting.event_driven: bool` (default false until the A/B).
   owner: backend-dev · model: sonnet · depends: S3-O00
   owns: crates/bot_core/src/quoting/engine.rs, crates/bot_core/src/config.rs, config/config.yaml, docker-compose.ab.yml
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]

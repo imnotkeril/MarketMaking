@@ -8,7 +8,7 @@ Paper MM bot: finish S3 (beat adverse selection) and keep the dashboard fully wo
 
 ## State
 - Done today: S3-O00 noise floor (0.30 ETH / 0.09 BTC bps; offsets B/D rejected), S3-B01 backtest merged (7d3362f, 567 tests green), dashboard panel fixes 304d209 (verified in browser), STATE 70a46c9.
-- Running: main stack (bot :8080, bot-btc :8081, dashboard :3300) + A/B stand mm-ab (B/C/D/E, :8090-8097). Variant E = event_driven, window 07:40-13:40Z.
+- Running: main stack (bot :8080, bot-btc :8081, dashboard :3300) + A/B stand mm-ab (B/C/D/E, :8090-8097). Variant E (event_driven) finished, not adopted.
 - Not deployed yet: B01 clock/paper changes and `crates/dashboard_api/src/history.rs` (signal `regime`, title-case venue) - need a bot image rebuild. Regime Transitions panel stays 0 until then.
 - Branch/commit: develop @ 70a46c9 + this note, not pushed (origin is behind by ~6 commits).
 
@@ -17,9 +17,9 @@ Paper MM bot: finish S3 (beat adverse selection) and keep the dashboard fully wo
 - Strategy search goes through the backtest (6 h replay ~10 s); live A/B only to confirm 1-2 finalists vs A/A, bar 0.3 bps on both symbols.
 
 ## Next
-1. At/after 13:41Z: `bash scripts/ab_variants.sh report 2026-11-27T07:40:00Z 2026-11-27T13:40:00Z`; compare mm_ab_*_e vs mm_ab_*_c (net bps, markout_5s, fills); `docker logs mm-ab-eth-e-1 > e.log 2>&1` in the scratchpad (same for btc-e) and count `order budget spent` / `max_orders_per_window`. Adopt E01 only if E beats C by > 0.3 bps on both symbols; tick S3-E01 in docs/plan.md, STATE line, commit.
-2. After the verdict: rebuild and restart the bots on the new image (`docker compose up -d --build bot bot-btc` then `bash scripts/ab_variants.sh up`), check health + Regime Transitions panel on /microstructure; push develop (owner pre-approved push/PR; owner merges).
-3. Then S3-E02 / S3-E03, tested first in the backtest (`research/s3_backtest/run.sh`), each can run as its own parallel session.
+1. E01 verdict done (STATE): not adopted, event_driven stays off. Stop variant E: `docker compose -f docker-compose.ab.yml stop eth-e btc-e`.
+2. After the verdict: rebuild and restart the bots on the new image (`docker compose up -d --build bot bot-btc` then `bash scripts/ab_variants.sh up eth-b eth-c eth-d btc-b btc-c btc-d`), check health + Regime Transitions panel on /microstructure; push develop (owner pre-approved push/PR; owner merges).
+3. Then S3-E02 / S3-E03 (E02 no longer depends on E01 being adopted), tested first in the backtest (`research/s3_backtest/run.sh`), each can run as its own parallel session.
 
 ## Open questions
 - Owner: merge PR #7; Telegram token (F-01); rotate dev password/PIN (SEC-1).
