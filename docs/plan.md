@@ -379,7 +379,7 @@ Order: wave A is the fast live wins, each measured on the multi-variant stand (`
 A/B rule for this sprint (from the S2 lesson): judge a variant against the A/A copy of the control on the same symbol, not against the control itself. Run >= 6 h on both ETH and BTC. Adopt only if the gain beats the A/A gap and has the same sign on both symbols. Record fills, net bps, adverse bps and markout_5s per variant in STATE.
 
 ### Wave 0 - close S2
-- [ ] S3-O00 · OWNER+DEVOPS · Owner merges PR #7 (develop -> main). Read the A/A run (`bash scripts/ab_variants.sh report 2026-11-27T06:30:00Z 2026-11-27T12:30:00Z`) and record the noise floor (|C - control| per symbol) in STATE. That number is the bar for every S3 A/B.
+- [x] S3-O00 · OWNER+DEVOPS · Owner merges PR #7 (develop -> main). Read the A/A run (`bash scripts/ab_variants.sh report 2026-11-27T06:30:00Z 2026-11-27T12:30:00Z`) and record the noise floor (|C - control| per symbol) in STATE. That number is the bar for every S3 A/B.
   owner: devops · model: haiku
   check: STATE has the A/A gap per symbol; PR #7 merged (owner)
 
