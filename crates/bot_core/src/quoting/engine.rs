@@ -34,6 +34,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::bus::{Bus, PlaceReject};
+use crate::clock::SharedClock;
 use crate::config::{usd_to_base, QuotingConfig, VenueSpreadOffsets};
 
 use super::event_requote::{EventRequoteSettings, OrderBudget, RequoteTrigger, EVENT_RESERVE_ORDERS};
@@ -311,6 +312,8 @@ pub struct QuotingEngine {
     last_requote: HashMap<Venue, DateTime<Utc>>,
     /// Requotes skipped because the order budget was spent.
     budget_skips: u64,
+    /// Time source (S3-B01): the wall clock live, simulated time in the backtest.
+    clock: SharedClock,
 }
 
 /// Inventory age limit (T-09): an aged position's reducing side joins its
@@ -393,6 +396,7 @@ pub const COLLAR_USE_FRACTION: Decimal = Decimal::from_parts(9, 0, 0, false, 1);
 impl QuotingEngine {
     #[must_use]
     pub fn new(bus: Bus, cfg: QuotingEngineConfig) -> Self {
+        let clock = crate::clock::system();
         Self {
             bus,
             cfg,
@@ -402,7 +406,7 @@ impl QuotingEngine {
                 confidence: 1.0,
                 spread_mult: 1.0,
                 size_mult: 1.0,
-                timestamp: Utc::now(),
+                timestamp: clock.now(),
             },
             net_base: Decimal::ZERO,
             stale_alerted: HashSet::new(),
@@ -424,7 +428,17 @@ impl QuotingEngine {
             budget: OrderBudget::new(usize::MAX, 10_000),
             last_requote: HashMap::new(),
             budget_skips: 0,
+            clock,
         }
+    }
+
+    /// Replaces the time source (backtest: simulated time). Live keeps the
+    /// default wall clock.
+    #[must_use]
+    pub fn with_clock(mut self, clock: SharedClock) -> Self {
+        self.regime.timestamp = clock.now();
+        self.clock = clock;
+        self
     }
 
     /// Sets `quoting.event_driven` / `min_requote_ms` and the order budget
@@ -510,7 +524,7 @@ impl QuotingEngine {
                     "{venue:?} mid {bps} bps from the nearest venue (limit {} bps), quoting paused",
                     self.max_venue_divergence_bps
                 ),
-                timestamp: Utc::now(),
+                timestamp: self.clock.now(),
             };
             let _ = self.bus.alert_tx.send(alert);
         }
@@ -574,7 +588,7 @@ impl QuotingEngine {
     /// resting, so the next cycle re-posts it (R-09). Rejects of orders that
     /// were already replaced are ignored.
     fn on_place_reject(&mut self, reject: &PlaceReject) {
-        self.on_place_reject_at(reject, Utc::now());
+        self.on_place_reject_at(reject, self.clock.now());
     }
 
     fn on_place_reject_at(&mut self, reject: &PlaceReject, now: DateTime<Utc>) {
@@ -682,7 +696,7 @@ impl QuotingEngine {
                     let venue = ob.venue;
                     self.on_orderbook(ob);
                     if self.event.enabled {
-                        self.on_book_event(venue, Utc::now()).await;
+                        self.on_book_event(venue, self.clock.now()).await;
                     }
                 }
                 Ok(regime) = regime_rx.recv() => {
@@ -699,7 +713,7 @@ impl QuotingEngine {
                 }
                 Ok(trade) = trade_rx.recv(), if tox_on => {
                     if trade.venue == LEAD_VENUE {
-                        self.toxicity.on_trade(&trade, Utc::now());
+                        self.toxicity.on_trade(&trade, self.clock.now());
                     }
                 }
             }
@@ -728,7 +742,7 @@ impl QuotingEngine {
 
     /// A filled side is no longer resting; the next cycle re-places it.
     fn on_fill(&mut self, fill: &Fill) {
-        self.toxicity.on_fill(fill.side, fill.price, Utc::now());
+        self.toxicity.on_fill(fill.side, fill.price, self.clock.now());
         // A fill proves the side's quotes are accepted.
         self.reject_backoff.remove(&(fill.venue, fill.side));
         if let Some(r) = self.resting.get_mut(&fill.venue) {
@@ -749,7 +763,7 @@ impl QuotingEngine {
             return;
         }
 
-        let now = Utc::now();
+        let now = self.clock.now();
         self.refresh_toxicity(now);
         for venue in Venue::ALL {
             self.quote_venue(venue, now).await;
@@ -1037,7 +1051,7 @@ impl QuotingEngine {
                 kind: AlertKind::StaleData,
                 venue: Some(venue),
                 message: format!("orderbook data stale ({age_ms}ms), quoting paused for {venue:?}"),
-                timestamp: Utc::now(),
+                timestamp: self.clock.now(),
             };
             let _ = self.bus.alert_tx.send(alert);
         }
@@ -2290,5 +2304,49 @@ mod tests {
         let mut engine = QuotingEngine::new(bus, cfg());
         assert!(!engine.event.enabled);
         assert!(engine.budget.allows(Venue::Binance, 1_000, 0, Utc::now()));
+    }
+
+    /// A clock frozen at a fixed time (S3-B01 tests).
+    struct FixedClock(DateTime<Utc>);
+
+    impl crate::clock::Clock for FixedClock {
+        fn now(&self) -> DateTime<Utc> {
+            self.0
+        }
+    }
+
+    fn sim_t0() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-11-26T10:00:00Z").unwrap().with_timezone(&Utc)
+    }
+
+    #[tokio::test]
+    async fn should_quote_on_injected_time_when_clock_is_simulated() {
+        // A book from a day ago is stale on the wall clock but fresh at the
+        // injected time: the cycle must judge staleness on the injected clock.
+        let (bus, mut rx, _f) = Bus::new();
+        let clock: crate::clock::SharedClock = std::sync::Arc::new(FixedClock(ms(sim_t0(), 100)));
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_clock(clock);
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), sim_t0()));
+        engine.run_cycle().await;
+        assert_eq!(places(&mut rx), 2, "fresh at the injected time: both sides posted");
+        assert_eq!(engine.resting[&Venue::Binance].placed_at, ms(sim_t0(), 100));
+    }
+
+    #[tokio::test]
+    async fn should_cancel_on_injected_time_when_book_is_old_there() {
+        let (bus, mut rx, _f) = Bus::new();
+        let clock: crate::clock::SharedClock = std::sync::Arc::new(FixedClock(ms(sim_t0(), 600)));
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_clock(clock);
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), sim_t0()));
+        engine.run_cycle().await;
+        assert_eq!(places(&mut rx), 0, "600 ms old at the injected time: stale");
+    }
+
+    #[test]
+    fn should_default_to_the_wall_clock_when_no_clock_injected() {
+        let (bus, _rx, _f) = Bus::new();
+        let engine = QuotingEngine::new(bus, cfg());
+        let drift = (engine.clock.now() - Utc::now()).num_milliseconds().abs();
+        assert!(drift < 1_000, "live default must read Utc::now()");
     }
 }
