@@ -89,6 +89,8 @@ struct RestingOrder {
     remaining_size: Decimal,
     state: OrderState,
     created_at: chrono::DateTime<Utc>,
+    /// Placement order on this venue: the time priority among our orders.
+    seq: u64,
 }
 
 impl RestingOrder {
@@ -162,7 +164,16 @@ pub struct PaperVenueClient {
     /// Client order ids already used on this venue; a reused id is rejected
     /// like a real venue does (G3 idempotency).
     used_client_ids: Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
+    /// Time source of order timestamps: the wall clock live, simulated time
+    /// in the backtest (S3-B01). Latency sleeps use `tokio::time`, which the
+    /// backtest pauses and drives itself.
+    clock: PaperClock,
+    /// Next [`RestingOrder::seq`].
+    order_seq: AtomicU64,
 }
+
+/// Source of the current UTC time for [`PaperVenueClient`].
+pub type PaperClock = Arc<dyn Fn() -> chrono::DateTime<Utc> + Send + Sync>;
 
 impl PaperVenueClient {
     /// Creates a new `PaperVenueClient` with default per-venue latency/fee
@@ -210,11 +221,20 @@ impl PaperVenueClient {
             latency_tracker: Arc::new(LatencyTracker::default()),
             touch: Arc::new(std::sync::Mutex::new(None)),
             used_client_ids: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            clock: Arc::new(Utc::now),
+            order_seq: AtomicU64::new(0),
         };
 
         client.spawn_fill_matcher(trade_rx);
         client.spawn_touch_tracker(orderbook_rx.resubscribe());
         client
+    }
+
+    /// Replaces the wall clock used for order timestamps (backtest).
+    #[must_use]
+    pub fn with_clock(mut self, clock: PaperClock) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Spawns the background task that consumes the trade broadcast and
@@ -314,7 +334,7 @@ async fn process_trade(
 
     // Collect candidate order ids first to avoid holding a mutable borrow
     // across the match-loop while also needing read access for filtering.
-    let candidate_ids: Vec<String> = guard
+    let mut candidates: Vec<(Decimal, u64, String)> = guard
         .iter()
         .filter(|(_, order)| order.side == our_side && order.state.is_open())
         .filter(|(_, order)| match our_side {
@@ -323,8 +343,16 @@ async fn process_trade(
             // resting ask fills if trade.price >= our_ask.price
             Side::Sell => trade.price >= order.price,
         })
-        .map(|(id, _)| id.clone())
+        .map(|(id, order)| (order.price, order.seq, id.clone()))
         .collect();
+    // Price-time priority: best price first, then the older order. Also makes
+    // the matching independent of the map's iteration order (reproducible
+    // backtests, S3-B01).
+    candidates.sort_by(|a, b| match our_side {
+        Side::Buy => b.0.cmp(&a.0).then(a.1.cmp(&b.1)),
+        Side::Sell => a.0.cmp(&b.0).then(a.1.cmp(&b.1)),
+    });
+    let candidate_ids: Vec<String> = candidates.into_iter().map(|(_, _, id)| id).collect();
 
     for order_id in candidate_ids {
         if remaining_trade_size.is_zero() {
@@ -441,7 +469,8 @@ impl VenueClient for PaperVenueClient {
         }
 
         let order_id = Uuid::new_v4().to_string();
-        let now = Utc::now();
+        let now = (self.clock)();
+        let seq = self.order_seq.fetch_add(1, Ordering::Relaxed);
 
         // CREATED -> SENT: insert immediately in SENT state.
         {
@@ -456,6 +485,7 @@ impl VenueClient for PaperVenueClient {
                     remaining_size: size,
                     state: OrderState::Sent,
                     created_at: now,
+                    seq,
                 },
             );
         }
@@ -528,11 +558,14 @@ impl VenueClient for PaperVenueClient {
     async fn cancel_all(&self) -> Result<usize, BotError> {
         let open_ids: Vec<String> = {
             let guard = self.orders.lock().await;
-            guard
+            let mut open: Vec<(u64, String)> = guard
                 .iter()
                 .filter(|(_, o)| o.state.is_open() || o.state == OrderState::Sent)
-                .map(|(id, _)| id.clone())
-                .collect()
+                .map(|(id, o)| (o.seq, id.clone()))
+                .collect();
+            // Oldest first, independent of the map's iteration order.
+            open.sort_unstable();
+            open.into_iter().map(|(_, id)| id).collect()
         };
 
         let mut cancelled = 0usize;
@@ -636,6 +669,37 @@ mod tests {
         assert!(client.place_limit_order(uuid::Uuid::new_v4(), Side::Buy, dec!(1), dec!(2000.99), true).await.is_ok());
         assert!(client.place_limit_order(uuid::Uuid::new_v4(), Side::Sell, dec!(1), dec!(1999.01), true).await.is_ok());
         assert_eq!(client.get_open_orders().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn should_stamp_orders_with_injected_clock_when_clock_set() {
+        let (client, _ob_tx, _trade_tx) = make_client(Venue::Binance);
+        let at = chrono::DateTime::parse_from_rfc3339("2026-11-26T10:00:00Z").unwrap().with_timezone(&Utc);
+        let client = client.with_clock(Arc::new(move || at));
+        client.place_limit_order(Uuid::new_v4(), Side::Buy, dec!(1), dec!(2000), true).await.expect("place");
+        let open = client.get_open_orders().await.unwrap();
+        assert_eq!(open[0].created_at, at);
+    }
+
+    #[tokio::test]
+    async fn should_fill_best_price_then_oldest_first_when_a_print_reaches_several_bids() {
+        let (client, _ob_tx, trade_tx) = make_client(Venue::Binance);
+        let mut fill_rx = client.subscribe_fills();
+        let place = |price: Decimal| client.place_limit_order(Uuid::new_v4(), Side::Buy, dec!(1), price, true);
+        let old_low = place(dec!(1999)).await.unwrap();
+        let high = place(dec!(2000)).await.unwrap();
+        let new_low = place(dec!(1999)).await.unwrap();
+        // 2.5 sold through all three: the 2000 bid, then the older 1999 bid.
+        trade_tx.send(make_trade(Venue::Binance, Side::Sell, dec!(1998), dec!(2.5))).unwrap();
+        let order: Vec<(String, Decimal)> = [
+            fill_rx.recv().await.unwrap(),
+            fill_rx.recv().await.unwrap(),
+            fill_rx.recv().await.unwrap(),
+        ]
+        .into_iter()
+        .map(|f| (f.order_id, f.size))
+        .collect();
+        assert_eq!(order, vec![(high, dec!(1)), (old_low, dec!(1)), (new_low, dec!(0.5))]);
     }
 
     #[tokio::test]

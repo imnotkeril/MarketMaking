@@ -29,7 +29,9 @@ integration = []
 shared_core = { path = "../shared_core" }
 dashboard_api = { path = "../dashboard_api" }
 
-tokio.workspace = true
+# `test-util` = paused / auto-advancing time, used only by the `backtest`
+# binary (S3-B01) to run the live engine in simulated time.
+tokio = { workspace = true, features = ["test-util"] }
 tokio-util.workspace = true
 futures-util.workspace = true
 async-trait.workspace = true

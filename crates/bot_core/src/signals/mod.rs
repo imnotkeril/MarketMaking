@@ -67,6 +67,14 @@ impl SignalEngine {
         self.large_print.on_trade(trade);
     }
 
+    /// [`Self::on_trade`] with the local receive time given by the caller
+    /// (the backtest's simulated clock, S3-B01).
+    pub fn on_trade_at(&mut self, trade: &Trade, received_at: chrono::DateTime<chrono::Utc>) {
+        self.cum_delta.on_trade_at(trade, received_at);
+        self.momentum.on_trade(trade);
+        self.large_print.on_trade_at(trade, received_at);
+    }
+
     /// Feeds an orderbook update into the OFI and volatility-acceleration
     /// detectors and returns whether a large-print "tail" is currently
     /// active (for callers that want to surface it as an alert).
