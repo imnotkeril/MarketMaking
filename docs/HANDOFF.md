@@ -1,37 +1,37 @@
 # Handoff
-status: consumed
+status: active
 date: 2026-11-27
-from-chat-tokens: 260000
+from-chat-tokens: 210000
 
 ## Goal
-Make the paper MM bot profitable: S2 is closed (stable, ~-1.5 bps/fill from adverse selection). Sprint S3 in docs/plan.md attacks it: event-driven requote, lead-venue pricing, backtest loop.
+Make the paper MM bot profitable (S2 closed at ~-1.5 bps/fill, adverse selection). Sprint S3 in docs/plan.md: event-driven requote, lead-venue pricing, backtest loop.
 
 ## State
-- Done: S2 all tasks; PR #7 (develop -> main) open, CI green, owner merges; S3 planned (docs/plan.md "Sprint S3").
-- Running: main stack (bot ETH :8080, bot-btc :8081, dashboard :3300) + A/B stand `docker-compose.ab.yml` (project mm-ab, :8090-8095). Variants: B offsets coinbase 1 / kraken 2, C = A/A copy of control, D offsets coinbase 2 / kraken 4. A/A window 06:30-12:30Z 2026-11-27.
-- Branch/commit: develop @ 7cc4b00, tree clean (this note commit on top).
+- Done: S3-E01 code (event-driven requote behind `quoting.event_driven`, order budget = risk cap 45/10 s, event path leaves 4 Places to the cycle); tests 553 green, clippy clean. Plan item not ticked yet: needs the A/B verdict.
+- Running: main stack (bot ETH :8080, bot-btc :8081, dashboard :3300) + A/B stand mm-ab: B :8090/:8093, C = A/A :8091/:8094, D :8092/:8095, E = event_driven :8096 (eth-e) / :8097 (btc-e), E started 07:34Z.
+- Running: parallel session `s3-b01-backtest` (local_80dd6747-b003-4172-9135-e4611b9a45bc) does S3-B01 (Clock + backtest bin) in its own worktree branch; it uses cargo target volume mm-t2.
+- Branch/commit: develop @ 89ad32c + this note, tree clean.
 
 ## Decisions
-- A/B rule: judge a variant vs the A/A copy on the same symbol, >= 6 h, same sign on ETH and BTC - the 2026-11-26 run had all ETH variants ahead and all BTC behind (instance bias, not knobs).
-- One DB per variant (mm_ab_*), recorder off in variants - full isolation without symbol-keying every table.
-- Microprice, toxicity widening (T02), inventory age (T-09) not adopted; all stay off.
+- Long independent tasks go to parallel sessions (user asked): start them as soon as a task does not depend on a running A/B.
+- E variants were started alone (`ab_variants.sh up eth-e btc-e`) on a rebuilt image; B/C/D and controls were not recreated, so the A/A window stays valid.
 
 ## Next
-1. S3-O00: `bash scripts/ab_variants.sh report 2026-11-27T06:30:00Z 2026-11-27T12:30:00Z`; record |C - control| per symbol (noise floor) and B/D vs C in docs/STATE.md; commit.
-2. S3-E01 event-driven requote in crates/bot_core/src/quoting/engine.rs run loop (today: book updates only stored, `run_cycle` on a 500 ms ticker); config `quoting.event_driven`, `min_requote_ms`; respect 45 orders / 10 s per venue.
-3. Add an E01 variant to docker-compose.ab.yml (needs an MM_* env override like the others in config.rs `apply_variant_overrides`), run >= 6 h vs A/A.
+1. At/after 12:31Z, S3-O00: `bash scripts/ab_variants.sh report 2026-11-27T06:30:00Z 2026-11-27T12:30:00Z`; record |C - control| net bps per symbol (noise floor) and B/D vs C in docs/STATE.md; commit.
+2. At/after 13:40Z, E01 verdict: `bash scripts/ab_variants.sh report 2026-11-27T07:40:00Z 2026-11-27T13:40:00Z`; E vs C per symbol (net bps, markout_5s); dump `docker logs mm-ab-eth-e-1` / `btc-e-1` to a file and count `order budget spent` and `max_orders_per_window` rejects. Adopt only if E beats C on both symbols by more than the noise floor; tick S3-E01, STATE line, commit.
+3. When the B01 session reports: review its branch diff (refs/heads/...s3-b01-backtest), ask the owner before merging into develop. Then E02/E03 (depend on E01) - each can run as its own parallel session.
 
 ## Open questions
 - Owner: merge PR #7; Telegram token (F-01); rotate dev password/PIN (SEC-1).
 
 ## Traps
-- Cargo runs in docker only (Kaspersky blocks local build): see CLAUDE.md-style command in docs/STATE.md history; `rust:1-bookworm`, volumes mm-cargo-reg / mm-t, SQLX_OFFLINE=true.
-- Bash heredocs mangle `\\`: write Python edit scripts to the scratchpad with Write, then run them.
-- clippy pedantic too_many_lines = 100: `quote_venue` is at the limit; extract helpers.
-- Variant health needs `-H 'Host: localhost:8080'` (host allowlist).
-- Host sometimes powers off: Docker Desktop must be started, then `docker compose up -d` and `bash scripts/ab_variants.sh up`.
-- Paper fills only at the touch: any continuous widening kills fills.
+- Do NOT rebuild the bot image or recreate stand containers before 13:40Z (A/B windows running).
+- Cargo only in docker: `MSYS_NO_PATHCONV=1 docker run --rm -v "E:/Main/Dev/Rust/MarketMaking:/src" -v mm-cargo-reg:/usr/local/cargo/registry -v mm-t:/src/target -w /src -e SQLX_OFFLINE=true rust:1-bookworm bash -c "cargo test --workspace"`.
+- Bash heredocs break/mangle: write python edit scripts with Write, run them.
+- `docker logs` is summarised by a wrapper: redirect to a file, then read it.
+- Kraken (thin USDT books) runs at the order budget in variant E: book flicker triggers requotes every ~100 ms.
+- Variant health needs `-H 'Host: localhost:8080'`; host may power off: start Docker, `docker compose up -d`, `bash scripts/ab_variants.sh up`.
 
 ## Verify
 - `curl -s localhost:8080/api/health; curl -s localhost:8081/api/health; bash scripts/ab_variants.sh status`
-- `git log --oneline -1` shows the handoff commit on develop; `git status` clean.
+- `git log --oneline -2` shows 89ad32c and the handoff commit on develop; `git status` clean.
