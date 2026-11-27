@@ -1,37 +1,37 @@
 # Handoff
-status: consumed
-date: 2026-11-23
-from-chat-tokens: 175000
+status: active
+date: 2026-11-27
+from-chat-tokens: 260000
 
 ## Goal
-Finish sprint S2 (docs/plan.md "Sprint S2") for the MM bot, paper only. Owner (this chat) asked: after all tasks run code tests + a browser click-through QA of the dashboard, then continue per spec, then commit, push develop, open PR develop -> main (push + PR approved by the owner in chat). Merge + tag still need a fresh yes. Use the coding-brain workflow (step-brief before each task).
+Make the paper MM bot profitable: S2 is closed (stable, ~-1.5 bps/fill from adverse selection). Sprint S3 in docs/plan.md attacks it: event-driven requote, lead-venue pricing, backtest loop.
 
 ## State
-- Done: S2-O00 (f070825, router drops cmds received after kill), S2-O07 (689d1e9 healthchecks + watchdog), S2-U10 (4a6fc00 Live Trading/Debug presets), S2-B01 (507ab77 order caps, reject feedback, touch margin, reconcile-mismatch halt), S2-T03 research half (8d1f4d1, 7ac7cca, 0493829 research/s2_microprice/REPORT.md).
-- Running: docker stack up. ETH bot (8080) HALTED by clock-drift kill at 13:05Z (see Next 1); BTC bot halted:false.
-- Branch/commit: develop @ 507ab77, nothing pushed this sprint (CI on develop not yet seen green).
+- Done: S2 all tasks; PR #7 (develop -> main) open, CI green, owner merges; S3 planned (docs/plan.md "Sprint S3").
+- Running: main stack (bot ETH :8080, bot-btc :8081, dashboard :3300) + A/B stand `docker-compose.ab.yml` (project mm-ab, :8090-8095). Variants: B offsets coinbase 1 / kraken 2, C = A/A copy of control, D offsets coinbase 2 / kraken 4. A/A window 06:30-12:30Z 2026-11-27.
+- Branch/commit: develop @ 7cc4b00, tree clean (this note commit on top).
 
 ## Decisions
-- T-03: keep `quoting.fair_value: mid` default; add `microprice` option; `ofi_alpha_bps` fitted 0.10 (default 0 until A/B), clip ofi_norm ±3, hard cap |shift| 0.5 bps, warm-up 30 s. Exact formulas in REPORT.md "Definitions".
-- Baseline before strategy work: adverse_share ETH 24h = 220 % (dashboard tile), S1 note 2.4x ETH / 2.6x BTC.
-- B01 reject rate 15 min: before 0.89 % -> after 0.15 % combined.
+- A/B rule: judge a variant vs the A/A copy on the same symbol, >= 6 h, same sign on ETH and BTC - the 2026-11-26 run had all ETH variants ahead and all BTC behind (instance bias, not knobs).
+- One DB per variant (mm_ab_*), recorder off in variants - full isolation without symbol-keying every table.
+- Microprice, toxicity widening (T02), inventory age (T-09) not adopted; all stay off.
 
 ## Next
-1. Fix clock-drift false kill: one venue (Coinbase) briefly reported offset ~3.3e6 ms (stale exchange ts, likely snapshot/heartbeat time after reconnect) while Binance was -860 ms; the ETH bot tripped at 1692665 ms. Make the estimator robust (ignore per-venue outliers / use the median of venues / ignore non-live message types), TDD in bot_core monitors, then clear-kill the ETH bot (dev creds in CLAUDE.md) and confirm both halted:false.
-2. S2-T03 engine part (backend-dev agent): fair_value mid|microprice + OFI shift per REPORT.md, config keys, unit tests, then paper A/B >= 4 h; record adverse_share + markout_5s in STATE. Then S2-T02 toxicity spread (same flow).
-3. QA (owner request): cargo test/clippy, dashboard tsc/lint/build, browser click-through of every page (Live Trading/Debug, Analytics, Microstructure, P&L, Replay, Health, Audit, Config, pause/resume, kill tile) with the built-in browser; fix the quote-age bug (Live Quotes shows 50-72 s ages for POSTED quotes). Then S2-R review (opus), push develop, PR develop -> main, report in Russian with adverse_share before/after.
+1. S3-O00: `bash scripts/ab_variants.sh report 2026-11-27T06:30:00Z 2026-11-27T12:30:00Z`; record |C - control| per symbol (noise floor) and B/D vs C in docs/STATE.md; commit.
+2. S3-E01 event-driven requote in crates/bot_core/src/quoting/engine.rs run loop (today: book updates only stored, `run_cycle` on a 500 ms ticker); config `quoting.event_driven`, `min_requote_ms`; respect 45 orders / 10 s per venue.
+3. Add an E01 variant to docker-compose.ab.yml (needs an MM_* env override like the others in config.rs `apply_variant_overrides`), run >= 6 h vs A/A.
 
 ## Open questions
-- none. Owner items unchanged: Telegram token, rotate PIN/password + drop MM_DEV_INSECURE, Dependabot PRs #2-#4.
+- Owner: merge PR #7; Telegram token (F-01); rotate dev password/PIN (SEC-1).
 
 ## Traps
-- `git push` was blocked by the auto-mode classifier earlier; owner has now approved push + PR in chat - if blocked again, ask the owner to allow it.
-- Subagents cannot Write report files sometimes; save their text yourself.
-- Reconcile mismatch counter must be keyed by disagreement kind too (venue-only vs router-only).
-- Parallel agents share one git index: `git commit -- <paths>`; new files need `git add` first.
-- Kaspersky os error 5: run cargo in docker rust:1-bookworm with volumes mm-cargo-reg + mm-t, CARGO_TARGET_DIR=/t, SQLX_OFFLINE=true.
+- Cargo runs in docker only (Kaspersky blocks local build): see CLAUDE.md-style command in docs/STATE.md history; `rust:1-bookworm`, volumes mm-cargo-reg / mm-t, SQLX_OFFLINE=true.
+- Bash heredocs mangle `\\`: write Python edit scripts to the scratchpad with Write, then run them.
+- clippy pedantic too_many_lines = 100: `quote_venue` is at the limit; extract helpers.
+- Variant health needs `-H 'Host: localhost:8080'` (host allowlist).
+- Host sometimes powers off: Docker Desktop must be started, then `docker compose up -d` and `bash scripts/ab_variants.sh up`.
+- Paper fills only at the touch: any continuous widening kills fills.
 
 ## Verify
-- `docker compose ps` (bot, bot-btc, dashboard healthy; watchdog up)
-- `curl -s localhost:8080/api/health` and `curl -s localhost:8081/api/health`
-- `git log --oneline -8`
+- `curl -s localhost:8080/api/health; curl -s localhost:8081/api/health; bash scripts/ab_variants.sh status`
+- `git log --oneline -1` shows the handoff commit on develop; `git status` clean.
