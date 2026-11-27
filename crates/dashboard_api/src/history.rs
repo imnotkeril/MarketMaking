@@ -88,7 +88,17 @@ pub struct SignalRow {
     pub vol_accel: f64,
     pub spread_bps: f64,
     pub regime_confidence: f64,
+    /// Regime name as on the WS (`Ranging`/`Trending`/`Chaotic`); `None` when not recorded.
+    pub regime: Option<String>,
     pub timestamp: String,
+}
+
+/// DB values are upper/lower case (`RANGING`, `binance`); the WS and dashboard use `Ranging`, `Binance`.
+fn title_case(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or_else(String::new, |h| {
+        h.to_uppercase().collect::<String>() + &c.as_str().to_lowercase()
+    })
 }
 
 pub async fn history_signals(
@@ -105,7 +115,8 @@ pub async fn history_signals(
         "SELECT time_bucket(make_interval(secs => $3), ts) AS ts, \
                 last(cum_delta, ts) AS cum_delta, last(ofi, ts) AS ofi, \
                 last(momentum, ts) AS momentum, last(vol_accel, ts) AS vol_accel, \
-                last(spread_bps, ts) AS spread_bps, last(confidence, ts) AS confidence \
+                last(spread_bps, ts) AS spread_bps, last(confidence, ts) AS confidence, \
+                last(regime, ts) FILTER (WHERE regime IS NOT NULL) AS regime \
          FROM signals WHERE symbol = $1 AND ts > now() - make_interval(hours => $2) \
          GROUP BY 1 ORDER BY 1 ASC",
     )
@@ -130,6 +141,11 @@ pub async fn history_signals(
             vol_accel: f(r.try_get("vol_accel").ok()),
             spread_bps: f(r.try_get("spread_bps").ok()),
             regime_confidence: f(r.try_get("confidence").ok()),
+            regime: r
+                .try_get::<Option<String>, _>("regime")
+                .ok()
+                .flatten()
+                .map(|s| title_case(&s)),
             timestamp: ts_str(r),
         })
         .collect();
@@ -186,7 +202,7 @@ pub async fn history_fills(
         .iter()
         .map(|r| FillRow {
             fill_id: r.try_get("fill_id").unwrap_or_default(),
-            venue: r.try_get("venue").unwrap_or_default(),
+            venue: title_case(&r.try_get::<String, _>("venue").unwrap_or_default()),
             side: normalize_side(&r.try_get::<String, _>("side").unwrap_or_default()),
             size: f(r.try_get("size").ok()),
             price: f(r.try_get("price").ok()),
@@ -374,6 +390,14 @@ mod tests {
         assert_eq!(normalize_side("Buy"), "Buy");
         assert_eq!(normalize_side("sell"), "Sell");
         assert_eq!(normalize_side("weird"), "weird");
+    }
+
+    #[test]
+    fn regime_is_normalised_to_the_ws_form() {
+        assert_eq!(title_case("RANGING"), "Ranging");
+        assert_eq!(title_case("Chaotic"), "Chaotic");
+        assert_eq!(title_case(""), "");
+        assert_eq!(title_case("binance"), "Binance");
     }
 
     #[test]

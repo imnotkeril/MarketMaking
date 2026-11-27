@@ -25,7 +25,7 @@ import {
 } from "recharts";
 import { LineSeries, createChart, type UTCTimestamp } from "lightweight-charts";
 import { CHART_OPTIONS, COLORS, RC_INIT } from "@/components/charts/chartTheme";
-import { useFillStore } from "@/stores/fillStore";
+import { FILLS_MAX, useFillStore } from "@/stores/fillStore";
 import { usePnlStore } from "@/stores/pnlStore";
 import type { Fill, Venue } from "@/types";
 import { cn, fmtNum, fmtUsd } from "@/lib/utils";
@@ -53,6 +53,7 @@ function closedReason(fills: Fill[], min: number): string | null {
 
 export function KpiCards() {
   const fills = useFillStore((s) => s.fills);
+  const totalToday = useFillStore((s) => s.totalToday);
   const pnl = usePnlStore((s) => s.current);
 
   const k = useMemo(() => {
@@ -82,7 +83,7 @@ export function KpiCards() {
   const enough = closed >= MIN_FILLS_KPI;
   const need = `needs >= ${MIN_FILLS_KPI} closed fills (${closed} so far)`;
   const cards: { label: string; value: string; tone?: string; hint?: string }[] = [
-    { label: "Total Fills", value: k.total.toLocaleString() },
+    { label: "Fills Today", value: totalToday.toLocaleString(), hint: "UTC day, same as top bar" },
     enough
       ? { label: "Win Rate", value: `${fmtNum(k.winRate, 1)}%`, tone: k.winRate >= 50 ? "text-buy" : "text-sell" }
       : { label: "Win Rate", value: "-", hint: need },
@@ -95,7 +96,11 @@ export function KpiCards() {
     { label: "Sharpe", value: "-", hint: `needs >= ${MIN_SHARPE_DAYS} days of daily P&L` },
     { label: "Net P&L", value: fmtUsd(k.net), tone: k.net > 0 ? "text-buy" : k.net < 0 ? "text-sell" : undefined },
     enough ? { label: "Max Fill P&L", value: fmtUsd(k.maxFill) } : { label: "Max Fill P&L", value: "-", hint: need },
-    { label: "Fills (session)", value: k.total.toLocaleString() },
+    {
+      label: "Fills In Buffer",
+      value: k.total.toLocaleString(),
+      hint: k.total >= FILLS_MAX ? `last 24h, capped at ${FILLS_MAX.toLocaleString()} (stats below use these)` : "last 24h (stats below use these)",
+    },
   ];
 
   return (

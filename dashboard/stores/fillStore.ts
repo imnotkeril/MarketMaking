@@ -11,6 +11,11 @@ function utcDayStart(): number {
   const d = new Date();
   return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
 }
+/** REST history returns lowercase venues (`binance`); the WS and all panels use `Binance`. */
+const normVenue = (f: Fill): Fill => {
+  const v = f.venue.charAt(0).toUpperCase() + f.venue.slice(1).toLowerCase();
+  return v === f.venue ? f : { ...f, venue: v as Fill["venue"] };
+};
 const isToday = (f: Fill) => new Date(f.timestamp).getTime() >= utcDayStart();
 
 interface FillStoreState {
@@ -48,7 +53,7 @@ export const useFillStore = create<FillStoreState>((set, get) => ({
   mergeFills: (rows) => {
     if (rows.length === 0) return;
     const seen = new Set(get().fills.map((f) => f.fill_id));
-    const add = rows.filter((f) => !seen.has(f.fill_id));
+    const add = rows.filter((f) => !seen.has(f.fill_id)).map(normVenue);
     if (add.length === 0) return;
     const all = [...get().fills, ...add].sort(
       (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime(),

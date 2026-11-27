@@ -1,6 +1,6 @@
 /**
  * NavBar — primary navigation (§9.2), 8 entries. Present on all pages.
- * Pages 2,3,4,5,7,8 render "Coming soon" stubs (SPEC §6).
+ * All 8 pages are implemented (originally stubbed in the MVP, SPEC §6).
  */
 "use client";
 

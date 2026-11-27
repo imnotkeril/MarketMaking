@@ -242,6 +242,8 @@ export interface SignalState {
   vol_accel: number;
   spread_bps: number;
   regime_confidence: number; // [0, 1]
+  /** Regime at this bucket (REST history only; absent on the WS signal stream / older backends). */
+  regime?: Regime | null;
   timestamp: string;
 }
 
