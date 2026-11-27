@@ -47,26 +47,22 @@ services:
       MM_SYMBOL: "ETH/USDT"
       MM_VENUE_SPREAD_OFFSET_BPS: "coinbase=1,kraken=2"
     ports: ["127.0.0.1:8090:8080"]
-  # C = inventory age limit (T-09): 300 s at >= 50 % of max position.
+  # C = A/A: identical to the control (measures the noise floor between instances).
   eth-c:
     <<: *variant
     environment:
       <<: *env
       DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD}@timescaledb:5432/mm_ab_eth_c
       MM_SYMBOL: "ETH/USDT"
-      MM_INVENTORY_AGE_SECS: "300"
-      MM_INVENTORY_AGE_MIN_FRAC: "0.5"
     ports: ["127.0.0.1:8091:8080"]
-  # D = B + C.
+  # D = double venue offset: coinbase +2, kraken +4 bps (dose response of B).
   eth-d:
     <<: *variant
     environment:
       <<: *env
       DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD}@timescaledb:5432/mm_ab_eth_d
       MM_SYMBOL: "ETH/USDT"
-      MM_VENUE_SPREAD_OFFSET_BPS: "coinbase=1,kraken=2"
-      MM_INVENTORY_AGE_SECS: "300"
-      MM_INVENTORY_AGE_MIN_FRAC: "0.5"
+      MM_VENUE_SPREAD_OFFSET_BPS: "coinbase=2,kraken=4"
     ports: ["127.0.0.1:8092:8080"]
   btc-b:
     <<: *variant
@@ -82,8 +78,6 @@ services:
       <<: *env
       DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD}@timescaledb:5432/mm_ab_btc_c
       MM_SYMBOL: "BTC/USDT"
-      MM_INVENTORY_AGE_SECS: "300"
-      MM_INVENTORY_AGE_MIN_FRAC: "0.5"
     ports: ["127.0.0.1:8094:8080"]
   btc-d:
     <<: *variant
@@ -91,9 +85,7 @@ services:
       <<: *env
       DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD}@timescaledb:5432/mm_ab_btc_d
       MM_SYMBOL: "BTC/USDT"
-      MM_VENUE_SPREAD_OFFSET_BPS: "coinbase=1,kraken=2"
-      MM_INVENTORY_AGE_SECS: "300"
-      MM_INVENTORY_AGE_MIN_FRAC: "0.5"
+      MM_VENUE_SPREAD_OFFSET_BPS: "coinbase=2,kraken=4"
     ports: ["127.0.0.1:8095:8080"]
 
 networks:
