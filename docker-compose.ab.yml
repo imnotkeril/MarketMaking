@@ -87,6 +87,24 @@ services:
       MM_SYMBOL: "BTC/USDT"
       MM_VENUE_SPREAD_OFFSET_BPS: "coinbase=2,kraken=4"
     ports: ["127.0.0.1:8095:8080"]
+  # E = event-driven requote (S3-E01): a book update requotes its venue at once
+  # (min 100 ms apart, order budget below risk.max_orders_per_window).
+  eth-e:
+    <<: *variant
+    environment:
+      <<: *env
+      DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD}@timescaledb:5432/mm_ab_eth_e
+      MM_SYMBOL: "ETH/USDT"
+      MM_EVENT_DRIVEN: "true"
+    ports: ["127.0.0.1:8096:8080"]
+  btc-e:
+    <<: *variant
+    environment:
+      <<: *env
+      DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD}@timescaledb:5432/mm_ab_btc_e
+      MM_SYMBOL: "BTC/USDT"
+      MM_EVENT_DRIVEN: "true"
+    ports: ["127.0.0.1:8097:8080"]
 
 networks:
   mm:

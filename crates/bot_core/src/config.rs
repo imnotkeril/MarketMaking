@@ -160,6 +160,16 @@ pub struct QuotingConfig {
     /// regime multiplier. 0..=20 each; default 0.
     #[serde(default)]
     pub venue_spread_offset_bps: VenueSpreadOffsets,
+    /// Event-driven requote (S3-E01): a venue's book update re-runs the
+    /// requote decision for that venue at once, instead of waiting for the
+    /// next cycle. The cycle stays as the fallback (refresh, max life, stale).
+    #[serde(default)]
+    pub event_driven: bool,
+    /// Min time between two requotes of one venue on the event path, ms
+    /// (10..=10000). The order-rate cap (`risk.max_orders_per_window`) is
+    /// enforced on top of it.
+    #[serde(default = "default_min_requote_ms")]
+    pub min_requote_ms: u64,
 }
 
 /// `quoting.venue_spread_offset_bps` (T-06).
@@ -354,6 +364,10 @@ const fn default_max_quote_life_ms() -> u64 {
 
 fn default_max_venue_divergence_bps() -> Decimal {
     Decimal::from(25)
+}
+
+const fn default_min_requote_ms() -> u64 {
+    100
 }
 
 const fn default_touch_margin_ticks() -> u32 {
@@ -846,13 +860,20 @@ impl AppConfig {
     /// Per-instance overrides for the multi-variant paper A/B; `get` reads an
     /// env var, an empty or missing value keeps the file value:
     /// `MM_RECORDER_ENABLED=true|false`, `MM_INVENTORY_AGE_SECS`,
-    /// `MM_INVENTORY_AGE_MIN_FRAC`, `MM_VENUE_SPREAD_OFFSET_BPS=kraken=2,coinbase=1`.
+    /// `MM_INVENTORY_AGE_MIN_FRAC`, `MM_VENUE_SPREAD_OFFSET_BPS=kraken=2,coinbase=1`,
+    /// `MM_EVENT_DRIVEN=true|false`, `MM_MIN_REQUOTE_MS`.
     /// Ranges are checked in `validate`.
     fn apply_variant_overrides(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<(), BotError> {
         let get = |k: &str| get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let bad = |k: &str, e: &dyn std::fmt::Display| BotError::ConfigError(format!("{k}: {e}"));
         if let Some(v) = get("MM_RECORDER_ENABLED") {
             self.recorder.enabled = v.parse::<bool>().map_err(|e| bad("MM_RECORDER_ENABLED", &e))?;
+        }
+        if let Some(v) = get("MM_EVENT_DRIVEN") {
+            self.quoting.event_driven = v.parse::<bool>().map_err(|e| bad("MM_EVENT_DRIVEN", &e))?;
+        }
+        if let Some(v) = get("MM_MIN_REQUOTE_MS") {
+            self.quoting.min_requote_ms = v.parse::<u64>().map_err(|e| bad("MM_MIN_REQUOTE_MS", &e))?;
         }
         if let Some(v) = get("MM_INVENTORY_AGE_SECS") {
             self.quoting.inventory_age_secs = v.parse::<u64>().map_err(|e| bad("MM_INVENTORY_AGE_SECS", &e))?;
@@ -1046,6 +1067,11 @@ impl AppConfig {
         {
             return Err(BotError::ConfigError(
                 "quoting.venue_spread_offset_bps values must be in 0..=20".to_string(),
+            ));
+        }
+        if !(10..=10_000).contains(&self.quoting.min_requote_ms) {
+            return Err(BotError::ConfigError(
+                "quoting.min_requote_ms must be in 10..=10000".to_string(),
             ));
         }
         if self.quoting.inventory_age_secs > 86_400 {
@@ -1597,8 +1623,12 @@ reconciler:
             ("MM_INVENTORY_AGE_SECS", "300"),
             ("MM_INVENTORY_AGE_MIN_FRAC", "0.4"),
             ("MM_VENUE_SPREAD_OFFSET_BPS", "Kraken=2, coinbase=1"),
+            ("MM_EVENT_DRIVEN", "true"),
+            ("MM_MIN_REQUOTE_MS", "250"),
         ]))
         .expect("overrides");
+        assert!(cfg.quoting.event_driven);
+        assert_eq!(cfg.quoting.min_requote_ms, 250);
         assert!(!cfg.recorder.enabled);
         assert_eq!(cfg.quoting.inventory_age_secs, 300);
         assert_eq!(cfg.quoting.inventory_age_min_frac, Decimal::new(4, 1));
@@ -1609,6 +1639,7 @@ reconciler:
         cfg.apply_variant_overrides(env(&[("MM_INVENTORY_AGE_SECS", " ")])).expect("empty");
         assert_eq!(cfg.quoting.inventory_age_secs, 300);
         assert!(cfg.apply_variant_overrides(env(&[("MM_RECORDER_ENABLED", "maybe")])).is_err());
+        assert!(cfg.apply_variant_overrides(env(&[("MM_EVENT_DRIVEN", "yes")])).is_err());
         assert!(cfg.apply_variant_overrides(env(&[("MM_VENUE_SPREAD_OFFSET_BPS", "bitmex=1")])).is_err());
         assert!(cfg.apply_variant_overrides(env(&[("MM_VENUE_SPREAD_OFFSET_BPS", "kraken")])).is_err());
     }

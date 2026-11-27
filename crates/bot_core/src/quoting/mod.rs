@@ -2,6 +2,7 @@
 //! the cyclic [`engine::QuotingEngine`] task that ties them together.
 
 pub mod engine;
+pub mod event_requote;
 pub mod fair_value;
 pub mod inventory_age;
 pub mod sizer;
@@ -10,6 +11,7 @@ pub mod spread;
 pub mod toxicity;
 
 pub use engine::{QuotingEngine, QuotingEngineConfig, QuotingConfigValues};
+pub use event_requote::{EventRequoteSettings, OrderBudget, RequoteTrigger};
 pub use fair_value::{microprice, FairValue, FairValueSettings};
 pub use sizer::quote_size;
 pub use skew::{inventory_skew_bps, skewed_quotes};

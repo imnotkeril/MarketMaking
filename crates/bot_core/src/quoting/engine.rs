@@ -36,6 +36,7 @@ use uuid::Uuid;
 use crate::bus::{Bus, PlaceReject};
 use crate::config::{usd_to_base, QuotingConfig, VenueSpreadOffsets};
 
+use super::event_requote::{EventRequoteSettings, OrderBudget, RequoteTrigger, EVENT_RESERVE_ORDERS};
 use super::fair_value::{FairValue, FairValueSettings};
 use super::inventory_age::InventoryAge;
 use super::sizer::quote_size;
@@ -301,6 +302,15 @@ pub struct QuotingEngine {
     inventory_aged: bool,
     /// Per-venue extra distance per side in bps (T-06); zero = none.
     venue_spread_offsets: VenueSpreadOffsets,
+    /// Event-driven requote (S3-E01); off by default.
+    event: EventRequoteSettings,
+    /// Places sent per venue in the risk order-rate window (unlimited while
+    /// the event path is off).
+    budget: OrderBudget,
+    /// Last time a requote was sent per venue (any trigger).
+    last_requote: HashMap<Venue, DateTime<Utc>>,
+    /// Requotes skipped because the order budget was spent.
+    budget_skips: u64,
 }
 
 /// Inventory age limit (T-09): an aged position's reducing side joins its
@@ -329,6 +339,39 @@ fn note_inventory_age(flag: &mut bool, aged: Option<Side>, net: Decimal) {
     } else {
         info!(net = %net, "inventory age limit cleared");
     }
+}
+
+/// Corrections on top of [`plan_requote`]:
+/// - a held side keeps its old price; after a gap that price can sit at or
+///   through the new touch while `plan_requote` still says "keep": re-post;
+/// - `plan_requote` leaves a passive side where it rests, but a side widened
+///   by toxicity must move out at once (restoring is the "fell behind" rule).
+///
+/// `touch` is `(best bid, best ask, margin)`, `mults` the toxicity multipliers.
+fn adjust_plan(
+    mut plan: Option<(Decimal, Decimal)>,
+    resting: Option<&RestingQuote>,
+    input: &RequoteInput,
+    (best_bid, best_ask, margin): (Decimal, Decimal, Decimal),
+    (bid_mult, ask_mult): (Decimal, Decimal),
+) -> Option<(Decimal, Decimal)> {
+    let Some(r) = resting else {
+        return plan;
+    };
+    let (desired_bid, desired_ask) = (input.desired_bid, input.desired_ask);
+    if plan.is_none() {
+        let crossing = r.bid.is_some_and(|b| b + margin >= best_ask) || r.ask.is_some_and(|a| a - margin <= best_bid);
+        if crossing {
+            plan = Some((r.bid.unwrap_or(desired_bid), r.ask.unwrap_or(desired_ask)));
+        }
+    }
+    let force_bid = bid_mult > Decimal::ONE && r.bid.is_some_and(|b| b > desired_bid + input.threshold);
+    let force_ask = ask_mult > Decimal::ONE && r.ask.is_some_and(|a| a < desired_ask - input.threshold);
+    if force_bid || force_ask {
+        let (kb, ka) = plan.unwrap_or((r.bid.unwrap_or(desired_bid), r.ask.unwrap_or(desired_ask)));
+        plan = Some((if force_bid { desired_bid } else { kb }, if force_ask { desired_ask } else { ka }));
+    }
+    plan
 }
 
 /// Consecutive-reject state of one (venue, side).
@@ -377,7 +420,28 @@ impl QuotingEngine {
             inventory_age: InventoryAge::new(0, Decimal::ONE),
             inventory_aged: false,
             venue_spread_offsets: VenueSpreadOffsets::default(),
+            event: EventRequoteSettings::default(),
+            budget: OrderBudget::new(usize::MAX, 10_000),
+            last_requote: HashMap::new(),
+            budget_skips: 0,
         }
+    }
+
+    /// Sets `quoting.event_driven` / `min_requote_ms` and the order budget
+    /// (S3-E01). Disabled settings leave the engine as before.
+    #[must_use]
+    pub fn with_event_requote(mut self, settings: EventRequoteSettings) -> Self {
+        if settings.enabled {
+            info!(
+                min_requote_ms = settings.min_requote_ms,
+                max_orders_per_window = settings.max_orders_per_window,
+                window_ms = settings.window_ms,
+                "event-driven requote active"
+            );
+            self.budget = OrderBudget::new(settings.max_orders_per_window, settings.window_ms);
+        }
+        self.event = settings;
+        self
     }
 
     /// Sets `quoting.venue_spread_offset_bps` (T-06).
@@ -615,7 +679,11 @@ impl QuotingEngine {
                     self.run_cycle().await;
                 }
                 Ok(ob) = orderbook_rx.recv() => {
+                    let venue = ob.venue;
                     self.on_orderbook(ob);
+                    if self.event.enabled {
+                        self.on_book_event(venue, Utc::now()).await;
+                    }
                 }
                 Ok(regime) = regime_rx.recv() => {
                     self.regime = regime;
@@ -688,6 +756,24 @@ impl QuotingEngine {
         }
     }
 
+    /// Event path (S3-E01): re-runs the requote decision of the venue whose
+    /// book just changed. Paced by `min_requote_ms`; stale, divergent,
+    /// not-yet-quoted and non-running venues are left to the cycle, which
+    /// cancels and alerts.
+    async fn on_book_event(&mut self, venue: Venue, now: DateTime<Utc>) {
+        let min_ms = i64::try_from(self.event.min_requote_ms).unwrap_or(i64::MAX);
+        if self.last_requote.get(&venue).is_some_and(|t| (now - *t).num_milliseconds() < min_ms) {
+            return;
+        }
+        if self.divergent.contains(&venue) || self.stale_alerted.contains(&venue) || !self.resting.contains_key(&venue) {
+            return;
+        }
+        if self.bus.run_mode().await != RunMode::Running {
+            return;
+        }
+        self.quote_venue_as(venue, now, RequoteTrigger::BookEvent).await;
+    }
+
     /// Recomputes the toxicity multipliers once per cycle (S2-T02): takes the
     /// 5 s markouts that came due, then evaluates factor and hit side.
     fn refresh_toxicity(&mut self, now: DateTime<Utc>) {
@@ -733,6 +819,12 @@ impl QuotingEngine {
     }
 
     async fn quote_venue(&mut self, venue: Venue, now: chrono::DateTime<Utc>) {
+        self.quote_venue_as(venue, now, RequoteTrigger::Cycle).await;
+    }
+
+    /// One requote decision of `venue`. The event path publishes a [`Quote`]
+    /// only when it sent something.
+    async fn quote_venue_as(&mut self, venue: Venue, now: chrono::DateTime<Utc>, trigger: RequoteTrigger) {
         let Some(orderbook) = self.orderbooks.get(&venue) else {
             self.handle_stale(venue, u64::MAX).await;
             return;
@@ -802,26 +894,14 @@ impl QuotingEngine {
         // Publish what actually rests in the (paper) book, not the target.
         let resting = self.resting.get(&venue).copied();
         let margin = touch_tick(orderbook) * Decimal::from(self.touch_margin_ticks);
-        let mut plan = plan_requote(&input, resting.as_ref());
-        // A held side keeps its old price; after a gap that price can sit at or
-        // through the new touch and `plan_requote` still says "keep". Re-post.
-        if let (None, Some(r)) = (plan, resting.as_ref()) {
-            let crossing = r.bid.is_some_and(|b| b + margin >= best_ask.price)
-                || r.ask.is_some_and(|a| a - margin <= best_bid.price);
-            if crossing {
-                plan = Some((r.bid.unwrap_or(desired_bid), r.ask.unwrap_or(desired_ask)));
-            }
-        }
-        // `plan_requote` leaves a passive side where it rests; a widened side
-        // must move out at once (restoring is the normal "fell behind" rule).
-        if let Some(r) = resting.as_ref() {
-            let force_bid = bid_mult > Decimal::ONE && r.bid.is_some_and(|b| b > desired_bid + input.threshold);
-            let force_ask = ask_mult > Decimal::ONE && r.ask.is_some_and(|a| a < desired_ask - input.threshold);
-            if force_bid || force_ask {
-                let (kb, ka) = plan.unwrap_or((r.bid.unwrap_or(desired_bid), r.ask.unwrap_or(desired_ask)));
-                plan = Some((if force_bid { desired_bid } else { kb }, if force_ask { desired_ask } else { ka }));
-            }
-        }
+        let plan = adjust_plan(
+            plan_requote(&input, resting.as_ref()),
+            resting.as_ref(),
+            &input,
+            (best_bid.price, best_ask.price, margin),
+            (bid_mult, ask_mult),
+        );
+        let mut sent = false;
         let (bid, ask) = if let Some((bid, ask)) = plan {
             // Final clamp on what is actually sent (held sides included).
             let (bid, ask) = clamp_to_touch_margin(bid, ask, best_bid.price, best_ask.price, margin);
@@ -831,13 +911,16 @@ impl QuotingEngine {
             let mid_at_quote = self.aggregated_mid(now).unwrap_or(mid);
             let action = self.repost_action(venue, resting.as_ref(), (bid, ask), now);
             if let Some(sides) = action {
-                self.place_quote(venue, (bid, ask), sides, size, now, mid_at_quote).await;
+                sent = self.send_within_budget(venue, (bid, ask), sides, (size, mid_at_quote), now, trigger).await;
             }
             (bid, ask)
         } else {
             let r = self.resting[&venue];
             (r.bid.unwrap_or(desired_bid), r.ask.unwrap_or(desired_ask))
         };
+        if trigger == RequoteTrigger::BookEvent && !sent {
+            return;
+        }
 
         let quote = Quote {
             venue,
@@ -852,6 +935,33 @@ impl QuotingEngine {
         if self.bus.quote_tx.send(quote).is_err() {
             debug!(venue = ?venue, "no subscribers for quote_tx");
         }
+    }
+
+    /// Sends the requote when the venue's order budget has room for its
+    /// Places (the event path also leaves [`EVENT_RESERVE_ORDERS`] to the
+    /// cycle); otherwise logs and skips. Returns whether it was sent.
+    async fn send_within_budget(
+        &mut self,
+        venue: Venue,
+        prices: (Decimal, Decimal),
+        sides: (bool, bool, bool),
+        (size, mid_at_quote): (Decimal, Decimal),
+        now: DateTime<Utc>,
+        trigger: RequoteTrigger,
+    ) -> bool {
+        let n = usize::from(sides.0) + usize::from(sides.1);
+        let reserve = if trigger == RequoteTrigger::BookEvent { EVENT_RESERVE_ORDERS } else { 0 };
+        if !self.budget.allows(venue, n, reserve, now) {
+            self.budget_skips += 1;
+            if self.budget_skips.is_power_of_two() {
+                warn!(venue = ?venue, trigger = ?trigger, skips = self.budget_skips, "order budget spent, requote skipped");
+            }
+            return false;
+        }
+        self.budget.record(venue, n, now);
+        self.last_requote.insert(venue, now);
+        self.place_quote(venue, prices, sides, size, now, mid_at_quote).await;
+        true
     }
 
     /// Replaces this venue's orders: cancel everything resting, then post a
@@ -2051,5 +2161,134 @@ mod tests {
         engine.on_orderbook(touch_book(Venue::Binance, (dec!(1999.5), dec!(5)), (dec!(2000.5), dec!(5)), later));
         engine.refresh_toxicity(later);
         assert_eq!(engine.tox_mults, (Decimal::ONE, Decimal::ONE));
+    }
+
+    // --- S3-E01 event-driven requote ---
+
+    fn event_on(cap: usize) -> EventRequoteSettings {
+        EventRequoteSettings { enabled: true, min_requote_ms: 100, max_orders_per_window: cap, window_ms: 10_000 }
+    }
+
+    fn places(rx: &mut crate::bus::OrderCmdReceiver) -> usize {
+        let mut n = 0;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, OrderCmd::Place(_)) {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    fn ms(t: chrono::DateTime<Utc>, d: i64) -> chrono::DateTime<Utc> {
+        t + chrono::Duration::milliseconds(d)
+    }
+
+    #[tokio::test]
+    async fn e01_book_move_triggers_a_requote_of_that_venue() {
+        let (bus, mut rx, _f) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_event_requote(event_on(45));
+        let t0 = Utc::now();
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), t0));
+        engine.quote_venue(Venue::Binance, t0).await;
+        assert_eq!(places(&mut rx), 2);
+        let mut quote_rx = bus.subscribe_quotes();
+
+        // mid +1: the bid fell 1.0 behind (> 1 bps threshold), so it follows.
+        let t1 = ms(t0, 150);
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2001), t1));
+        engine.on_book_event(Venue::Binance, t1).await;
+        assert!(places(&mut rx) >= 1, "book move must requote at once");
+        assert!(quote_rx.try_recv().expect("quote published").bid > dec!(1999), "bid followed the move");
+    }
+
+    #[tokio::test]
+    async fn e01_no_requote_when_nothing_moved() {
+        let (bus, mut rx, _f) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_event_requote(event_on(45));
+        let t0 = Utc::now();
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), t0));
+        engine.quote_venue(Venue::Binance, t0).await;
+        let _ = places(&mut rx);
+        let mut quote_rx = bus.subscribe_quotes();
+
+        let t1 = ms(t0, 500);
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), t1));
+        engine.on_book_event(Venue::Binance, t1).await;
+        assert_eq!(places(&mut rx), 0);
+        assert!(rx.try_recv().is_err(), "no cancel either");
+        assert!(quote_rx.try_recv().is_err(), "event path publishes only what it sent");
+    }
+
+    #[tokio::test]
+    async fn e01_min_requote_ms_is_respected() {
+        let (bus, mut rx, _f) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_event_requote(event_on(45));
+        let t0 = Utc::now();
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), t0));
+        engine.quote_venue(Venue::Binance, t0).await;
+        let _ = places(&mut rx);
+
+        let t1 = ms(t0, 50); // < 100 ms after the last requote
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2001), t1));
+        engine.on_book_event(Venue::Binance, t1).await;
+        assert_eq!(places(&mut rx), 0, "inside min_requote_ms");
+
+        let t2 = ms(t0, 100);
+        engine.on_book_event(Venue::Binance, t2).await;
+        assert!(places(&mut rx) >= 1, "allowed once min_requote_ms has passed");
+    }
+
+    #[tokio::test]
+    async fn e01_order_budget_is_never_exceeded() {
+        let cap = 12;
+        let (bus, mut rx, _f) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_event_requote(event_on(cap));
+        let t0 = Utc::now();
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), t0));
+        engine.quote_venue(Venue::Binance, t0).await;
+        let mut sent: Vec<i64> = vec![0, 0];
+        let _ = places(&mut rx);
+        // A trending market: +1 every 100 ms for 30 s, a cycle every 500 ms.
+        for step in 1..=300_i64 {
+            let t = ms(t0, step * 100);
+            let mid = dec!(2000) + Decimal::from(step);
+            engine.on_orderbook(orderbook(Venue::Binance, mid, t));
+            engine.on_book_event(Venue::Binance, t).await;
+            if step % 5 == 0 {
+                engine.quote_venue(Venue::Binance, t).await;
+            }
+            for _ in 0..places(&mut rx) {
+                sent.push(step * 100);
+            }
+        }
+        for (i, start) in sent.iter().enumerate() {
+            let in_window = sent[i..].iter().take_while(|t| **t - start < 10_000).count();
+            assert!(in_window <= cap, "{in_window} places in 10 s from {start} ms (cap {cap})");
+        }
+        assert!(engine.budget_skips > 0, "the trend must have hit the budget");
+    }
+
+    #[tokio::test]
+    async fn e01_event_path_leaves_the_reserve_to_the_cycle() {
+        let (bus, mut rx, _f) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_event_requote(event_on(6));
+        let t0 = Utc::now();
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), t0));
+        engine.quote_venue(Venue::Binance, t0).await; // 2 of 6 used
+        let _ = places(&mut rx);
+        let t1 = ms(t0, 200);
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2005), t1));
+        engine.on_book_event(Venue::Binance, t1).await;
+        assert_eq!(places(&mut rx), 0, "4 left = the reserve: the event path may not use it");
+        engine.quote_venue(Venue::Binance, t1).await;
+        assert!(places(&mut rx) >= 1, "the cycle may");
+    }
+
+    #[tokio::test]
+    async fn e01_off_by_default_keeps_an_unlimited_budget() {
+        let (bus, _rx, _f) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg());
+        assert!(!engine.event.enabled);
+        assert!(engine.budget.allows(Venue::Binance, 1_000, 0, Utc::now()));
     }
 }

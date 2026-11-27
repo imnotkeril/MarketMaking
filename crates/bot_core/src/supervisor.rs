@@ -28,7 +28,7 @@ use tracing::{error, info, warn};
 use crate::bus::{Bus, OrderCmdReceiver};
 use crate::config::AppConfig;
 use crate::persistence::order_events::OrderEventSink;
-use crate::quoting::{QuotingEngine, QuotingEngineConfig, ToxicitySettings};
+use crate::quoting::{EventRequoteSettings, QuotingEngine, QuotingEngineConfig, ToxicitySettings};
 use crate::restore::{self, RestoredState};
 use crate::risk::{cancel_until_flat, CancelPolicy, FlatOutcome, KillSwitch, RiskLimitsConfig, RiskManager};
 use crate::routing::reconciler::startup_reconcile;
@@ -150,6 +150,12 @@ impl TradingFactory for AppTradingFactory {
             .with_touch_margin_ticks(cfg.quoting.touch_margin_ticks)
             .with_inventory_age(cfg.quoting.inventory_age_secs, cfg.quoting.inventory_age_min_frac)
             .with_venue_spread_offsets(cfg.quoting.venue_spread_offset_bps.clone())
+            .with_event_requote(EventRequoteSettings {
+                enabled: cfg.quoting.event_driven,
+                min_requote_ms: cfg.quoting.min_requote_ms,
+                max_orders_per_window: cfg.risk.max_orders_per_window,
+                window_ms: i64::try_from(cfg.risk.order_rate_window_secs.saturating_mul(1_000)).unwrap_or(i64::MAX),
+            })
             .with_price_collar_bps(cfg.risk.price_collar_bps)
             .with_max_venue_divergence_bps(cfg.market_data.max_venue_divergence_bps)
             .with_fair_value((&cfg.quoting).into())

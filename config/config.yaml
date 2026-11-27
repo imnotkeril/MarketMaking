@@ -96,6 +96,13 @@ quoting:
   requote_threshold_bps: "1"
   # Replace resting quotes older than this even if nothing moved.
   max_quote_life_ms: 30000
+  # Event-driven requote (S3-E01): a venue's book update re-runs the requote
+  # decision for that venue at once; the cycle above stays as the fallback.
+  # Paced by min_requote_ms per venue (10..=10000) and never above
+  # risk.max_orders_per_window (the event path leaves 4 Places to the cycle).
+  # A/B override: MM_EVENT_DRIVEN / MM_MIN_REQUOTE_MS env.
+  event_driven: false
+  min_requote_ms: 100
   # A post-only side closer than this many price ticks to the venue's opposite
   # touch joins its own touch instead (the book moves while the order is in
   # flight). 0 = only at or through the touch.
