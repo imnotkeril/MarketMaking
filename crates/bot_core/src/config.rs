@@ -170,6 +170,48 @@ pub struct QuotingConfig {
     /// enforced on top of it.
     #[serde(default = "default_min_requote_ms")]
     pub min_requote_ms: u64,
+    /// Lead-venue fair value (S3-E03): Coinbase and Kraken are quoted around
+    /// `binance_mid + basis(venue)` instead of their own (lagging) mid. The
+    /// basis is an EWMA of `venue_mid - binance_mid`; a stale Binance book falls
+    /// back to the venue's own mid. Spread, skew and size are unchanged.
+    #[serde(default)]
+    pub lead_fair_value: bool,
+    /// Half-life of the basis EWMA, seconds (0.5..=3600).
+    #[serde(default = "default_basis_halflife_s")]
+    pub basis_halflife_s: f64,
+    /// Lead-move side pull (S3-E02); default off.
+    #[serde(default)]
+    pub lead_pull: LeadPullConfig,
+}
+
+/// `quoting.lead_pull` (S3-E02): a Binance move of `pull_move_bps` within
+/// `pull_window_ms` cancels, on Coinbase and Kraken, the side the move runs
+/// into (asks on an up-move, bids on a down-move) until that venue is within
+/// `pull_catchup_bps` of Binance or `pull_max_ms` passed.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LeadPullConfig {
+    pub enabled: bool,
+    /// Binance move that triggers a pull, bps (0.1..=50).
+    pub pull_move_bps: Decimal,
+    /// Window of the move, ms (50..=5000).
+    pub pull_window_ms: u64,
+    /// A pull ends once the venue is within this many bps of Binance (0..=20).
+    pub pull_catchup_bps: Decimal,
+    /// Longest a side stays pulled, ms (100..=30000).
+    pub pull_max_ms: u64,
+}
+
+impl Default for LeadPullConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pull_move_bps: Decimal::TWO,
+            pull_window_ms: 500,
+            pull_catchup_bps: Decimal::new(5, 1),
+            pull_max_ms: 2_000,
+        }
+    }
 }
 
 /// `quoting.venue_spread_offset_bps` (T-06).
@@ -368,6 +410,10 @@ fn default_max_venue_divergence_bps() -> Decimal {
 
 const fn default_min_requote_ms() -> u64 {
     100
+}
+
+const fn default_basis_halflife_s() -> f64 {
+    30.0
 }
 
 const fn default_touch_margin_ticks() -> u32 {
@@ -872,6 +918,7 @@ impl AppConfig {
         if let Some(v) = get("MM_EVENT_DRIVEN") {
             self.quoting.event_driven = v.parse::<bool>().map_err(|e| bad("MM_EVENT_DRIVEN", &e))?;
         }
+        self.apply_lead_overrides(&get)?;
         if let Some(v) = get("MM_MIN_REQUOTE_MS") {
             self.quoting.min_requote_ms = v.parse::<u64>().map_err(|e| bad("MM_MIN_REQUOTE_MS", &e))?;
         }
@@ -896,6 +943,40 @@ impl AppConfig {
                     other => return Err(bad("MM_VENUE_SPREAD_OFFSET_BPS", &format!("unknown venue {other:?}"))),
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Lead-venue A/B knobs (S3-E02/E03): `MM_LEAD_FAIR_VALUE`, `MM_BASIS_HALFLIFE_S`,
+    /// `MM_LEAD_PULL`, `MM_PULL_MOVE_BPS`, `MM_PULL_WINDOW_MS`, `MM_PULL_CATCHUP_BPS`, `MM_PULL_MAX_MS`.
+    fn apply_lead_overrides(&mut self, get: &dyn Fn(&str) -> Option<String>) -> Result<(), BotError> {
+        fn parse<T: std::str::FromStr>(k: &str, v: &str) -> Result<T, BotError>
+        where
+            T::Err: std::fmt::Display,
+        {
+            v.parse::<T>().map_err(|e| BotError::ConfigError(format!("{k}: {e}")))
+        }
+        let q = &mut self.quoting;
+        if let Some(v) = get("MM_LEAD_FAIR_VALUE") {
+            q.lead_fair_value = parse("MM_LEAD_FAIR_VALUE", &v)?;
+        }
+        if let Some(v) = get("MM_BASIS_HALFLIFE_S") {
+            q.basis_halflife_s = parse("MM_BASIS_HALFLIFE_S", &v)?;
+        }
+        if let Some(v) = get("MM_LEAD_PULL") {
+            q.lead_pull.enabled = parse("MM_LEAD_PULL", &v)?;
+        }
+        if let Some(v) = get("MM_PULL_MOVE_BPS") {
+            q.lead_pull.pull_move_bps = parse("MM_PULL_MOVE_BPS", &v)?;
+        }
+        if let Some(v) = get("MM_PULL_WINDOW_MS") {
+            q.lead_pull.pull_window_ms = parse("MM_PULL_WINDOW_MS", &v)?;
+        }
+        if let Some(v) = get("MM_PULL_CATCHUP_BPS") {
+            q.lead_pull.pull_catchup_bps = parse("MM_PULL_CATCHUP_BPS", &v)?;
+        }
+        if let Some(v) = get("MM_PULL_MAX_MS") {
+            q.lead_pull.pull_max_ms = parse("MM_PULL_MAX_MS", &v)?;
         }
         Ok(())
     }
@@ -1074,6 +1155,7 @@ impl AppConfig {
                 "quoting.min_requote_ms must be in 10..=10000".to_string(),
             ));
         }
+        self.validate_lead()?;
         if self.quoting.inventory_age_secs > 86_400 {
             return Err(BotError::ConfigError(
                 "quoting.inventory_age_secs must be in 0..=86400".to_string(),
@@ -1093,6 +1175,29 @@ impl AppConfig {
             return Err(BotError::ConfigError(
                 "reconciler.mismatch_strikes must be in 1..=100".to_string(),
             ));
+        }
+        Ok(())
+    }
+
+    /// Ranges of the lead-venue knobs (S3-E02/E03).
+    fn validate_lead(&self) -> Result<(), BotError> {
+        let q = &self.quoting;
+        let p = &q.lead_pull;
+        let bad = |m: &str| Err(BotError::ConfigError(m.to_string()));
+        if !(0.5..=3_600.0).contains(&q.basis_halflife_s) {
+            return bad("quoting.basis_halflife_s must be in 0.5..=3600");
+        }
+        if !(Decimal::new(1, 1)..=Decimal::from(50)).contains(&p.pull_move_bps) {
+            return bad("quoting.lead_pull.pull_move_bps must be in 0.1..=50");
+        }
+        if !(50..=5_000).contains(&p.pull_window_ms) {
+            return bad("quoting.lead_pull.pull_window_ms must be in 50..=5000");
+        }
+        if !(Decimal::ZERO..=Decimal::from(20)).contains(&p.pull_catchup_bps) {
+            return bad("quoting.lead_pull.pull_catchup_bps must be in 0..=20");
+        }
+        if !(100..=30_000).contains(&p.pull_max_ms) {
+            return bad("quoting.lead_pull.pull_max_ms must be in 100..=30000");
         }
         Ok(())
     }
@@ -1581,6 +1686,11 @@ reconciler:
             ("inventory_age_min_frac: \"0\"", "quoting.inventory_age_min_frac must be in (0, 1]"),
             ("inventory_age_min_frac: \"1.5\"", "quoting.inventory_age_min_frac must be in (0, 1]"),
             ("ofi_max_shift_bps: \"-1\"", "quoting.ofi_max_shift_bps must be in 0..=2"),
+            ("basis_halflife_s: 0.1", "quoting.basis_halflife_s must be in 0.5..=3600"),
+            ("lead_pull: { pull_move_bps: \"0\" }", "quoting.lead_pull.pull_move_bps must be in 0.1..=50"),
+            ("lead_pull: { pull_window_ms: 10 }", "quoting.lead_pull.pull_window_ms must be in 50..=5000"),
+            ("lead_pull: { pull_catchup_bps: \"30\" }", "quoting.lead_pull.pull_catchup_bps must be in 0..=20"),
+            ("lead_pull: { pull_max_ms: 50 }", "quoting.lead_pull.pull_max_ms must be in 100..=30000"),
         ] {
             let err = load_err(&VALID_YAML.replace("risk_aversion_gamma: 0.1
 ", &format!("risk_aversion_gamma: 0.1
@@ -1625,8 +1735,23 @@ reconciler:
             ("MM_VENUE_SPREAD_OFFSET_BPS", "Kraken=2, coinbase=1"),
             ("MM_EVENT_DRIVEN", "true"),
             ("MM_MIN_REQUOTE_MS", "250"),
+            ("MM_LEAD_FAIR_VALUE", "true"),
+            ("MM_BASIS_HALFLIFE_S", "12.5"),
+            ("MM_LEAD_PULL", "true"),
+            ("MM_PULL_MOVE_BPS", "3"),
+            ("MM_PULL_WINDOW_MS", "400"),
+            ("MM_PULL_CATCHUP_BPS", "0.8"),
+            ("MM_PULL_MAX_MS", "1500"),
         ]))
         .expect("overrides");
+        assert!(cfg.quoting.lead_fair_value && cfg.quoting.lead_pull.enabled);
+        assert!((cfg.quoting.basis_halflife_s - 12.5).abs() < 1e-9);
+        assert_eq!(cfg.quoting.lead_pull.pull_move_bps, Decimal::from(3));
+        assert_eq!(cfg.quoting.lead_pull.pull_window_ms, 400);
+        assert_eq!(cfg.quoting.lead_pull.pull_catchup_bps, Decimal::new(8, 1));
+        assert_eq!(cfg.quoting.lead_pull.pull_max_ms, 1500);
+        assert!(cfg.validate().is_ok());
+        assert!(cfg.apply_variant_overrides(env(&[("MM_LEAD_PULL", "on")])).is_err());
         assert!(cfg.quoting.event_driven);
         assert_eq!(cfg.quoting.min_requote_ms, 250);
         assert!(!cfg.recorder.enabled);

@@ -158,8 +158,25 @@ pub fn build_quoting_engine(cfg: &AppConfig, bus: &Bus) -> QuotingEngine {
     })
     .with_price_collar_bps(cfg.risk.price_collar_bps)
     .with_max_venue_divergence_bps(cfg.market_data.max_venue_divergence_bps)
+    .with_lead(lead_settings(&cfg.quoting))
     .with_fair_value((&cfg.quoting).into())
     .with_toxicity(ToxicitySettings::from_config(&cfg.quoting.toxicity, &cfg.signals))
+}
+
+/// `quoting.lead_*` as engine settings (S3-E02 / S3-E03).
+fn lead_settings(q: &crate::config::QuotingConfig) -> crate::quoting::LeadSettings {
+    let p = &q.lead_pull;
+    crate::quoting::LeadSettings {
+        fair_value: q.lead_fair_value,
+        basis_halflife_s: q.basis_halflife_s,
+        pull: crate::quoting::LeadPullSettings {
+            enabled: p.enabled,
+            move_bps: p.pull_move_bps,
+            window_ms: i64::try_from(p.pull_window_ms).unwrap_or(i64::MAX),
+            catchup_bps: p.pull_catchup_bps,
+            max_ms: i64::try_from(p.pull_max_ms).unwrap_or(i64::MAX),
+        },
+    }
 }
 
 impl TradingFactory for AppTradingFactory {

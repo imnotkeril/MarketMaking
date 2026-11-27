@@ -103,6 +103,24 @@ quoting:
   # A/B override: MM_EVENT_DRIVEN / MM_MIN_REQUOTE_MS env.
   event_driven: false
   min_requote_ms: 100
+  # Lead-venue fair value (S3-E03): Coinbase/Kraken are quoted around
+  # binance_mid + basis (EWMA of venue_mid - binance_mid, half-life below);
+  # own mid while Binance is stale. Spread, skew and size unchanged.
+  # A/B override: MM_LEAD_FAIR_VALUE / MM_BASIS_HALFLIFE_S env.
+  lead_fair_value: false
+  basis_halflife_s: 30
+  # Lead-move side pull (S3-E02): a Binance move >= pull_move_bps within
+  # pull_window_ms cancels, on Coinbase/Kraken, the side the move runs into
+  # (asks up, bids down) until the venue is within pull_catchup_bps of Binance
+  # or pull_max_ms passed. The other side keeps quoting.
+  # A/B override: MM_LEAD_PULL, MM_PULL_MOVE_BPS, MM_PULL_WINDOW_MS,
+  # MM_PULL_CATCHUP_BPS, MM_PULL_MAX_MS env.
+  lead_pull:
+    enabled: false
+    pull_move_bps: "2"
+    pull_window_ms: 500
+    pull_catchup_bps: "0.5"
+    pull_max_ms: 2000
   # A post-only side closer than this many price ticks to the venue's opposite
   # touch joins its own touch instead (the book moves while the order is in
   # flight). 0 = only at or through the touch.
