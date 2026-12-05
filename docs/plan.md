@@ -451,7 +451,7 @@ Why: research says touch-quoting majors at retail fees does not pay and our pape
   check: OOS table for every venue x symbol; endpoint test; dashboard tsc + lint + build; page shows the table
 - [ ] S4-L01 · BE+QUANT · Long-tail venue MM: public-data connector for one tier-2 exchange (MEXC or Gate.io, public WS only), paper MM with wider spreads on 2-3 illiquid / new coins, recorded data, markouts and honest P&L vs majors.
   check: connector tests; recorded data; REPORT.md comparison table
-- [ ] S4-A01 · QUANT · Arbitrage module (separate from MM quoting): cross-exchange spot gaps net of taker fees + latency; spot-perp funding / basis carry from public Binance / Bybit / OKX data. Opportunity frequency and size after costs.
+- [x] S4-A01 · (retail taker 57-130 bps vs gaps 0.3-1.2 bps -> no executable cross arb; zero-fee Binance<->Kraken $30-70/h upper bound; funding carry 1-3.5 % net APR; research/s4_arbitrage/REPORT.md) QUANT · Arbitrage module (separate from MM quoting): cross-exchange spot gaps net of taker fees + latency; spot-perp funding / basis carry from public Binance / Bybit / OKX data. Opportunity frequency and size after costs.
   check: REPORT.md with frequency / size tables; dashboard section
 - [ ] S4-P01 · QUANT · Polymarket paper MM on public CLOB data with liquidity-rewards accounting (current official rules). No wallet, no orders.
   check: REPORT.md: simulated fills, inventory, rewards vs adverse selection

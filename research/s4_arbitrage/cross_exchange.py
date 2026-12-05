@@ -115,11 +115,8 @@ def main():
     df.to_csv(OUT / "cross_exchange.csv", index=False, float_format="%.4g")
     print(df.to_string(index=False, float_format=lambda x: f"{x:.3g}"))
     if not a.no_publish:
-        cols = ["symbol", "buy", "sell", "fees", "fee_bps", "raw_gap_p50", "raw_gt0_pct", "net_gt0_pct", "episodes_per_h",
-                "net_p50_when_pos", "exec_after_latency_pct", "usd_per_h_upper"]
-        clean = df[cols].astype(object).where(df[cols].notna(), None)
-        mmdb.publish("arbitrage_cross", {"from": a.t0, "to": a.t1, "latency_ms": a.latency_ms,
-                                         "columns": cols, "rows": clean.values.tolist()})
+        import publish  # noqa: PLC0415 - publishes both arbitrage parts as kind 'arbitrage'
+        publish.main()
 
 
 if __name__ == "__main__":
