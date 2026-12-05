@@ -256,8 +256,8 @@ def write_summary(df, a):
             cap = d.pivot_table(index="signal", columns="horizon_s", values="capture_bps")
             hs = list(piv.columns)
             lines.append("| signal | " + " | ".join(f"IC {h}s" for h in hs) + " | " + " | ".join(f"R2oos {h}s" for h in hs)
-                         + " | " + " | ".join(f"hit {h}s" for h in hs) + " |")
-            lines.append("|---|" + "---:|" * (3 * len(hs)))
+                         + " | " + " | ".join(f"hit {h}s" for h in hs) + " | " + " | ".join(f"cap {h}s" for h in hs) + " |")
+            lines.append("|---|" + "---:|" * (4 * len(hs)))
             for sig in piv.index:
                 lines.append(f"| {sig} | " + " | ".join(f"{piv.loc[sig, h]:+.3f}" for h in hs) + " | "
                              + " | ".join(f"{r2.loc[sig, h]*100:+.2f}%" for h in hs) + " | "
