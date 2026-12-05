@@ -81,4 +81,20 @@ Coinbase -28.3, Kraken -42.4 bps. Without fees the three venues are -0.5 .. -9 b
 
 ## Live paper (honest controls vs optimistic variants)
 
-See the section appended after the live run (`eth-o` / `btc-o` on the A/B stand vs `bot` / `bot-btc`).
+Window **2026-12-05 19:00-22:34Z (3.6 h)**, same live Binance / Coinbase / Kraken data for both sides:
+controls `bot` (ETH) / `bot-btc` (BTC) run the honest profile, `eth-o` / `btc-o` on the A/B stand run
+`MM_PAPER_PROFILE=optimistic`. `bash scripts/ab_variants.sh report 2026-12-05T19:00:00Z 2026-12-05T22:34:00Z`.
+
+| profile | sym | fills | notional $ | edge bps | adverse bps | markout 5 s bps | net bps / fill | net $ |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **honest** | ETH | 530 | 121,496 | 6.90 | -10.15 | -3.24 | **-14.60** | -177 |
+| optimistic | ETH | 6,114 | 260,019 | 2.57 | -5.29 | -2.72 | -3.06 | -79 |
+| **honest** | BTC | 584 | 165,761 | 7.73 | -10.60 | -2.87 | **-16.60** | -275 |
+| optimistic | BTC | 7,667 | 329,236 | 3.25 | -4.61 | -1.37 | -1.20 | -40 |
+
+Live confirms the backtest: honest -14.6 / -16.6 bps per fill (backtest -16.0 / -15.0), optimistic -3.1 / -1.2
+(backtest -1.8 / -1.4). The optimistic paper fills 11-13x more often and reports a loss 3-7x smaller per hour; the
+honest controls lose ~$50-75/h each at $10k. Live edge and adverse selection are both larger than in the backtest
+(the live evening was more active than the backtest windows); their difference is the same ~-3 bps before fees.
+The optimistic variants were stopped after this run (`docker compose -f docker-compose.ab.yml stop eth-o btc-o`);
+the honest profile is the only paper baseline from now on.
