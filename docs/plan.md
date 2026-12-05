@@ -455,6 +455,6 @@ Why: research says touch-quoting majors at retail fees does not pay and our pape
   check: REPORT.md with frequency / size tables; dashboard section
 - [x] S4-P01 · (3.1 h, 10 rewarded markets: 0-52 prints / 3 h, fills rare, rewards $4-18/day per $600 quote pair on $500-1000/day pools, adverse selection not visible, jump risk unmeasured; research/s4_polymarket/REPORT.md) QUANT · Polymarket paper MM on public CLOB data with liquidity-rewards accounting (current official rules). No wallet, no orders.
   check: REPORT.md: simulated fills, inventory, rewards vs adverse selection
-- [ ] S4-D01 · QUANT · DEX: (a) Uniswap v3 LP simulator on historical pool data (fees vs LVR), (b) Hyperliquid order-book paper MM on public WS.
+- [x] S4-D01 · (Uniswap v3 ETH/USDC 5 bps 166 d: LVR matches sigma^2/8, fees/LVR ~4 at every width with constant snapshot liquidity (upper bound, JIT missing); Hyperliquid 3.1 h: touch -1.5..-2.1 bps pre-fee on BTC/ETH/HYPE, -5..-8 on NEAR/WIF, net -3..-9 at 1.5 bps maker; research/s4_dex/REPORT.md) QUANT · DEX: (a) Uniswap v3 LP simulator on historical pool data (fees vs LVR), (b) Hyperliquid order-book paper MM on public WS.
   check: REPORT.md for both
 - [ ] S4-R · docs/S4_SUMMARY.md: what each module taught, numbers, next ideas.

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """S4-D01 (b) Hyperliquid public market-data recorder (public WS only: no keys, no wallet, no orders).
 
-Subscribes to `l2Book` (20 levels per side) and `trades` for the given perp coins on
+Subscribes to `bbo`, `l2Book` (20 levels per side) and `trades` for the given perp coins on
 wss://api.hyperliquid.xyz/ws and writes them, like the Gate.io recorder, to md_book (a snapshot per
 coin at most every 250 ms, only when it changed) and md_trades, venue 'hyperliquid', symbol 'COIN/USD'.
+The public `l2Book` stream pushes only every ~12 s (checked 2026-12-05) while `bbo` is per block
+(~0.1 s), so a book row = the latest bbo as level 1 + the levels of the latest l2Book strictly behind it.
 Sends {"method": "ping"} every 30 s (the server drops idle connections after 60 s).
 
 usage: python hl_recorder.py BTC ETH HYPE NEAR WIF [--hours 8]
@@ -27,11 +29,22 @@ VENUE = "hyperliquid"
 
 
 class HlRecorder(gate_recorder.Recorder):
+    def __init__(self, pairs):
+        super().__init__(pairs)
+        self.depth = {}
+
     def on_book(self, d):
-        coin = d["coin"]
-        bids, asks = d["levels"][0][:20], d["levels"][1][:20]
+        self.depth[d["coin"]] = (d["levels"][0][:20], d["levels"][1][:20])
+
+    def on_bbo(self, d):
+        coin, (bb, ba) = d["coin"], d["bbo"]
+        if not bb or not ba:
+            return
+        db, da = self.depth.get(coin, ([], []))
+        bids = [bb] + [x for x in db if float(x["px"]) < float(bb["px"])][:19]
+        asks = [ba] + [x for x in da if float(x["px"]) > float(ba["px"])][:19]
         key = (tuple((b["px"], b["sz"]) for b in bids), tuple((a["px"], a["sz"]) for a in asks))
-        if self.last_book.get(coin) == key or not bids or not asks:
+        if self.last_book.get(coin) == key:
             return
         ms = time.monotonic() * 1000
         if ms - self.last_snap.get(coin, 0) < SNAP_MS:
@@ -51,6 +64,7 @@ class HlRecorder(gate_recorder.Recorder):
         async with websockets.connect(URL, ping_interval=None, max_size=2**22) as ws:
             for c in self.pairs:
                 await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": "l2Book", "coin": c}}))
+                await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": "bbo", "coin": c}}))
                 await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": "trades", "coin": c}}))
             last_ping = last_flush = time.monotonic()
             while True:
@@ -63,6 +77,8 @@ class HlRecorder(gate_recorder.Recorder):
                     ch = m.get("channel")
                     if ch == "l2Book":
                         self.on_book(m["data"])
+                    elif ch == "bbo":
+                        self.on_bbo(m["data"])
                     elif ch == "trades":
                         for t in m["data"]:
                             self.on_trade(t)

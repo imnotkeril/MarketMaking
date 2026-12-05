@@ -40,10 +40,12 @@ warnings.filterwarnings("ignore", message="pandas only supports SQLAlchemy")
 
 def load(conn, sym, venue, t0, t1):
     q = {"sym": sym, "venue": venue, "t0": t0, "t1": t1}
+    # books and trades on the same (local receive) clock: Hyperliquid book rows carry the exchange time in `ts`,
+    # and the host clock is ~2.8 s off the exchanges (2026-12-05), which would put prints seconds ahead of the book
     books = pd.read_sql(
-        "SELECT ts, bid_px::float8[] AS bp, bid_sz::float8[] AS bs, ask_px::float8[] AS ap, ask_sz::float8[] AS az "
-        "FROM md_book WHERE symbol=%(sym)s AND venue=%(venue)s AND ts>=%(t0)s AND ts<%(t1)s "
-        "AND array_length(bid_px,1)>0 AND array_length(ask_px,1)>0 ORDER BY ts", conn, params=q)
+        "SELECT recv_ts AS ts, bid_px::float8[] AS bp, bid_sz::float8[] AS bs, ask_px::float8[] AS ap, ask_sz::float8[] AS az "
+        "FROM md_book WHERE symbol=%(sym)s AND venue=%(venue)s AND recv_ts>=%(t0)s AND recv_ts<%(t1)s "
+        "AND array_length(bid_px,1)>0 AND array_length(ask_px,1)>0 ORDER BY recv_ts", conn, params=q)
     trades = pd.read_sql(
         "SELECT recv_ts AS ts, price::float8 AS px, size::float8 AS sz, side FROM md_trades "
         "WHERE symbol=%(sym)s AND venue=%(venue)s AND recv_ts>=%(t0)s AND recv_ts<%(t1)s ORDER BY recv_ts", conn, params=q)
