@@ -271,6 +271,9 @@ def main():
                                  "min_size": m["min_size"], "tick_c": tick_c, "size_x": sx, **r})
         print(f"{m['slug'][:50]}: {len(evs)} events", file=sys.stderr)
     df = pd.DataFrame(rows)
+    if df.empty:
+        print("no market with enough events yet", file=sys.stderr)
+        return
     df.to_csv(OUT / "paper_mm.csv", index=False, float_format="%.5g")
     pd.set_option("display.width", 250)
     cols = ["market", "pool_day", "v_c", "d_c", "size", "hours", "fills", "notional", "inv_end", "trade_pnl",
