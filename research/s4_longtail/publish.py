@@ -36,7 +36,7 @@ def main():
             "Long-tail spreads are 28-46 bps and we capture 11-23 bps of edge per fill, but the 5 s markout takes 10-29 bps "
             "back: before fees XTEN / ELIZAOS lose (-10..-39 bps), MEME makes +4..+17 (touch +16.6).",
             "At the retail Gate fee (10 bps maker, VIP0) only MEME at the touch stays positive (+6.6 bps, $9.5 in 3.5 h); at "
-            "20 bps everything loses. Majors (S4-H01 honest): -1.3..-1.8 bps before fees, -15..-16 after - the long tail "
+            "20 bps everything with a real sample loses. Majors (S4-H01 honest): -1.3..-1.8 bps before fees, -15..-16 after - the long tail "
             "trades a bigger spread for bigger adverse selection, it is not free money.",
         ],
         "tables": [{
