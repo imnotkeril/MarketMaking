@@ -8,7 +8,7 @@ case "$pair" in eth) symbol="ETH/USDT" ;; btc) symbol="BTC/USDT" ;; *) exit 2 ;;
 here="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 repo="${MM_REPO:-$(dirname "$(git -C "$here" rev-parse --path-format=absolute --git-common-dir)")}"
 vol="${BT_TARGET_VOL:-mm-t2}"
-out="research/s3_backtest/out/e02e03/$cfg/${pair}_${label}_w${warm}"
+out="${OUT_ROOT:-research/s3_backtest/out/e02e03}/$cfg/${pair}_${label}_w${warm}"
 envs=()
 for kv in $benv; do envs+=(-e "$kv"); done
 MSYS_NO_PATHCONV=1 docker run --rm --network marketmaking_default \

@@ -106,6 +106,25 @@ services:
       MM_EVENT_DRIVEN: "true"
     ports: ["127.0.0.1:8097:8080"]
 
+  # O = optimistic paper (S4-H01): the old S2 fill model (first in queue, fees
+  # 0 / 0.40 / 1.60 bps, 5-20 ms) beside the honest controls, to report both.
+  eth-o:
+    <<: *variant
+    environment:
+      <<: *env
+      DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD}@timescaledb:5432/mm_ab_eth_o
+      MM_SYMBOL: "ETH/USDT"
+      MM_PAPER_PROFILE: "optimistic"
+    ports: ["127.0.0.1:8098:8080"]
+  btc-o:
+    <<: *variant
+    environment:
+      <<: *env
+      DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD}@timescaledb:5432/mm_ab_btc_o
+      MM_SYMBOL: "BTC/USDT"
+      MM_PAPER_PROFILE: "optimistic"
+    ports: ["127.0.0.1:8099:8080"]
+
 networks:
   mm:
     name: marketmaking_default

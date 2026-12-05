@@ -10,6 +10,7 @@ use config::{Config, Environment, File};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use shared_core::types::{BotError, Venue};
+use shared_core::venues::{FeeConfig, FillModel, LatencyConfig};
 
 /// Default path to the YAML config file, relative to the process working
 /// directory (overridable via `CONFIG_PATH`).
@@ -555,6 +556,14 @@ pub struct PaperFeesConfig {
     pub binance_maker_bps: Decimal,
     pub coinbase_maker_bps: Decimal,
     pub kraken_maker_bps: Decimal,
+    /// Taker fees (S4-H01): not used by the post-only MM paper venues, read
+    /// by the arbitrage research. Default 0 when absent.
+    #[serde(default)]
+    pub binance_taker_bps: Decimal,
+    #[serde(default)]
+    pub coinbase_taker_bps: Decimal,
+    #[serde(default)]
+    pub kraken_taker_bps: Decimal,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -565,12 +574,101 @@ pub struct PaperLatencyConfig {
     pub coinbase_cancel_ms: u64,
     pub kraken_placement_ms: u64,
     pub kraken_cancel_ms: u64,
+    /// One-way market-data latency per venue (S4-H01), added by the paper
+    /// venue to every placement and cancel. Default 0.
+    #[serde(default)]
+    pub binance_market_data_ms: u64,
+    #[serde(default)]
+    pub coinbase_market_data_ms: u64,
+    #[serde(default)]
+    pub kraken_market_data_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PaperConfig {
+    /// `optimistic` (S2: first in queue) or `queue` (honest, S4-H01).
+    #[serde(default)]
+    pub fill_model: FillModel,
     pub fees: PaperFeesConfig,
     pub latency: PaperLatencyConfig,
+}
+
+impl PaperConfig {
+    /// Latency and fee settings of one paper venue.
+    #[must_use]
+    pub fn venue_params(&self, venue: Venue) -> (LatencyConfig, FeeConfig) {
+        let (l, f) = (&self.latency, &self.fees);
+        let (placement_ms, cancel_ms, market_data_ms, maker_fee_bps) = match venue {
+            Venue::Binance => (l.binance_placement_ms, l.binance_cancel_ms, l.binance_market_data_ms, f.binance_maker_bps),
+            Venue::Coinbase => {
+                (l.coinbase_placement_ms, l.coinbase_cancel_ms, l.coinbase_market_data_ms, f.coinbase_maker_bps)
+            }
+            Venue::Kraken => (l.kraken_placement_ms, l.kraken_cancel_ms, l.kraken_market_data_ms, f.kraken_maker_bps),
+        };
+        (LatencyConfig { placement_ms, cancel_ms, market_data_ms }, FeeConfig { maker_fee_bps })
+    }
+
+    /// The S2 paper model, kept to report the optimistic P&L next to the
+    /// honest one (S4-H01): first in queue, maker fees 0 / 0.40 / 1.60 bps
+    /// (percent values typed as bps), 5 / 12 / 20 ms, no market-data latency.
+    pub fn set_optimistic(&mut self) {
+        self.fill_model = FillModel::Optimistic;
+        self.fees.binance_maker_bps = Decimal::ZERO;
+        self.fees.coinbase_maker_bps = Decimal::new(40, 2);
+        self.fees.kraken_maker_bps = Decimal::new(160, 2);
+        let l = &mut self.latency;
+        (l.binance_placement_ms, l.binance_cancel_ms, l.binance_market_data_ms) = (5, 5, 0);
+        (l.coinbase_placement_ms, l.coinbase_cancel_ms, l.coinbase_market_data_ms) = (12, 12, 0);
+        (l.kraken_placement_ms, l.kraken_cancel_ms, l.kraken_market_data_ms) = (20, 20, 0);
+    }
+
+    /// Paper realism overrides (S4-H01; empty = keep the file):
+    /// `MM_PAPER_PROFILE=optimistic` (the S2 model, applied first),
+    /// `MM_PAPER_FILL_MODEL=optimistic|queue`, `MM_PAPER_ORDER_LATENCY_MS`
+    /// (placement and cancel, every venue), `MM_PAPER_MD_LATENCY_MS` (every
+    /// venue), `MM_PAPER_MAKER_FEES_BPS=binance=7.5,coinbase=25,kraken=40`.
+    ///
+    /// # Errors
+    /// Returns [`BotError::ConfigError`] on an unparsable value.
+    pub fn apply_overrides(&mut self, get: &dyn Fn(&str) -> Option<String>) -> Result<(), BotError> {
+        let bad = |k: &str, e: &dyn std::fmt::Display| BotError::ConfigError(format!("{k}: {e}"));
+        if let Some(v) = get("MM_PAPER_PROFILE") {
+            match v.to_ascii_lowercase().as_str() {
+                "optimistic" => self.set_optimistic(),
+                "honest" => {}
+                other => return Err(bad("MM_PAPER_PROFILE", &format!("expected optimistic|honest, got {other:?}"))),
+            }
+        }
+        if let Some(v) = get("MM_PAPER_FILL_MODEL") {
+            self.fill_model = FillModel::parse(&v).map_err(|e| bad("MM_PAPER_FILL_MODEL", &e))?;
+        }
+        let l = &mut self.latency;
+        if let Some(v) = get("MM_PAPER_ORDER_LATENCY_MS") {
+            let ms = v.parse::<u64>().map_err(|e| bad("MM_PAPER_ORDER_LATENCY_MS", &e))?;
+            (l.binance_placement_ms, l.binance_cancel_ms) = (ms, ms);
+            (l.coinbase_placement_ms, l.coinbase_cancel_ms) = (ms, ms);
+            (l.kraken_placement_ms, l.kraken_cancel_ms) = (ms, ms);
+        }
+        if let Some(v) = get("MM_PAPER_MD_LATENCY_MS") {
+            let ms = v.parse::<u64>().map_err(|e| bad("MM_PAPER_MD_LATENCY_MS", &e))?;
+            (l.binance_market_data_ms, l.coinbase_market_data_ms, l.kraken_market_data_ms) = (ms, ms, ms);
+        }
+        if let Some(v) = get("MM_PAPER_MAKER_FEES_BPS") {
+            for pair in v.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                let (venue, bps) = pair
+                    .split_once('=')
+                    .ok_or_else(|| bad("MM_PAPER_MAKER_FEES_BPS", &format!("expected venue=bps, got {pair:?}")))?;
+                let bps = bps.trim().parse::<Decimal>().map_err(|e| bad("MM_PAPER_MAKER_FEES_BPS", &e))?;
+                match venue.trim().to_ascii_lowercase().as_str() {
+                    "binance" => self.fees.binance_maker_bps = bps,
+                    "coinbase" => self.fees.coinbase_maker_bps = bps,
+                    "kraken" => self.fees.kraken_maker_bps = bps,
+                    other => return Err(bad("MM_PAPER_MAKER_FEES_BPS", &format!("unknown venue {other:?}"))),
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -919,6 +1017,7 @@ impl AppConfig {
             self.quoting.event_driven = v.parse::<bool>().map_err(|e| bad("MM_EVENT_DRIVEN", &e))?;
         }
         self.apply_lead_overrides(&get)?;
+        self.paper.apply_overrides(&get)?;
         if let Some(v) = get("MM_MIN_REQUOTE_MS") {
             self.quoting.min_requote_ms = v.parse::<u64>().map_err(|e| bad("MM_MIN_REQUOTE_MS", &e))?;
         }
@@ -1718,6 +1817,35 @@ reconciler:
         assert_eq!(cfg.quoting.fair_value, FairValueMode::Microprice);
         assert!(cfg.apply_fair_value_override(Some("vwap"), None).is_err());
         assert!(cfg.apply_fair_value_override(None, Some("abc")).is_err());
+    }
+
+    #[test]
+    fn paper_overrides_switch_profile_fill_model_latency_and_fees() {
+        set_env();
+        let file = TempFile::new(VALID_YAML);
+        let cfg = AppConfig::load_from(&file.path).expect("load config");
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_string())
+        };
+        let mut p = cfg.paper.clone();
+        p.apply_overrides(&env(&[
+            ("MM_PAPER_PROFILE", "optimistic"),
+            ("MM_PAPER_FILL_MODEL", "queue"),
+            ("MM_PAPER_MD_LATENCY_MS", "40"),
+            ("MM_PAPER_MAKER_FEES_BPS", "binance=7.5, Kraken=40"),
+        ]))
+        .expect("overrides");
+        assert_eq!(p.fill_model, FillModel::Queue);
+        let (lat, fee) = p.venue_params(Venue::Kraken);
+        assert_eq!((lat.placement_ms, lat.market_data_ms), (20, 40));
+        assert_eq!(fee.maker_fee_bps, Decimal::from(40));
+        assert_eq!(p.venue_params(Venue::Coinbase).1.maker_fee_bps, Decimal::new(40, 2));
+        assert_eq!(p.venue_params(Venue::Binance).1.maker_fee_bps, Decimal::new(75, 1));
+        for bad in [("MM_PAPER_PROFILE", "fast"), ("MM_PAPER_FILL_MODEL", "fifo"), ("MM_PAPER_MAKER_FEES_BPS", "okx=1")] {
+            let mut p = cfg.paper.clone();
+            let pairs: &'static [(&'static str, &'static str)] = Box::leak(Box::new([bad]));
+            assert!(p.apply_overrides(&env(pairs)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

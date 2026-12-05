@@ -8,7 +8,7 @@
 #   bash scripts/ab_variants.sh down               # stop variants (DBs kept)
 set -euo pipefail
 cd "$(dirname "$0")/.."
-DBS="mm_ab_eth_b mm_ab_eth_c mm_ab_eth_d mm_ab_eth_e mm_ab_btc_b mm_ab_btc_c mm_ab_btc_d mm_ab_btc_e"
+DBS="mm_ab_eth_b mm_ab_eth_c mm_ab_eth_d mm_ab_eth_e mm_ab_btc_b mm_ab_btc_c mm_ab_btc_d mm_ab_btc_e mm_ab_eth_o mm_ab_btc_o"
 AB="docker compose -f docker-compose.ab.yml"
 
 psql_main() {
@@ -28,7 +28,7 @@ case "${1:-}" in
     $AB up -d "${@:2}"   # optional service names: start only those
     ;;
   status)
-    for port in 8090 8091 8092 8093 8094 8095 8096 8097; do
+    for port in 8090 8091 8092 8093 8094 8095 8096 8097 8098 8099; do
       printf '%s ' "$port"; curl -s -H 'Host: localhost:8080' "localhost:$port/api/health" || printf 'down'; echo
     done
     ;;

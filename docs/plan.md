@@ -438,3 +438,23 @@ A/B rule for this sprint (from the S2 lesson): judge a variant against the A/A c
   check: P0 = P1 = 0; PR open with CI green
 
 Owner-only alongside S3: F-01 Telegram (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID in .env), SEC-1 (rotate PIN/password, drop MM_DEV_INSECURE). Live trading stays out of scope (gates G0-G11).
+
+## Sprint S4 (2026-12-06) - platform modules (docs/VISION.md, research/mm_research/SUMMARY.md)
+
+Why: research says touch-quoting majors at retail fees does not pay and our paper is optimistic. The owner's goal is skill, not profit: grow the system into a multi-market trading + microstructure analytics platform. Six modules, in order; each ends with a `research/<module>/REPORT.md`, its check, a STATE line, a local commit and a push of `develop`. Paper only: no keys, wallets, orders or accounts anywhere.
+
+- [x] S4-H01 · (backtest done: honest ETH -16.0 / BTC -15.0 bps per fill vs optimistic -1.8 / -1.4, fees dominate; live honest vs eth-o/btc-o running since 2026-12-05 18:53Z, append to REPORT) BE+QUANT · Honest paper (= S3-B02). Real retail maker/taker fees per venue (public fee pages; Binance zero-maker eligibility), queue-aware fills (join the back of the displayed queue; move up on trades / cancels ahead; hftbacktest risk-averse model), configurable order and market-data latency. Keep the old model as `MM_PAPER_PROFILE=optimistic`. Re-run the backtest baseline (5 windows x 3 warmups x ETH/BTC) both ways; live paper: honest controls vs optimistic variants `eth-o` / `btc-o`.
+  owns: crates/shared_core/src/venues/paper.rs, crates/bot_core/src/{config.rs,main.rs,bin/backtest.rs}, config/config.yaml, docker-compose.ab.yml, research/s4_honest_paper/**
+  check: unit tests (queue depletion, trade-through, cancels ahead, arrival post-only reject, overrides); clippy pedantic clean; backtest grid both lines in REPORT.md
+- [ ] S4-S01 · QUANT+FE · Signal analytics: `research/s4_signals/signal_ic.py` (IC, rank IC, R^2 in/out of sample, hit rate, capture vs move size; 0.5/1/5/30 s; per venue and symbol; OFI, cum delta, large prints, microprice, imbalance, Binance lead) + `research_results` table, `GET /api/research/{kind}`, dashboard Research page.
+  owns: research/s4_signals/**, research/common/**, migrations/*_research_results.*, crates/dashboard_api/src/{research.rs,serializers.rs,lib.rs}, dashboard/types/index.ts, dashboard/app/research/**, dashboard/components/research/**
+  check: OOS table for every venue x symbol; endpoint test; dashboard tsc + lint + build; page shows the table
+- [ ] S4-L01 · BE+QUANT · Long-tail venue MM: public-data connector for one tier-2 exchange (MEXC or Gate.io, public WS only), paper MM with wider spreads on 2-3 illiquid / new coins, recorded data, markouts and honest P&L vs majors.
+  check: connector tests; recorded data; REPORT.md comparison table
+- [ ] S4-A01 · QUANT · Arbitrage module (separate from MM quoting): cross-exchange spot gaps net of taker fees + latency; spot-perp funding / basis carry from public Binance / Bybit / OKX data. Opportunity frequency and size after costs.
+  check: REPORT.md with frequency / size tables; dashboard section
+- [ ] S4-P01 · QUANT · Polymarket paper MM on public CLOB data with liquidity-rewards accounting (current official rules). No wallet, no orders.
+  check: REPORT.md: simulated fills, inventory, rewards vs adverse selection
+- [ ] S4-D01 · QUANT · DEX: (a) Uniswap v3 LP simulator on historical pool data (fees vs LVR), (b) Hyperliquid order-book paper MM on public WS.
+  check: REPORT.md for both
+- [ ] S4-R · docs/S4_SUMMARY.md: what each module taught, numbers, next ideas.

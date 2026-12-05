@@ -12,7 +12,7 @@ pub mod paper;
 pub mod live;
 
 pub use client::VenueClient;
-pub use paper::{FeeConfig, LatencyConfig, PaperVenueClient};
+pub use paper::{FeeConfig, FillModel, LatencyConfig, PaperVenueClient};
 
 #[cfg(feature = "live")]
 pub use live::{

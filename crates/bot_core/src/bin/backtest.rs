@@ -57,7 +57,7 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use shared_core::math::markout::HORIZONS_S;
 use shared_core::types::{Fill, Level, Orderbook, Regime, RegimeState, RunMode, Side, Trade, Venue};
-use shared_core::venues::{FeeConfig, LatencyConfig, PaperVenueClient, VenueClient};
+use shared_core::venues::{PaperVenueClient, VenueClient};
 use sqlx::{Connection, Row};
 use tracing::info;
 
@@ -351,23 +351,12 @@ fn release(carry: &mut Vec<Timed>, loaded: Vec<Timed>, until: DateTime<Utc>) -> 
 /// Paper venues as in `main.rs` (`build_paper_clients`), on the given clock.
 fn build_paper_clients(cfg: &AppConfig, bus: &Bus, clock: &SharedClock) -> HashMap<Venue, Arc<dyn VenueClient>> {
     let orderbook_rx = bus.subscribe_orderbook();
-    let lat = &cfg.paper.latency;
-    let fees = &cfg.paper.fees;
     Venue::ALL
         .into_iter()
         .map(|venue| {
-            let (placement_ms, cancel_ms, maker_fee_bps) = match venue {
-                Venue::Binance => (lat.binance_placement_ms, lat.binance_cancel_ms, fees.binance_maker_bps),
-                Venue::Coinbase => (lat.coinbase_placement_ms, lat.coinbase_cancel_ms, fees.coinbase_maker_bps),
-                Venue::Kraken => (lat.kraken_placement_ms, lat.kraken_cancel_ms, fees.kraken_maker_bps),
-            };
-            let client = PaperVenueClient::with_config(
-                venue,
-                &orderbook_rx,
-                bus.subscribe_trades(),
-                LatencyConfig { placement_ms, cancel_ms },
-                FeeConfig { maker_fee_bps },
-            )
+            let (latency, fees) = cfg.paper.venue_params(venue);
+            let client = PaperVenueClient::with_config(venue, &orderbook_rx, bus.subscribe_trades(), latency, fees)
+                .with_fill_model(cfg.paper.fill_model)
             .with_clock(clock::as_fn(clock));
             (venue, Arc::new(client) as Arc<dyn VenueClient>)
         })
@@ -799,6 +788,17 @@ fn main() -> anyhow::Result<()> {
         stats.regimes,
         regime_counts(&collected, args.from, args.to)
     );
+    let paper = &cfg.paper;
+    let _ = write!(summary, "paper: fill_model {:?} |", paper.fill_model);
+    for venue in Venue::ALL {
+        let (lat, fee) = paper.venue_params(venue);
+        let _ = write!(
+            summary,
+            " {venue} maker {} bps, order {}/{} ms + md {} ms |",
+            fee.maker_fee_bps, lat.placement_ms, lat.cancel_ms, lat.market_data_ms
+        );
+    }
+    summary.push('\n');
     summary.push('\n');
     summary.push_str(&attribution_table(&rows));
     print!("{summary}");

@@ -38,7 +38,7 @@ use shared_core::math::decimal::to_f64;
 use shared_core::types::{
     Alert, AlertKind, AlertSeverity, Fill, RunMode, Venue,
 };
-use shared_core::venues::{FeeConfig, LatencyConfig, PaperVenueClient, VenueClient};
+use shared_core::venues::{PaperVenueClient, VenueClient};
 use tracing::{error, info, warn};
 
 /// Normalization divisor applied to raw cumulative delta before it enters
@@ -373,33 +373,9 @@ fn build_paper_clients(cfg: &AppConfig, bus: &Bus) -> HashMap<Venue, Arc<dyn Ven
     let orderbook_rx = bus.subscribe_orderbook();
     let mut clients: HashMap<Venue, Arc<dyn VenueClient>> = HashMap::new();
     for venue in [Venue::Binance, Venue::Coinbase, Venue::Kraken] {
-        let (placement_ms, cancel_ms, maker_fee_bps) = match venue {
-            Venue::Binance => (
-                cfg.paper.latency.binance_placement_ms,
-                cfg.paper.latency.binance_cancel_ms,
-                cfg.paper.fees.binance_maker_bps,
-            ),
-            Venue::Coinbase => (
-                cfg.paper.latency.coinbase_placement_ms,
-                cfg.paper.latency.coinbase_cancel_ms,
-                cfg.paper.fees.coinbase_maker_bps,
-            ),
-            Venue::Kraken => (
-                cfg.paper.latency.kraken_placement_ms,
-                cfg.paper.latency.kraken_cancel_ms,
-                cfg.paper.fees.kraken_maker_bps,
-            ),
-        };
-        let client = PaperVenueClient::with_config(
-            venue,
-            &orderbook_rx,
-            bus.subscribe_trades(),
-            LatencyConfig {
-                placement_ms,
-                cancel_ms,
-            },
-            FeeConfig { maker_fee_bps },
-        );
+        let (latency, fees) = cfg.paper.venue_params(venue);
+        let client = PaperVenueClient::with_config(venue, &orderbook_rx, bus.subscribe_trades(), latency, fees)
+            .with_fill_model(cfg.paper.fill_model);
         clients.insert(venue, Arc::new(client));
     }
     clients

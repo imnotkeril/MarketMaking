@@ -25,32 +25,77 @@ use super::client::VenueClient;
 /// (matches `ARCHITECTURE.md` §3 `fill_tx` cap of 1024).
 const FILL_CHANNEL_CAPACITY: usize = 1024;
 
-/// Per-venue simulated latency configuration (SPEC §2.4).
+/// Per-venue simulated latency configuration (SPEC §2.4, S4-H01).
 #[derive(Debug, Clone, Copy)]
 pub struct LatencyConfig {
-    /// Placement latency: CREATED -> SENT -> ACK.
+    /// Placement latency: CREATED -> SENT -> ACK (our order to the venue).
     pub placement_ms: u64,
     /// Cancel confirmation latency.
     pub cancel_ms: u64,
+    /// One-way market-data latency (venue -> us). The paper matcher sees the
+    /// same delayed data the engine sees, so a decision made on data that is
+    /// `market_data_ms` old reaches the venue `market_data_ms + placement_ms`
+    /// after the event it reacted to. The client therefore adds it to every
+    /// placement and cancel delay: same arrival times as delaying the feed.
+    pub market_data_ms: u64,
 }
 
 impl LatencyConfig {
-    /// Defaults per SPEC §2.4 table.
+    /// Defaults per SPEC §2.4 table (no market-data latency).
     #[must_use]
     pub const fn for_venue(venue: Venue) -> Self {
-        match venue {
-            Venue::Binance => Self {
-                placement_ms: 5,
-                cancel_ms: 5,
-            },
-            Venue::Coinbase => Self {
-                placement_ms: 12,
-                cancel_ms: 12,
-            },
-            Venue::Kraken => Self {
-                placement_ms: 20,
-                cancel_ms: 20,
-            },
+        let ms = match venue {
+            Venue::Binance => 5,
+            Venue::Coinbase => 12,
+            Venue::Kraken => 20,
+        };
+        Self {
+            placement_ms: ms,
+            cancel_ms: ms,
+            market_data_ms: 0,
+        }
+    }
+
+    /// Delay from the decision to the order resting at the venue.
+    #[must_use]
+    pub const fn effective_placement_ms(&self) -> u64 {
+        self.placement_ms + self.market_data_ms
+    }
+
+    /// Delay from the decision to the cancel taking effect at the venue.
+    #[must_use]
+    pub const fn effective_cancel_ms(&self) -> u64 {
+        self.cancel_ms + self.market_data_ms
+    }
+}
+
+/// How resting paper orders get filled (S4-H01, = S3-B02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FillModel {
+    /// S2 model: our order is first in the queue; any print at or through
+    /// our price fills it. Post-only cross check at send time.
+    #[default]
+    Optimistic,
+    /// hftbacktest-style risk-averse queue: on arrival (after the latency)
+    /// our order joins the back of the displayed size at its price. A print
+    /// at our price first eats the queue ahead, then us; a print through our
+    /// price means the level is gone and fills us. A book update that shows
+    /// less size at our level than our queue ahead moves us up (cancels
+    /// ahead). Post-only cross check on arrival.
+    Queue,
+}
+
+impl FillModel {
+    /// Parses `optimistic` / `queue` (case-insensitive).
+    ///
+    /// # Errors
+    /// Returns a message for any other value.
+    pub fn parse(v: &str) -> Result<Self, String> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "optimistic" => Ok(Self::Optimistic),
+            "queue" => Ok(Self::Queue),
+            other => Err(format!("fill model must be optimistic or queue, got {other:?}")),
         }
     }
 }
@@ -91,6 +136,9 @@ struct RestingOrder {
     created_at: chrono::DateTime<Utc>,
     /// Placement order on this venue: the time priority among our orders.
     seq: u64,
+    /// Displayed size still ahead of us at our price (queue model only;
+    /// always zero in the optimistic model).
+    queue_ahead: Decimal,
 }
 
 impl RestingOrder {
@@ -157,10 +205,13 @@ pub struct PaperVenueClient {
     orderbook_rx_template: broadcast::Receiver<Orderbook>,
     trade_rx_template: broadcast::Receiver<Trade>,
     latency_tracker: Arc<LatencyTracker>,
-    /// Latest `(best_bid, best_ask)` of this venue's book, kept current by a
-    /// background task; `None` until the first book arrives. Used to reject
-    /// post-only orders that would cross, as a real venue does.
-    touch: Arc<std::sync::Mutex<Option<(Decimal, Decimal)>>>,
+    /// Latest book of this venue, kept current by a background task; `None`
+    /// until the first book arrives. Used to reject post-only orders that
+    /// would cross, as a real venue does, and for the queue position.
+    book: Arc<std::sync::Mutex<Option<Orderbook>>>,
+    /// Fill model (S4-H01): `true` = [`FillModel::Queue`]. Shared with the
+    /// background tasks, which are spawned before the builder sets it.
+    queue_model: Arc<std::sync::atomic::AtomicBool>,
     /// Client order ids already used on this venue; a reused id is rejected
     /// like a real venue does (G3 idempotency).
     used_client_ids: Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
@@ -219,15 +270,64 @@ impl PaperVenueClient {
             orderbook_rx_template: orderbook_rx.resubscribe(),
             trade_rx_template: trade_rx.resubscribe(),
             latency_tracker: Arc::new(LatencyTracker::default()),
-            touch: Arc::new(std::sync::Mutex::new(None)),
+            book: Arc::new(std::sync::Mutex::new(None)),
+            queue_model: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             used_client_ids: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             clock: Arc::new(Utc::now),
             order_seq: AtomicU64::new(0),
         };
 
         client.spawn_fill_matcher(trade_rx);
-        client.spawn_touch_tracker(orderbook_rx.resubscribe());
+        client.spawn_book_tracker(orderbook_rx.resubscribe());
         client
+    }
+
+    /// Selects the fill model (default [`FillModel::Optimistic`]).
+    #[must_use]
+    pub fn with_fill_model(self, model: FillModel) -> Self {
+        self.queue_model.store(model == FillModel::Queue, Ordering::Relaxed);
+        self
+    }
+
+    fn fill_model(&self) -> FillModel {
+        if self.queue_model.load(Ordering::Relaxed) {
+            FillModel::Queue
+        } else {
+            FillModel::Optimistic
+        }
+    }
+
+    /// Best bid / best ask of the latest book.
+    fn touch(&self) -> Option<(Decimal, Decimal)> {
+        let guard = self.book.lock().ok()?;
+        let book = guard.as_ref()?;
+        book.best_bid().zip(book.best_ask()).map(|(b, a)| (b.price, a.price))
+    }
+
+    /// Rejects a post-only order that would cross the latest book.
+    fn check_post_only(&self, side: Side, price: Decimal) -> Result<(), BotError> {
+        if let Some((best_bid, best_ask)) = self.touch() {
+            let crosses = match side {
+                Side::Buy => price >= best_ask,
+                Side::Sell => price <= best_bid,
+            };
+            if crosses {
+                return Err(BotError::VenueError {
+                    venue: self.venue,
+                    message: format!("post-only {side:?} at {price} would cross the book {best_bid}/{best_ask}"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Displayed size ahead of a new order at `price` on `side`.
+    fn displayed_ahead(&self, side: Side, price: Decimal) -> Decimal {
+        self.book
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|b| level_size(b, side, price).unwrap_or(Decimal::ZERO)))
+            .unwrap_or(Decimal::ZERO)
     }
 
     /// Replaces the wall clock used for order timestamps (backtest).
@@ -245,6 +345,7 @@ impl PaperVenueClient {
         let fill_tx = self.fill_tx.clone();
         let fees = self.fees;
         let fill_seq = Arc::new(AtomicU64::new(0));
+        let queue_model = Arc::clone(&self.queue_model);
 
         tokio::spawn(async move {
             loop {
@@ -255,7 +356,12 @@ impl PaperVenueClient {
                             // the venue it printed on (SPEC §2.3).
                             continue;
                         }
-                        process_trade(&orders, &fill_tx, &fees, &fill_seq, &trade).await;
+                        let model = if queue_model.load(Ordering::Relaxed) {
+                            FillModel::Queue
+                        } else {
+                            FillModel::Optimistic
+                        };
+                        process_trade(&orders, &fill_tx, &fees, &fill_seq, &trade, model).await;
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         warn!(
@@ -274,18 +380,28 @@ impl PaperVenueClient {
         });
     }
 
-    /// Spawns the task that keeps `touch` equal to this venue's latest
-    /// best bid / best ask.
-    fn spawn_touch_tracker(&self, mut orderbook_rx: broadcast::Receiver<Orderbook>) {
+    /// Spawns the task that keeps `book` equal to this venue's latest book
+    /// and, in the queue model, moves resting orders up when the displayed
+    /// size at their level drops below their queue ahead (cancels ahead).
+    fn spawn_book_tracker(&self, mut orderbook_rx: broadcast::Receiver<Orderbook>) {
         let venue = self.venue;
-        let touch = Arc::clone(&self.touch);
+        let book = Arc::clone(&self.book);
+        let orders = Arc::clone(&self.orders);
+        let queue_model = Arc::clone(&self.queue_model);
         tokio::spawn(async move {
             loop {
                 match orderbook_rx.recv().await {
-                    Ok(book) if book.venue == venue => {
-                        let best = book.best_bid().zip(book.best_ask()).map(|(b, a)| (b.price, a.price));
-                        if let Ok(mut guard) = touch.lock() {
-                            *guard = best;
+                    Ok(update) if update.venue == venue => {
+                        if queue_model.load(Ordering::Relaxed) {
+                            let mut guard = orders.lock().await;
+                            for order in guard.values_mut().filter(|o| o.state.is_open()) {
+                                if let Some(shown) = level_size(&update, order.side, order.price) {
+                                    order.queue_ahead = order.queue_ahead.min(shown);
+                                }
+                            }
+                        }
+                        if let Ok(mut guard) = book.lock() {
+                            *guard = Some(update);
                         }
                     }
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
@@ -307,6 +423,26 @@ impl PaperVenueClient {
     }
 }
 
+/// Displayed size at `price` on `side` of `book`: `Some(size)` for a shown
+/// level, `Some(0)` when `price` is inside the shown range (or better than
+/// the best) but has no level, `None` when it is deeper than the shown depth
+/// (unknown) or that side is empty.
+fn level_size(book: &Orderbook, side: Side, price: Decimal) -> Option<Decimal> {
+    let levels = match side {
+        Side::Buy => &book.bids,
+        Side::Sell => &book.asks,
+    };
+    let deepest = levels.last()?;
+    let beyond_depth = match side {
+        Side::Buy => price < deepest.price,
+        Side::Sell => price > deepest.price,
+    };
+    if beyond_depth {
+        return None;
+    }
+    Some(levels.iter().find(|l| l.price == price).map_or(Decimal::ZERO, |l| l.size))
+}
+
 /// Applies the SPEC §2.3 fill model for a single incoming trade against the
 /// resting-order map.
 ///
@@ -319,6 +455,7 @@ async fn process_trade(
     fees: &FeeConfig,
     fill_seq: &Arc<AtomicU64>,
     trade: &Trade,
+    model: FillModel,
 ) {
     let mut guard = orders.lock().await;
 
@@ -363,13 +500,30 @@ async fn process_trade(
             continue;
         };
 
-        let fill_size = remaining_trade_size.min(order.remaining_size);
+        // Queue model: a print through our price means our level was taken
+        // out (by earlier prints of the sweep): fill all of us, without using
+        // this print's size. A print at our price eats the queue ahead first.
+        let through = match our_side {
+            Side::Buy => trade.price < order.price,
+            Side::Sell => trade.price > order.price,
+        };
+        let fill_size = if model == FillModel::Queue && through {
+            order.remaining_size
+        } else {
+            if model == FillModel::Queue {
+                let eaten = order.queue_ahead.min(remaining_trade_size);
+                order.queue_ahead -= eaten;
+                remaining_trade_size -= eaten;
+            }
+            let size = remaining_trade_size.min(order.remaining_size);
+            remaining_trade_size -= size;
+            size
+        };
         if fill_size.is_zero() {
             continue;
         }
 
         order.remaining_size -= fill_size;
-        remaining_trade_size -= fill_size;
 
         order.state = if order.remaining_size.is_zero() {
             OrderState::Filled
@@ -442,20 +596,9 @@ impl VenueClient for PaperVenueClient {
         }
 
         // A post-only order that would take liquidity is rejected, as on a
-        // real venue (R-05). Unknown book: nothing to compare against.
-        let touch = self.touch.lock().ok().and_then(|g| *g);
-        if let Some((best_bid, best_ask)) = touch {
-            let crosses = match side {
-                Side::Buy => price >= best_ask,
-                Side::Sell => price <= best_bid,
-            };
-            if crosses {
-                return Err(BotError::VenueError {
-                    venue: self.venue,
-                    message: format!("post-only {side:?} at {price} would cross the book {best_bid}/{best_ask}"),
-                });
-            }
-        }
+        // real venue (R-05). Unknown book: nothing to compare against. The
+        // queue model checks again on arrival, after the latency.
+        self.check_post_only(side, price)?;
 
         let fresh = self
             .used_client_ids
@@ -486,15 +629,25 @@ impl VenueClient for PaperVenueClient {
                     state: OrderState::Sent,
                     created_at: now,
                     seq,
+                    queue_ahead: Decimal::ZERO,
                 },
             );
         }
 
         // Simulated placement latency: SENT -> ACK.
-        tokio::time::sleep(std::time::Duration::from_millis(self.latency.placement_ms)).await;
-        self.latency_tracker.record(self.latency.placement_ms);
+        let delay = self.latency.effective_placement_ms();
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        self.latency_tracker.record(delay);
 
+        let queue = self.fill_model() == FillModel::Queue;
+        if queue {
+            if let Err(e) = self.check_post_only(side, price) {
+                self.orders.lock().await.remove(&order_id);
+                return Err(e);
+            }
+        }
         {
+            let ahead = if queue { self.displayed_ahead(side, price) } else { Decimal::ZERO };
             let mut guard = self.orders.lock().await;
             if let Some(order) = guard.get_mut(&order_id) {
                 // Could have been cancelled while waiting for ACK (cancel
@@ -502,6 +655,8 @@ impl VenueClient for PaperVenueClient {
                 // guard against a race by only transitioning if still SENT.
                 if order.state == OrderState::Sent {
                     order.state = OrderState::Ack;
+                    // Queue model: join the back of the displayed size.
+                    order.queue_ahead = ahead;
                 }
             } else {
                 // Cancelled before ACK — SPEC §2.2: "Orders not yet ACKed
@@ -539,9 +694,11 @@ impl VenueClient for PaperVenueClient {
         };
 
         if was_open {
-            // Simulated cancel latency before the resting order is removed.
-            tokio::time::sleep(std::time::Duration::from_millis(self.latency.cancel_ms)).await;
-            self.latency_tracker.record(self.latency.cancel_ms);
+            // Simulated cancel latency before the resting order is removed:
+            // it can still fill meanwhile.
+            let delay = self.latency.effective_cancel_ms();
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            self.latency_tracker.record(delay);
 
             let mut guard = self.orders.lock().await;
             if let Some(order) = guard.get_mut(order_id) {
@@ -948,5 +1105,119 @@ mod tests {
             .unwrap();
 
         assert!((client.latency_p50_ms() - 12.0).abs() < f64::EPSILON);
+    }
+
+    fn book_levels(venue: Venue, bids: &[(Decimal, Decimal)], asks: &[(Decimal, Decimal)]) -> Orderbook {
+        let lv = |v: &[(Decimal, Decimal)]| v.iter().map(|&(p, q)| crate::types::Level::new(p, q)).collect();
+        Orderbook { venue, bids: lv(bids), asks: lv(asks), timestamp: Utc::now(), sequence: 1 }
+    }
+
+    async fn settle() {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Queue-model client with a two-level book: bids 2000 x 3, 1999 x 5;
+    /// asks 2001 x 2, 2002 x 4.
+    async fn queue_client() -> (PaperVenueClient, broadcast::Sender<Orderbook>, broadcast::Sender<Trade>) {
+        let (client, ob_tx, trade_tx) = make_client(Venue::Binance);
+        let client = client.with_fill_model(FillModel::Queue);
+        ob_tx
+            .send(book_levels(
+                Venue::Binance,
+                &[(dec!(2000), dec!(3)), (dec!(1999), dec!(5))],
+                &[(dec!(2001), dec!(2)), (dec!(2002), dec!(4))],
+            ))
+            .unwrap();
+        settle().await;
+        (client, ob_tx, trade_tx)
+    }
+
+    #[tokio::test]
+    async fn queue_model_fills_only_after_the_displayed_queue_ahead_is_traded() {
+        let (client, _ob_tx, trade_tx) = queue_client().await;
+        let mut fill_rx = client.subscribe_fills();
+        let id = client.place_limit_order(Uuid::new_v4(), Side::Buy, dec!(1), dec!(2000), true).await.unwrap();
+        // 2 of the 3 ahead are traded: no fill.
+        trade_tx.send(make_trade(Venue::Binance, Side::Sell, dec!(2000), dec!(2))).unwrap();
+        settle().await;
+        assert!(fill_rx.try_recv().is_err());
+        // 1.5 more: 1 eats the rest of the queue, 0.5 fills us.
+        trade_tx.send(make_trade(Venue::Binance, Side::Sell, dec!(2000), dec!(1.5))).unwrap();
+        let fill = fill_rx.recv().await.unwrap();
+        assert_eq!((fill.order_id.as_str(), fill.size), (id.as_str(), dec!(0.5)));
+        let open = client.get_open_orders().await.unwrap();
+        assert_eq!(open[0].remaining_size, dec!(0.5));
+    }
+
+    #[tokio::test]
+    async fn queue_model_fills_everything_when_a_print_goes_through_our_price() {
+        let (client, _ob_tx, trade_tx) = queue_client().await;
+        let mut fill_rx = client.subscribe_fills();
+        client.place_limit_order(Uuid::new_v4(), Side::Sell, dec!(1), dec!(2001), true).await.unwrap();
+        // A tiny print above our ask: the 2001 level is gone, we are filled.
+        trade_tx.send(make_trade(Venue::Binance, Side::Buy, dec!(2002), dec!(0.01))).unwrap();
+        let fill = fill_rx.recv().await.unwrap();
+        assert_eq!(fill.size, dec!(1));
+        assert!(client.get_open_orders().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn queue_model_moves_up_when_the_level_shrinks_by_cancels() {
+        let (client, ob_tx, trade_tx) = queue_client().await;
+        let mut fill_rx = client.subscribe_fills();
+        client.place_limit_order(Uuid::new_v4(), Side::Buy, dec!(1), dec!(2000), true).await.unwrap();
+        // Level 2000 drops from 3 to 0.5 without trades: queue ahead = 0.5.
+        ob_tx
+            .send(book_levels(Venue::Binance, &[(dec!(2000), dec!(0.5))], &[(dec!(2001), dec!(2))]))
+            .unwrap();
+        settle().await;
+        // A level that grows again does not push us back.
+        ob_tx
+            .send(book_levels(Venue::Binance, &[(dec!(2000), dec!(9))], &[(dec!(2001), dec!(2))]))
+            .unwrap();
+        settle().await;
+        trade_tx.send(make_trade(Venue::Binance, Side::Sell, dec!(2000), dec!(1))).unwrap();
+        let fill = fill_rx.recv().await.unwrap();
+        assert_eq!(fill.size, dec!(0.5));
+    }
+
+    #[tokio::test]
+    async fn queue_model_is_first_at_a_new_better_price_level() {
+        let (client, _ob_tx, trade_tx) = queue_client().await;
+        let mut fill_rx = client.subscribe_fills();
+        // 2000.5 improves the bid: no displayed size ahead.
+        client.place_limit_order(Uuid::new_v4(), Side::Buy, dec!(1), dec!(2000.5), true).await.unwrap();
+        trade_tx.send(make_trade(Venue::Binance, Side::Sell, dec!(2000.5), dec!(0.4))).unwrap();
+        assert_eq!(fill_rx.recv().await.unwrap().size, dec!(0.4));
+    }
+
+    #[tokio::test]
+    async fn queue_model_rejects_a_post_only_order_that_crosses_on_arrival() {
+        let (client, ob_tx, _trade_tx) = queue_client().await;
+        let client = PaperVenueClient { latency: LatencyConfig { placement_ms: 30, cancel_ms: 5, market_data_ms: 20 }, ..client };
+        let place = client.place_limit_order(Uuid::new_v4(), Side::Buy, dec!(1), dec!(2000.5), true);
+        let moved = async {
+            settle().await;
+            // While the order travels, the ask drops to our price.
+            ob_tx.send(book_levels(Venue::Binance, &[(dec!(2000), dec!(1))], &[(dec!(2000.5), dec!(1))])).unwrap();
+        };
+        let (res, ()) = tokio::join!(place, moved);
+        assert!(res.is_err(), "post-only must be rejected on arrival");
+        assert!(client.get_open_orders().await.unwrap().is_empty());
+        assert!((client.latency_p50_ms() - 50.0).abs() < f64::EPSILON, "md latency adds to placement");
+    }
+
+    #[test]
+    fn level_size_tells_shown_missing_and_unknown_levels_apart() {
+        let book = book_levels(Venue::Binance, &[(dec!(10), dec!(1)), (dec!(8), dec!(2))], &[(dec!(11), dec!(3))]);
+        assert_eq!(level_size(&book, Side::Buy, dec!(10)), Some(dec!(1)));
+        assert_eq!(level_size(&book, Side::Buy, dec!(9)), Some(dec!(0)));
+        assert_eq!(level_size(&book, Side::Buy, dec!(10.5)), Some(dec!(0)));
+        assert_eq!(level_size(&book, Side::Buy, dec!(7)), None);
+        assert_eq!(level_size(&book, Side::Sell, dec!(12)), None);
+        assert_eq!(FillModel::parse(" Queue ").unwrap(), FillModel::Queue);
+        assert!(FillModel::parse("fifo").is_err());
     }
 }
