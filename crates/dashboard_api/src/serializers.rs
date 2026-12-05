@@ -107,6 +107,16 @@ pub struct MarkoutCurveDto {
     pub points: Vec<MarkoutPointDto>,
 }
 
+/// Latest result of a research tool (S4), `GET /api/research/{kind}`. The
+/// payload is the tool's own JSON; its shape depends on `kind`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ResearchResultDto {
+    pub kind: String,
+    /// RFC3339 time the tool published it.
+    pub created_at: String,
+    pub payload: serde_json::Value,
+}
+
 /// P&L attribution over a window (F-05): `edge_usd + adverse_usd +
 /// inventory_usd + fees_usd == net_usd` (fees are negative). `*_bps` are the
 /// same parts as basis points of traded notional. `GET /api/history/attribution`.

@@ -1,5 +1,5 @@
 /**
- * NavBar — primary navigation (§9.2), 8 entries. Present on all pages.
+ * NavBar — primary navigation (§9.2), 9 entries (Research added in S4). Present on all pages.
  * All 8 pages are implemented (originally stubbed in the MVP, SPEC §6).
  */
 "use client";
@@ -16,6 +16,7 @@ const NAV_ITEMS = [
   { href: "/replay", label: "Replay" },
   { href: "/health", label: "Health" },
   { href: "/audit", label: "Audit" },
+  { href: "/research", label: "Research" },
   { href: "/config", label: "Config" },
 ] as const;
 

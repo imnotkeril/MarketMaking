@@ -131,6 +131,17 @@ export interface MarkoutCurve {
 }
 
 /**
+ * S4 `GET /api/research/{kind}`: latest result a research tool published
+ * (`research_results`). `payload` shape depends on `kind` (see the Research page).
+ */
+export interface ResearchResult<P = unknown> {
+  kind: string;
+  /** RFC3339 publish time. */
+  created_at: string;
+  payload: P;
+}
+
+/**
  * F-05 `GET /api/history/attribution?symbol=&since=`: edge + adverse +
  * inventory + fees == net (USD); fees_usd is negative. `since` is an RFC3339
  * timestamp or a relative window ("30m", "24h", "7d"; default 24h, max 7d).
