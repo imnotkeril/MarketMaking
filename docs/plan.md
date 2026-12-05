@@ -453,7 +453,7 @@ Why: research says touch-quoting majors at retail fees does not pay and our pape
   check: connector tests; recorded data; REPORT.md comparison table
 - [x] S4-A01 · (retail taker 57-130 bps vs gaps 0.3-1.2 bps -> no executable cross arb; zero-fee Binance<->Kraken $30-70/h upper bound; funding carry 1-3.5 % net APR; research/s4_arbitrage/REPORT.md) QUANT · Arbitrage module (separate from MM quoting): cross-exchange spot gaps net of taker fees + latency; spot-perp funding / basis carry from public Binance / Bybit / OKX data. Opportunity frequency and size after costs.
   check: REPORT.md with frequency / size tables; dashboard section
-- [ ] S4-P01 · QUANT · Polymarket paper MM on public CLOB data with liquidity-rewards accounting (current official rules). No wallet, no orders.
+- [x] S4-P01 · (3.1 h, 10 rewarded markets: 0-52 prints / 3 h, fills rare, rewards $4-18/day per $600 quote pair on $500-1000/day pools, adverse selection not visible, jump risk unmeasured; research/s4_polymarket/REPORT.md) QUANT · Polymarket paper MM on public CLOB data with liquidity-rewards accounting (current official rules). No wallet, no orders.
   check: REPORT.md: simulated fills, inventory, rewards vs adverse selection
 - [ ] S4-D01 · QUANT · DEX: (a) Uniswap v3 LP simulator on historical pool data (fees vs LVR), (b) Hyperliquid order-book paper MM on public WS.
   check: REPORT.md for both

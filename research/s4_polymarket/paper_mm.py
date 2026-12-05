@@ -2,8 +2,11 @@
 """S4-P01 Polymarket paper market maker with liquidity-rewards accounting (offline replay of the
 public WS events written by recorder.py; no wallet, no orders).
 
-Book: the YES token's book (Polymarket shows one unified book: a NO bid at q is a YES ask at 1 - q),
-so a YES bid scores on the Q_one side and a YES ask on the Q_two side of the rewards formula.
+Book: the YES token's book (Polymarket shows one unified book: a NO bid at q is a YES ask at 1 - q;
+every price_change carries both mirrored legs), so a YES bid scores on the Q_one side and a YES ask on
+the Q_two side of the rewards formula. Trades: each fill is published once, on the token it executed
+in (checked on the recorded data: no transaction_hash appears on both tokens), so NO trades are mapped
+onto the YES book: a NO trade at q with taker side S = a YES trade at 1 - q with the opposite side.
 
 Quoting: bid = mid - d, ask = mid + d (rounded away from mid to the tick, never crossing the touch),
 size = `size_x` x rewards_min_size shares; re-quoted when the target price changes (a re-quote loses
@@ -144,8 +147,9 @@ def simulate(market, evs, d_c, size_x, inv_limit_x, lat_ms, seed=7):
         t = e["_rx"]
         et = e["event_type"]
         if et == "book":
-            book.snapshot(e)
-        elif et == "tick_size_change":
+            if e.get("asset_id") == yes:
+                book.snapshot(e)
+        elif et == "tick_size_change" and e.get("asset_id") == yes:
             tick = float(e.get("new_tick_size") or tick)
         elif et == "price_change":
             for pc in e.get("price_changes", []):
@@ -154,6 +158,8 @@ def simulate(market, evs, d_c, size_x, inv_limit_x, lat_ms, seed=7):
         elif et == "last_trade_price":
             px, qty = float(e["price"]), float(e["size"])
             taker = e.get("side")
+            if e.get("asset_id") != yes:  # NO trade -> mirrored YES trade
+                px, taker = round(1 - px, 6), ("SELL" if taker == "BUY" else "BUY")
             o = orders["bid"] if taker == "SELL" else orders["ask"]
             if o and t >= o.live_at:
                 through = px < o.px if o.side == "bid" else px > o.px
@@ -255,7 +261,7 @@ def main():
     markets = json.loads((DATA / "markets.json").read_text(encoding="utf-8"))
     rows = []
     for m in markets:
-        evs = load_events({m["tokens"][0]})
+        evs = load_events(set(m["tokens"]))
         if len(evs) < 50:
             print(f"skip {m['slug']}: {len(evs)} events", file=sys.stderr)
             continue
@@ -267,7 +273,7 @@ def main():
             for sx in (float(x) for x in a.size_x.split(",")):
                 r = simulate(m, evs, d, sx, a.inv_limit_x, a.lat_ms)
                 if r:
-                    rows.append({"market": m["slug"][:40], "pool_day": m["rate_per_day"], "v_c": v,
+                    rows.append({"market": m["slug"], "pool_day": m["rate_per_day"], "v_c": v,
                                  "min_size": m["min_size"], "tick_c": tick_c, "size_x": sx, **r})
         print(f"{m['slug'][:50]}: {len(evs)} events", file=sys.stderr)
     df = pd.DataFrame(rows)
@@ -278,6 +284,7 @@ def main():
     pd.set_option("display.width", 250)
     cols = ["market", "pool_day", "v_c", "d_c", "size", "hours", "fills", "notional", "inv_end", "trade_pnl",
             "markout60", "markout600", "mean_share", "scored_pct", "reward", "net"]
+    df["market"] = df.market.str.slice(0, 40)
     print(df[cols].to_string(index=False, float_format=lambda x: f"{x:.4g}"))
     if not a.no_publish:
         import publish  # noqa: PLC0415
