@@ -4,7 +4,8 @@
 Same fill rules as the Rust paper venue's queue model (crates/shared_core/src/venues/paper.rs):
 an order arrives `latency_ms` after the decision (data age + order one-way), is rejected if it
 would cross (post-only), joins the back of the displayed size at its price; a print at our price
-eats the queue first, a print through our price fills us in full; a shrinking level moves us up.
+eats the queue first, a print through our price fills us up to the print's size (in a thin
+book a 1-lot print through us must not fill a $100 order); a shrinking level moves us up.
 Cancels take effect after the latency too (the order can fill meanwhile). Maker fee on every fill.
 
 Strategy (every `cycle_ms`, on the latest book seen):
@@ -77,8 +78,8 @@ def level(book, side, px):
 
 def run(books, trades, tick, h_bps, a):
     """Event loop over books + trades; returns a dict of results."""
-    bt = books.ts.astype("int64").to_numpy() // 1_000_000
-    tt = trades.ts.astype("int64").to_numpy() // 1_000_000
+    bt = books.ts.dt.as_unit("ms").astype("int64").to_numpy()  # pandas 3 reads timestamps as us
+    tt = trades.ts.dt.as_unit("ms").astype("int64").to_numpy()
     mids = np.array([(b[0] + a_[0]) / 2 for b, a_ in zip(books.bp.values, books.ap.values)])
     events = []  # (t_ms, kind, idx)
     for i, t in enumerate(bt):
@@ -140,8 +141,8 @@ def run(books, trades, tick, h_bps, a):
             if o and o.rested and o.size > 0:
                 through = px < o.px if side == "B" else px > o.px
                 at = abs(px - o.px) < tick / 2
-                if through:
-                    fill(o, o.size, t)
+                if through:  # the print would have hit us first: at most its own size
+                    fill(o, min(o.size, sz), t)
                 elif at:
                     eat = min(o.queue, sz)
                     o.queue -= eat
