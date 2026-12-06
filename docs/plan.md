@@ -584,7 +584,7 @@ Branch `claude/s6-screener-*` (parallel to S5 on develop and S6-ARB); migration 
   owns: dashboard/app/screener/**, dashboard/components/screener/**, dashboard/lib/scrApi.ts,
   dashboard/components/layout/NavBar.tsx
   check: `cd dashboard && npx tsc --noEmit && npx next lint && npm run build`; page verified in the browser
-- [ ] S6-SCR-R01 · QUANT · Live run on real public data (scratch DB, own compose project, main stack untouched),
+- [x] S6-SCR-R01 (first 1.7 h: 154 windows / 152 coins, findings in docs/S6_SCREENER.md; push left to the main session) · QUANT · Live run on real public data (scratch DB, own compose project, main stack untouched),
   page verified with collected rows; first findings in `docs/S6_SCREENER.md` (top / bottom coins per venue, fee effect,
   spread vs markout), limits; workspace build / test / clippy and dashboard checks green; push the branch.
   owner: quant-research · model: sonnet · depends: C01, A01, F01 · uses: none
