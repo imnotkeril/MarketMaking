@@ -14,11 +14,11 @@ Turn the paper MM bot into one trading platform (owner vision 2026-12-07): 1 ven
 
 ## Decisions
 - Owner approved phase F0 = platform blueprint before any new code ("делай 0") - 2026-12-07
-- Roadmap order proposed: F0 blueprint -> F1 venues (Bybit/OKX + tier 2/3, fee/rebate tiers, MM matrix venue x coin tier x fee tier) -> F2 strategy runtime (MM engine = first plugin, port GridBot + SAP pairs) -> F3 manual terminal -> F4 DEX + prediction (HL venue, Uniswap real events, Kalshi, Polymarket long run) -> F5 lab
+- Roadmap revised after inventory (docs/platform/ROADMAP.md, draft): F0 blueprint -> F1 data + venues (perps OI/funding/liquidations, tier 2/3, fee/rebate tiers, MM fee-tier matrix) -> F2 manual terminal v1 (owner's ATAS/CScalp workflow, moved up) -> F3 strategy runtime (MM, grid, pairs, CVD divergence plugins) -> F4 lab (mfv validation) -> F5 DEX + prediction -> later options/ML
 - Earlier verdict "MM does not pay" holds only for majors at retail fees; rebates/VIP, tier 2/3 venues and small coins are untested
 
 ## Next
-1. Run `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --step architecture`, then write docs/platform/BLUEPRINT.md from docs/platform/inventory/*.md: layers, ADRs (Venue trait, Strategy plugin trait, fee/rebate model, Python-vs-Rust plugin boundary), absorption plan of owner projects (PORT/REFERENCE/SKIP from code-projects.md)
+1. Run `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --step architecture`, then write docs/platform/BLUEPRINT.md from docs/platform/inventory/*.md and docs/platform/ROADMAP.md: layers, ADRs (Venue trait, Strategy plugin trait, fee/rebate model, Python-vs-Rust plugin boundary), absorption plan of owner projects (PORT/REFERENCE/SKIP from code-projects.md)
 2. Write docs/platform/STRATEGIES.md (catalog: idea, data, venue needs, validation, source) and research a fee/rebate tier map for ~15 venues (Binance, Bybit, OKX, Bitget, KuCoin, Gate, MEXC, HTX, Coinbase, Kraken, Hyperliquid, dYdX, Deribit, Polymarket, Kalshi) -> docs/platform/FEES.md; create knowledge/ skeleton (one note per strategy family)
 3. Append roadmap slides (F0-F5) to the presentation artifact: deck files under project/, reuse deck.css classes (card, cards grid3, table.tight, shot); own look Manrope/Inter/JetBrains Mono, navy #0E1526 + salmon #F2937A; then ask the owner to approve F1 scope
 
