@@ -1,0 +1,54 @@
+# screener - S6 market-making coin screener (ADR-S6). PUBLIC MARKET DATA ONLY: GET requests on the venues' public
+# REST endpoints (no keys, accounts or orders). Loaded from $SCR_CONFIG_PATH (default this file).
+# Secrets (DATABASE_URL, JWT_SECRET, CONTROL_PIN) come from the environment, as for mm_bot / pm_bot.
+
+api:
+  host: "0.0.0.0"
+  port: 8083
+  # The dashboard origin(s); 3310 = a local `next start` of a branch build next to the running stack.
+  allowed_origins: ["http://localhost:3300", "http://127.0.0.1:3300", "http://localhost:3310", "http://127.0.0.1:3310"]
+  allowed_hosts: ["localhost:8083", "127.0.0.1:8083", "[::1]:8083", "screener:8083"]
+
+collector:
+  # One sampling window per coin, seconds; then the slot moves to the next coin.
+  window_s: 600
+  # Size of each simulated touch order (per side), USDT; fills are capped at it.
+  quote_usd: 100.0
+  book_every_ms: 1000
+  trades_every_ms: 2000
+  universe_every_s: 1800
+  # scr_daily rollup (today + yesterday).
+  rollup_every_s: 300
+  new_listing_days: 14
+  new_resample_h: 6
+  listing_lookup_every_s: 3
+
+  # Load per venue (public limits, 2026): Gate 200 req / 10 s per endpoint; MEXC 500 weight / 10 s per endpoint
+  # (depth 1, trades 5); Binance 6000 weight / min per IP (depth<=100 levels 5, aggTrades 4) - shared with the bots'
+  # IP, so Binance gets 2 slots (~14 weight / s). 6 slots = 6 depth + 3 trades requests / s.
+  gate:
+    enabled: true
+    slots: 6
+    min_vol_24h_usd: 50000
+    max_candidates: 400
+    # Gate VIP0 spot maker 0.1 % (S4-L01). The pair `fee` field in /spot/currency_pairs reads 0.2 (%) for every
+    # pair and is not documented as the maker rate, so it is not used.
+    default_fee_bps: 10.0
+    use_venue_fee: false
+  mexc:
+    enabled: true
+    slots: 6
+    min_vol_24h_usd: 50000
+    max_candidates: 400
+    # MEXC publishes the maker rate per symbol (`makerCommission`, 0 on most spot pairs in 2026).
+    default_fee_bps: 0.0
+    use_venue_fee: true
+  binance:
+    enabled: true
+    slots: 2
+    min_vol_24h_usd: 0
+    # Baseline: the most liquid USDT pairs.
+    max_candidates: 20
+    # VIP0 spot maker 0.1 % without the BNB discount.
+    default_fee_bps: 10.0
+    use_venue_fee: false

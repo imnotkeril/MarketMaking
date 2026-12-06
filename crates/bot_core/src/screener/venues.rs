@@ -331,7 +331,7 @@ impl TradeCursor {
             }
             let mut out: Vec<Trade> = fresh.into_iter().map(|r| r.trade).collect();
             out.sort_by_key(|t| t.ts_ms);
-            return (out, lost && self.last_ms.is_some() || lost);
+            return (out, lost);
         }
         raw.sort_by_key(|r| r.trade.ts_ms);
         let key = |t: &Trade| (t.px.to_bits(), t.qty.to_bits(), t.taker_buy);
@@ -420,7 +420,7 @@ impl VenueClient {
         resp.json::<Value>().await.map_err(|e| HttpError { status: None, msg: e.to_string() })
     }
 
-    fn parse<T>(&self, r: Result<T, String>) -> Result<T, HttpError> {
+    fn parse<T>(r: Result<T, String>) -> Result<T, HttpError> {
         r.map_err(|msg| HttpError { status: None, msg })
     }
 
@@ -432,7 +432,7 @@ impl VenueClient {
         };
         let symbols = self.get(sym_path).await?;
         let tickers = self.get(tick_path).await?;
-        self.parse(parse_universe(self.venue, &symbols, &tickers))
+        Self::parse(parse_universe(self.venue, &symbols, &tickers))
     }
 
     /// Top 50 levels; the second value is the venue's response time, if any.
@@ -442,7 +442,7 @@ impl VenueClient {
             Venue::Mexc | Venue::Binance => format!("/depth?symbol={native}&limit=50"),
         };
         let v = self.get(&path).await?;
-        self.parse(parse_book(self.venue, &v))
+        Self::parse(parse_book(self.venue, &v))
     }
 
     /// Recent trades; Binance continues gaplessly from `from_id`.
@@ -455,7 +455,7 @@ impl VenueClient {
             (Venue::Binance, None) => format!("/aggTrades?symbol={native}&limit={lim}"),
         };
         let v = self.get(&path).await?;
-        self.parse(parse_trades(self.venue, &v))
+        Self::parse(parse_trades(self.venue, &v))
     }
 
     pub async fn server_time(&self) -> Result<i64, HttpError> {
@@ -464,7 +464,7 @@ impl VenueClient {
             Venue::Mexc | Venue::Binance => "/time",
         };
         let v = self.get(path).await?;
-        self.parse(parse_time(self.venue, &v))
+        Self::parse(parse_time(self.venue, &v))
     }
 
     /// Open time of the oldest of the last 1000 daily candles (= listing day
@@ -484,6 +484,7 @@ impl VenueClient {
 }
 
 #[cfg(test)]
+#[allow(clippy::unreadable_literal)]
 mod tests {
     use serde_json::json;
 
