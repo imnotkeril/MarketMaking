@@ -1,9 +1,12 @@
 /**
- * PAGE 9: Research (S4). Latest results of the research tools
- * (`research/**`): signal IC heatmap plus one generic table panel per module.
+ * PAGE 9: Research (S4). Two views:
+ * - Report: the static visual report of sprints S2-S4 (`public/reports/s4.html`).
+ * - Live panels: latest results of the research tools (`research/**`) from
+ *   `GET /api/research/{kind}`: signal IC heatmap plus one generic table per module.
  */
 "use client";
 
+import { useState } from "react";
 import { WidgetGrid, type WidgetDef } from "@/components/layout/WidgetGrid";
 import { GenericResearchPanel, SignalIcPanel } from "@/components/research/ResearchPanels";
 
@@ -41,6 +44,48 @@ const WIDGETS: WidgetDef[] = [
   },
 ];
 
+type View = "report" | "panels";
+const TABS: { key: View; label: string }[] = [
+  { key: "report", label: "Report S2–S4" },
+  { key: "panels", label: "Live panels" },
+];
+
 export default function ResearchPage() {
-  return <WidgetGrid gridId="research" widgets={WIDGETS} />;
+  const [view, setView] = useState<View>("report");
+
+  return (
+    <div className="flex flex-col h-full">
+      <div className="flex items-center gap-1 px-2 pt-2 shrink-0">
+        {TABS.map((t) => (
+          <button
+            key={t.key}
+            type="button"
+            onClick={() => setView(t.key)}
+            className={`font-data text-[11px] uppercase tracking-wider px-2.5 py-1 rounded-sm transition-colors ${
+              view === t.key ? "bg-accent text-[#1a0d10] font-semibold" : "text-text-secondary hover:bg-bg-tertiary hover:text-text-primary"
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+        {view === "report" && (
+          <a
+            href="/reports/s4.html"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="ml-auto font-data text-[11px] text-text-muted hover:text-text-primary px-2"
+          >
+            open in new tab ↗
+          </a>
+        )}
+      </div>
+      {view === "report" ? (
+        <iframe title="Research report S2-S4" src="/reports/s4.html" className="flex-1 w-full border-0 mt-1" />
+      ) : (
+        <div className="flex-1 overflow-auto">
+          <WidgetGrid gridId="research" widgets={WIDGETS} />
+        </div>
+      )}
+    </div>
+  );
 }

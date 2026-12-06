@@ -74,6 +74,8 @@
   .mod .a { font-size: 13px; line-height: 18px; }
   .mod .big { font: 600 20px/24px var(--mono); margin-top: auto; }
   .mod .small { font: 10px var(--mono); color: var(--t3); text-transform: uppercase; letter-spacing: .06em; }
+  body.embed header .logo, body.embed header .tag { display: none; }
+  body.embed header { padding: 6px 12px; }
   .tip { position: fixed; pointer-events: none; z-index: 20; background: var(--bg2); border: 1px solid var(--border);
          padding: 5px 8px; font: 11px/15px var(--mono); color: var(--t1); border-radius: 3px; display: none; white-space: pre; }
 </style>
@@ -299,6 +301,7 @@
 </main>
 
 <script>
+if (window.self !== window.top) document.body.classList.add("embed");
 const C = { buy:"#3ddc84", sell:"#ff5c5c", warn:"#fbbf24", info:"#5aa9ff", accent:"#f0a6ac", neutral:"#8b95a7", violet:"#a78bfa",
             grid:"#1e2633", t2:"#9aa4b2", t3:"#5d6878", t1:"#e6e9ef" };
 const tip = document.getElementById("tip");
