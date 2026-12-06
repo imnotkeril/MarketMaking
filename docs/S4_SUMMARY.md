@@ -2,7 +2,7 @@
 
 Goal (docs/VISION.md): skill in market microstructure and market making, not profit. S4 grew the Rust paper MM into a
 multi-market research platform: six modules, each with a `research/<module>/REPORT.md` and a panel on the dashboard's
-Research page (`/research`, `research_results` table, `GET /api/research/{kind}`). Paper only throughout: public data,
+Research page (`/research`, `research_results` table, `GET /api/research/{kind}`). Visual version: `research/S4_REPORT.html`. Paper only throughout: public data,
 no keys, wallets, orders or transactions.
 
 ## What each module taught
