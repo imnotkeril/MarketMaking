@@ -1,0 +1,9 @@
+venue: binance_usdm
+checked: "2026-12-07"
+source: https://www.binance.com/en/fee/futureFee
+# USDT-margined rates. USDC/USD1-margined perps run a 0-maker promo (0 / 4.0 retail):
+# add them as overrides once the catalog lists those symbols.
+tiers:
+  - { id: retail, maker_bps: "2.0", taker_bps: "5.0" }
+  - { id: vip3, maker_bps: "1.2", taker_bps: "3.2", requirement: ">= $50M 30d + 100 BNB" }
+  - { id: vip9, maker_bps: "0", taker_bps: "1.7", requirement: ">= $25B 30d + 5,500 BNB" }

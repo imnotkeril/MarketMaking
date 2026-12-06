@@ -1,0 +1,6 @@
+venue: okx_swap
+checked: "2026-12-07"
+source: https://www.okx.com/en-us/fees (tier values via bitdegree.org 2026, secondary)
+tiers:
+  - { id: retail, maker_bps: "2.0", taker_bps: "5.0" }
+  - { id: vip8, maker_bps: "-1.0", taker_bps: "2.5", requirement: ">= $250M assets or >= $1B 30d" }

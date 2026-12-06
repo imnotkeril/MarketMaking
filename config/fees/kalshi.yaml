@@ -1,0 +1,12 @@
+venue: kalshi
+checked: "2026-12-07"
+source: https://kalshi.com/docs/kalshi-fee-schedule.pdf
+# fee = roundup(M x 0.07 x C x P x (1-P)); maker coefficient 0.0175 only on markets that list maker fees (M = 0 otherwise).
+tiers:
+  - { id: retail, maker_bps: "0", taker_bps: "0" }
+binary:
+  taker_coef: "0.07"
+  maker_coef: "0.0175"
+  taker_multiplier: "1"
+  maker_multiplier: "0"
+  round_up_cents: true

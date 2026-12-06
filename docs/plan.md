@@ -677,7 +677,7 @@ Schema = migration 021, applied idempotently by the binary (pattern of 018-020).
   owner: backend-dev · model: opus · tier A
   owns: crates/shared_core/src/market/*, crates/shared_core/src/lib.rs
   check: `cargo test -p shared_core market::` (serde round trip, id parsing, Decimal fields)
-- [ ] F1-02 · BE · Fee model `shared_core::fees`: yaml schedules per venue (tiers, groups, per-symbol overrides,
+- [x] F1-02 (8 tests, clippy -D clean; loader in bot_core::platform::fees since shared_core stays parser-free) · BE · Fee model `shared_core::fees`: yaml schedules per venue (tiers, groups, per-symbol overrides,
   `binary_pq` fee fn), lookup `(venue, instrument, tier) -> maker/taker bps`, retail tier always resolvable;
   `config/fees/{binance_spot,binance_usdm,bybit_linear,okx_swap,gate_spot,mexc_spot,hyperliquid,polymarket,kalshi}.yaml`
   from docs/platform/FEES.md with `checked` + `source`.
