@@ -650,4 +650,81 @@ raw SQL like 018. Fees = lowest retail taker tier per venue (`config/arbitrage.y
 - [x] F0-STR STRATEGIES.md catalog (MM, grid, order flow, arb/carry, stat-arb, directional, options, ML; evidence, form, phase) + docs/platform/knowledge/ (9 notes)
 - [x] F0-FEES FEES.md: 15 venues retail / best tier / MM program, sources dated 2026-12-07, config shape, gaps
 - [x] F0-DECK roadmap slides 18-22 appended to the presentation artifact
-- [ ] F0-OK owner approves blueprint + F1 scope (BLUEPRINT section 6)
+- [x] F0-OK owner approved blueprint + F1 scope as proposed (2026-12-07: perps Binance USD-M + Bybit + OKX, spot Gate + MEXC; full books ~20 instruments, BBO for the rest; fee tiers retail + 2 VIP + MM program what-if; CScalp hotkeys; bot/bot-btc run until F3)
+
+## Phase F1 (2026-12-07) - data + venues (docs/platform/BLUEPRINT.md ADR-P1, P4, P6)
+
+Why: every later phase (terminal, plugins, lab) needs perps data (books, trades, funding, mark, OI, liquidations) from
+more than one venue, a catalog of instruments by liquidity, and fees as data. F1 also answers the open MM question:
+where does passive quoting pay once fee tiers (retail, VIP, MM program) are applied.
+Scope (owner, 2026-12-07): perps Binance USD-M, Bybit linear, OKX swap; spot Gate, MEXC; full books for ~20 instruments
+(T1 + selected T2), BBO for the rest of the catalog; matrix tiers retail + 2 VIP + MM program (what-if).
+Process: new binary `platform` (BLUEPRINT ADR-P9) on 127.0.0.1:8085, own compose service; existing containers untouched.
+Schema = migration 021, applied idempotently by the binary (pattern of 018-020). Paper / public data only: no keys.
+
+- [ ] F1-00 · BE+FE · Daily-loss gauge basis. Finding (2026-12-07): the risk engine is right (equity incl. fees vs
+  day-start equity; ETH bot halted 2026-12-06 22:23 UTC at loss 303.84 > 300); the Live page gauge divides the RUN net
+  P&L (`pnl.net`) by the daily limit, so it showed 110 % while the daily window was under the limit. Fix: publish
+  `daily_pnl` (risk manager window) in `PnLState` and use it in `InventoryRisk.tsx`. Deploy with the next bot rebuild.
+  owner: backend-dev · model: sonnet · tier B
+  owns: crates/shared_core/src/types/fill.rs, crates/bot_core/src/risk/{manager,pnl}.rs, crates/dashboard_api/src/serializers.rs, dashboard/types/index.ts, dashboard/components/panels/InventoryRisk.tsx
+  check: unit test daily_pnl in snapshot; tsc/lint/build
+- [ ] F1-01 · BE · Market types + trait in `shared_core::market`: `VenueId` (string id), `InstrumentId`, `Kind`
+  (Spot/Perp/Future/Option/Binary), `Instrument` (tick, lot, min notional, contract size, quote/settle ccy, funding
+  interval, status), events `MdEvent` = Book (snapshot/top-N) | Bbo | Trade (aggressor side, venue trade id) | Funding
+  (rate, next time, predicted) | Mark (mark, index) | OpenInterest | Liquidation, all with exchange ts + local ts;
+  `trait MarketData` (instruments, server_time, subscribe(set of streams) -> event receiver, supported streams).
+  owner: backend-dev · model: opus · tier A
+  owns: crates/shared_core/src/market/*, crates/shared_core/src/lib.rs
+  check: `cargo test -p shared_core market::` (serde round trip, id parsing, Decimal fields)
+- [ ] F1-02 · BE · Fee model `shared_core::fees`: yaml schedules per venue (tiers, groups, per-symbol overrides,
+  `binary_pq` fee fn), lookup `(venue, instrument, tier) -> maker/taker bps`, retail tier always resolvable;
+  `config/fees/{binance_spot,binance_usdm,bybit_linear,okx_swap,gate_spot,mexc_spot,hyperliquid,polymarket,kalshi}.yaml`
+  from docs/platform/FEES.md with `checked` + `source`.
+  owner: backend-dev · model: sonnet · tier A (money)
+  owns: crates/shared_core/src/fees/*, config/fees/*
+  check: tests: every yaml loads, group/override precedence, rebate sign, Kalshi/Polymarket fee at p=0.5 hand-computed
+- [ ] F1-03 · BE · Perp connectors implementing `MarketData`: Binance USD-M (`@depth20@100ms`, `@aggTrade`,
+  `@markPrice@1s` -> mark + funding, `@forceOrder`, OI REST poll 30 s, `@bookTicker` for BBO), Bybit linear
+  (`orderbook.50`, `publicTrade`, `tickers` -> funding/mark/OI, `allLiquidation`), OKX swap (`books5`/`bbo-tbt`,
+  `trades`, `funding-rate`, `mark-price`, `open-interest`, `liquidation-orders`). Reconnect with backoff, exchange
+  clock offset from `/time` per venue, stale detection. Instruments from exchangeInfo/instruments endpoints.
+  owner: backend-dev · model: opus · tier A
+  owns: crates/bot_core/src/platform/connectors/{mod,binance_usdm,bybit,okx,clock}.rs
+  check: parser tests on recorded fixture messages per stream; live smoke (ignored test / binary flag) rows > 0 per stream
+- [ ] F1-04 · BE · Spot connectors Gate + MEXC under the same trait (REST polling book 1 s + trades by id, as the
+  screener; Gate WS optional), instruments with per-symbol maker fee where published.
+  owner: backend-dev · model: sonnet · tier B · depends: F1-01
+  owns: crates/bot_core/src/platform/connectors/{gate,mexc}.rs
+  check: parser tests; live smoke
+- [ ] F1-05 · BE · Catalog task: refresh 30 min from all connectors -> `platform_instruments` (24 h volume, median
+  spread, depth at 10/50 bps, OI, liquidity class T1/T2/T3 by config thresholds, `record_mode` full | bbo | off;
+  full = config list of ~20, default: BTC, ETH, SOL, XRP, DOGE perps on all 3 venues + 5 T2 perps on Binance).
+  owner: backend-dev · model: sonnet · tier B · depends: F1-03, F1-04
+  owns: crates/bot_core/src/platform/catalog.rs, config/platform.yaml
+  check: unit tests on classification; catalog rows after one refresh
+- [ ] F1-06 · BE · Recorder + migration 021 (`platform_instruments`, hypertables `pf_book` (top-20 snapshots, 1 s
+  cadence per instrument), `pf_bbo`, `pf_trades`, `pf_funding`, `pf_mark`, `pf_oi`, `pf_liquidations`, `pf_gaps`,
+  `pf_clock`; retention 30 d raw books, compression), batched writer, DQ: gap rows on reconnect/sequence gap, clock
+  offset rows, per-stream rows/min metric; idempotent schema test.
+  owner: backend-dev · model: opus · tier A · depends: F1-03
+  owns: crates/bot_core/src/platform/{recorder,dq}.rs, migrations/20260101000021_platform.*
+  check: schema idempotency test; `cargo test --workspace`; clippy -D clean
+- [ ] F1-07 · BE+FE · Binary `platform` + compose service `platform` (127.0.0.1:8085) + API (`/api/health`,
+  `/api/pf/catalog`, `/api/pf/streams` (venue x stream matrix: rows/min, last event age, clock offset, gaps),
+  `/api/pf/fees`, WS msgpack `pf_state` 1 Hz) + page `/data` (catalog table with class/record mode, stream health
+  matrix, funding/OI/liquidations panels, fee tiers table). DTOs `Pf*` synced serializers.rs <-> types/index.ts.
+  owner: backend-dev + frontend-dev · model: sonnet · tier B · depends: F1-05, F1-06, F1-02
+  owns: crates/bot_core/src/bin/platform.rs, crates/dashboard_api/src/platform.rs, Dockerfile.bot, docker-compose.yml,
+  dashboard/app/data/*, dashboard/components/data/*, dashboard/lib/pfApi.ts, NavBar
+  check: router tests; tsc/lint/build; page verified in the browser with live data
+- [ ] F1-08 · QUANT · MM fee-tier matrix: replay the S4-L01/screener queue model (touch quoting, back of queue,
+  markout 5 s / 30 s) over recorded `pf_book` + `pf_trades` (and existing screener samples for T3) per venue x
+  liquidity class x fee tier (retail, VIP-a, VIP-b, MM program) -> net bps per fill, fills/h, $/day at $q; report
+  `research/f1_fee_matrix/REPORT.md` + dashboard research card.
+  owner: quant-research · model: opus · depends: F1-06 (>= 24 h of data)
+  check: hand-checked fills on one window; retail column reproduces S4/screener numbers within noise
+- [ ] F1-V01 · QA · 24 h live run: every (venue, stream) rows > 0, gap/clock report, catalog sane, page screenshot;
+  findings -> STATE.
+  owner: qa-tester · model: sonnet · depends: F1-07
+  check: SQL counts per stream per venue; screenshot of /data
