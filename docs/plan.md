@@ -553,7 +553,7 @@ raw SQL like 018. Fees = lowest retail taker tier per venue (`config/arbitrage.y
   owner: backend-dev · model: opus · tier A (edge math)
   owns: crates/bot_core/src/arb/{mod,math,stats}.rs, crates/bot_core/src/lib.rs
   check: `cargo test -p bot_core arb::` (hand-computed fee/edge, depth walk, triangular, carry, haircut, episodes)
-- [ ] S6-ARB-E01 · BE · Engine + binary: `arb/{engine,funding,store}.rs`, `bin/arb_bot.rs`, `config/arbitrage.yaml`,
+- [x] S6-ARB-E01 (engine + arb_bot + funding poller + would-trade log + migration 020 + compose project mm-arb; live: 10/10 books fresh, 20 routes, 9 perps, would-trades resolving) · BE · Engine + binary: `arb/{engine,funding,store}.rs`, `bin/arb_bot.rs`, `config/arbitrage.yaml`,
   migration 020 (`arb_route_minute`, `arb_would_trades`, `arb_funding` hypertables, 30-day retention). Funding poller
   (Binance premiumIndex + fundingRate history, Bybit tickers + history, OKX funding-rate / mark / index + history; 30 s,
   history hourly). Paper would-trade log: net > threshold (retail fees) or zero-fee gross > threshold opens a
@@ -562,7 +562,7 @@ raw SQL like 018. Fees = lowest retail taker tier per venue (`config/arbitrage.y
   owns: crates/bot_core/src/arb/{engine,funding,store}.rs, crates/bot_core/src/bin/arb_bot.rs, config/arbitrage.yaml,
   migrations/20260101000020_arbitrage.*, Dockerfile.bot
   check: `cargo build/test --workspace`, clippy -D clean; schema idempotency test
-- [ ] S6-ARB-A01 · BE · API `dashboard_api/src/arbitrage.rs` (:8083): `/api/health`, `/api/arb/state`,
+- [x] S6-ARB-A01 (router tests JWT/host/WS tag, DTOs synced) · BE · API `dashboard_api/src/arbitrage.rs` (:8083): `/api/health`, `/api/arb/state`,
   `/api/arb/trades`, `/api/arb/funding_history`, `/api/arb/basis_history`, `/ws` msgpack `arb_state` 1 Hz + `arb_trade`;
   Host/Origin guard + JWT. DTOs `Arb*` in `serializers.rs` <-> `dashboard/types/index.ts`.
   owner: backend-dev · model: sonnet · tier B · depends: S6-ARB-E01

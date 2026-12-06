@@ -7,6 +7,7 @@ pub mod auth;
 pub mod halt;
 pub mod history;
 pub mod markouts;
+pub mod arbitrage;
 pub mod polymarket;
 pub mod research;
 pub mod rest_handlers;

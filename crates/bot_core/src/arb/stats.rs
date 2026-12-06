@@ -89,13 +89,12 @@ pub fn hist_bin(v: f64) -> usize {
 
 fn step(open: &mut Option<Episode>, edge: f64, notional: f64, now_ms: i64, case: FeeCase, ev: &mut TickEvents) -> bool {
     if edge > 0.0 {
-        match open {
-            Some(e) => e.peak_bps = e.peak_bps.max(edge),
-            None => {
-                *open = Some(Episode { start_ms: now_ms, first_bps: edge, peak_bps: edge, notional });
-                ev.opened.push(case);
-                return true;
-            }
+        if let Some(e) = open {
+            e.peak_bps = e.peak_bps.max(edge);
+        } else {
+            *open = Some(Episode { start_ms: now_ms, first_bps: edge, peak_bps: edge, notional });
+            ev.opened.push(case);
+            return true;
         }
     } else if let Some(e) = open.take() {
         ev.closed.push((case, e, now_ms));
