@@ -1,0 +1,8 @@
+DROP TABLE IF EXISTS pm_pnl;
+DROP TABLE IF EXISTS pm_risk_events;
+DROP TABLE IF EXISTS pm_rewards;
+DROP TABLE IF EXISTS pm_fills;
+DROP TABLE IF EXISTS pm_quotes;
+DROP TABLE IF EXISTS pm_prints;
+DROP TABLE IF EXISTS pm_book;
+DROP TABLE IF EXISTS pm_markets;

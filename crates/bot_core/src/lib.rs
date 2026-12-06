@@ -12,6 +12,7 @@ pub mod market_data;
 pub mod markout;
 pub mod monitors;
 pub mod persistence;
+pub mod polymarket;
 pub mod quoting;
 pub mod regime;
 pub mod restore;

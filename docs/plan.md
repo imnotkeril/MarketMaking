@@ -471,7 +471,7 @@ running as compose service `pm-bot` on :8082, beside the untouched `bot` / `bot-
 `pm_bot` idempotently via raw SQL (not the sqlx migrator) so the running bots' binaries never see an unknown migration;
 their next rebuild applies the same file through the migrator (IF NOT EXISTS everywhere).
 
-- [ ] S5-C01 · BE · Public connector: `polymarket/{types,book,connector}.rs`. Gamma/CLOB REST (`/rewards/markets/multi`
+- [x] S5-C01 (connector: REST rewards listing + /book, market WS with PING/backoff/resubscribe, YES-unified book, NO prints mirrored; tests on recorded frames) · BE · Public connector: `polymarket/{types,book,connector}.rs`. Gamma/CLOB REST (`/rewards/markets/multi`
   paged: reward rate, min size, max spread, end date, tokens; `/book`: tick, min order size), CLOB market WS (subscribe
   both tokens, PING 10 s, backoff reconnect, resubscribe on a new market set). YES-unified book from the YES token's
   `book` / `price_change`; NO-token `last_trade_price` mapped onto YES (price 1 - q, opposite taker side) - the S4 bug.
@@ -479,7 +479,7 @@ their next rebuild applies the same file through the migrator (IF NOT EXISTS eve
   owns: crates/bot_core/src/polymarket/{mod,types,book,connector}.rs, crates/bot_core/src/lib.rs
   uses: [rule:tests]
   check: `cargo test -p bot_core polymarket::` (event parsing fixtures from the S4 recording, NO mapping, book deltas)
-- [ ] S5-V01 · BE · Paper venue + rewards: `polymarket/{paper,rewards}.rs`. Queue-aware fills as `paper.rs` honest
+- [x] S5-V01 (queue-aware paper quotes, fills <= print, latency; rewards score/qmin/share/accrual + minute sampler; S4 Python numbers pinned in a test) · BE · Paper venue + rewards: `polymarket/{paper,rewards}.rs`. Queue-aware fills as `paper.rs` honest
   (back of displayed size, prints at our price eat the queue, cancels ahead shrink it, a print through fills, fills <=
   print size), placement latency, maker fee 0. Official scoring: S = ((v - s) / v)^2 x size within v of the size-cut
   adjusted mid, Q_min = max(min(Q1,Q2), max/3) if mid in [0.10, 0.90] else min; one sample per minute at a random
@@ -488,7 +488,7 @@ their next rebuild applies the same file through the migrator (IF NOT EXISTS eve
   owns: crates/bot_core/src/polymarket/{paper,rewards}.rs
   check: `cargo test -p bot_core polymarket::` (queue depletion, trade-through, cancels ahead, fill <= print, latency,
   score / qmin / adj mid vs hand-computed values, the S4 Python numbers on one fixture)
-- [ ] S5-Q01 · BE+QUANT · Strategy, risk, selector: `polymarket/{strategy,selector}.rs`. Two-sided quotes d cents from
+- [x] S5-Q01 (targets in band / on tick / not crossing, worst-case cap per side, jump / burst / stale / band / resolution guards with cooldown, selector filters + pool x est. share ranking) · BE+QUANT · Strategy, risk, selector: `polymarket/{strategy,selector}.rs`. Two-sided quotes d cents from
   the adjusted mid inside the reward band (d < v, tick-rounded, never crossing), size = k x min size; inventory cap by
   worst case (long YES loses q x p if it resolves NO, long NO loses q x (1 - p)): the side that grows exposure stops
   past `max_worst_loss_usd`; jump guard: pull both sides for a cooldown on a mid move > `jump_c` within `jump_window_s`,
@@ -499,7 +499,7 @@ their next rebuild applies the same file through the migrator (IF NOT EXISTS eve
   owns: crates/bot_core/src/polymarket/{strategy,selector}.rs
   check: `cargo test -p bot_core polymarket::` (each guard trigger + cooldown expiry, worst-case cap per side, quotes
   inside the band / on tick / not crossing, selector ranking + filters)
-- [ ] S5-D01 · DB · Storage: `migrations/20260101000018_polymarket.{up,down}.sql` - `pm_markets` (plain, upsert),
+- [x] S5-D01 (migration 018: pm_markets + 7 hypertables, applied twice on the dev DB without error; batched writer; pm_bot applies it via raw SQL) · DB · Storage: `migrations/20260101000018_polymarket.{up,down}.sql` - `pm_markets` (plain, upsert),
   hypertables `pm_book` (top 10 per 10 s), `pm_prints`, `pm_quotes` (on change), `pm_fills`, `pm_rewards` (per sample),
   `pm_risk_events`, `pm_pnl` (per minute per market); 1-day chunks, retention 30 days. `polymarket/store.rs` batch writer.
   owner: backend-dev · model: sonnet · tier A (migration) · depends: S5-C01
