@@ -568,7 +568,7 @@ raw SQL like 018. Fees = lowest retail taker tier per venue (`config/arbitrage.y
   owner: backend-dev · model: sonnet · tier B · depends: S6-ARB-E01
   owns: crates/dashboard_api/src/{arbitrage.rs,lib.rs,serializers.rs}, dashboard/types/index.ts
   check: router tests (JWT 401/200, foreign host 403, WS tag); `cargo test --workspace`
-- [ ] S6-ARB-F01 · FE · Page `/arbitrage` (WidgetGrid, salmon title tabs): summary KPIs, gap heatmap venue x venue per
+- [x] S6-ARB-F01 (tsc/lint/build green, browser-verified live) · FE · Page `/arbitrage` (WidgetGrid, salmon title tabs): summary KPIs, gap heatmap venue x venue per
   symbol (net / gross / zero-fee toggle), route table (time-in-positive, episodes, $/h, histogram), live opportunity
   feed, funding / basis table + funding history chart, triangular cycles, would-trade log with outcomes. NavBar entry.
   owner: frontend-dev · model: sonnet · tier B · depends: S6-ARB-A01
