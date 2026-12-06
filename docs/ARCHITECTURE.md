@@ -412,3 +412,16 @@ The old keys are rejected at startup with an error naming the replacement. Envir
 - Every paper row carries `run_id` (UTC start time), so restarts never mix runs in reports.
 
 **Consequences.** One more container and port; the page needs :8082 reachable from the browser (localhost only). Rewards accrual is a lower bound (the displayed crowd is treated as one maker); fills are queue-aware but cannot see hidden size.
+
+## 11. ADR-S6-ARB: live arbitrage monitor (`arb_bot`)
+
+- **Context.** S4 research showed cross-exchange arb closed at retail fees on historical data; the owner wants it
+  watched live with honest costs.
+- **Decision.** Separate binary `arb_bot` (`crates/bot_core/src/arb/{math,stats,engine,funding,store}.rs`), reuses the
+  bot's public Binance/Coinbase/Kraken connectors (one `Bus` per symbol), evaluates every 50 ms: cross edge walked
+  through depth at the configured size minus both taker fees and a latency haircut (fixed + z sigma sqrt(latency/tick)),
+  zero-fee what-if, triangular (both cycles), Binance/Bybit/OKX funding + basis + net carry (REST, 30 s). Paper
+  "would-trade" log re-prices each signal after the latency. Storage: migration 020 (`arb_*` hypertables, 30 d
+  retention). API `dashboard_api/src/arbitrage.rs` on :8083 (REST + msgpack WS, JWT shared with :8080), page `/arbitrage`.
+- **Consequences.** No keys, no orders, no live mode path at all. Runs in its own compose project (`mm-arb`) with its own
+  DB so the main schema is untouched. Findings: `research/s6_arbitrage/NOTES.md`.

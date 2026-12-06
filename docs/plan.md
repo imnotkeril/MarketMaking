@@ -575,7 +575,7 @@ raw SQL like 018. Fees = lowest retail taker tier per venue (`config/arbitrage.y
   owns: dashboard/app/arbitrage/page.tsx, dashboard/components/arbitrage/*, dashboard/lib/arbApi.ts,
   dashboard/components/layout/NavBar.tsx
   check: `npx tsc --noEmit && npx next lint && npm run build`
-- [ ] S6-ARB-V01 · QA · Live run in a separate compose project (`mm-arb`: scratch TimescaleDB + `arb-bot` on :8083;
+- [x] S6-ARB-V01 (findings in research/s6_arbitrage/NOTES.md) · QA · Live run in a separate compose project (`mm-arb`: scratch TimescaleDB + `arb-bot` on :8083;
   the main stack untouched), dashboard dev server from this worktree, page verified in the browser with live data;
   findings -> STATE + `research/s6_arbitrage/NOTES.md`.
   owner: qa-tester · model: sonnet · depends: S6-ARB-F01
