@@ -538,6 +538,6 @@ mod tests {
     #[ignore = "live network"]
     async fn live_smoke() {
         let md = BinanceUsdm::new(ConnectorConfig::default()).unwrap();
-        super::super::smoke::run(&md, &["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT"], 45).await;
+        super::super::smoke::run(&md, &["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT"], 45, true).await;
     }
 }

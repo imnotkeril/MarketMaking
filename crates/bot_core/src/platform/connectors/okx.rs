@@ -548,6 +548,6 @@ mod tests {
     #[ignore = "live network"]
     async fn live_smoke() {
         let md = OkxSwap::new(ConnectorConfig::default()).unwrap();
-        super::super::smoke::run(&md, &["BTC-USDT-SWAP", "ETH-USDT-SWAP", "SOL-USDT-SWAP", "XRP-USDT-SWAP", "DOGE-USDT-SWAP"], 45).await;
+        super::super::smoke::run(&md, &["BTC-USDT-SWAP", "ETH-USDT-SWAP", "SOL-USDT-SWAP", "XRP-USDT-SWAP", "DOGE-USDT-SWAP"], 45, true).await;
     }
 }

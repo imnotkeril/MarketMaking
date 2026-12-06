@@ -692,7 +692,7 @@ Schema = migration 021, applied idempotently by the binary (pattern of 018-020).
   owner: backend-dev · model: opus · tier A
   owns: crates/bot_core/src/platform/connectors/{mod,binance_usdm,bybit,okx,clock}.rs
   check: parser tests on recorded fixture messages per stream; live smoke (ignored test / binary flag) rows > 0 per stream
-- [ ] F1-04 · BE · Spot connectors Gate + MEXC under the same trait (REST polling book 1 s + trades by id, as the
+- [x] F1-04 · BE · Spot connectors Gate + MEXC under the same trait (REST polling book 1 s + trades by id, as the
   screener; Gate WS optional), instruments with per-symbol maker fee where published.
   owner: backend-dev · model: sonnet · tier B · depends: F1-01
   owns: crates/bot_core/src/platform/connectors/{gate,mexc}.rs
