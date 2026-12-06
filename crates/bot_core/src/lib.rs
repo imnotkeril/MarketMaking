@@ -5,6 +5,7 @@
 //! `dashboard_api` can depend on shared types like [`bus::Bus`] and
 //! [`config::AppConfig`].
 
+pub mod arb;
 pub mod bus;
 pub mod clock;
 pub mod config;
