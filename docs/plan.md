@@ -684,7 +684,7 @@ Schema = migration 021, applied idempotently by the binary (pattern of 018-020).
   owner: backend-dev · model: sonnet · tier A (money)
   owns: crates/shared_core/src/fees/*, config/fees/*
   check: tests: every yaml loads, group/override precedence, rebate sign, Kalshi/Polymarket fee at p=0.5 hand-computed
-- [ ] F1-03 · BE · Perp connectors implementing `MarketData`: Binance USD-M (`@depth20@100ms`, `@aggTrade`,
+- [x] F1-03 · BE · Perp connectors implementing `MarketData`: Binance USD-M (`@depth20@100ms`, `@aggTrade`,
   `@markPrice@1s` -> mark + funding, `@forceOrder`, OI REST poll 30 s, `@bookTicker` for BBO), Bybit linear
   (`orderbook.50`, `publicTrade`, `tickers` -> funding/mark/OI, `allLiquidation`), OKX swap (`books5`/`bbo-tbt`,
   `trades`, `funding-rate`, `mark-price`, `open-interest`, `liquidation-orders`). Reconnect with backoff, exchange
