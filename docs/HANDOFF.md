@@ -1,40 +1,41 @@
 # Handoff
-status: consumed
-date: 2026-12-06
-from-chat-tokens: 170000
+status: active
+date: 2026-12-07
+from-chat-tokens: 190000
 
 ## Goal
-Sprint S4 "platform modules" (docs/plan.md Sprint S4): finish modules L01, P01, D01, the live M1 comparison, then docs/S4_SUMMARY.md. Each: check -> tick plan -> one STATE line -> local commit -> push develop. Owner goal = skill, not profit. Paper only: public data, no keys / wallets / orders.
+Grow the paper MM bot into a multi-market MM / microstructure platform for the owner's skill (docs/VISION.md), not profit.
+Sprints S4 (research), S5 (Polymarket rewards maker), S6 (coin screener + arbitrage monitor) are done and on develop.
 
 ## State
-- Done (local commits): S4-S01 signals (13e5bdc, REPORT + /research verified in browser), S4-A01 arbitrage (743efd0, REPORT + publish.py kind `arbitrage`), WIP 85a7731 (Polymarket recorder + paper_mm.py, Hyperliquid recorder) + empty-df guard commit.
-- **Push not done**: `git push origin develop` was denied by the auto-mode classifier in this session; 4+ commits are ahead of origin. Ask the user to allow / run the push.
-- Running on the host (nohup python, survive the chat; check with `Get-CimInstance Win32_Process -Filter "name='python.exe'"`):
-  - `research/s4_longtail/gate_recorder.py` (14 h from 18:45Z 2026-12-05) -> md_book/md_trades venue `gate`.
-  - `research/s4_polymarket/recorder.py record --hours 10` (from ~19:08Z) -> research/s4_polymarket/data/events-<hour>.jsonl.gz (gitignored); markets in data/markets.json (10 rewarded markets: 7 with pools $500-1000/day, 3 with $3/day). Markets are quiet: only ~20 events (initial books) in the first minute.
-  - `research/s4_dex/hl_recorder.py BTC ETH HYPE NEAR WIF --hours 10` (from ~19:07Z) -> md_book/md_trades venue `hyperliquid`, symbol `COIN/USD`.
-- Containers: timescaledb, redis, bot, bot-btc (honest), dashboard :3300, A/B eth-o/btc-o (optimistic) since 18:53Z 2026-12-05.
+- Done: S4 six research modules + docs/S4_SUMMARY.md + visual report (dashboard /research -> Report tab, dashboard/public/reports/s4.html)
+- Done: S5 pm-bot (:8082, /polymarket): 3.03 h paper run net +$9.17 (rewards $9.33, trades -$0.16), research/s5_polymarket/REPORT.md
+- Done: S6 screener (:8084, /screener, docs/S6_SCREENER.md) + arb-bot (:8083, /arbitrage), merged into develop and deployed
+- Running: docker stack marketmaking-* (bot, bot-btc, pm-bot, arb-bot, screener, dashboard :3300, timescaledb, redis), all paper / public data
+- Branch/commit: develop @ a65832f (pushed), tree clean; feature branches claude/s6-* kept on origin
 
 ## Decisions
-- Polymarket sim uses the YES token's unified book (YES bid = Q_one side, YES ask = Q_two side); crowd treated as one maker -> our reward share is a lower bound. Rules from docs.polymarket.com (checked 2026-12-06): S=((v-s)/v)^2, c=3, mid in [0.10,0.90] for single-sided, 1 sample/min, maker fee 0.
-- Hyperliquid stored in the shared md_book/md_trades tables so research/s4_longtail/paper_mm.py-style replay can be reused.
-- cross_exchange.py now publishes via s4_arbitrage/publish.py (kind `arbitrage`); kind `arbitrage_cross` is obsolete.
+- Owner keeps bot + bot-btc running (honest paper profile) after Docker restart - 2026-12-06
+- Long work runs in separate Claude sessions (worktree per parallel feature, merge session afterwards); owner approved push to develop, never main
+- S6 scratch stacks (compose projects mm-arb, mmscr) stopped, their volumes kept - remove only with the owner's yes
 
 ## Next
-1. After >= 3 h of data (from ~22:00Z 2026-12-05): `cd research/s4_polymarket && python paper_mm.py --no-publish`; check NO-token trades are not double counted (compare transaction_hash across the two assets in the events), fix, write publish.py (kind `polymarket`, generic {title, summary, tables}) + REPORT.md (fills, inventory, rewards vs adverse selection/markouts, reward APR on capital), tick S4-P01.
-2. S4-L01: test/run research/s4_longtail/paper_mm.py on gate data (h_bps grid, fees 10 and 20 bps), compare with M1 honest Rust numbers, REPORT, publish kind `longtail`, tick. Then S4-D01: Hyperliquid paper MM (reuse the long-tail sim on venue `hyperliquid`, fees: check docs, base tier perps maker ~1.5 / taker ~4.5 bps) + Uniswap v3 LP sim (fees vs LVR on a public pool history, e.g. ETH/USDC 5 bps), REPORT, publish kind `dex`, tick.
-3. M1 live: `bash scripts/ab_variants.sh report 2026-12-05T19:00:00Z <now>` (control honest vs mm_ab_eth_o / mm_ab_btc_o optimistic), append "Live paper" table to research/s4_honest_paper/REPORT.md, `docker compose -f docker-compose.ab.yml stop eth-o btc-o`. Then docs/S4_SUMMARY.md, final STATE line, push (if allowed).
+1. Read research/s5_polymarket/REPORT.md, docs/S6_SCREENER.md and the S6-ARB findings in docs/STATE.md; summarise for the owner in Russian
+2. Ask the owner to pick the next direction: Polymarket longer run with jump replay, Gate/MEXC connector in the Rust bot, Hyperliquid venue, Uniswap v3 real-liquidity LP, host clock sync (2.8 s behind) + shared fill spec
+3. Optionally refresh the visual report (dashboard/public/reports/s4.html) with S5/S6 results
 
 ## Open questions
-- User: allow `git push origin develop` (classifier denied it in this session).
+- Owner-only: merge PR #7, Telegram token (F-01), rotate dev password/PIN (SEC-1)
+- Notes-folder cleanup (zip backup first) waits for the owner's yes
+- Delete scratch volumes of mm-arb / mmscr and the claude/s6-* branches?
 
 ## Traps
-- Bash heredocs mangle `\n` inside python edit scripts: use the Edit / Write tools.
-- recorder.py gzip: flushed every 30 s of activity; paper_mm.py `_lines()` tolerates a missing gzip trailer.
-- Cargo only in docker (see previous traps in git history of this file); not needed for the remaining Python modules.
-- Foreground sleep is blocked; long runs go to the background.
+- Cargo runs only in docker (rust:1-bookworm, volumes mm-cargo-reg / mm-t); one build at a time, the PC gets CPU-bound
+- Docker Desktop restart auto-starts the bots (restart policy)
+- Child sessions' git push was sometimes blocked by their classifier; push from the main session instead
+- Host clock is 2.8 s behind exchanges - latency/data-age metrics are skewed
 
 ## Verify
-- `git status -sb` clean on develop; `git log --oneline -5`.
-- `python -c "import sys;sys.path.insert(0,'research/common');import mmdb;c=mmdb.connect().cursor();c.execute(\"select venue,count(*) from md_trades where venue in ('gate','hyperliquid') group by 1\");print(c.fetchall())"` grows.
-- `ls -la research/s4_polymarket/data` (events files grow).
+- `git status -sb` (develop...origin/develop, clean)
+- `docker ps --format "{{.Names}} {{.Status}}"` (8 marketmaking-* healthy)
+- open http://localhost:3300/polymarket, /arbitrage, /screener, /research (dev login admin, PIN 000000)
