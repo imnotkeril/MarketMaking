@@ -563,3 +563,138 @@ export type PmWsMessage =
   | { type: "pm_state"; data: PmState } // 1 s
   | { type: "pm_fill"; data: PmFill } // immediate
   | { type: "pm_event"; data: PmEvent }; // immediate
+
+// ---------------------------------------------------------------------------
+// S6 screener (`screener`, :8084, REST only). Mirrors the `Scr*` DTOs in
+// crates/dashboard_api/src/serializers.rs. bps / USDT; null = no data.
+// ---------------------------------------------------------------------------
+
+export type ScrVenue = "gate" | "mexc" | "binance";
+export type ScrWindow = "1h" | "6h" | "24h" | "day";
+
+/** One coin of the ranking (rolling window or one UTC day). */
+export interface ScrRow {
+  venue: ScrVenue;
+  symbol: string;
+  base: string;
+  /** YYYY-MM-DD for daily rows, null for rolling windows. */
+  day: string | null;
+  listed_at: string | null;
+  age_days: number | null;
+  vol_24h_usd: number | null;
+  change_24h_pct: number | null;
+  last_price: number | null;
+  windows: number;
+  sampled_s: number;
+  n_trades: number;
+  trades_per_h: number;
+  volume_usd: number;
+  spread_med_bps: number | null;
+  depth10_usd: number | null;
+  depth50_usd: number | null;
+  vol_1h_bps: number | null;
+  /** Simulated passive touch fills. */
+  n_fills: number;
+  fill_usd: number;
+  edge_bps: number | null;
+  mk5_bps: number | null;
+  mk30_bps: number | null;
+  fee_bps: number | null;
+  /** edge + markout - maker fee. */
+  net5_bps: number | null;
+  net30_bps: number | null;
+  est_day_usd: number | null;
+  lost_windows: number;
+  last_ts: string | null;
+}
+
+/** `GET /api/scr/ranking?window=&date=`. */
+export interface ScrRanking {
+  window: ScrWindow;
+  date: string | null;
+  generated_at: string;
+  rows: ScrRow[];
+}
+
+/** One sampled window (drill-down series). */
+export interface ScrPoint {
+  /** Window end, unix seconds. */
+  time: number;
+  window_s: number;
+  n_trades: number;
+  volume_usd: number;
+  spread_med_bps: number | null;
+  depth10_usd: number | null;
+  depth50_usd: number | null;
+  vol_1h_bps: number | null;
+  n_fills: number;
+  fill_usd: number;
+  edge_bps: number | null;
+  mk5_bps: number | null;
+  mk30_bps: number | null;
+  net5_bps: number | null;
+  net30_bps: number | null;
+  trades_lost: boolean;
+}
+
+/** `GET /api/scr/coin?venue=&symbol=&hours=`. */
+export interface ScrCoin {
+  venue: ScrVenue;
+  symbol: string;
+  listed_at: string | null;
+  listed_src: string | null;
+  first_seen: string | null;
+  maker_fee_bps: number | null;
+  vol_24h_usd: number | null;
+  samples: ScrPoint[];
+  daily: ScrRow[];
+}
+
+/** `GET /api/scr/listings?days=`. */
+export interface ScrListing {
+  venue: ScrVenue;
+  symbol: string;
+  listed_at: string | null;
+  listed_src: string | null;
+  age_days: number | null;
+  vol_24h_usd: number | null;
+  change_24h_pct: number | null;
+  windows: number;
+  n_fills: number;
+  spread_med_bps: number | null;
+  mk5_bps: number | null;
+  net5_bps: number | null;
+}
+
+export interface ScrSlot {
+  symbol: string;
+  started_at: string;
+  n_books: number;
+  n_trades: number;
+}
+
+export interface ScrVenueStatus {
+  venue: ScrVenue;
+  universe: number;
+  candidates: number;
+  new_listings: number;
+  active: ScrSlot[];
+  samples_done: number;
+  errors: number;
+  last_error: string | null;
+  /** Venue clock minus host clock, ms. */
+  clock_offset_ms: number | null;
+  backoff_until: string | null;
+  last_universe: string | null;
+  default_fee_bps: number;
+}
+
+/** `GET /api/scr/status`. */
+export interface ScrStatus {
+  run_id: string;
+  started_at: string;
+  timestamp: string;
+  window_s: number;
+  quote_usd: number;
+  venues: ScrVenueStatus[];
+}

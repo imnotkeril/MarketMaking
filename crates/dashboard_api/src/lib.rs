@@ -9,6 +9,7 @@ pub mod history;
 pub mod markouts;
 pub mod polymarket;
 pub mod research;
+pub mod screener;
 pub mod rest_handlers;
 pub mod serializers;
 pub mod state;

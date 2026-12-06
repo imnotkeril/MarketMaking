@@ -1,0 +1,3 @@
+DROP TABLE IF EXISTS scr_daily;
+DROP TABLE IF EXISTS scr_samples;
+DROP TABLE IF EXISTS scr_coins;

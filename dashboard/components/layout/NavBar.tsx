@@ -1,5 +1,5 @@
 /**
- * NavBar — primary navigation (§9.2), 9 entries (Research added in S4). Present on all pages.
+ * NavBar — primary navigation (§9.2); Research added in S4, Polymarket in S5, Screener in S6. Present on all pages.
  * All 8 pages are implemented (originally stubbed in the MVP, SPEC §6).
  */
 "use client";
@@ -18,6 +18,7 @@ const NAV_ITEMS = [
   { href: "/audit", label: "Audit" },
   { href: "/research", label: "Research" },
   { href: "/polymarket", label: "Polymarket" },
+  { href: "/screener", label: "Screener" },
   { href: "/config", label: "Config" },
 ] as const;
 

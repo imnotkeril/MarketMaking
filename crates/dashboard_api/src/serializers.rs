@@ -749,3 +749,148 @@ mod tests {
         assert_eq!(v["type"], "phase_space");
     }
 }
+
+// ---------------------------------------------------------------------------
+// S6 screener (`screener`, :8084, ADR-S6). Mirrored in dashboard/types/index.ts
+// (`Scr*`). Spreads / edge / markout / net are bps; money is USDT. `None` = no
+// data (e.g. no fills whose horizon ended inside the window).
+// ---------------------------------------------------------------------------
+
+/// One coin of the ranking (rolling window or one UTC day).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ScrRowDto {
+    pub venue: String,
+    pub symbol: String,
+    pub base: String,
+    /// UTC day (YYYY-MM-DD) for daily rows, `None` for rolling windows.
+    pub day: Option<String>,
+    pub listed_at: Option<String>,
+    pub age_days: Option<f64>,
+    pub vol_24h_usd: Option<f64>,
+    pub change_24h_pct: Option<f64>,
+    pub last_price: Option<f64>,
+    /// Sampling windows aggregated and their total length.
+    pub windows: i32,
+    pub sampled_s: f64,
+    pub n_trades: i64,
+    pub trades_per_h: f64,
+    pub volume_usd: f64,
+    pub spread_med_bps: Option<f64>,
+    pub depth10_usd: Option<f64>,
+    pub depth50_usd: Option<f64>,
+    pub vol_1h_bps: Option<f64>,
+    /// Simulated passive touch fills ($ quote per side).
+    pub n_fills: i64,
+    pub fill_usd: f64,
+    pub edge_bps: Option<f64>,
+    pub mk5_bps: Option<f64>,
+    pub mk30_bps: Option<f64>,
+    pub fee_bps: Option<f64>,
+    /// edge + markout - maker fee.
+    pub net5_bps: Option<f64>,
+    pub net30_bps: Option<f64>,
+    /// Fill notional per sampled hour x 24 x net5.
+    pub est_day_usd: Option<f64>,
+    pub lost_windows: i32,
+    pub last_ts: Option<String>,
+}
+
+/// `GET /api/scr/ranking`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ScrRankingDto {
+    /// 1h | 6h | 24h | day
+    pub window: String,
+    pub date: Option<String>,
+    pub generated_at: String,
+    pub rows: Vec<ScrRowDto>,
+}
+
+/// One sampled window of a coin (drill-down series).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ScrPointDto {
+    /// Window end, unix seconds.
+    pub time: i64,
+    pub window_s: f64,
+    pub n_trades: i32,
+    pub volume_usd: f64,
+    pub spread_med_bps: Option<f64>,
+    pub depth10_usd: Option<f64>,
+    pub depth50_usd: Option<f64>,
+    pub vol_1h_bps: Option<f64>,
+    pub n_fills: i32,
+    pub fill_usd: f64,
+    pub edge_bps: Option<f64>,
+    pub mk5_bps: Option<f64>,
+    pub mk30_bps: Option<f64>,
+    pub net5_bps: Option<f64>,
+    pub net30_bps: Option<f64>,
+    pub trades_lost: bool,
+}
+
+/// `GET /api/scr/coin`: windows + daily rows of one coin.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ScrCoinDto {
+    pub venue: String,
+    pub symbol: String,
+    pub listed_at: Option<String>,
+    pub listed_src: Option<String>,
+    pub first_seen: Option<String>,
+    pub maker_fee_bps: Option<f64>,
+    pub vol_24h_usd: Option<f64>,
+    pub samples: Vec<ScrPointDto>,
+    pub daily: Vec<ScrRowDto>,
+}
+
+/// `GET /api/scr/listings`: recently listed coins with last-7-day metrics.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ScrListingDto {
+    pub venue: String,
+    pub symbol: String,
+    pub listed_at: Option<String>,
+    pub listed_src: Option<String>,
+    pub age_days: Option<f64>,
+    pub vol_24h_usd: Option<f64>,
+    pub change_24h_pct: Option<f64>,
+    pub windows: i32,
+    pub n_fills: i64,
+    pub spread_med_bps: Option<f64>,
+    pub mk5_bps: Option<f64>,
+    pub net5_bps: Option<f64>,
+}
+
+/// A coin being sampled right now.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ScrSlotDto {
+    pub symbol: String,
+    pub started_at: String,
+    pub n_books: u32,
+    pub n_trades: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ScrVenueStatusDto {
+    pub venue: String,
+    pub universe: u32,
+    pub candidates: u32,
+    pub new_listings: u32,
+    pub active: Vec<ScrSlotDto>,
+    pub samples_done: u64,
+    pub errors: u64,
+    pub last_error: Option<String>,
+    /// Venue clock minus host clock, ms.
+    pub clock_offset_ms: Option<i64>,
+    pub backoff_until: Option<String>,
+    pub last_universe: Option<String>,
+    pub default_fee_bps: f64,
+}
+
+/// `GET /api/scr/status`: the collector's live state.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ScrStatusDto {
+    pub run_id: String,
+    pub started_at: String,
+    pub timestamp: String,
+    pub window_s: u64,
+    pub quote_usd: f64,
+    pub venues: Vec<ScrVenueStatusDto>,
+}
