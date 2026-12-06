@@ -5,6 +5,7 @@
 //! The `venues` module (default feature `venues`) adds `tokio` for
 //! broadcast subscriptions and sleep-based latency simulation (ADR-001).
 
+pub mod market;
 pub mod math;
 pub mod types;
 

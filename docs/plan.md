@@ -669,7 +669,7 @@ Schema = migration 021, applied idempotently by the binary (pattern of 018-020).
   owner: backend-dev · model: sonnet · tier B
   owns: crates/shared_core/src/types/fill.rs, crates/bot_core/src/risk/{manager,pnl}.rs, crates/dashboard_api/src/serializers.rs, dashboard/types/index.ts, dashboard/components/panels/InventoryRisk.tsx
   check: unit test daily_pnl in snapshot; tsc/lint/build
-- [ ] F1-01 · BE · Market types + trait in `shared_core::market`: `VenueId` (string id), `InstrumentId`, `Kind`
+- [x] F1-01 (10 tests, clippy -D clean) · BE · Market types + trait in `shared_core::market`: `VenueId` (string id), `InstrumentId`, `Kind`
   (Spot/Perp/Future/Option/Binary), `Instrument` (tick, lot, min notional, contract size, quote/settle ccy, funding
   interval, status), events `MdEvent` = Book (snapshot/top-N) | Bbo | Trade (aggressor side, venue trade id) | Funding
   (rate, next time, predicted) | Mark (mark, index) | OpenInterest | Liquidation, all with exchange ts + local ts;
