@@ -522,7 +522,7 @@ their next rebuild applies the same file through the migrator (IF NOT EXISTS eve
   owns: dashboard/app/polymarket/**, dashboard/components/polymarket/**, dashboard/lib/pmApi.ts,
   dashboard/components/layout/NavBar.tsx, dashboard/lib/pairs.ts
   check: `cd dashboard && npx tsc --noEmit && npx next lint && npm run build`; page verified in the browser on :3300
-- [ ] S5-R01 · QUANT · Paper run >= 3 h and report `research/s5_polymarket/REPORT.md`: rewards $ vs trade P&L vs
+- [x] S5-R01 (run 20261206T073643Z, 3.03 h: rewards $9.33 vs trade P&L -$0.16, net +$9.17 (~$74/day on ~$780 quoted), 3 fills, peak worst case $10, 5 jump pulls; report.py + REPORT.md) · QUANT · Paper run >= 3 h and report `research/s5_polymarket/REPORT.md`: rewards $ vs trade P&L vs
   inventory risk (worst case, marked), per market; guard triggers; comparison with the S4 replay; limits.
   owner: quant-research · model: sonnet · depends: S5-F01
   owns: research/s5_polymarket/**
