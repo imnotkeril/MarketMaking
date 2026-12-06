@@ -509,6 +509,158 @@ pub fn pnl_dto(state: &PnLState, equity_curve: Vec<SeriesPointDto>) -> PnlDto {
     }
 }
 
+// ---------------------------------------------------------------------------
+// S5 Polymarket paper rewards maker (`pm_bot`, :8082). Mirrors the `Pm*`
+// types in dashboard/types/index.ts. Prices are YES probabilities, sizes are
+// shares, money is USD; inventory > 0 = long YES, < 0 = long NO.
+// ---------------------------------------------------------------------------
+
+/// `pm_bot` WS message union, `{ "type": "pm_state" | "pm_fill" | "pm_event", "data": ... }`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum PmWsOut {
+    PmState(PmStateDto),
+    PmFill(PmFillDto),
+    PmEvent(PmEventDto),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PmLevelDto {
+    pub price: f64,
+    pub size: f64,
+}
+
+/// One of our paper quotes.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PmQuoteDto {
+    pub price: f64,
+    /// Remaining size (shares).
+    pub size: f64,
+    /// Displayed size ahead of us in the queue.
+    pub ahead: f64,
+    /// `false` while the placement latency runs.
+    pub live: bool,
+}
+
+/// A market we make.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PmMarketDto {
+    pub condition_id: String,
+    pub question: String,
+    pub slug: String,
+    pub outcome_yes: String,
+    pub outcome_no: String,
+    pub end_date: Option<String>,
+    pub pool_per_day: f64,
+    pub min_size: f64,
+    pub max_spread_c: f64,
+    pub tick: f64,
+    /// `quoting` | `one_sided` | `pulled`.
+    pub state: String,
+    pub pull_reason: Option<String>,
+    pub mid: Option<f64>,
+    /// Size-cutoff-adjusted mid used by the rewards scoring.
+    pub adj_mid: Option<f64>,
+    pub best_bid: Option<f64>,
+    pub best_ask: Option<f64>,
+    /// YES book, best first (top 10).
+    pub bids: Vec<PmLevelDto>,
+    pub asks: Vec<PmLevelDto>,
+    pub our_bid: Option<PmQuoteDto>,
+    pub our_ask: Option<PmQuoteDto>,
+    pub inventory: f64,
+    pub yes_shares: f64,
+    pub no_shares: f64,
+    pub cash: f64,
+    /// cash + inventory x mid.
+    pub trade_pnl: f64,
+    /// Loss if the position resolves against us (marked at the mid).
+    pub worst_loss: f64,
+    pub rewards_usd: f64,
+    pub last_share: f64,
+    pub mean_share: f64,
+    /// pool x mean share.
+    pub reward_rate_day: f64,
+    pub samples: u64,
+    pub fills: u64,
+    pub prints: u64,
+    pub last_print: Option<String>,
+}
+
+/// A market the selector scored.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PmCandidateDto {
+    pub condition_id: String,
+    pub question: String,
+    pub pool_per_day: f64,
+    pub price: f64,
+    pub end_date: Option<String>,
+    pub est_share: Option<f64>,
+    pub est_reward_day: Option<f64>,
+    pub selected: bool,
+    pub reject: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct PmTotalsDto {
+    pub rewards_usd: f64,
+    pub trade_pnl: f64,
+    pub net: f64,
+    pub worst_loss: f64,
+    pub reward_rate_day: f64,
+    /// Cash tied up by our resting quotes (bid p x size + ask (1 - p) x size).
+    pub capital_usd: f64,
+    pub fills: u64,
+    pub markets_quoting: u64,
+}
+
+/// Full `pm_bot` state, sent once a second and served by `GET /api/pm/state`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct PmStateDto {
+    pub run_id: String,
+    pub started_at: String,
+    pub timestamp: String,
+    pub ws_connected: bool,
+    pub last_selection: Option<String>,
+    pub markets: Vec<PmMarketDto>,
+    pub candidates: Vec<PmCandidateDto>,
+    pub totals: PmTotalsDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PmFillDto {
+    pub timestamp: String,
+    pub condition_id: String,
+    pub question: String,
+    /// `bid` = bought YES, `ask` = sold YES (bought NO).
+    pub side: String,
+    pub price: f64,
+    pub size: f64,
+    pub through: bool,
+    pub mid: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PmEventDto {
+    pub timestamp: String,
+    pub condition_id: String,
+    pub question: String,
+    /// `jump` | `print_burst` | `pulled` | `resumed` | `selected` | `deselected` | `ws` ...
+    pub kind: String,
+    pub detail: String,
+}
+
+/// Per-minute totals of a run, `GET /api/pm/pnl`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PmPnlPointDto {
+    /// Unix seconds.
+    pub time: i64,
+    pub rewards_usd: f64,
+    pub trade_pnl: f64,
+    pub net: f64,
+    pub worst_loss: f64,
+}
+
 #[cfg(test)]
 #[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {

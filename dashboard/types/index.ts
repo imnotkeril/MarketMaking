@@ -426,3 +426,140 @@ export interface ControlResponse {
   mode: RunMode;
   message?: string;
 }
+
+// ---------------------------------------------------------------------------
+// S5 Polymarket paper rewards maker (`pm_bot`, :8082). Mirrors the `Pm*` DTOs
+// in crates/dashboard_api/src/serializers.rs. Prices are YES probabilities,
+// sizes are shares, money is USD; inventory > 0 = long YES, < 0 = long NO.
+// ---------------------------------------------------------------------------
+
+export interface PmLevel {
+  price: number;
+  size: number;
+}
+
+export interface PmQuote {
+  price: number;
+  /** Remaining size (shares). */
+  size: number;
+  /** Displayed size ahead of us in the queue. */
+  ahead: number;
+  /** false while the placement latency runs. */
+  live: boolean;
+}
+
+export type PmMarketState = "quoting" | "one_sided" | "pulled";
+
+export interface PmMarket {
+  condition_id: string;
+  question: string;
+  slug: string;
+  outcome_yes: string;
+  outcome_no: string;
+  end_date: string | null;
+  pool_per_day: number;
+  min_size: number;
+  max_spread_c: number;
+  tick: number;
+  state: PmMarketState;
+  pull_reason: string | null;
+  mid: number | null;
+  /** Size-cutoff-adjusted mid used by the rewards scoring. */
+  adj_mid: number | null;
+  best_bid: number | null;
+  best_ask: number | null;
+  /** YES book, best first (top 10). */
+  bids: PmLevel[];
+  asks: PmLevel[];
+  our_bid: PmQuote | null;
+  our_ask: PmQuote | null;
+  inventory: number;
+  yes_shares: number;
+  no_shares: number;
+  cash: number;
+  /** cash + inventory x mid. */
+  trade_pnl: number;
+  /** Loss if the position resolves against us (marked at the mid). */
+  worst_loss: number;
+  rewards_usd: number;
+  last_share: number;
+  mean_share: number;
+  /** pool x mean share. */
+  reward_rate_day: number;
+  samples: number;
+  fills: number;
+  prints: number;
+  last_print: string | null;
+}
+
+export interface PmCandidate {
+  condition_id: string;
+  question: string;
+  pool_per_day: number;
+  price: number;
+  end_date: string | null;
+  est_share: number | null;
+  est_reward_day: number | null;
+  selected: boolean;
+  reject: string | null;
+}
+
+export interface PmTotals {
+  rewards_usd: number;
+  trade_pnl: number;
+  net: number;
+  worst_loss: number;
+  reward_rate_day: number;
+  /** Cash tied up by our resting quotes (bid p x size + ask (1 - p) x size). */
+  capital_usd: number;
+  fills: number;
+  markets_quoting: number;
+}
+
+/** `GET /api/pm/state` and the 1 Hz `pm_state` WS message. */
+export interface PmState {
+  run_id: string;
+  started_at: string;
+  timestamp: string;
+  ws_connected: boolean;
+  last_selection: string | null;
+  markets: PmMarket[];
+  candidates: PmCandidate[];
+  totals: PmTotals;
+}
+
+export interface PmFill {
+  timestamp: string;
+  condition_id: string;
+  question: string;
+  /** "bid" = bought YES, "ask" = sold YES (bought NO). */
+  side: "bid" | "ask";
+  price: number;
+  size: number;
+  through: boolean;
+  mid: number | null;
+}
+
+export interface PmEvent {
+  timestamp: string;
+  condition_id: string;
+  question: string;
+  /** jump | print_burst | pulled | resumed | selected | deselected | ws ... */
+  kind: string;
+  detail: string;
+}
+
+/** `GET /api/pm/pnl`: per-minute totals of the current run. */
+export interface PmPnlPoint {
+  /** Unix seconds. */
+  time: number;
+  rewards_usd: number;
+  trade_pnl: number;
+  net: number;
+  worst_loss: number;
+}
+
+export type PmWsMessage =
+  | { type: "pm_state"; data: PmState } // 1 s
+  | { type: "pm_fill"; data: PmFill } // immediate
+  | { type: "pm_event"; data: PmEvent }; // immediate

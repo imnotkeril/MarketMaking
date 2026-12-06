@@ -163,7 +163,7 @@ pub(crate) fn require_jwt(deps: &ApiDeps, headers: &HeaderMap) -> Result<(), Sta
         .map_err(|_| StatusCode::UNAUTHORIZED)
 }
 
-fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(axum::http::header::AUTHORIZATION)?
         .to_str()

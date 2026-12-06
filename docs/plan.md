@@ -505,7 +505,7 @@ their next rebuild applies the same file through the migrator (IF NOT EXISTS eve
   owner: backend-dev · model: sonnet · tier A (migration) · depends: S5-C01
   owns: migrations/20260101000018_polymarket.*, crates/bot_core/src/polymarket/store.rs
   check: migration applies twice on the dev DB without error (idempotent); writer test-compiles; rows appear in S5-A01 run
-- [ ] S5-A01 · BE · Engine, binary, API + WS: `polymarket/engine.rs`, `bin/pm_bot.rs`, `config/polymarket.yaml`,
+- [x] S5-A01 (pm_bot binary + engine, read-only API/WS on :8082 behind the same Host/Origin guard + JWT, compose service pm-bot; live: 2635 rewarded markets listed, 37 scored, 8 quoted, /api/pm/state 200 with JWT / 401 without; bot and bot-btc untouched) · BE · Engine, binary, API + WS: `polymarket/engine.rs`, `bin/pm_bot.rs`, `config/polymarket.yaml`,
   `dashboard_api/src/polymarket.rs` (`/api/health`, `/api/pm/state`, `/api/pm/fills`, `/api/pm/rewards`, `/api/pm/events`,
   `/api/pm/pnl`, `/ws` msgpack `pm_state` 1 Hz + `pm_fill` / `pm_event` on change; Host/Origin guard + JWT), DTOs in
   `serializers.rs` <-> `dashboard/types/index.ts`, compose service `pm-bot` (:8082), Dockerfile builds both binaries.

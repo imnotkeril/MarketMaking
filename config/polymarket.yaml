@@ -1,0 +1,50 @@
+# pm_bot - Polymarket paper rewards maker (S5). PAPER ONLY: public CLOB data, simulated quotes and fills;
+# the binary has no wallet, key or order-entry code. Loaded from $PM_CONFIG_PATH (default this file).
+# Secrets (DATABASE_URL, JWT_SECRET, CONTROL_PIN) come from the environment, as for mm_bot.
+
+api:
+  host: "0.0.0.0"
+  port: 8082
+  # Same policy as mm_bot: the dashboard origin, and the host names the browser / compose use.
+  allowed_origins: ["http://localhost:3300", "http://127.0.0.1:3300"]
+  allowed_hosts: ["localhost:8082", "127.0.0.1:8082", "[::1]:8082", "pm-bot:8082"]
+
+engine:
+  # Pages of 500 read from /rewards/markets/multi per selection.
+  max_pages: 60
+  # pm_book snapshot cadence (top 10 levels), seconds.
+  book_every_s: 10
+
+  strategy:
+    # Quote 1 c from the size-adjusted mid: the best scoring distance in S4-P01 (S = ((v - s) / v)^2).
+    offset_c: 1.0
+    # Quote size = size_mult x max(rewards min size, min order size).
+    size_mult: 1.0
+    # Per-market worst case (position resolving against us, marked at the mid), USD.
+    max_worst_loss_usd: 300.0
+    latency_ms: 500
+    # Jump guard: pull both sides for cooldown_s on a mid move > jump_c cents within jump_window_s,
+    # or on a print burst (burst_prints prints or burst_shares shares within burst_window_s).
+    jump_c: 3.0
+    jump_window_s: 60
+    burst_prints: 8
+    burst_shares: 5000.0
+    burst_window_s: 30
+    cooldown_s: 300
+    # No book update for this long = stale book, pull.
+    stale_book_s: 600
+    # Outside [0.10, 0.90] one-sided quoting scores only min(Q1, Q2) and the jump risk is one-way.
+    mid_min: 0.10
+    mid_max: 0.90
+    # Stop quoting this many hours before the market's end date.
+    resolve_buffer_h: 48
+
+  selector:
+    max_markets: 8
+    # Markets (after filters, by pool) scored against their live book.
+    prefilter: 40
+    min_pool_per_day: 50.0
+    min_days_to_end: 3
+    max_abs_day_change: 0.10
+    min_est_reward_day: 1.0
+    reselect_hours: 6
