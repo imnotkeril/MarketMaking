@@ -1,4 +1,5 @@
 # S6-ARB live arbitrage monitor as its own compose project, beside the main stack (never touches it):
+# (Scratch runtime from the S6-ARB branch. The main stack now runs arb-bot itself on :8083 - stop that first.)
 #   docker compose -f docker-compose.arb.yml --env-file .env up -d --build
 # Own TimescaleDB (host 127.0.0.1:5440, db mm_arb) so the main DB schema is not changed; arb_bot API on :8083.
 # Secrets come from the same .env as the main stack (JWT_SECRET shared -> the :8080 login token works here).
