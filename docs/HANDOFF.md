@@ -1,41 +1,39 @@
 # Handoff
-status: consumed
+status: active
 date: 2026-12-07
-from-chat-tokens: 190000
+from-chat-tokens: 265000
 
 ## Goal
-Grow the paper MM bot into a multi-market MM / microstructure platform for the owner's skill (docs/VISION.md), not profit.
-Sprints S4 (research), S5 (Polymarket rewards maker), S6 (coin screener + arbitrage monitor) are done and on develop.
+Turn the paper MM bot into one trading platform (owner vision 2026-12-07): 1 venues (CEX tier 1/2/3 spot+perps with fee/rebate tiers, DEX Hyperliquid/Uniswap, Polymarket/Kalshi, options later), 2 data, 3 strategy plugin runtime ("drop in a bot"), 4 manual terminal (DOM ladder + footprint like ATAS/CScalp), 5 research lab (AlphaLab merged). Skill, not profit; paper only.
 
 ## State
-- Done: S4 six research modules + docs/S4_SUMMARY.md + visual report (dashboard /research -> Report tab, dashboard/public/reports/s4.html)
-- Done: S5 pm-bot (:8082, /polymarket): 3.03 h paper run net +$9.17 (rewards $9.33, trades -$0.16), research/s5_polymarket/REPORT.md
-- Done: S6 screener (:8084, /screener, docs/S6_SCREENER.md) + arb-bot (:8083, /arbitrage), merged into develop and deployed
-- Running: docker stack marketmaking-* (bot, bot-btc, pm-bot, arb-bot, screener, dashboard :3300, timescaledb, redis), all paper / public data
-- Branch/commit: develop @ a65832f (pushed), tree clean; feature branches claude/s6-* kept on origin
+- Done: product presentation (20 slides) https://claude.ai/artifact/Ax1XLrzeJ6Dqwrai6zZ1oG (slug 50907a49-e1dc-4570-a24a-60704a96dbeb)
+- Done: inventory of owner's code, specs and archive -> docs/platform/inventory/{README,code-projects,specs-knowledge,archive}.md
+- Running: docker stack marketmaking-* (bot, bot-btc, pm-bot, arb-bot, screener, dashboard :3300, timescaledb, redis), paper
+- Branch/commit: develop, 2 commits ahead of origin (not pushed), tree clean
 
 ## Decisions
-- Owner keeps bot + bot-btc running (honest paper profile) after Docker restart - 2026-12-06
-- Long work runs in separate Claude sessions (worktree per parallel feature, merge session afterwards); owner approved push to develop, never main
-- S6 scratch stacks (compose projects mm-arb, mmscr) stopped, their volumes kept - remove only with the owner's yes
+- Owner approved phase F0 = platform blueprint before any new code ("делай 0") - 2026-12-07
+- Roadmap order proposed: F0 blueprint -> F1 venues (Bybit/OKX + tier 2/3, fee/rebate tiers, MM matrix venue x coin tier x fee tier) -> F2 strategy runtime (MM engine = first plugin, port GridBot + SAP pairs) -> F3 manual terminal -> F4 DEX + prediction (HL venue, Uniswap real events, Kalshi, Polymarket long run) -> F5 lab
+- Earlier verdict "MM does not pay" holds only for majors at retail fees; rebates/VIP, tier 2/3 venues and small coins are untested
 
 ## Next
-1. Read research/s5_polymarket/REPORT.md, docs/S6_SCREENER.md and the S6-ARB findings in docs/STATE.md; summarise for the owner in Russian
-2. Ask the owner to pick the next direction: Polymarket longer run with jump replay, Gate/MEXC connector in the Rust bot, Hyperliquid venue, Uniswap v3 real-liquidity LP, host clock sync (2.8 s behind) + shared fill spec
-3. Optionally refresh the visual report (dashboard/public/reports/s4.html) with S5/S6 results
+1. Run `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --step architecture`, then write docs/platform/BLUEPRINT.md from docs/platform/inventory/*.md: layers, ADRs (Venue trait, Strategy plugin trait, fee/rebate model, Python-vs-Rust plugin boundary), absorption plan of owner projects (PORT/REFERENCE/SKIP from code-projects.md)
+2. Write docs/platform/STRATEGIES.md (catalog: idea, data, venue needs, validation, source) and research a fee/rebate tier map for ~15 venues (Binance, Bybit, OKX, Bitget, KuCoin, Gate, MEXC, HTX, Coinbase, Kraken, Hyperliquid, dYdX, Deribit, Polymarket, Kalshi) -> docs/platform/FEES.md; create knowledge/ skeleton (one note per strategy family)
+3. Append roadmap slides (F0-F5) to the presentation artifact: deck files under project/, reuse deck.css classes (card, cards grid3, table.tight, shot); own look Manrope/Inter/JetBrains Mono, navy #0E1526 + salmon #F2937A; then ask the owner to approve F1 scope
 
 ## Open questions
-- Owner-only: merge PR #7, Telegram token (F-01), rotate dev password/PIN (SEC-1)
-- Notes-folder cleanup (zip backup first) waits for the owner's yes
-- Delete scratch volumes of mm-arb / mmscr and the claude/s6-* branches?
+- Owner security actions: plaintext exchange keys in GridBot/config.yaml and archive `Полезное/` (+ wallet seed phrases in `ФЕРМА.xlsx`) - rotate / encrypt (owner only)
+- Live page showed ETH daily loss 110% of the $300 limit while kill switch OFF and RUNNING - check daily-loss basis (fees included?) in risk/manager.rs
+- Push develop? Merge PR #7, Telegram token (F-01), rotate dev password/PIN (SEC-1), delete scratch volumes mm-arb/mmscr + claude/s6-* branches
 
 ## Traps
-- Cargo runs only in docker (rust:1-bookworm, volumes mm-cargo-reg / mm-t); one build at a time, the PC gets CPU-bound
-- Docker Desktop restart auto-starts the bots (restart policy)
-- Child sessions' git push was sometimes blocked by their classifier; push from the main session instead
-- Host clock is 2.8 s behind exchanges - latency/data-age metrics are skewed
+- Cargo runs only in docker (rust:1-bookworm); one build at a time, PC gets CPU-bound
+- Host clock 2.8 s behind exchanges - latency/data-age metrics skewed
+- Owner's old validation code is buggy (vacuous permutation test, mis-scaled DSR, walk-forward leaks): see specs-knowledge.md quality flags, never reuse as is
+- Headless screenshots of the dashboard: scratchpad CDP script, login via POST :8080/api/login then localStorage `mm_bot_jwt`
 
 ## Verify
-- `git status -sb` (develop...origin/develop, clean)
+- `git status -sb` (develop, clean)
 - `docker ps --format "{{.Names}} {{.Status}}"` (8 marketmaking-* healthy)
-- open http://localhost:3300/polymarket, /arbitrage, /screener, /research (dev login admin, PIN 000000)
+- `ls docs/platform/inventory` (4 files)
