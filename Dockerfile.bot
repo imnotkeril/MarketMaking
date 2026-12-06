@@ -18,7 +18,7 @@ COPY migrations ./migrations
 # in the live exchange clients.) BuildKit cache mounts keep the cargo registry
 # and target dir between builds, so a source-only change recompiles only our
 # crates instead of the whole dependency tree.
-RUN --mount=type=cache,target=/usr/local/cargo/registry     --mount=type=cache,target=/app/target     cargo build --release -p bot_core --bin mm_bot --bin pm_bot --bin screener     && cp target/release/mm_bot target/release/pm_bot target/release/screener /usr/local/bin/
+RUN --mount=type=cache,target=/usr/local/cargo/registry     --mount=type=cache,target=/app/target     cargo build --release -p bot_core --bin mm_bot --bin pm_bot --bin screener --bin arb_bot     && cp target/release/mm_bot target/release/pm_bot target/release/screener target/release/arb_bot /usr/local/bin/
 
 # ---- Runtime ----
 FROM debian:bookworm-slim AS runtime
@@ -33,6 +33,8 @@ COPY --from=builder /usr/local/bin/mm_bot /usr/local/bin/mm_bot
 COPY --from=builder /usr/local/bin/pm_bot /usr/local/bin/pm_bot
 # S6 market-making coin screener (compose service screener runs `screener`).
 COPY --from=builder /usr/local/bin/screener /usr/local/bin/screener
+# S6-ARB live arbitrage monitor (compose service arb-bot runs `arb_bot`).
+COPY --from=builder /usr/local/bin/arb_bot /usr/local/bin/arb_bot
 COPY config ./config
 
 ENV CONFIG_PATH=config/config.yaml

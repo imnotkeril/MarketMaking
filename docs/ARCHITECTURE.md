@@ -449,3 +449,16 @@ tier-2 venues (Gate.io, MEXC) with Binance as the baseline, as a page of the ter
 samples are visible and filterable. 1 s book polling misses sub-second book changes (the queue model is coarser than
 S4's 250 ms) and REST trades can be lost on very busy pairs (flag `trades_lost`). Listing age comes from Gate
 `buy_start` or the first daily kline (Binance / MEXC; >= 1000 days shows as old).
+
+## 12. ADR-S6-ARB: live arbitrage monitor (`arb_bot`)
+
+- **Context.** S4 research showed cross-exchange arb closed at retail fees on historical data; the owner wants it
+  watched live with honest costs.
+- **Decision.** Separate binary `arb_bot` (`crates/bot_core/src/arb/{math,stats,engine,funding,store}.rs`), reuses the
+  bot's public Binance/Coinbase/Kraken connectors (one `Bus` per symbol), evaluates every 50 ms: cross edge walked
+  through depth at the configured size minus both taker fees and a latency haircut (fixed + z sigma sqrt(latency/tick)),
+  zero-fee what-if, triangular (both cycles), Binance/Bybit/OKX funding + basis + net carry (REST, 30 s). Paper
+  "would-trade" log re-prices each signal after the latency. Storage: migration 020 (`arb_*` hypertables, 30 d
+  retention). API `dashboard_api/src/arbitrage.rs` on :8083 (REST + msgpack WS, JWT shared with :8080), page `/arbitrage`.
+- **Consequences.** No keys, no orders, no live mode path at all. Runs in its own compose project (`mm-arb`) with its own
+  DB so the main schema is untouched. Findings: `research/s6_arbitrage/NOTES.md`.

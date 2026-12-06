@@ -590,3 +590,56 @@ Branch `claude/s6-screener-*` (parallel to S5 on develop and S6-ARB); migration 
   owner: quant-research · model: sonnet · depends: C01, A01, F01 · uses: none
   owns: docs/S6_SCREENER.md, docs/STATE.md
   check: `cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`; `/api/scr/ranking` non-empty
+
+## Sprint S6-ARB (2026-12-06) - live arbitrage monitor in the platform (S4-A01 "next ideas")
+
+Why: S4-A01 priced arbitrage offline on recorded books (cross gaps 0.3-1.2 bps vs 57-130 bps retail taker round trip,
+zero-fee Kraken lag $30-70/h upper bound, funding carry 1-3.5 % net APR). S6-ARB makes it a live, honest monitor:
+what is the gap right now, at a size we choose, after both taker fees and a latency haircut, and what would a paper
+taker actually have made `latency_ms` later. **Paper / public data only**: public WS books + public REST funding,
+no keys, no accounts, no orders; the binary has no order-entry code.
+
+Design (ADR-S6-ARB, docs/ARCHITECTURE.md section 12): a separate binary `arb_bot` (module tree
+`crates/bot_core/src/arb/`) on :8083, same pattern as `pm_bot`. It reuses the bot's Binance / Coinbase / Kraken book
+connectors (one `Bus` per symbol, since `Orderbook` carries no symbol). Evaluation every 250 ms on the latest books
+(stale > 2 s excluded). Read-only API + msgpack WS in `dashboard_api::arbitrage` (same JWT secret). Schema = migration
+**020** (`20260101000020_arbitrage`; 019 is left to the parallel S6 screener), applied by `arb_bot` idempotently via
+raw SQL like 018. Fees = lowest retail taker tier per venue (`config/arbitrage.yaml`, same numbers as S4).
+
+- [x] S6-ARB-M01 (13 tests: depth walk, cross edge, haircut, triangle both ways + thin leg, carry, episodes, EWMA) · BE+QUANT · Math core `arb/{math,stats}.rs`: depth walk (VWAP for a USD size, partial fill when the
+  book is thinner), cross-exchange edge per (symbol, buy venue, sell venue): raw top-of-book gap, VWAP gross at size,
+  minus both taker fees and a latency haircut (fixed bps + z x sigma of the two mids over `latency_ms`, EWMA), zero-fee
+  what-if; triangular cycle on one venue (USDT>BTC>ETH>USDT and reverse) with depth and 3 taker fees; funding APR /
+  basis / net carry APR (round trip amortised over a holding horizon, capital = 1 + 1/leverage); route stats
+  (time-in-positive share, episodes, net-bps histogram, $/h upper bound = first-tick net x executable notional per
+  episode / hours, as `cross_exchange.py`).
+  owner: backend-dev · model: opus · tier A (edge math)
+  owns: crates/bot_core/src/arb/{mod,math,stats}.rs, crates/bot_core/src/lib.rs
+  check: `cargo test -p bot_core arb::` (hand-computed fee/edge, depth walk, triangular, carry, haircut, episodes)
+- [x] S6-ARB-E01 (engine + arb_bot + funding poller + would-trade log + migration 020 + compose project mm-arb; live: 10/10 books fresh, 20 routes, 9 perps, would-trades resolving) · BE · Engine + binary: `arb/{engine,funding,store}.rs`, `bin/arb_bot.rs`, `config/arbitrage.yaml`,
+  migration 020 (`arb_route_minute`, `arb_would_trades`, `arb_funding` hypertables, 30-day retention). Funding poller
+  (Binance premiumIndex + fundingRate history, Bybit tickers + history, OKX funding-rate / mark / index + history; 30 s,
+  history hourly). Paper would-trade log: net > threshold (retail fees) or zero-fee gross > threshold opens a
+  hypothetical IOC pair at the signal; its outcome = the same size re-priced on the books `latency_ms` later.
+  owner: backend-dev · model: opus · tier A · depends: S6-ARB-M01
+  owns: crates/bot_core/src/arb/{engine,funding,store}.rs, crates/bot_core/src/bin/arb_bot.rs, config/arbitrage.yaml,
+  migrations/20260101000020_arbitrage.*, Dockerfile.bot
+  check: `cargo build/test --workspace`, clippy -D clean; schema idempotency test
+- [x] S6-ARB-A01 (router tests JWT/host/WS tag, DTOs synced) · BE · API `dashboard_api/src/arbitrage.rs` (:8083): `/api/health`, `/api/arb/state`,
+  `/api/arb/trades`, `/api/arb/funding_history`, `/api/arb/basis_history`, `/ws` msgpack `arb_state` 1 Hz + `arb_trade`;
+  Host/Origin guard + JWT. DTOs `Arb*` in `serializers.rs` <-> `dashboard/types/index.ts`.
+  owner: backend-dev · model: sonnet · tier B · depends: S6-ARB-E01
+  owns: crates/dashboard_api/src/{arbitrage.rs,lib.rs,serializers.rs}, dashboard/types/index.ts
+  check: router tests (JWT 401/200, foreign host 403, WS tag); `cargo test --workspace`
+- [x] S6-ARB-F01 (tsc/lint/build green, browser-verified live) · FE · Page `/arbitrage` (WidgetGrid, salmon title tabs): summary KPIs, gap heatmap venue x venue per
+  symbol (net / gross / zero-fee toggle), route table (time-in-positive, episodes, $/h, histogram), live opportunity
+  feed, funding / basis table + funding history chart, triangular cycles, would-trade log with outcomes. NavBar entry.
+  owner: frontend-dev · model: sonnet · tier B · depends: S6-ARB-A01
+  owns: dashboard/app/arbitrage/page.tsx, dashboard/components/arbitrage/*, dashboard/lib/arbApi.ts,
+  dashboard/components/layout/NavBar.tsx
+  check: `npx tsc --noEmit && npx next lint && npm run build`
+- [x] S6-ARB-V01 (findings in research/s6_arbitrage/NOTES.md) · QA · Live run in a separate compose project (`mm-arb`: scratch TimescaleDB + `arb-bot` on :8083;
+  the main stack untouched), dashboard dev server from this worktree, page verified in the browser with live data;
+  findings -> STATE + `research/s6_arbitrage/NOTES.md`.
+  owner: qa-tester · model: sonnet · depends: S6-ARB-F01
+  check: screenshot of /arbitrage with live books, funding rows and would-trade outcomes

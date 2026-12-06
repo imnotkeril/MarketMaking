@@ -661,6 +661,199 @@ pub struct PmPnlPointDto {
     pub worst_loss: f64,
 }
 
+// ---------------------------------------------------------------------------
+// S6-ARB live arbitrage monitor (`arb_bot`, :8083). Mirrors the `Arb*` types
+// in dashboard/types/index.ts. Edges in bps of the reference mid, money USD,
+// times RFC3339 (history points: unix seconds). Paper: nothing is traded.
+// ---------------------------------------------------------------------------
+
+/// `arb_bot` WS message union, `{ "type": "arb_state" | "arb_trade", "data": ... }`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum ArbWsOut {
+    ArbState(ArbStateDto),
+    ArbTrade(ArbTradeDto),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ArbFeeDto {
+    pub venue: String,
+    pub taker_bps: f64,
+}
+
+/// The cost model in force (shown on the page next to every number).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ArbConfigDto {
+    pub size_usd: f64,
+    pub tri_size_usd: f64,
+    pub latency_ms: f64,
+    pub tick_ms: f64,
+    pub haircut_fixed_bps: f64,
+    pub haircut_z: f64,
+    pub trade_threshold_bps: f64,
+    pub zero_fee_threshold_bps: f64,
+    pub taker: Vec<ArbFeeDto>,
+    pub carry_rt_cost_bps: f64,
+    pub carry_hold_days: f64,
+    pub carry_leverage: f64,
+}
+
+/// Top of one venue book.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ArbBookDto {
+    pub symbol: String,
+    pub venue: String,
+    pub bid: Option<f64>,
+    pub ask: Option<f64>,
+    pub bid_size: Option<f64>,
+    pub ask_size: Option<f64>,
+    pub spread_bps: Option<f64>,
+    /// Since the last book update (local receive time).
+    pub age_ms: Option<i64>,
+    pub fresh: bool,
+    pub updates: u64,
+    /// EWMA sigma of the mid per tick, bps.
+    pub sigma_tick_bps: f64,
+}
+
+/// One route: `cross` (buy on `buy`, sell on `sell`) or `tri` (a cycle on one
+/// venue, `buy` = `sell` = venue, `symbol` = the cycle).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ArbRouteDto {
+    pub kind: String,
+    pub key: String,
+    pub symbol: String,
+    pub buy: String,
+    pub sell: String,
+    /// Live edge (None while a book is stale / missing).
+    pub raw_top_bps: Option<f64>,
+    pub gross_bps: Option<f64>,
+    pub fees_bps: f64,
+    pub haircut_bps: Option<f64>,
+    pub net_bps: Option<f64>,
+    pub zero_fee_bps: Option<f64>,
+    /// Notional both books can fill at the chosen size.
+    pub exec_usd: Option<f64>,
+    /// Since start.
+    pub ticks: u64,
+    pub pos_share_pct: f64,
+    pub zero_pos_share_pct: f64,
+    pub episodes: u64,
+    pub zero_episodes: u64,
+    pub usd_per_h: f64,
+    pub zero_usd_per_h: f64,
+    pub best_net_bps: Option<f64>,
+    pub best_zero_bps: Option<f64>,
+    /// Ticks per bin of the zero-fee edge, edges in `ArbStateDto::hist_edges`.
+    pub hist: Vec<u64>,
+}
+
+/// Funding / basis of one perp.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ArbFundingDto {
+    pub venue: String,
+    pub coin: String,
+    pub predicted_bps: Option<f64>,
+    pub last_bps: Option<f64>,
+    pub interval_h: f64,
+    pub predicted_apr_pct: Option<f64>,
+    pub avg7d_apr_pct: Option<f64>,
+    pub avg30d_apr_pct: Option<f64>,
+    pub neg_share_30d_pct: Option<f64>,
+    pub mark: Option<f64>,
+    pub index: Option<f64>,
+    pub basis_bps: Option<f64>,
+    pub next_funding: Option<String>,
+    /// Long spot + short perp, net of the round trip over the holding horizon, on capital.
+    pub carry_now_apr_pct: Option<f64>,
+    pub carry_30d_apr_pct: Option<f64>,
+    pub updated: Option<String>,
+    pub error: Option<String>,
+}
+
+/// A closed positive episode (opportunity feed).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ArbOppDto {
+    pub kind: String,
+    pub key: String,
+    /// `retail` | `zero_fee`.
+    pub fee_case: String,
+    pub start: String,
+    pub duration_ms: i64,
+    pub first_bps: f64,
+    pub peak_bps: f64,
+    pub notional_usd: f64,
+}
+
+/// A paper would-trade: signalled at `timestamp`, re-priced `delay_ms` later.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ArbTradeDto {
+    pub id: u64,
+    pub timestamp: String,
+    pub kind: String,
+    pub key: String,
+    pub fee_case: String,
+    pub notional_usd: f64,
+    pub signal_gross_bps: f64,
+    /// Edge the signal fired on (net of fees + haircut, or zero-fee edge).
+    pub signal_edge_bps: f64,
+    pub outcome_gross_bps: Option<f64>,
+    /// Outcome net of the fee case's fees (no haircut: this is the realised price).
+    pub outcome_net_bps: Option<f64>,
+    pub pnl_usd: Option<f64>,
+    pub delay_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ArbTotalsDto {
+    pub trades_retail: u64,
+    pub wins_retail: u64,
+    pub pnl_retail_usd: f64,
+    pub trades_zero: u64,
+    pub wins_zero: u64,
+    pub pnl_zero_usd: f64,
+    /// Mean (signal gross - outcome gross) of zero-fee would-trades: what latency costs.
+    pub decay_zero_bps: Option<f64>,
+}
+
+/// Full `arb_bot` state, sent once a second and served by `GET /api/arb/state`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ArbStateDto {
+    pub run_id: String,
+    pub started_at: String,
+    pub timestamp: String,
+    pub paper: bool,
+    pub config: ArbConfigDto,
+    pub books: Vec<ArbBookDto>,
+    pub routes: Vec<ArbRouteDto>,
+    pub funding: Vec<ArbFundingDto>,
+    pub opps: Vec<ArbOppDto>,
+    pub totals: ArbTotalsDto,
+    pub hist_edges: Vec<f64>,
+}
+
+/// One settled funding print, `GET /api/arb/funding_history`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ArbFundingPrintDto {
+    pub venue: String,
+    pub coin: String,
+    /// Unix seconds.
+    pub time: i64,
+    pub rate_bps: f64,
+    pub apr_pct: f64,
+}
+
+/// One basis / predicted funding snapshot, `GET /api/arb/basis_history`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ArbBasisPointDto {
+    pub venue: String,
+    pub coin: String,
+    /// Unix seconds.
+    pub time: i64,
+    pub basis_bps: Option<f64>,
+    pub predicted_apr_pct: Option<f64>,
+}
+
 #[cfg(test)]
 #[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {

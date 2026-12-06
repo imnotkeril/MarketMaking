@@ -1,0 +1,65 @@
+# arb_bot - live arbitrage monitor (S6-ARB). PAPER / PUBLIC DATA ONLY: public book WS + public funding REST in,
+# edges and hypothetical "would-trades" out; the binary has no key, account or order-entry code.
+# Loaded from $ARB_CONFIG_PATH (default this file). Secrets (JWT_SECRET, CONTROL_PIN, optional DATABASE_URL) from the env.
+
+api:
+  host: "0.0.0.0"
+  port: 8083
+  # The main dashboard (:3300) and the worktree dev server (:3310).
+  allowed_origins: ["http://localhost:3300", "http://127.0.0.1:3300", "http://localhost:3310", "http://127.0.0.1:3310"]
+  allowed_hosts: ["localhost:8083", "127.0.0.1:8083", "[::1]:8083", "arb-bot:8083"]
+
+reconnect:
+  initial_backoff_secs: 1
+  max_backoff_secs: 60
+  degraded_after_attempts: 5
+  down_after_attempts: 10
+
+engine:
+  # Evaluation grid. Would-trade outcomes resolve on the first tick >= signal + latency_ms.
+  tick_ms: 50
+  # A book older than this (local receive time) is not used.
+  stale_ms: 2000
+  # Size of each cross-exchange route (USD at the buy venue's mid) and of the triangle's USDT leg.
+  size_usd: 10000
+  tri_size_usd: 10000
+  # Signal -> both IOC legs on the books. Retail REST/WS from a home PC: ~150 ms (S4 used 150).
+  latency_ms: 150
+  # Latency haircut = fixed + z * sigma of the involved mids over latency_ms (EWMA of per-tick returns).
+  haircut_fixed_bps: 0.5
+  haircut_z: 1.0
+  vol_halflife_s: 60
+  # Would-trade when net (retail fees + haircut) > trade_threshold_bps, or zero-fee edge > zero_fee_threshold_bps.
+  trade_threshold_bps: 0.0
+  zero_fee_threshold_bps: 0.5
+  trade_cooldown_ms: 1000
+  max_pending: 500
+  book_levels: 50
+  feed_depth: 20
+  symbols:
+    - { name: "BTC/USDT", binance: "BTCUSDT", coinbase: "BTC-USDT", kraken: "BTC/USDT" }
+    - { name: "ETH/USDT", binance: "ETHUSDT", coinbase: "ETH-USDT", kraken: "ETH/USDT" }
+    - { name: "SOL/USDT", binance: "SOLUSDT", coinbase: "SOL-USDT", kraken: "SOL/USDT" }
+  triangular:
+    enabled: true
+    x: "BTC/USDT"
+    y: "ETH/USDT"
+    cross: "ETH/BTC"
+    cross_binance: "ETHBTC"
+  # Lowest retail spot taker tier, bps (same as config.yaml paper.fees and S4-A01). Binance 10 regular / 7.5 with
+  # the BNB discount; Coinbase Advanced entry 50-90 by region (US 90 since 2026-09); Kraken Pro tier 1 80.
+  taker_bps:
+    binance: 7.5
+    coinbase: 50
+    kraken: 80
+  funding:
+    poll_s: 30
+    history_refresh_s: 3600
+    history_days: 30
+    coins: ["BTC", "ETH", "SOL"]
+    # Long spot + short perp, enter + exit, taker: spot 7.5 + perp 5.0 per side -> 25 bps (S4 funding_carry.py).
+    rt_cost_bps: 25
+    hold_days: 30
+    # Perp margin = notional / leverage; capital per unit notional = 1 + 1/leverage.
+    leverage: 3
+    basis_keep: 10000

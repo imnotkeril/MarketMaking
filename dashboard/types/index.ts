@@ -698,3 +698,165 @@ export interface ScrStatus {
   quote_usd: number;
   venues: ScrVenueStatus[];
 }
+
+// ---------------------------------------------------------------------------
+// S6-ARB live arbitrage monitor (`arb_bot`, :8083). Mirrors the `Arb*` DTOs in
+// crates/dashboard_api/src/serializers.rs. Edges in bps of the reference mid,
+// money USD. Paper / public data only: nothing is traded.
+// ---------------------------------------------------------------------------
+
+export interface ArbFee {
+  venue: string;
+  taker_bps: number;
+}
+
+export interface ArbConfig {
+  size_usd: number;
+  tri_size_usd: number;
+  latency_ms: number;
+  tick_ms: number;
+  haircut_fixed_bps: number;
+  haircut_z: number;
+  trade_threshold_bps: number;
+  zero_fee_threshold_bps: number;
+  taker: ArbFee[];
+  carry_rt_cost_bps: number;
+  carry_hold_days: number;
+  carry_leverage: number;
+}
+
+export interface ArbBook {
+  symbol: string;
+  venue: string;
+  bid: number | null;
+  ask: number | null;
+  bid_size: number | null;
+  ask_size: number | null;
+  spread_bps: number | null;
+  age_ms: number | null;
+  fresh: boolean;
+  updates: number;
+  sigma_tick_bps: number;
+}
+
+/** `cross` (buy on `buy`, sell on `sell`) or `tri` (cycle on one venue; `symbol` = the cycle). */
+export interface ArbRoute {
+  kind: "cross" | "tri";
+  key: string;
+  symbol: string;
+  buy: string;
+  sell: string;
+  raw_top_bps: number | null;
+  gross_bps: number | null;
+  fees_bps: number;
+  haircut_bps: number | null;
+  net_bps: number | null;
+  zero_fee_bps: number | null;
+  exec_usd: number | null;
+  ticks: number;
+  pos_share_pct: number;
+  zero_pos_share_pct: number;
+  episodes: number;
+  zero_episodes: number;
+  usd_per_h: number;
+  zero_usd_per_h: number;
+  best_net_bps: number | null;
+  best_zero_bps: number | null;
+  /** ticks per bin of the zero-fee edge; edges in `ArbState.hist_edges` */
+  hist: number[];
+}
+
+export interface ArbFunding {
+  venue: string;
+  coin: string;
+  predicted_bps: number | null;
+  last_bps: number | null;
+  interval_h: number;
+  predicted_apr_pct: number | null;
+  avg7d_apr_pct: number | null;
+  avg30d_apr_pct: number | null;
+  neg_share_30d_pct: number | null;
+  mark: number | null;
+  index: number | null;
+  basis_bps: number | null;
+  next_funding: string | null;
+  carry_now_apr_pct: number | null;
+  carry_30d_apr_pct: number | null;
+  updated: string | null;
+  error: string | null;
+}
+
+export interface ArbOpp {
+  kind: "cross" | "tri";
+  key: string;
+  fee_case: "retail" | "zero_fee";
+  start: string;
+  duration_ms: number;
+  first_bps: number;
+  peak_bps: number;
+  notional_usd: number;
+}
+
+export interface ArbTrade {
+  id: number;
+  timestamp: string;
+  kind: "cross" | "tri";
+  key: string;
+  fee_case: "retail" | "zero_fee";
+  notional_usd: number;
+  signal_gross_bps: number;
+  signal_edge_bps: number;
+  outcome_gross_bps: number | null;
+  outcome_net_bps: number | null;
+  pnl_usd: number | null;
+  delay_ms: number;
+}
+
+export interface ArbTotals {
+  trades_retail: number;
+  wins_retail: number;
+  pnl_retail_usd: number;
+  trades_zero: number;
+  wins_zero: number;
+  pnl_zero_usd: number;
+  /** mean (signal gross - outcome gross) of zero-fee would-trades: what latency costs */
+  decay_zero_bps: number | null;
+}
+
+export interface ArbState {
+  run_id: string;
+  started_at: string;
+  timestamp: string;
+  paper: boolean;
+  config: ArbConfig;
+  books: ArbBook[];
+  routes: ArbRoute[];
+  funding: ArbFunding[];
+  opps: ArbOpp[];
+  totals: ArbTotals;
+  hist_edges: number[];
+}
+
+/** `GET /api/arb/funding_history` */
+export interface ArbFundingPrint {
+  venue: string;
+  coin: string;
+  /** Unix seconds. */
+  time: number;
+  rate_bps: number;
+  apr_pct: number;
+}
+
+/** `GET /api/arb/basis_history` */
+export interface ArbBasisPoint {
+  venue: string;
+  coin: string;
+  /** Unix seconds. */
+  time: number;
+  basis_bps: number | null;
+  predicted_apr_pct: number | null;
+}
+
+export type ArbWsMessage =
+  | { type: "arb_state"; data: ArbState } // 1 s
+  | { type: "arb_trade"; data: ArbTrade }; // on resolution
