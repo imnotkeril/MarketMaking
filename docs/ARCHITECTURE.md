@@ -412,3 +412,40 @@ The old keys are rejected at startup with an error naming the replacement. Envir
 - Every paper row carries `run_id` (UTC start time), so restarts never mix runs in reports.
 
 **Consequences.** One more container and port; the page needs :8082 reachable from the browser (localhost only). Rewards accrual is a lower bound (the displayed crowd is treated as one maker); fills are queue-aware but cannot see hidden size.
+
+## 11. ADR-S6: market-making coin screener (`screener`)
+
+**Context.** S4-L01: long-tail spreads (28-46 bps on Gate) are real but 5 s markout takes back 10-29 bps, and only one
+of three coins was positive after the 10 bps maker fee. Picking coins by quoted spread is wrong; the selection number
+is the measured `edge + markout - fee` of passive fills, per coin, per venue. The owner wants it daily and intraday for
+tier-2 venues (Gate.io, MEXC) with Binance as the baseline, as a page of the terminal.
+
+**Decision.**
+- Separate binary `screener` (`crates/bot_core/src/bin/screener.rs`), code in `crates/bot_core/src/screener/`
+  (`venues`, `metrics`, `collector`, `store`), API in `crates/dashboard_api/src/screener.rs` on 127.0.0.1:8083, page
+  `/screener`. Same pattern, JWT secret and Host/Origin guard as `pm_bot` (section 10). No shared state with the bots.
+- **Public REST polling only** (no WS): one code path for three venues (MEXC's spot WS is protobuf-only), trivially
+  bounded load, and the screener needs 1 s book resolution for 5 s / 30 s markouts, not tick data. Per venue: K
+  concurrent sampling slots; a slot samples one coin for W minutes (depth 50 levels every 1 s, trades since the last
+  id every 2 s), then computes the window metrics and moves to the next coin. Scheduler: new listings first, then the
+  least recently sampled candidate (restarts resume from the DB). Universe = USDT spot pairs above a 24 h volume
+  floor, no stablecoins / leveraged tokens, refreshed every 30 min; Binance = top-N by volume as the baseline.
+- **Clock**: book and trade timestamps are put on the exchange clock (venue server time when the response carries
+  it, else local receive time + the measured offset from the venue's `/time` endpoint) - the host clock is seconds off
+  (S4 finding), which would otherwise put prints ahead of the books.
+- **Fill model** (S4-L01 rules at a 1 s cycle): one $q order per side at the touch, back of the displayed queue,
+  re-joins on a new touch price, `queue = min(queue, displayed)` while the price holds, prints at our price eat the
+  queue first, prints through our price fill us, fills capped at the remaining order size. Edge vs the mid at the
+  fill; markout = mid move at +5 s / +30 s signed for the maker; net = edge + markout - maker fee. All averages are
+  notional-weighted and stored as sums + weights so windows aggregate exactly into the daily table.
+- **Fees**: per-symbol maker fee where the venue publishes it (MEXC `makerCommission`, Gate pair `fee`), else the
+  config value per venue (Binance 10 bps, VIP0, no BNB discount). Retail tier, the honest default (S4 lesson 1).
+- **Storage** (migration `20260101000019_screener`, applied by the binary via `raw_sql` like 018): `scr_coins`
+  (universe, listing time, 24 h stats), `scr_samples` (hypertable, one row per coin window), `scr_daily` (rollup per UTC
+  day, refreshed every 10 min for today and yesterday). Rolling 1 h / 6 h / 24 h rankings aggregate `scr_samples` on
+  request; `day` reads `scr_daily`.
+
+**Consequences.** A coin is seen a few windows a day, not continuously: numbers carry `windows` / `fills` so thin
+samples are visible and filterable. 1 s book polling misses sub-second book changes (the queue model is coarser than
+S4's 250 ms) and REST trades can be lost on very busy pairs (flag `trades_lost`). Listing age comes from Gate
+`buy_start` or the first daily kline (Binance / MEXC; >= 1000 days shows as old).

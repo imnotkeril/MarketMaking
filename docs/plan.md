@@ -527,3 +527,66 @@ their next rebuild applies the same file through the migrator (IF NOT EXISTS eve
   owner: quant-research · model: sonnet · depends: S5-F01
   owns: research/s5_polymarket/**
   check: REPORT.md tables from the DB; STATE line; plan ticked
+
+## Sprint S6 screener (2026-12-06) - where is market making worth it (docs/S4_SUMMARY.md next idea 2)
+
+Goal: a daily and rolling-intraday per-coin table for tier-2 venues (Gate.io, MEXC) with Binance as the baseline:
+median spread, depth at 10 / 50 bps, volume, trade count, volatility, 5 s / 30 s markout of simulated passive touch
+fills (S4-L01 rules), the venue's maker fee and the net bps per fill; coins ranked by measured
+`edge + markout - fee`, not by quoted spread. New-listing flag / age. PUBLIC REST ONLY: no keys, accounts or orders.
+Follows ADR-S5's pattern (separate binary + `dashboard_api` module + dashboard page): ADR-S6 = ARCHITECTURE section 11.
+Branch `claude/s6-screener-*` (parallel to S5 on develop and S6-ARB); migration 019, host port 8083.
+
+- [ ] S6-SCR-P01 · ARCH · ADR-S6 (ARCHITECTURE section 11) + this plan section.
+  owner: architect · model: opus · tier B · depends: none · uses: none
+  owns: docs/ARCHITECTURE.md (section 11), docs/plan.md (this section)
+  check: `grep -q "ADR-S6" docs/ARCHITECTURE.md`
+- [ ] S6-SCR-M01 · QUANT · Metrics core `screener/metrics.rs` (pure): spread / depth within x bps / realized vol from a
+  book series; touch fill simulation with the S4-L01 rules (order at the touch, back of the displayed queue, re-join on a
+  new touch price, prints at our price eat the queue first, prints through fill us, fills capped at the quote size);
+  edge vs mid, markout at 5 s / 30 s, net = edge + markout - fee, notional-weighted sums so windows aggregate exactly.
+  owner: quant-research · model: opus · tier A (the ranking number) · depends: P01 · uses: none
+  owns: crates/bot_core/src/screener/{mod.rs,metrics.rs}
+  check: `cargo test -p bot_core screener::metrics` (hand-computed fixtures: queue eat, through fill, cap, markout sign
+  for both sides, net, depth bands, vol, horizon past window end dropped)
+- [ ] S6-SCR-V01 · BE · Venue adapters `screener/venues.rs`: Gate / MEXC / Binance public REST (tickers, symbols +
+  listing time, depth 50, trades since last id, server time), universe filter (USDT, tradable, no stables / leveraged
+  tokens, 24 h volume floor, top-N), per-symbol maker fee where the venue publishes it (Gate `fee`, MEXC
+  `makerCommission`), else the config value.
+  owner: backend-dev · model: sonnet · tier B · depends: P01 · uses: none
+  owns: crates/bot_core/src/screener/venues.rs
+  check: `cargo test -p bot_core screener::venues` (fixture JSON per venue: parse, side mapping, dedupe, filters)
+- [ ] S6-SCR-D01 · DB · Migration `20260101000019_screener` (`scr_coins` plain, `scr_samples` hypertable 1-day chunks
+  90-day retention, `scr_daily` plain), idempotent like 018; `screener/store.rs` (schema, coin upsert, sample insert,
+  daily rollup job = one INSERT .. SELECT .. ON CONFLICT for today and yesterday, last-sampled map for the scheduler).
+  owner: backend-dev · model: sonnet · tier A (migration) · depends: M01 · uses: none
+  owns: migrations/20260101000019_screener.*, crates/bot_core/src/screener/store.rs
+  check: migration applies twice on a scratch TimescaleDB without error; `cargo test -p bot_core screener::store`
+- [ ] S6-SCR-C01 · BE · Collector + binary: `screener/collector.rs` (per venue: universe refresh 30 min, clock offset,
+  listing-age lookups, scheduler = new listings first then least recently sampled, K concurrent slots, each samples a
+  coin for W minutes polling depth 1 s / trades 2 s, then metrics -> `scr_samples`), `bin/screener.rs`,
+  `config/screener.yaml`, compose service `screener` (127.0.0.1:8083), Dockerfile builds it. Bounded load: K and poll
+  intervals per venue in config, request weight well under each venue's public limit.
+  owner: backend-dev · model: opus · tier B · depends: V01, D01 · uses: none
+  owns: crates/bot_core/src/screener/collector.rs, crates/bot_core/src/bin/screener.rs, crates/bot_core/src/lib.rs,
+  config/screener.yaml, docker-compose.yml, Dockerfile.bot
+  check: `cargo build --workspace`; `cargo test -p bot_core screener::collector` (scheduler priority)
+- [ ] S6-SCR-A01 · BE · API `dashboard_api/src/screener.rs` on :8083 (Host/Origin guard + JWT as ADR-S5):
+  `/api/health`, `/api/scr/status`, `/api/scr/ranking?window=1h|6h|24h|day&date=`, `/api/scr/coin?venue=&symbol=&hours=`,
+  `/api/scr/listings?days=`; DTOs `Scr*` in `serializers.rs` <-> `dashboard/types/index.ts`.
+  owner: backend-dev · model: sonnet · tier B · depends: D01 · uses: none
+  owns: crates/dashboard_api/src/{screener.rs,lib.rs,serializers.rs}, dashboard/types/index.ts
+  check: `cargo test -p dashboard_api screener` (JWT, health, empty without DB, foreign host 403)
+- [ ] S6-SCR-F01 · FE · Page `/screener` (WidgetGrid, salmon-tab panels): status strip, ranked table with filters
+  (venue, window, max age, min 24 h volume, min fills; sortable; net coloured), drill-down for the selected coin
+  (spread / edge / markout / net over time + daily rows), new listings panel, venue summary. NavBar entry.
+  owner: frontend-dev · model: sonnet · tier C · depends: A01 · uses: none
+  owns: dashboard/app/screener/**, dashboard/components/screener/**, dashboard/lib/scrApi.ts,
+  dashboard/components/layout/NavBar.tsx
+  check: `cd dashboard && npx tsc --noEmit && npx next lint && npm run build`; page verified in the browser
+- [ ] S6-SCR-R01 · QUANT · Live run on real public data (scratch DB, own compose project, main stack untouched),
+  page verified with collected rows; first findings in `docs/S6_SCREENER.md` (top / bottom coins per venue, fee effect,
+  spread vs markout), limits; workspace build / test / clippy and dashboard checks green; push the branch.
+  owner: quant-research · model: sonnet · depends: C01, A01, F01 · uses: none
+  owns: docs/S6_SCREENER.md, docs/STATE.md
+  check: `cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`; `/api/scr/ranking` non-empty
