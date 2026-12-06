@@ -458,3 +458,72 @@ Why: research says touch-quoting majors at retail fees does not pay and our pape
 - [x] S4-D01 · (Uniswap v3 ETH/USDC 5 bps 166 d: LVR matches sigma^2/8, fees/LVR ~4 at every width with constant snapshot liquidity (upper bound, JIT missing); Hyperliquid 3.1 h: touch -1.5..-2.1 bps pre-fee on BTC/ETH/HYPE, -5..-8 on NEAR/WIF, net -3..-9 at 1.5 bps maker; research/s4_dex/REPORT.md) QUANT · DEX: (a) Uniswap v3 LP simulator on historical pool data (fees vs LVR), (b) Hyperliquid order-book paper MM on public WS.
   check: REPORT.md for both
 - [x] S4-R · docs/S4_SUMMARY.md: what each module taught, numbers, next ideas.
+
+## Sprint S5 (2026-12-06) - Polymarket rewards maker in the platform (docs/S4_SUMMARY.md idea 1)
+
+Why: S4-P01 found the only positive line - Polymarket liquidity rewards ($4-18/day per ~$600 two-sided quote, fills rare,
+jump risk unmeasured). S5 moves that Python replay into the Rust platform as a live paper bot with its own terminal page.
+**Paper only**: public REST/WS data, no wallet, keys, signing, orders or on-chain calls; the bot has no order-entry code.
+
+Design (ADR-S5, docs/ARCHITECTURE.md section 9): a separate binary `pm_bot` (module tree `crates/bot_core/src/polymarket/`)
+running as compose service `pm-bot` on :8082, beside the untouched `bot` / `bot-btc`. It serves its own read-only API + WS
+(`dashboard_api::polymarket`, same JWT secret, so the :8080 login token works). Schema = migration 018, applied by
+`pm_bot` idempotently via raw SQL (not the sqlx migrator) so the running bots' binaries never see an unknown migration;
+their next rebuild applies the same file through the migrator (IF NOT EXISTS everywhere).
+
+- [ ] S5-C01 · BE · Public connector: `polymarket/{types,book,connector}.rs`. Gamma/CLOB REST (`/rewards/markets/multi`
+  paged: reward rate, min size, max spread, end date, tokens; `/book`: tick, min order size), CLOB market WS (subscribe
+  both tokens, PING 10 s, backoff reconnect, resubscribe on a new market set). YES-unified book from the YES token's
+  `book` / `price_change`; NO-token `last_trade_price` mapped onto YES (price 1 - q, opposite taker side) - the S4 bug.
+  owner: backend-dev · model: opus · tier B
+  owns: crates/bot_core/src/polymarket/{mod,types,book,connector}.rs, crates/bot_core/src/lib.rs
+  uses: [rule:tests]
+  check: `cargo test -p bot_core polymarket::` (event parsing fixtures from the S4 recording, NO mapping, book deltas)
+- [ ] S5-V01 · BE · Paper venue + rewards: `polymarket/{paper,rewards}.rs`. Queue-aware fills as `paper.rs` honest
+  (back of displayed size, prints at our price eat the queue, cancels ahead shrink it, a print through fills, fills <=
+  print size), placement latency, maker fee 0. Official scoring: S = ((v - s) / v)^2 x size within v of the size-cut
+  adjusted mid, Q_min = max(min(Q1,Q2), max/3) if mid in [0.10, 0.90] else min; one sample per minute at a random
+  second; accrual = pool/day x our share / 1440 per sample (crowd = displayed book as one maker -> lower bound).
+  owner: backend-dev · model: opus · tier A (money path) · depends: S5-C01
+  owns: crates/bot_core/src/polymarket/{paper,rewards}.rs
+  check: `cargo test -p bot_core polymarket::` (queue depletion, trade-through, cancels ahead, fill <= print, latency,
+  score / qmin / adj mid vs hand-computed values, the S4 Python numbers on one fixture)
+- [ ] S5-Q01 · BE+QUANT · Strategy, risk, selector: `polymarket/{strategy,selector}.rs`. Two-sided quotes d cents from
+  the adjusted mid inside the reward band (d < v, tick-rounded, never crossing), size = k x min size; inventory cap by
+  worst case (long YES loses q x p if it resolves NO, long NO loses q x (1 - p)): the side that grows exposure stops
+  past `max_worst_loss_usd`; jump guard: pull both sides for a cooldown on a mid move > `jump_c` within `jump_window_s`,
+  on a print burst (> N prints or > X shares in W s), on a stale book, outside the mid band, and from `resolve_buffer_h`
+  before the end date. Selector: score = pool $/day x estimated share at our quote vs the live crowd (from `/book`),
+  filters (2 outcomes, mid band, end date, max |1d change|), top N, reselect every 6 h keeping markets with inventory.
+  owner: backend-dev · model: opus · tier A · depends: S5-V01
+  owns: crates/bot_core/src/polymarket/{strategy,selector}.rs
+  check: `cargo test -p bot_core polymarket::` (each guard trigger + cooldown expiry, worst-case cap per side, quotes
+  inside the band / on tick / not crossing, selector ranking + filters)
+- [ ] S5-D01 · DB · Storage: `migrations/20260101000018_polymarket.{up,down}.sql` - `pm_markets` (plain, upsert),
+  hypertables `pm_book` (top 10 per 10 s), `pm_prints`, `pm_quotes` (on change), `pm_fills`, `pm_rewards` (per sample),
+  `pm_risk_events`, `pm_pnl` (per minute per market); 1-day chunks, retention 30 days. `polymarket/store.rs` batch writer.
+  owner: backend-dev · model: sonnet · tier A (migration) · depends: S5-C01
+  owns: migrations/20260101000018_polymarket.*, crates/bot_core/src/polymarket/store.rs
+  check: migration applies twice on the dev DB without error (idempotent); writer test-compiles; rows appear in S5-A01 run
+- [ ] S5-A01 · BE · Engine, binary, API + WS: `polymarket/engine.rs`, `bin/pm_bot.rs`, `config/polymarket.yaml`,
+  `dashboard_api/src/polymarket.rs` (`/api/health`, `/api/pm/state`, `/api/pm/fills`, `/api/pm/rewards`, `/api/pm/events`,
+  `/api/pm/pnl`, `/ws` msgpack `pm_state` 1 Hz + `pm_fill` / `pm_event` on change; Host/Origin guard + JWT), DTOs in
+  `serializers.rs` <-> `dashboard/types/index.ts`, compose service `pm-bot` (:8082), Dockerfile builds both binaries.
+  owner: backend-dev · model: opus · tier A · depends: S5-Q01, S5-D01
+  owns: crates/bot_core/src/polymarket/engine.rs, crates/bot_core/src/bin/pm_bot.rs, crates/bot_core/Cargo.toml,
+  config/polymarket.yaml, crates/dashboard_api/src/{polymarket.rs,lib.rs,serializers.rs}, dashboard/types/index.ts,
+  docker-compose.yml, Dockerfile.bot
+  check: `cargo build/test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`; `pm-bot` healthy,
+  `curl :8082/api/pm/state` with a JWT lists markets with live books and quotes; bot / bot-btc untouched (same uptime)
+- [ ] S5-F01 · FE · Dashboard page `/polymarket` (terminal style, WidgetGrid panels with salmon title tabs): markets
+  (selector score, pool, share, $/day, state), book ladder + our quotes for the selected market, inventory per outcome
+  with worst-case loss, fills, rewards accrued vs trade P&L (cumulative chart), risk / jump events. NavBar entry.
+  owner: frontend-dev · model: sonnet · tier C · depends: S5-A01
+  owns: dashboard/app/polymarket/**, dashboard/components/polymarket/**, dashboard/lib/pmApi.ts,
+  dashboard/components/layout/NavBar.tsx, dashboard/lib/pairs.ts
+  check: `cd dashboard && npx tsc --noEmit && npx next lint && npm run build`; page verified in the browser on :3300
+- [ ] S5-R01 · QUANT · Paper run >= 3 h and report `research/s5_polymarket/REPORT.md`: rewards $ vs trade P&L vs
+  inventory risk (worst case, marked), per market; guard triggers; comparison with the S4 replay; limits.
+  owner: quant-research · model: sonnet · depends: S5-F01
+  owns: research/s5_polymarket/**
+  check: REPORT.md tables from the DB; STATE line; plan ticked
