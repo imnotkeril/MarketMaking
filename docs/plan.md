@@ -643,3 +643,11 @@ raw SQL like 018. Fees = lowest retail taker tier per venue (`config/arbitrage.y
   findings -> STATE + `research/s6_arbitrage/NOTES.md`.
   owner: qa-tester · model: sonnet · depends: S6-ARB-F01
   check: screenshot of /arbitrage with live books, funding rows and would-trade outcomes
+
+## Phase F0 (2026-12-07) - platform blueprint (docs/platform/)
+- [x] F0-inv inventory of owner's code, specs and archive -> docs/platform/inventory/
+- [x] F0-BP BLUEPRINT.md: layers, ADR-P1..P9 (MarketData/Execution split + Instrument, sync Strategy plugin + hosts, Rust/Python boundary, fee model as data, risk as host service, catalog + DQ gate, terminal via ManualTrader, lab, process model), failure modes, absorption plan, phase plan F1-F5, open owner questions
+- [x] F0-STR STRATEGIES.md catalog (MM, grid, order flow, arb/carry, stat-arb, directional, options, ML; evidence, form, phase) + docs/platform/knowledge/ (9 notes)
+- [x] F0-FEES FEES.md: 15 venues retail / best tier / MM program, sources dated 2026-12-07, config shape, gaps
+- [x] F0-DECK roadmap slides 18-22 appended to the presentation artifact
+- [ ] F0-OK owner approves blueprint + F1 scope (BLUEPRINT section 6)
