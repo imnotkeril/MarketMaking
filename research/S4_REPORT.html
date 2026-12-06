@@ -1,0 +1,525 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MM Bot · Research S2–S4 · visual report</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg0: #070a0f; --bg1: #0c1118; --bg2: #141b26; --border: #1e2633;
+    --buy: #3ddc84; --sell: #ff5c5c; --warn: #fbbf24; --info: #5aa9ff;
+    --accent: #f0a6ac; --neutral: #8b95a7; --violet: #a78bfa;
+    --t1: #e6e9ef; --t2: #9aa4b2; --t3: #5d6878;
+    --mono: "JetBrains Mono", ui-monospace, Consolas, monospace;
+    --ui: Inter, system-ui, "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg0); color: var(--t1); font: 14px/20px var(--ui); -webkit-font-smoothing: antialiased; }
+  * { scrollbar-width: thin; scrollbar-color: #1e2633 #0c1118; }
+  .num, .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  header { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 16px; padding: 8px 16px;
+           background: var(--bg1); border-bottom: 1px solid var(--border); }
+  header .logo { font: 600 13px var(--mono); letter-spacing: .08em; }
+  header .logo b { color: var(--accent); }
+  header nav { display: flex; gap: 4px; flex-wrap: wrap; }
+  header nav a { font: 500 11px var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--t2);
+                 text-decoration: none; padding: 3px 8px; border-radius: 2px; }
+  header nav a:hover { background: var(--bg2); color: var(--t1); }
+  header .tag { margin-left: auto; font: 11px var(--mono); color: var(--t3); }
+  main { max-width: 1440px; margin: 0 auto; padding: 12px 16px 48px; display: grid; gap: 12px; }
+  .grid { display: grid; gap: 12px; }
+  .g2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .g3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .g6 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  @media (max-width: 1100px) { .g3, .g6 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 760px) { .g2, .g3, .g6 { grid-template-columns: 1fr; } }
+  .panel { background: var(--bg1); border: 1px solid var(--border); border-radius: 4px; overflow: hidden;
+           box-shadow: 0 0 0 1px rgba(255,255,255,.015) inset; display: flex; flex-direction: column; }
+  .ph { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px 6px; }
+  .pt { display: inline-block; font: 600 11px/16px var(--mono); text-transform: uppercase; letter-spacing: .08em;
+        padding: 2px 8px; border-radius: 2px; background: var(--accent); color: #1a0d10; white-space: nowrap; }
+  .ph .meta { font: 11px var(--mono); color: var(--t3); text-align: right; }
+  .pb { padding: 4px 10px 10px; flex: 1; }
+  .pf { padding: 5px 10px; border-top: 1px solid var(--border); font: 11px/15px var(--mono); color: var(--t3); }
+  .pf b { color: var(--t2); font-weight: 600; }
+  h1.section { margin: 18px 0 0; font: 600 12px var(--mono); text-transform: uppercase; letter-spacing: .12em; color: var(--t2);
+               display: flex; align-items: center; gap: 10px; }
+  h1.section::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+  h1.section span { color: var(--accent); }
+  .kpi .v { font: 600 22px/28px var(--mono); }
+  .kpi .l { font: 10px/14px var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--t3); }
+  .kpi .s { font: 11px/15px var(--ui); color: var(--t2); margin-top: 4px; }
+  .pos { color: var(--buy); } .neg { color: var(--sell); } .wrn { color: var(--warn); } .inf { color: var(--info); }
+  .verdict { display: inline-block; font: 600 10px var(--mono); padding: 1px 6px; border-radius: 2px; letter-spacing: .06em; text-transform: uppercase; }
+  .verdict.no { background: rgba(255,92,92,.14); color: var(--sell); }
+  .verdict.yes { background: rgba(61,220,132,.14); color: var(--buy); }
+  .verdict.maybe { background: rgba(251,191,36,.14); color: var(--warn); }
+  .lede { color: var(--t2); font-size: 13px; line-height: 19px; margin: 2px 0 8px; }
+  .legend { display: flex; gap: 12px; flex-wrap: wrap; font: 11px var(--mono); color: var(--t2); margin-bottom: 4px; }
+  .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 1px; margin-right: 5px; vertical-align: -1px; }
+  svg text { font-family: var(--mono); }
+  table { width: 100%; border-collapse: collapse; font: 12px/16px var(--mono); font-variant-numeric: tabular-nums; }
+  th { text-align: left; font-weight: 600; color: var(--t3); font-size: 10px; text-transform: uppercase; letter-spacing: .06em;
+       padding: 4px 6px; border-bottom: 1px solid var(--border); }
+  td { padding: 4px 6px; border-bottom: 1px solid rgba(30,38,51,.6); color: var(--t1); }
+  td.r, th.r { text-align: right; }
+  tr:hover td { background: var(--bg2); }
+  ol.lessons { margin: 0; padding-left: 20px; display: grid; gap: 8px; }
+  ol.lessons li { color: var(--t2); font-size: 13px; line-height: 19px; }
+  ol.lessons li b { color: var(--t1); }
+  .mod { display: flex; flex-direction: column; gap: 6px; height: 100%; }
+  .mod .q { color: var(--t2); font-size: 12px; line-height: 17px; }
+  .mod .a { font-size: 13px; line-height: 18px; }
+  .mod .big { font: 600 20px/24px var(--mono); margin-top: auto; }
+  .mod .small { font: 10px var(--mono); color: var(--t3); text-transform: uppercase; letter-spacing: .06em; }
+  .tip { position: fixed; pointer-events: none; z-index: 20; background: var(--bg2); border: 1px solid var(--border);
+         padding: 5px 8px; font: 11px/15px var(--mono); color: var(--t1); border-radius: 3px; display: none; white-space: pre; }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">MM<b>·</b>BOT &nbsp;<span style="color:var(--t3)">/ research</span></div>
+  <nav>
+    <a href="#overview">Overview</a><a href="#h01">Honest paper</a><a href="#s01">Signals</a><a href="#a01">Arbitrage</a>
+    <a href="#l01">Long tail</a><a href="#p01">Polymarket</a><a href="#d01">DEX</a><a href="#exp">S2–S3 tweaks</a><a href="#lessons">Lessons</a>
+  </nav>
+  <div class="tag">paper only · sprints S2–S4 · 2026-12</div>
+</header>
+<div class="tip" id="tip"></div>
+
+<main>
+<!-- ================= OVERVIEW ================= -->
+<h1 class="section" id="overview"><span>00</span> Overview</h1>
+<div class="grid g6">
+  <div class="panel"><div class="pb kpi"><div class="l">honest P&amp;L / fill · ETH</div><div class="v neg">−16.0 bps</div><div class="s">optimistic paper said −1.8</div></div></div>
+  <div class="panel"><div class="pb kpi"><div class="l">share of gap from fees</div><div class="v wrn">~97 %</div><div class="s">queue + latency &lt; 0.5 bps</div></div></div>
+  <div class="panel"><div class="pb kpi"><div class="l">best signal IC (1 s)</div><div class="v inf">0.35</div><div class="s">captures ≤ 0.56 bps vs 7.5–60 fee</div></div></div>
+  <div class="panel"><div class="pb kpi"><div class="l">funding carry net APR</div><div class="v">1–3.5 %</div><div class="s">≈ a cash yield</div></div></div>
+  <div class="panel"><div class="pb kpi"><div class="l">only positive line</div><div class="v pos">$4–18 / day</div><div class="s">Polymarket rewards per ~$600 quote</div></div></div>
+  <div class="panel"><div class="pb kpi"><div class="l">strategy tweaks above noise</div><div class="v neg">0 / 9</div><div class="s">A/A bar: ETH 0.30 · BTC 0.09 bps</div></div></div>
+</div>
+
+<div class="grid g3" id="modcards"></div>
+
+<div class="panel">
+  <div class="ph"><span class="pt">Fees decide the sign</span><span class="meta">bps per fill · before fee vs after real maker fee</span></div>
+  <div class="pb">
+    <p class="lede">Same strategy, same fills — only the fee changes. Every venue lands where its fee tier puts it.</p>
+    <div class="legend"><span><i style="background:var(--neutral)"></i>before fee</span><span><i style="background:var(--accent)"></i>after real fee</span></div>
+    <div id="c-feesign"></div>
+  </div>
+  <div class="pf">sources: s4_honest_paper, s4_longtail, s4_dex REPORT.md · Binance 7.5 · Gate 10 · Hyperliquid 1.5 bps maker</div>
+</div>
+
+<!-- ================= H01 ================= -->
+<h1 class="section" id="h01"><span>01</span> Honest paper · how optimistic was our P&amp;L?</h1>
+<div class="grid g2">
+  <div class="panel">
+    <div class="ph"><span class="pt">Backtest decomposition</span><span class="meta">net bps / fill · 6 h replay</span></div>
+    <div class="pb">
+      <p class="lede">Turn on one realism fix at a time. Only <b>fees</b> move the result; queue and latency are noise for a quoter ~2 bps off the touch.</p>
+      <div class="legend"><span><i style="background:var(--info)"></i>ETH</span><span><i style="background:var(--violet)"></i>BTC</span></div>
+      <div id="c-h01"></div>
+    </div>
+    <div class="pf">240 runs · fees were typed as % instead of bps (Coinbase 0.40 → 25, Kraken 1.60 → 40)</div>
+  </div>
+  <div class="panel">
+    <div class="ph"><span class="pt">Live check · 3.6 h</span><span class="meta">2026-12-05 19:00–22:34Z</span></div>
+    <div class="pb">
+      <p class="lede">Two bots per symbol on the same live data: honest profile vs old optimistic. Live confirms the backtest.</p>
+      <div class="legend"><span><i style="background:var(--sell)"></i>honest</span><span><i style="background:var(--neutral)"></i>optimistic</span></div>
+      <div id="c-h01live"></div>
+      <table style="margin-top:8px">
+        <tr><th>profile</th><th>sym</th><th class="r">fills</th><th class="r">edge</th><th class="r">adverse</th><th class="r">net bps</th><th class="r">net $</th></tr>
+        <tr><td>honest</td><td>ETH</td><td class="r">530</td><td class="r">6.90</td><td class="r neg">−10.15</td><td class="r neg">−14.60</td><td class="r neg">−177</td></tr>
+        <tr><td>optimistic</td><td>ETH</td><td class="r">6,114</td><td class="r">2.57</td><td class="r neg">−5.29</td><td class="r neg">−3.06</td><td class="r neg">−79</td></tr>
+        <tr><td>honest</td><td>BTC</td><td class="r">584</td><td class="r">7.73</td><td class="r neg">−10.60</td><td class="r neg">−16.60</td><td class="r neg">−275</td></tr>
+        <tr><td>optimistic</td><td>BTC</td><td class="r">7,667</td><td class="r">3.25</td><td class="r neg">−4.61</td><td class="r neg">−1.20</td><td class="r neg">−40</td></tr>
+      </table>
+    </div>
+    <div class="pf">honest = queue-aware fills + md latency + real fees · optimistic fills 10× more often</div>
+  </div>
+</div>
+
+<!-- ================= S01 ================= -->
+<h1 class="section" id="s01"><span>02</span> Signals · do microstructure signals predict?</h1>
+<div class="grid g2">
+  <div class="panel">
+    <div class="ph"><span class="pt">Information coefficient</span><span class="meta">out-of-sample · 5 days</span></div>
+    <div class="pb">
+      <p class="lede">IC decays with horizon. Coinbase/Kraken are mostly predicted by <b>Binance</b> leading them.</p>
+      <div class="legend"><span><i style="background:var(--accent)"></i>0.5 s</span><span><i style="background:var(--info)"></i>1 s</span><span><i style="background:var(--violet)"></i>5 s</span><span><i style="background:var(--neutral)"></i>30 s</span></div>
+      <div id="c-ic"></div>
+    </div>
+    <div class="pf">hit rate at 1 s: Binance 79–81 % · Coinbase 60–61 % · Kraken 59 %</div>
+  </div>
+  <div class="panel">
+    <div class="ph"><span class="pt">Statistically strong, economically tiny</span><span class="meta">bps per trade</span></div>
+    <div class="pb">
+      <p class="lede">Best capture of the signal vs what one trade costs. Bars to scale.</p>
+      <div class="legend"><span><i style="background:var(--buy)"></i>signal capture</span><span><i style="background:var(--sell)"></i>cost per trade</span></div>
+      <div id="c-capture"></div>
+    </div>
+    <div class="pf">use as MM skew / pull (S3-E02/E03): +0.29 ETH / +0.15 BTC per fill — real, ~25× smaller than the fee</div>
+  </div>
+</div>
+
+<!-- ================= A01 ================= -->
+<h1 class="section" id="a01"><span>03</span> Arbitrage · cross-exchange and funding carry</h1>
+<div class="grid g2">
+  <div class="panel">
+    <div class="ph"><span class="pt">Cross-exchange gaps</span><span class="meta">52 h of recorded books · % of time</span></div>
+    <div class="pb">
+      <p class="lede">Raw gaps exist (Kraken lags 20–30 % of the time), but after both taker fees almost nothing is left.</p>
+      <div class="legend"><span><i style="background:var(--neutral)"></i>raw gap &gt; 0</span><span><i style="background:var(--buy)"></i>net &gt; 0 after fees</span></div>
+      <div id="c-arb"></div>
+    </div>
+    <div class="pf">fee-free taker upper bound: BTC Kraken→Binance <b>$39.6/h</b>, ETH Binance→Kraken <b>$68.6/h</b> — not available at retail</div>
+  </div>
+  <div class="panel">
+    <div class="ph"><span class="pt">Funding carry · 90 d</span><span class="meta">long spot / short perp · APR</span></div>
+    <div class="pb">
+      <p class="lede">Perp funding pays 2–5 % a year; after costs and margin capital it is 1–3.5 %. Switching venues is worse.</p>
+      <div class="legend"><span><i style="background:var(--neutral)"></i>funding APR</span><span><i style="background:var(--buy)"></i>net APR on capital</span></div>
+      <div id="c-carry"></div>
+    </div>
+    <div class="pf">negative funding prints: BTC 10–14 % · ETH 19–22 % · SOL 27–40 %</div>
+  </div>
+</div>
+
+<!-- ================= L01 ================= -->
+<h1 class="section" id="l01"><span>04</span> Long tail · Gate.io illiquid coins</h1>
+<div class="grid g2">
+  <div class="panel">
+    <div class="ph"><span class="pt">Spread is real, flow takes it back</span><span class="meta">bps per fill · 3.5 h</span></div>
+    <div class="pb">
+      <p class="lede">Edge at fill (green) vs 5 s markout (red): informed flow eats the spread within seconds. Coin-specific.</p>
+      <div class="legend"><span><i style="background:var(--buy)"></i>edge at fill</span><span><i style="background:var(--sell)"></i>5 s markout</span><span><i style="background:var(--accent)"></i>net after 10 bps fee</span></div>
+      <div id="c-lt"></div>
+    </div>
+    <div class="pf">median spreads: XTEN 28 · MEME 31 · ELIZAOS 46 · BTC 0.02 bps</div>
+  </div>
+  <div class="panel">
+    <div class="ph"><span class="pt">P&amp;L $ at Gate 10 bps maker</span><span class="meta">3.5 h</span></div>
+    <div class="pb">
+      <p class="lede">Only MEME at the touch survives the fee. At 20 bps everything loses. Selection must be by measured markout, not quoted spread.</p>
+      <div id="c-ltusd"></div>
+    </div>
+    <div class="pf">sim fix this sprint: through-fills capped at print size (sim had exceeded real market volume)</div>
+  </div>
+</div>
+
+<!-- ================= P01 ================= -->
+<h1 class="section" id="p01"><span>05</span> Polymarket · liquidity rewards</h1>
+<div class="grid g2">
+  <div class="panel">
+    <div class="ph"><span class="pt">Rewards $ / day</span><span class="meta">~$600 two-sided quote · lower bound</span></div>
+    <div class="pb">
+      <p class="lede">Income is the reward pool, not the spread. Fills are rare: 1 of 10 markets filled in 3 h.</p>
+      <div id="c-pm"></div>
+    </div>
+    <div class="pf">crowd assumed = one other maker (lower bound) · jump risk on resolution / news not measurable in 3 h</div>
+  </div>
+  <div class="panel">
+    <div class="ph"><span class="pt">Activity vs pool</span><span class="meta">trades in 3.1 h · pool $ / day</span></div>
+    <div class="pb">
+      <div class="legend"><span><i style="background:var(--info)"></i>trades (prints)</span><span><i style="background:var(--violet)"></i>pool $/day ÷ 20</span></div>
+      <div id="c-pmact"></div>
+      <p class="lede" style="margin-top:8px">46 % of prints arrive on the NO token — the first sim ignored them; now mapped onto the YES book.</p>
+    </div>
+    <div class="pf">no wallet, no orders · public CLOB WS only</div>
+  </div>
+</div>
+
+<!-- ================= D01 ================= -->
+<h1 class="section" id="d01"><span>06</span> DEX · Uniswap v3 LP and Hyperliquid</h1>
+<div class="grid g2">
+  <div class="panel">
+    <div class="ph"><span class="pt">Uniswap v3 ETH/USDC 5 bps</span><span class="meta">166 d · APR on capital</span></div>
+    <div class="pb">
+      <p class="lede">LVR (cost of being picked off) matches theory σ²/8: 4.4 % vs 4.1 %. Fees ≈ 4× LVR at every width — an upper bound (constant liquidity, no JIT).</p>
+      <div class="legend"><span><i style="background:var(--buy)"></i>fees</span><span><i style="background:var(--sell)"></i>LVR</span><span><i style="background:var(--warn)"></i>recenter costs</span><span><i style="background:var(--accent)"></i>hedged net</span></div>
+      <div id="c-uni"></div>
+    </div>
+    <div class="pf">width = leverage · narrow ranges recentered thousands of times; costs eat them</div>
+  </div>
+  <div class="panel">
+    <div class="ph"><span class="pt">Hyperliquid touch MM</span><span class="meta">bps per fill · 3.1 h</span></div>
+    <div class="pb">
+      <p class="lede">HL majors behave like Binance majors with a smaller fee: negative before fee, more negative after.</p>
+      <div class="legend"><span><i style="background:var(--neutral)"></i>before fee</span><span><i style="background:var(--accent)"></i>net (1.5 bps maker)</span></div>
+      <div id="c-hl"></div>
+    </div>
+    <div class="pf">public l2Book throttled to ~12 s → recorder uses bbo · host clock 2.8 s behind exchanges</div>
+  </div>
+</div>
+
+<!-- ================= EXP ================= -->
+<h1 class="section" id="exp"><span>07</span> S2–S3 strategy tweaks vs noise floor</h1>
+<div class="panel">
+  <div class="ph"><span class="pt">Gain vs reference</span><span class="meta">net bps / fill · dashed = A/A noise floor</span></div>
+  <div class="pb">
+    <p class="lede">Nine ideas on BTC/ETH majors. None beat two identical bots by more than their own noise on both symbols.</p>
+    <div class="legend"><span><i style="background:var(--info)"></i>ETH</span><span><i style="background:var(--violet)"></i>BTC</span><span><i style="background:transparent;border:1px dashed var(--warn)"></i>noise: ETH 0.30 · BTC 0.09</span></div>
+    <div id="c-exp"></div>
+  </div>
+  <div class="pf">S2-T02 toxicity spread and T-09 inventory age: no measurable effect (few fills) — not plotted</div>
+</div>
+
+<!-- ================= LESSONS ================= -->
+<h1 class="section" id="lessons"><span>08</span> Lessons and next</h1>
+<div class="grid g2">
+  <div class="panel">
+    <div class="ph"><span class="pt">Cross-cutting lessons</span></div>
+    <div class="pb"><ol class="lessons">
+      <li><b>Fees first.</b> The fee tier sets the sign on every venue. A result without the real fee is not a result.</li>
+      <li><b>Adverse selection scales with the spread.</b> Wide markets pay more edge per fill and take it back in seconds. Pick by measured markout.</li>
+      <li><b>Third-party money changes the game.</b> Positive lines only where someone else pays the maker: rewards, LP fees above LVR, rebates. The risk there is a jump, not the spread.</li>
+      <li><b>Simulators lie in testable ways.</b> All bugs found were "too optimistic": queue-free fills, fills larger than the print, ignored NO prints, mixed clocks, timestamp units. Add "fills ≤ market volume" checks.</li>
+      <li><b>Data access is a skill.</b> HL l2Book throttled, Uniswap history needs an archive node, Polymarket prints split by token.</li>
+    </ol></div>
+  </div>
+  <div class="panel">
+    <div class="ph"><span class="pt">Next ideas</span><span class="meta">by skill value</span></div>
+    <div class="pb">
+      <table>
+        <tr><th>#</th><th>direction</th><th>why</th></tr>
+        <tr><td>1</td><td><span class="verdict yes">best lead</span> Polymarket rewards maker</td><td style="color:var(--t2)">multi-day data, jump replay, inventory caps</td></tr>
+        <tr><td>2</td><td><span class="verdict maybe">screen</span> Long-tail coin screener</td><td style="color:var(--t2)">daily spread / markout per coin, markout-aware quoting</td></tr>
+        <tr><td>3</td><td><span class="verdict maybe">data</span> Uniswap v3 real liquidity</td><td style="color:var(--t2)">Swap/Mint/Burn events, JIT share, per-block LVR</td></tr>
+        <tr><td>4</td><td><span class="verdict maybe">tiers</span> Hyperliquid fees + Binance lead</td><td style="color:var(--t2)">which tier / rebate breaks even</td></tr>
+        <tr><td>5</td><td><span class="verdict no">infra</span> Clock sync, shared fill spec</td><td style="color:var(--t2)">host 2.8 s behind; one fill rule for Python + Rust</td></tr>
+      </table>
+    </div>
+    <div class="pf">full text: docs/S4_SUMMARY.md · per-module: research/s4_*/REPORT.md</div>
+  </div>
+</div>
+</main>
+
+<script>
+const C = { buy:"#3ddc84", sell:"#ff5c5c", warn:"#fbbf24", info:"#5aa9ff", accent:"#f0a6ac", neutral:"#8b95a7", violet:"#a78bfa",
+            grid:"#1e2633", t2:"#9aa4b2", t3:"#5d6878", t1:"#e6e9ef" };
+const tip = document.getElementById("tip");
+function showTip(e, s) { tip.textContent = s; tip.style.display = "block"; tip.style.left = (e.clientX + 12) + "px"; tip.style.top = (e.clientY + 12) + "px"; }
+function hideTip() { tip.style.display = "none"; }
+const fmt = (v, d) => (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v).toFixed(d);
+
+/* Horizontal grouped bar chart with a zero axis.
+   rows: [{label, values:[...], sub?}], series: [{name, color}] */
+function bars(id, { rows, series, unit = "", dec = 1, labelW = 170, barH = 12, gap = 3, rowGap = 10, refs = [], signColor = false, min, max }) {
+  const el = document.getElementById(id);
+  const W = Math.max(el.clientWidth, 320), padR = 56;
+  const all = rows.flatMap(r => r.values).concat(refs.map(r => r.value)).filter(v => v != null);
+  let lo = min ?? Math.min(0, ...all), hi = max ?? Math.max(0, ...all);
+  const span = (hi - lo) || 1; lo -= span * 0.02; hi += span * 0.02;
+  const padL = lo < 0 ? 44 : 4;
+  const x = v => labelW + padL + (v - lo) / (hi - lo) * (W - labelW - padL - padR);
+  const rowH = series.length * barH + (series.length - 1) * gap;
+  const H = 22 + rows.length * (rowH + rowGap);
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("width", W); svg.setAttribute("height", H); svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  const add = (tag, attrs, text) => { const n = document.createElementNS(ns, tag); for (const k in attrs) n.setAttribute(k, attrs[k]); if (text != null) n.textContent = text; svg.appendChild(n); return n; };
+  // ticks
+  const step = niceStep(hi - lo);
+  for (let t = Math.ceil(lo / step) * step; t <= hi; t += step) {
+    const tx = x(t);
+    add("line", { x1: tx, x2: tx, y1: 14, y2: H, stroke: C.grid, "stroke-width": t === 0 ? 0 : 1 });
+    add("text", { x: tx, y: 10, fill: C.t3, "font-size": 10, "text-anchor": "middle" }, round(t) + unit);
+  }
+  add("line", { x1: x(0), x2: x(0), y1: 14, y2: H, stroke: C.t3, "stroke-width": 1 });
+  rows.forEach((r, i) => {
+    const y0 = 20 + i * (rowH + rowGap);
+    add("text", { x: labelW - 8, y: y0 + rowH / 2 + 4, fill: C.t1, "font-size": 11, "text-anchor": "end" }, r.label);
+    if (r.sub) add("text", { x: labelW - 8, y: y0 + rowH / 2 + 16, fill: C.t3, "font-size": 9, "text-anchor": "end" }, r.sub);
+    r.values.forEach((v, j) => {
+      if (v == null) return;
+      const y = y0 + j * (barH + gap);
+      const a = x(Math.min(0, v)), b = x(Math.max(0, v));
+      const col = signColor ? (v >= 0 ? C.buy : C.sell) : series[j].color;
+      const rect = add("rect", { x: a, y, width: Math.max(b - a, 1.5), height: barH, rx: 1, fill: col, opacity: .9 });
+      rect.addEventListener("mousemove", e => showTip(e, `${r.label}${series.length > 1 ? " · " + series[j].name : ""}\n${fmt(v, dec)}${unit}`));
+      rect.addEventListener("mouseleave", hideTip);
+      add("text", { x: v >= 0 ? b + 4 : a - 4, y: y + barH - 2, fill: C.t2, "font-size": 10, "text-anchor": v >= 0 ? "start" : "end" }, fmt(v, dec));
+    });
+  });
+  refs.forEach(rf => {
+    const rx = x(rf.value);
+    add("line", { x1: rx, x2: rx, y1: 14, y2: H, stroke: rf.color || C.warn, "stroke-dasharray": "3 3", "stroke-width": 1 });
+  });
+  el.appendChild(svg);
+}
+function niceStep(span) { const raw = span / 6, p = Math.pow(10, Math.floor(Math.log10(raw))), m = raw / p; return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * p; }
+function round(v) { return Math.abs(v) < 1e-9 ? "0" : +v.toPrecision(4); }
+
+/* ---------- module cards ---------- */
+const mods = [
+  ["H01", "Honest paper", "How optimistic was our paper P&L?", "Very. Real maker fees are the whole gap.", "−16 bps", "neg", "no", "per fill, honest"],
+  ["S01", "Signals", "Do microstructure signals predict?", "Yes statistically, no economically at retail.", "IC 0.35", "inf", "no", "capture ≤ 0.56 bps"],
+  ["A01", "Arbitrage", "Cross-exchange / carry money?", "Not for a retail taker; carry ≈ cash yield.", "1–3.5 %", "wrn", "no", "carry net APR"],
+  ["L01", "Long tail", "Do wide spreads on illiquid coins pay?", "Spread is real, informed flow takes it back.", "1 / 3 coins", "wrn", "maybe", "MEME +6.6 bps after fee"],
+  ["P01", "Polymarket", "Can liquidity rewards pay a maker?", "Rewards are the income; fills rare; jump risk unknown.", "$4–18 / day", "pos", "yes", "per ~$600 quote"],
+  ["D01", "DEX", "Uniswap LP economics, Hyperliquid MM", "LVR is predictable; fee share is the hard part.", "fees ≈ 4× LVR", "wrn", "maybe", "upper bound, no JIT"],
+];
+const verdictText = { no: "dead end", yes: "promising", maybe: "conditional" };
+document.getElementById("modcards").innerHTML = mods.map(m => `
+  <div class="panel"><div class="ph"><span class="pt">${m[0]} · ${m[1]}</span><span class="verdict ${m[6]}">${verdictText[m[6]]}</span></div>
+  <div class="pb mod"><div class="q">${m[2]}</div><div class="a">${m[3]}</div>
+  <div class="big ${m[5]}">${m[4]}</div><div class="small">${m[7]}</div></div></div>`).join("");
+
+/* ---------- charts ---------- */
+bars("c-feesign", {
+  rows: [
+    { label: "Binance ETH", sub: "fee 7.5", values: [-1.80, -16.02] },
+    { label: "Binance BTC", sub: "fee 7.5", values: [-1.28, -14.99] },
+    { label: "Hyperliquid BTC", sub: "fee 1.5", values: [-1.48, -2.98] },
+    { label: "Hyperliquid ETH", sub: "fee 1.5", values: [-1.62, -3.12] },
+    { label: "Gate MEME touch", sub: "fee 10", values: [16.6, 6.6] },
+    { label: "Gate XTEN touch", sub: "fee 10", values: [-22.4, -32.4] },
+    { label: "Gate ELIZAOS touch", sub: "fee 10", values: [-13.5, -23.5] },
+  ],
+  series: [{ name: "before fee", color: C.neutral }, { name: "after fee", color: C.accent }], unit: "", dec: 1, labelW: 150,
+});
+
+bars("c-h01", {
+  rows: [
+    { label: "optimistic", values: [-1.76, -1.39] },
+    { label: "+ queue", values: [-1.62, -1.37] },
+    { label: "+ latency", values: [-2.80, -1.57] },
+    { label: "honest, no fee", values: [-1.80, -1.28] },
+    { label: "+ fees only", values: [-13.16, -12.22] },
+    { label: "honest (all)", values: [-16.02, -14.99] },
+  ],
+  series: [{ name: "ETH", color: C.info }, { name: "BTC", color: C.violet }], dec: 2, labelW: 120,
+});
+
+bars("c-h01live", {
+  rows: [{ label: "ETH", values: [-14.60, -3.06] }, { label: "BTC", values: [-16.60, -1.20] }],
+  series: [{ name: "honest", color: C.sell }, { name: "optimistic", color: C.neutral }], dec: 2, labelW: 60,
+});
+
+bars("c-ic", {
+  rows: [
+    { label: "ETH binance", values: [0.255, 0.256, 0.196, 0.083] },
+    { label: "ETH coinbase", values: [0.350, 0.351, 0.226, 0.088] },
+    { label: "ETH kraken", values: [0.415, 0.333, 0.140, 0.062] },
+    { label: "BTC binance", values: [0.240, 0.246, 0.208, 0.094] },
+    { label: "BTC coinbase", values: [0.345, 0.317, 0.188, 0.083] },
+    { label: "BTC kraken", values: [0.416, 0.320, 0.133, 0.053] },
+  ],
+  series: [{ name: "0.5 s", color: C.accent }, { name: "1 s", color: C.info }, { name: "5 s", color: C.violet }, { name: "30 s", color: C.neutral }],
+  dec: 2, labelW: 110, barH: 7, gap: 2, rowGap: 9, min: 0,
+});
+
+bars("c-capture", {
+  rows: [
+    { label: "Binance taker RT", values: [0.43, 17.5] },
+    { label: "Kraken taker", values: [0.22, 80] },
+    { label: "Coinbase taker", values: [0.56, 120] },
+    { label: "MM skew (maker)", values: [0.29, 7.5] },
+  ],
+  series: [{ name: "capture", color: C.buy }, { name: "cost", color: C.sell }], dec: 2, labelW: 130, min: 0,
+});
+
+bars("c-arb", {
+  rows: [
+    { label: "BTC bin→cb", sub: "57.5 bps", values: [1.3, 0.03] },
+    { label: "BTC cb→bin", sub: "57.5 bps", values: [2.2, 0.01] },
+    { label: "BTC bin↔kraken", sub: "87.5 bps", values: [25, 0] },
+    { label: "ETH bin→cb", sub: "57.5 bps", values: [1.5, 0.18] },
+    { label: "ETH cb→bin", sub: "57.5 bps", values: [2.4, 0.23] },
+    { label: "ETH bin↔kraken", sub: "87.5 bps", values: [23.5, 0] },
+  ],
+  series: [{ name: "raw gap > 0", color: C.neutral }, { name: "net > 0", color: C.buy }], unit: "%", dec: 2, labelW: 120, min: 0,
+});
+
+bars("c-carry", {
+  rows: [
+    { label: "BTC binance", values: [5.4, 3.5] },
+    { label: "BTC okx", values: [5.2, 3.3] },
+    { label: "BTC bybit", values: [4.7, 3.0] },
+    { label: "ETH binance", values: [3.9, 2.3] },
+    { label: "ETH bybit/okx", values: [3.2, 1.85] },
+    { label: "SOL (range)", values: [2.7, 1.45] },
+    { label: "DOGE (range)", values: [3.75, 2.25] },
+  ],
+  series: [{ name: "funding APR", color: C.neutral }, { name: "net APR", color: C.buy }], unit: "%", dec: 1, labelW: 110, min: 0,
+});
+
+bars("c-lt", {
+  rows: [
+    { label: "XTEN touch", values: [11.0, -22.7, -32.4] },
+    { label: "XTEN 50 bps", values: [22.6, -28.8, -20.4] },
+    { label: "MEME touch", values: [14.3, -10.2, 6.6] },
+    { label: "MEME 50 bps", values: [15.7, -11.8, -4.1] },
+    { label: "ELIZAOS touch", values: [19.6, -25.3, -23.5] },
+    { label: "ELIZAOS 100 bps", values: [21.3, -20.9, -24.8] },
+    { label: "BTC (Gate) touch", values: [-0.1, -1.2, -11.3] },
+  ],
+  series: [{ name: "edge", color: C.buy }, { name: "markout 5 s", color: C.sell }, { name: "net @10", color: C.accent }],
+  dec: 1, labelW: 120, barH: 8, gap: 2,
+});
+
+bars("c-ltusd", {
+  rows: [
+    { label: "MEME touch", values: [9.5] }, { label: "BTC 10 bps", values: [2] }, { label: "XTEN 50 bps", values: [-4] },
+    { label: "MEME touch+1", values: [-5] }, { label: "MEME 50 bps", values: [-3] }, { label: "XTEN touch", values: [-21] },
+    { label: "ELIZAOS 100", values: [-21] }, { label: "ELIZAOS touch", values: [-47] }, { label: "BTC touch", values: [-550] },
+  ],
+  series: [{ name: "$", color: C.accent }], unit: "$", dec: 0, labelW: 110, signColor: true, barH: 13,
+});
+
+const pm = [
+  ["Jensen Huang out Dec-31", 1000, 49, 17.1], ["RSA-2048 factored 2027", 1000, 4, 17.9], ["Jensen Huang out Mar-31", 600, 26, 17.5],
+  ["TIME POY – Democrats", 542, 52, 7.2], ["Le Pen wins 2027", 507, 20, 7.2], ["Talarico TIME POY", 500, 1, 6.3],
+  ["Mamdani TIME POY", 500, 8, 4.1], ["Unit FDV > 600M", 3, 0, 3.0], ["Unit FDV > 800M", 3, 0, 1.4], ["Chiefs AFC champion", 3, 1, 0.1],
+];
+bars("c-pm", {
+  rows: pm.map(p => ({ label: p[0], sub: `pool $${p[1]}/d`, values: [p[3]] })),
+  series: [{ name: "$/day", color: C.buy }], unit: "", dec: 1, labelW: 170, barH: 12, rowGap: 14, min: 0,
+});
+bars("c-pmact", {
+  rows: pm.map(p => ({ label: p[0], values: [p[2], p[1] / 20] })),
+  series: [{ name: "trades", color: C.info }, { name: "pool/20", color: C.violet }], dec: 0, labelW: 170, barH: 7, gap: 2, rowGap: 8, min: 0,
+});
+
+bars("c-uni", {
+  rows: [
+    { label: "0.5 % static", sub: "in range 1.6 %", values: [129, -33, 0, 96] },
+    { label: "0.5 % recenter", sub: "3679 recenters", values: [1179, -226, -436, 517] },
+    { label: "2 % recenter", sub: "313", values: [920, -191, -43, 685] },
+    { label: "5 % static", sub: "in range 17 %", values: [118, -33, 0, 85] },
+    { label: "5 % recenter", sub: "54", values: [574, -131, -8, 435] },
+    { label: "25 % recenter", sub: "5", values: [160, -37, -0.8, 122] },
+    { label: "full range", sub: "static", values: [18.4, -4.4, 0, 14.0] },
+  ],
+  series: [{ name: "fees", color: C.buy }, { name: "LVR", color: C.sell }, { name: "costs", color: C.warn }, { name: "net", color: C.accent }],
+  unit: "%", dec: 0, labelW: 120, barH: 6, gap: 2, rowGap: 12,
+});
+
+bars("c-hl", {
+  rows: [
+    { label: "BTC touch", values: [-1.48, -2.98] }, { label: "ETH touch", values: [-1.62, -3.12] },
+    { label: "HYPE touch", values: [-2.09, -3.59] }, { label: "NEAR touch", values: [-4.86, -6.36] },
+    { label: "WIF touch", values: [-7.73, -9.23] }, { label: "BTC 5 bps off", sub: "352 fills, $9", values: [5.2, 3.7] },
+  ],
+  series: [{ name: "before fee", color: C.neutral }, { name: "net", color: C.accent }], dec: 2, labelW: 110,
+});
+
+bars("c-exp", {
+  rows: [
+    { label: "T-06 B venue offset +1/+2", values: [-0.27, 0.10] },
+    { label: "T-06 D venue offset +2/+4", values: [0.03, 0.19] },
+    { label: "S3-E01 event requote", values: [-0.00, 0.02] },
+    { label: "S3-E03 lead-venue fair value", values: [0.11, 0.08] },
+    { label: "S3-E02 pull on Binance move", values: [0.29, 0.15] },
+    { label: "E02 + E03", values: [0.29, 0.09] },
+  ],
+  series: [{ name: "ETH", color: C.info }, { name: "BTC", color: C.violet }], dec: 2, labelW: 210,
+  refs: [{ value: 0.30, color: C.info }, { value: 0.09, color: C.violet }, { value: -0.30, color: C.info }],
+});
+</script>
+</body>
+</html>
