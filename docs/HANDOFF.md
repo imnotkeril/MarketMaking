@@ -1,39 +1,40 @@
 # Handoff
-status: consumed
+status: active
 date: 2026-12-07
-from-chat-tokens: 265000
+from-chat-tokens: 300000
 
 ## Goal
-Turn the paper MM bot into one trading platform (owner vision 2026-12-07): 1 venues (CEX tier 1/2/3 spot+perps with fee/rebate tiers, DEX Hyperliquid/Uniswap, Polymarket/Kalshi, options later), 2 data, 3 strategy plugin runtime ("drop in a bot"), 4 manual terminal (DOM ladder + footprint like ATAS/CScalp), 5 research lab (AlphaLab merged). Skill, not profit; paper only.
+Phase F1 of the trading platform (docs/platform/BLUEPRINT.md, owner-approved 2026-12-07): perps data + venues,
+instrument catalog, fees as data, recorder, `platform` binary on :8085, MM fee-tier matrix. Paper / public data only.
 
 ## State
-- Done: product presentation (20 slides) https://claude.ai/artifact/Ax1XLrzeJ6Dqwrai6zZ1oG (slug 50907a49-e1dc-4570-a24a-60704a96dbeb)
-- Done: inventory of owner's code, specs and archive -> docs/platform/inventory/{README,code-projects,specs-knowledge,archive}.md
-- Running: docker stack marketmaking-* (bot, bot-btc, pm-bot, arb-bot, screener, dashboard :3300, timescaledb, redis), paper
-- Branch/commit: develop, 2 commits ahead of origin (not pushed), tree clean
+- Done: F0 blueprint (BLUEPRINT, STRATEGIES, FEES, knowledge/), roadmap slides 18-22 in artifact Ax1XLrzeJ6Dqwrai6zZ1oG
+- Done: F1 plan in docs/plan.md (F1-00..F1-V01); F1-01 `shared_core::market` (ids, Instrument, MdEvent, trait MarketData)
+- Done: F1-02 `shared_core::fees` + loader `bot_core::platform::fees` + `config/fees/*.yaml` (9 venues)
+- Running: docker stack marketmaking-* (8 containers); ETH `bot` is halted (`Killed`, daily loss 303.84 > 300, 2026-12-06 22:23 UTC) - owner decides on resume via PIN
+- Branch/commit: develop @ 9df6564 + this note, tree clean, 8+ commits ahead of origin (not pushed)
 
 ## Decisions
-- Owner approved phase F0 = platform blueprint before any new code ("делай 0") - 2026-12-07
-- Roadmap revised after inventory (docs/platform/ROADMAP.md, draft): F0 blueprint -> F1 data + venues (perps OI/funding/liquidations, tier 2/3, fee/rebate tiers, MM fee-tier matrix) -> F2 manual terminal v1 (owner's ATAS/CScalp workflow, moved up) -> F3 strategy runtime (MM, grid, pairs, CVD divergence plugins) -> F4 lab (mfv validation) -> F5 DEX + prediction -> later options/ML
-- Earlier verdict "MM does not pay" holds only for majors at retail fees; rebates/VIP, tier 2/3 venues and small coins are untested
+- F1 scope as proposed: perps Binance USD-M + Bybit linear + OKX swap, spot Gate + MEXC; full books ~20 instruments, BBO rest; tiers retail + 2 VIP + MM what-if; CScalp hotkeys (F2); bot/bot-btc untouched until F3 - owner 2026-12-07
+- Fee yaml loader lives in bot_core (config crate); shared_core stays parser-free; rates quoted as strings in yaml (exact Decimal)
+- Daily-loss gauge bug (F1-00) ships with the next bot rebuild, not alone (avoid restarting paper runs)
 
 ## Next
-1. Run `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --step architecture`, then write docs/platform/BLUEPRINT.md from docs/platform/inventory/*.md and docs/platform/ROADMAP.md: layers, ADRs (Venue trait, Strategy plugin trait, fee/rebate model, Python-vs-Rust plugin boundary), absorption plan of owner projects (PORT/REFERENCE/SKIP from code-projects.md)
-2. Write docs/platform/STRATEGIES.md (catalog: idea, data, venue needs, validation, source) and research a fee/rebate tier map for ~15 venues (Binance, Bybit, OKX, Bitget, KuCoin, Gate, MEXC, HTX, Coinbase, Kraken, Hyperliquid, dYdX, Deribit, Polymarket, Kalshi) -> docs/platform/FEES.md; create knowledge/ skeleton (one note per strategy family)
-3. Append roadmap slides (F0-F5) to the presentation artifact: deck files under project/, reuse deck.css classes (card, cards grid3, table.tight, shot); own look Manrope/Inter/JetBrains Mono, navy #0E1526 + salmon #F2937A; then ask the owner to approve F1 scope
+1. Run `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --task F1-03`, then build perp connectors in `crates/bot_core/src/platform/connectors/{mod,binance_usdm,bybit,okx,clock}.rs` implementing `shared_core::market::MarketData` (streams per plan F1-03; reuse reconnect/parse patterns of `bot_core/src/market_data/binance.rs` and funding pollers in `arb/funding.rs`); fixture parser tests per stream
+2. F1-04 Gate + MEXC spot connectors (REST polling like `screener/venues.rs`), then F1-06 recorder + migration 021 (`pf_*` tables, idempotent raw_sql like 018-020)
+3. F1-05 catalog, F1-07 `platform` binary + compose + `/data` page; start 24 h recording before F1-08 matrix
 
 ## Open questions
-- Owner security actions: plaintext exchange keys in GridBot/config.yaml and archive `Полезное/` (+ wallet seed phrases in `ФЕРМА.xlsx`) - rotate / encrypt (owner only)
-- Live page showed ETH daily loss 110% of the $300 limit while kill switch OFF and RUNNING - check daily-loss basis (fees included?) in risk/manager.rs
-- Push develop? Merge PR #7, Telegram token (F-01), rotate dev password/PIN (SEC-1), delete scratch volumes mm-arb/mmscr + claude/s6-* branches
+- Resume the halted ETH paper bot? (owner, PIN)
+- Push develop / PR #7 / Telegram token / rotate dev PIN / delete scratch volumes - still pending from earlier
 
 ## Traps
-- Cargo runs only in docker (rust:1-bookworm); one build at a time, PC gets CPU-bound
-- Host clock 2.8 s behind exchanges - latency/data-age metrics skewed
-- Owner's old validation code is buggy (vacuous permutation test, mis-scaled DSR, walk-forward leaks): see specs-knowledge.md quality flags, never reuse as is
-- Headless screenshots of the dashboard: scratchpad CDP script, login via POST :8080/api/login then localStorage `mm_bot_jwt`
+- Cargo only in docker: `MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd):/src" -v mm-cargo-reg:/usr/local/cargo/registry -v mm-target:/src/target -w /src -e SQLX_OFFLINE=true rust:1-bookworm bash -c '...'`; one build at a time
+- Aggressor side differs per venue (Binance `m=true` = seller aggressor; check Bybit/OKX live against best bid/ask)
+- Host clock ~2.8 s behind exchanges: stamp exchange time, staleness on local receive time
+- Python stdout on this host is cp1251: wrap with utf-8 when printing non-ASCII
 
 ## Verify
 - `git status -sb` (develop, clean)
-- `docker ps --format "{{.Names}} {{.Status}}"` (8 marketmaking-* healthy)
-- `ls docs/platform/inventory` (4 files)
+- docker cargo: `cargo test -q -p shared_core market:: fees::` and `cargo test -q -p bot_core --lib platform::` (10 + 6 + 2 pass)
+- `docker ps --format "{{.Names}} {{.Status}}"` (8 marketmaking-* up)
