@@ -4,10 +4,10 @@
 
 api:
   host: "0.0.0.0"
-  port: 8083
+  port: 8084
   # The dashboard origin(s); 3310 = a local `next start` of a branch build next to the running stack.
   allowed_origins: ["http://localhost:3300", "http://127.0.0.1:3300", "http://localhost:3310", "http://127.0.0.1:3310"]
-  allowed_hosts: ["localhost:8083", "127.0.0.1:8083", "[::1]:8083", "screener:8083"]
+  allowed_hosts: ["localhost:8084", "127.0.0.1:8084", "[::1]:8084", "screener:8084"]
 
 collector:
   # One sampling window per coin, seconds; then the slot moves to the next coin.

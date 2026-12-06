@@ -751,7 +751,7 @@ mod tests {
 }
 
 // ---------------------------------------------------------------------------
-// S6 screener (`screener`, :8083, ADR-S6). Mirrored in dashboard/types/index.ts
+// S6 screener (`screener`, :8084, ADR-S6). Mirrored in dashboard/types/index.ts
 // (`Scr*`). Spreads / edge / markout / net are bps; money is USDT. `None` = no
 // data (e.g. no fills whose horizon ended inside the window).
 // ---------------------------------------------------------------------------

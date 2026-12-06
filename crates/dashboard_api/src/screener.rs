@@ -1,5 +1,5 @@
 //! Read-only REST API of the S6 market-making screener (`screener` binary,
-//! :8083, ADR-S6). Same Host / Origin guard, CORS policy and JWT secret as
+//! :8084, ADR-S6). Same Host / Origin guard, CORS policy and JWT secret as
 //! the main API (the :8080 login token works here). Nothing here mutates.
 //!
 //! - `GET /api/health` (open)

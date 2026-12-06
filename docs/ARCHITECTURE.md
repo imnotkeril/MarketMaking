@@ -422,7 +422,7 @@ tier-2 venues (Gate.io, MEXC) with Binance as the baseline, as a page of the ter
 
 **Decision.**
 - Separate binary `screener` (`crates/bot_core/src/bin/screener.rs`), code in `crates/bot_core/src/screener/`
-  (`venues`, `metrics`, `collector`, `store`), API in `crates/dashboard_api/src/screener.rs` on 127.0.0.1:8083, page
+  (`venues`, `metrics`, `collector`, `store`), API in `crates/dashboard_api/src/screener.rs` on 127.0.0.1:8084, page
   `/screener`. Same pattern, JWT secret and Host/Origin guard as `pm_bot` (section 10). No shared state with the bots.
 - **Public REST polling only** (no WS): one code path for three venues (MEXC's spot WS is protobuf-only), trivially
   bounded load, and the screener needs 1 s book resolution for 5 s / 30 s markouts, not tick data. Per venue: K

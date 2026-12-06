@@ -565,7 +565,7 @@ export type PmWsMessage =
   | { type: "pm_event"; data: PmEvent }; // immediate
 
 // ---------------------------------------------------------------------------
-// S6 screener (`screener`, :8083, REST only). Mirrors the `Scr*` DTOs in
+// S6 screener (`screener`, :8084, REST only). Mirrors the `Scr*` DTOs in
 // crates/dashboard_api/src/serializers.rs. bps / USDT; null = no data.
 // ---------------------------------------------------------------------------
 

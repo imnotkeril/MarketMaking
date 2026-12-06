@@ -535,7 +535,7 @@ median spread, depth at 10 / 50 bps, volume, trade count, volatility, 5 s / 30 s
 fills (S4-L01 rules), the venue's maker fee and the net bps per fill; coins ranked by measured
 `edge + markout - fee`, not by quoted spread. New-listing flag / age. PUBLIC REST ONLY: no keys, accounts or orders.
 Follows ADR-S5's pattern (separate binary + `dashboard_api` module + dashboard page): ADR-S6 = ARCHITECTURE section 11.
-Branch `claude/s6-screener-*` (parallel to S5 on develop and S6-ARB); migration 019, host port 8083.
+Branch `claude/s6-screener-*` (parallel to S5 on develop and S6-ARB); migration 019, host port 8084.
 
 - [ ] S6-SCR-P01 · ARCH · ADR-S6 (ARCHITECTURE section 11) + this plan section.
   owner: architect · model: opus · tier B · depends: none · uses: none
@@ -565,13 +565,13 @@ Branch `claude/s6-screener-*` (parallel to S5 on develop and S6-ARB); migration 
 - [ ] S6-SCR-C01 · BE · Collector + binary: `screener/collector.rs` (per venue: universe refresh 30 min, clock offset,
   listing-age lookups, scheduler = new listings first then least recently sampled, K concurrent slots, each samples a
   coin for W minutes polling depth 1 s / trades 2 s, then metrics -> `scr_samples`), `bin/screener.rs`,
-  `config/screener.yaml`, compose service `screener` (127.0.0.1:8083), Dockerfile builds it. Bounded load: K and poll
+  `config/screener.yaml`, compose service `screener` (127.0.0.1:8084), Dockerfile builds it. Bounded load: K and poll
   intervals per venue in config, request weight well under each venue's public limit.
   owner: backend-dev · model: opus · tier B · depends: V01, D01 · uses: none
   owns: crates/bot_core/src/screener/collector.rs, crates/bot_core/src/bin/screener.rs, crates/bot_core/src/lib.rs,
   config/screener.yaml, docker-compose.yml, Dockerfile.bot
   check: `cargo build --workspace`; `cargo test -p bot_core screener::collector` (scheduler priority)
-- [ ] S6-SCR-A01 · BE · API `dashboard_api/src/screener.rs` on :8083 (Host/Origin guard + JWT as ADR-S5):
+- [ ] S6-SCR-A01 · BE · API `dashboard_api/src/screener.rs` on :8084 (Host/Origin guard + JWT as ADR-S5):
   `/api/health`, `/api/scr/status`, `/api/scr/ranking?window=1h|6h|24h|day&date=`, `/api/scr/coin?venue=&symbol=&hours=`,
   `/api/scr/listings?days=`; DTOs `Scr*` in `serializers.rs` <-> `dashboard/types/index.ts`.
   owner: backend-dev · model: sonnet · tier B · depends: D01 · uses: none
