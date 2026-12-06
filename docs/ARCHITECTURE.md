@@ -398,3 +398,17 @@ Authoritative file: `config/config.yaml`, loaded by `bot_core::config`. Limits a
 | `dashboard.allowed_hosts` | localhost, 127.0.0.1, [::1], compose names | Host allowlist (DNS-rebinding guard) | (new) |
 
 The old keys are rejected at startup with an error naming the replacement. Environment: `MM_SYMBOL` (pair override per instance), `MM_MAX_CLOCK_DRIFT_MS` (clock-drift kill, default 30000), `MM_DEV_INSECURE` (paper dev only), `CONFIG_PATH`.
+
+## 10. ADR-S5: Polymarket paper rewards maker (`pm_bot`)
+
+**Context.** S4-P01 found one positive line: Polymarket liquidity rewards. S5 moves the Python replay into the platform as a live paper bot. Constraints: the `bot` / `bot-btc` paper runs must not be stopped or migrated mid-run, and the venue model (binary YES/NO, prices in [0, 1], rewards pool) does not fit the CEX `Venue` trait.
+
+**Decision.**
+- Separate binary `pm_bot` (`crates/bot_core/src/bin/pm_bot.rs`), code in `crates/bot_core/src/polymarket/` (`types`, `book`, `connector`, `paper`, `rewards`, `strategy`, `selector`, `store`, `engine`). It reuses only `shared_core` config/secrets checks and the `dashboard_api` server pieces; no shared mutable state with `mm_bot`.
+- Compose service `pm-bot`, port 127.0.0.1:8082, config `config/polymarket.yaml` (`PM_CONFIG_PATH`). Same `JWT_SECRET` as the main API, so the :8080 login token is accepted; the dashboard page `/polymarket` talks to :8082 directly (REST + msgpack WS `pm_state` 1 Hz, `pm_fill`, `pm_event`). Host/Origin allowlists as in section 8.
+- **Paper only by construction**: public CLOB REST (`/rewards/markets/multi`, `/book`) and market WS; there is no order-entry, signing or wallet code in the binary.
+- Data flow: WS task -> `WsIn` mpsc -> engine (single owner of books, paper quotes, inventory, guards) -> `Row` mpsc -> batched writer (2 s, multi-row INSERT). Selector loop rescans every 6 h on a watch channel; the asset watch drives WS resubscription.
+- Schema = migration `20260101000018_polymarket` (`pm_markets` + hypertables `pm_book`, `pm_prints`, `pm_quotes`, `pm_fills`, `pm_rewards`, `pm_risk_events`, `pm_pnl`). `pm_bot` applies the file itself via `raw_sql` on start (every statement `IF NOT EXISTS` / `if_not_exists => TRUE`, a test enforces it) instead of the sqlx migrator, so the running `mm_bot` binaries never see an unknown migration version; their next rebuild applies the same file through the migrator as a no-op.
+- Every paper row carries `run_id` (UTC start time), so restarts never mix runs in reports.
+
+**Consequences.** One more container and port; the page needs :8082 reachable from the browser (localhost only). Rewards accrual is a lower bound (the displayed crowd is treated as one maker); fills are queue-aware but cannot see hidden size.

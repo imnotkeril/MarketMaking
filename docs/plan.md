@@ -465,7 +465,7 @@ Why: S4-P01 found the only positive line - Polymarket liquidity rewards ($4-18/d
 jump risk unmeasured). S5 moves that Python replay into the Rust platform as a live paper bot with its own terminal page.
 **Paper only**: public REST/WS data, no wallet, keys, signing, orders or on-chain calls; the bot has no order-entry code.
 
-Design (ADR-S5, docs/ARCHITECTURE.md section 9): a separate binary `pm_bot` (module tree `crates/bot_core/src/polymarket/`)
+Design (ADR-S5, docs/ARCHITECTURE.md section 10): a separate binary `pm_bot` (module tree `crates/bot_core/src/polymarket/`)
 running as compose service `pm-bot` on :8082, beside the untouched `bot` / `bot-btc`. It serves its own read-only API + WS
 (`dashboard_api::polymarket`, same JWT secret, so the :8080 login token works). Schema = migration 018, applied by
 `pm_bot` idempotently via raw SQL (not the sqlx migrator) so the running bots' binaries never see an unknown migration;
@@ -515,7 +515,7 @@ their next rebuild applies the same file through the migrator (IF NOT EXISTS eve
   docker-compose.yml, Dockerfile.bot
   check: `cargo build/test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`; `pm-bot` healthy,
   `curl :8082/api/pm/state` with a JWT lists markets with live books and quotes; bot / bot-btc untouched (same uptime)
-- [ ] S5-F01 · FE · Dashboard page `/polymarket` (terminal style, WidgetGrid panels with salmon title tabs): markets
+- [x] S5-F01 (page /polymarket: summary KPIs, markets table, book ladder with our quotes + reward band, inventory/worst case, rewards vs trade P&L chart, fills, risk events, selector; NavBar entry; tsc/lint/build green, verified in browser on :3300) · FE · Dashboard page `/polymarket` (terminal style, WidgetGrid panels with salmon title tabs): markets
   (selector score, pool, share, $/day, state), book ladder + our quotes for the selected market, inventory per outcome
   with worst-case loss, fills, rewards accrued vs trade P&L (cumulative chart), risk / jump events. NavBar entry.
   owner: frontend-dev · model: sonnet · tier C · depends: S5-A01

@@ -17,6 +17,7 @@ const NAV_ITEMS = [
   { href: "/health", label: "Health" },
   { href: "/audit", label: "Audit" },
   { href: "/research", label: "Research" },
+  { href: "/polymarket", label: "Polymarket" },
   { href: "/config", label: "Config" },
 ] as const;
 
