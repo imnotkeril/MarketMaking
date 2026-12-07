@@ -41,15 +41,15 @@ export function DayStats() {
   const used = limitUsed(account.daily_pnl, account.daily_loss_limit);
   const tone = used >= 0.8 ? "bg-sell" : used >= 0.5 ? "bg-warn" : "bg-buy";
   return (
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-0.5 border-b border-bg-border px-2 py-0.5 font-data text-xs" data-testid="day-stats">
-      <span className="font-ui uppercase tracking-wide text-text-muted">Day {account.day}</span>
+    <div className="flex flex-wrap items-center gap-x-5 gap-y-0.5 border-b border-bg-border px-3 py-1 font-data text-sm" data-testid="day-stats">
+      <span className="font-ui text-xs uppercase tracking-wide text-text-muted">Day {account.day}</span>
       <span>
         P&L <span className={pnlColor(account.daily_pnl)}>{usd(account.daily_pnl)}</span>
         <span className="text-text-muted"> incl. fees</span>
       </span>
       <span className="flex items-center gap-1" title={`Loss lock at −${account.daily_loss_limit.toFixed(2)}`}>
         <span className="text-text-muted">limit</span>
-        <span className="relative inline-block h-1.5 w-24 overflow-hidden rounded bg-bg-secondary">
+        <span className="relative inline-block h-1.5 w-28 overflow-hidden rounded bg-bg-tertiary ring-1 ring-bg-border">
           <span className={cn("absolute inset-y-0 left-0", tone)} style={{ width: `${used * 100}%` }} />
         </span>
         <span className={used >= 0.8 ? "text-sell" : ""}>{(used * 100).toFixed(0)}% of −{account.daily_loss_limit.toFixed(0)}</span>

@@ -69,7 +69,7 @@ export function ControlStrip() {
   };
 
   return (
-    <div className="flex flex-wrap items-center gap-3 px-3 py-1.5 border-b border-bg-border bg-bg-secondary font-ui text-xs">
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 py-1.5 border-b border-bg-border bg-bg-secondary font-ui text-sm">
       <span className={cn("h-2 w-2 rounded-full", connected ? "bg-buy" : "bg-sell")} title={connected ? "feed connected" : "feed disconnected"} />
       <label className="flex items-center gap-1">
         <span className="text-text-muted">Symbol</span>
@@ -199,14 +199,14 @@ export function AccountPanel() {
   const others = account.positions.filter((p) => p.symbol !== symbol);
 
   return (
-    <div className="flex flex-col gap-2 p-2 text-xs font-ui">
+    <div className="flex shrink-0 flex-col gap-2 p-2 text-sm font-ui">
       {(account.lock || account.killed) && (
         <div className="rounded border border-sell bg-sell/10 px-2 py-1.5 text-sell" role="alert">
           <div className="font-semibold">Trading locked{account.lock ? ` until ${new Date(account.lock.until).toISOString().slice(0, 16).replace("T", " ")} UTC` : " (kill switch)"}</div>
           {account.lock && <div className="text-text-secondary">{account.lock.reason}. Only orders that reduce the position are accepted.</div>}
         </div>
       )}
-      <div className="grid grid-cols-3 gap-2">
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(110px,1fr))] gap-2">
         <Stat label="Equity" value={money(account.equity)} />
         <Stat label="Balance" value={money(account.balance)} />
         <Stat label="Unrealized" value={money(account.unrealized)} tone={pnlColor(account.unrealized)} />
@@ -229,7 +229,7 @@ export function AccountPanel() {
           {market?.mark != null && <span className="text-text-muted font-data">mark {market.mark.toFixed(d)}</span>}
         </div>
         {pos ? (
-          <div className="grid grid-cols-3 gap-x-2 gap-y-0.5 font-data">
+          <div className="grid grid-cols-[repeat(auto-fit,minmax(120px,1fr))] gap-x-2 gap-y-0.5 font-data">
             <span className={pos.qty > 0 ? "text-buy" : "text-sell"}>{pos.qty > 0 ? "LONG" : "SHORT"} {Math.abs(pos.qty)}</span>
             <span>@ {pos.avg_entry.toFixed(d)}</span>
             <span className={pnlColor(pos.unrealized)}>{pos.unrealized >= 0 ? "+" : ""}{money(pos.unrealized)}</span>
@@ -240,7 +240,7 @@ export function AccountPanel() {
         ) : (
           <div className="text-text-muted">Flat</div>
         )}
-        <div className="flex gap-1.5 mt-2">
+        <div className="mt-2 flex flex-wrap gap-1.5">
           <Action label="Close (D)" onClick={() => void closePosition()} disabled={!pos} />
           <Action label="Reverse (R)" onClick={() => void reversePosition()} disabled={!pos} />
           <Action label="Cancel all (Space)" onClick={() => void cancelAll(symbol)} />
@@ -269,7 +269,7 @@ function Stat({ label, value, tone }: { label: string; value: string; tone?: str
   return (
     <div className="rounded bg-bg-tertiary px-2 py-1">
       <div className="text-text-muted text-xs">{label}</div>
-      <div className={cn("font-data text-sm", tone ?? "text-text-primary")}>{value}</div>
+      <div className={cn("truncate font-data text-base", tone ?? "text-text-primary")}>{value}</div>
     </div>
   );
 }
@@ -280,7 +280,7 @@ function Action({ label, onClick, disabled }: { label: string; onClick: () => vo
       type="button"
       onClick={onClick}
       disabled={disabled}
-      className="px-2 py-0.5 rounded border border-bg-border text-text-secondary hover:text-text-primary disabled:opacity-40 disabled:cursor-not-allowed"
+      className="min-w-[96px] flex-1 rounded border border-bg-border px-3 py-1 text-text-secondary hover:bg-bg-tertiary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-40"
     >
       {label}
     </button>
@@ -296,8 +296,8 @@ export function OrdersPanel() {
   const [tab, setTab] = useState<"open" | "log" | "fills">("open");
   const open = account?.open_orders ?? [];
   return (
-    <div className="flex h-full flex-col text-xs">
-      <div className="flex gap-1 px-2 py-1 border-b border-bg-border font-ui">
+    <div className="flex h-full min-h-0 flex-1 flex-col text-sm">
+      <div className="flex shrink-0 flex-wrap gap-1 border-b border-bg-border px-2 py-1 font-ui">
         {(
           [
             ["open", `Open (${open.length})`],

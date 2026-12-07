@@ -104,15 +104,15 @@ const ERR: Record<CalcError, string> = {
 
 function Num({ label, value, onChange, step }: { label: string; value: number | null; onChange: (v: number | null) => void; step?: string }) {
   return (
-    <label className="flex items-center justify-between gap-2">
-      <span className="text-text-muted">{label}</span>
+    <label className="grid grid-cols-[104px_minmax(0,1fr)] items-center gap-2">
+      <span className="truncate text-text-muted">{label}</span>
       <input
         type="number"
         step={step ?? "any"}
         aria-label={label}
         value={value ?? ""}
         onChange={(e) => onChange(e.target.value === "" ? null : Number(e.target.value))}
-        className="w-28 rounded border border-bg-border bg-bg-primary px-1 text-right font-data text-text-primary"
+        className="w-full min-w-0 rounded border border-bg-border bg-bg-primary px-1.5 py-0.5 text-right font-data text-text-primary"
       />
     </label>
   );
@@ -142,58 +142,73 @@ export function PositionCalc() {
     useTmStore.setState({ sizeOverride: qty ? { symbol, qty } : null });
   }, [qty, symbol]);
 
+  const chip = "rounded border px-2 py-0.5";
   return (
-    <div className="flex h-full max-w-[360px] flex-col gap-1 overflow-auto p-2 text-xs font-ui">
-      <Num label={`Deposit${c.deposit === null ? " (equity)" : ""}`} value={c.deposit ?? equity} onChange={(v) => c.set({ deposit: v })} />
-      <Num label="Risk %" value={c.riskPct} onChange={(v) => c.set({ riskPct: v ?? 0 })} step="0.1" />
-      <Num label="Taker fee %" value={c.feePct} onChange={(v) => c.set({ feePct: v ?? 0 })} step="0.01" />
-      <Num label="Entry" value={entry} onChange={level("entry")} step={inst?.tick} />
-      <Num label="Stop" value={own ? c.sl : null} onChange={level("sl")} step={inst?.tick} />
-      <Num label="Target" value={own ? c.tp : null} onChange={level("tp")} step={inst?.tick} />
-      <div className="flex flex-wrap gap-1">
+    <div className="flex h-full flex-wrap content-start gap-x-6 gap-y-3 overflow-auto p-3 text-sm font-ui">
+      {/* inputs: one column, two once the panel is wide */}
+      <div className="flex min-w-[220px] max-w-[640px] flex-[1_1_220px] flex-col gap-1.5">
+        {/* account terms, then levels: side by side when wide, stacked in this order when narrow */}
+        <div className="flex flex-wrap gap-x-5 gap-y-1.5">
+          <div className="flex min-w-[220px] max-w-[300px] flex-[1_1_220px] flex-col gap-1.5">
+            <Num label={`Deposit${c.deposit === null ? " (eq.)" : ""}`} value={c.deposit ?? (equity === null ? null : Math.round(equity * 100) / 100)} onChange={(v) => c.set({ deposit: v })} />
+            <Num label="Risk %" value={c.riskPct} onChange={(v) => c.set({ riskPct: v ?? 0 })} step="0.1" />
+            <Num label="Taker fee %" value={c.feePct} onChange={(v) => c.set({ feePct: v ?? 0 })} step="0.01" />
+          </div>
+          <div className="flex min-w-[220px] max-w-[300px] flex-[1_1_220px] flex-col gap-1.5">
+            <Num label="Entry" value={entry} onChange={level("entry")} step={inst?.tick} />
+            <Num label="Stop" value={own ? c.sl : null} onChange={level("sl")} step={inst?.tick} />
+            <Num label="Target" value={own ? c.tp : null} onChange={level("tp")} step={inst?.tick} />
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-1.5 pt-1">
+          <button
+            type="button"
+            className={cn(chip, c.picking.length ? "border-accent text-text-primary" : "border-bg-border text-text-secondary hover:text-text-primary")}
+            onClick={() => c.set({ picking: c.picking.length ? [] : ["entry", "sl", "tp"], symbol, ...(own ? {} : { entry: null, sl: null, tp: null }) })}
+          >
+            {c.picking.length ? `click ${c.picking[0]} on chart…` : "Pick on chart"}
+          </button>
+          <button type="button" disabled={last === null} className={cn(chip, "border-bg-border text-text-secondary hover:text-text-primary disabled:opacity-40")} onClick={() => last !== null && c.setLevel(symbol, "entry", last)}>
+            Entry = last
+          </button>
+          <button type="button" className={cn(chip, "border-bg-border text-text-secondary hover:text-text-primary")} onClick={() => c.set({ symbol: null, entry: null, sl: null, tp: null, picking: [] })}>
+            Clear
+          </button>
+        </div>
+      </div>
+      {/* result + apply */}
+      <div className="flex min-w-[220px] max-w-[420px] flex-[1_1_220px] flex-col gap-2">
+        {r && typeof r === "string" && <div className="text-warn">{ERR[r]}</div>}
+        {!r && <div className="text-text-muted">Set entry and stop (type, “Entry = last”, or pick on a chart) to size the position.</div>}
+        {ok && (
+          <div className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 font-data">
+            <span className="text-text-muted">Side</span>
+            <span className={ok.side === "BUY" ? "text-buy" : "text-sell"}>{ok.side === "BUY" ? "LONG" : "SHORT"}</span>
+            <span className="text-text-muted">Size</span>
+            <span className="truncate">
+              {ok.qty} · {ok.coin.toPrecision(6).replace(/\.?0+$/, "")} {inst?.base} · {usd(ok.notional)} USDT
+            </span>
+            <span className="text-text-muted">Loss at stop</span>
+            <span className="text-sell">−{usd(ok.lossAtSl)} (budget {usd(ok.risk)})</span>
+            <span className="text-text-muted">Gain at target</span>
+            <span className="text-buy">{ok.gainAtTp === null ? "–" : `+${usd(ok.gainAtTp)}`}</span>
+            <span className="text-text-muted">R:R</span>
+            <span>{ok.rr === null ? "–" : ok.rr.toFixed(2)}</span>
+            <span className="text-text-muted">Leverage</span>
+            <span className={ok.leverageOk ? "" : "text-sell"}>
+              {ok.leverage.toFixed(2)}x{ok.leverageOk ? "" : ` > max ${inst?.max_leverage}x`}
+            </span>
+          </div>
+        )}
         <button
           type="button"
-          className={cn("rounded border px-1.5", c.picking.length ? "border-accent text-text-primary" : "border-bg-border text-text-muted hover:text-text-primary")}
-          onClick={() => c.set({ picking: c.picking.length ? [] : ["entry", "sl", "tp"], symbol, ...(own ? {} : { entry: null, sl: null, tp: null }) })}
+          disabled={!ok}
+          className="rounded border border-info px-3 py-1 text-info hover:bg-info/10 disabled:cursor-not-allowed disabled:opacity-40"
+          onClick={() => ok && useTmStore.setState({ sizeOverride: { symbol, qty: ok.qty } })}
         >
-          {c.picking.length ? `click ${c.picking[0]} on chart…` : "pick on chart"}
-        </button>
-        <button type="button" disabled={last === null} className="rounded border border-bg-border px-1.5 text-text-muted hover:text-text-primary" onClick={() => last !== null && c.setLevel(symbol, "entry", last)}>
-          entry = last
-        </button>
-        <button type="button" className="rounded border border-bg-border px-1.5 text-text-muted hover:text-text-primary" onClick={() => c.set({ symbol: null, entry: null, sl: null, tp: null, picking: [] })}>
-          clear
+          Use size{ok ? ` ${ok.qty}` : ""}
         </button>
       </div>
-      {r && typeof r === "string" && <div className="text-warn">{ERR[r]}</div>}
-      {ok && (
-        <div className="grid grid-cols-2 gap-x-2 font-data">
-          <span className="text-text-muted">Side</span>
-          <span className={ok.side === "BUY" ? "text-buy" : "text-sell"}>{ok.side === "BUY" ? "LONG" : "SHORT"}</span>
-          <span className="text-text-muted">Size</span>
-          <span>
-            {ok.qty} · {ok.coin.toPrecision(6).replace(/\.?0+$/, "")} {inst?.base} · {usd(ok.notional)} USDT
-          </span>
-          <span className="text-text-muted">Loss at stop</span>
-          <span className="text-sell">−{usd(ok.lossAtSl)} (budget {usd(ok.risk)})</span>
-          <span className="text-text-muted">Gain at target</span>
-          <span className="text-buy">{ok.gainAtTp === null ? "–" : `+${usd(ok.gainAtTp)}`}</span>
-          <span className="text-text-muted">R:R</span>
-          <span>{ok.rr === null ? "–" : ok.rr.toFixed(2)}</span>
-          <span className="text-text-muted">Leverage</span>
-          <span className={ok.leverageOk ? "" : "text-sell"}>
-            {ok.leverage.toFixed(2)}x{ok.leverageOk ? "" : ` > max ${inst?.max_leverage}x`}
-          </span>
-        </div>
-      )}
-      <button
-        type="button"
-        disabled={!ok}
-        className="mt-1 rounded border border-info px-2 py-0.5 text-info disabled:opacity-40"
-        onClick={() => ok && useTmStore.setState({ sizeOverride: { symbol, qty: ok.qty } })}
-      >
-        use size{ok ? ` ${ok.qty}` : ""}
-      </button>
     </div>
   );
 }
