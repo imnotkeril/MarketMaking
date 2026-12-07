@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use dashboard_api::serializers::{
-    TmAccountDto, TmBookDto, TmExecDto, TmFillDto, TmLockDto, TmMarketDto, TmOrderDto, TmOrderResultDto, TmPositionDto,
+    TmAccountDto, TmBookDto, TmDayStatsDto, TmExecDto, TmFillDto, TmLockDto, TmMarketDto, TmOrderDto, TmOrderResultDto, TmPositionDto,
     TmTradeDto, TmTradesDto, TmWsOut,
 };
 use dashboard_api::terminal::{encode_ws, DensityParams, TmCommand};
@@ -294,6 +294,7 @@ impl Engine {
             day_start_equity: to_f64(s.day_start_equity),
             daily_pnl: to_f64(s.daily_pnl),
             daily_loss_limit: to_f64(s.daily_loss_limit),
+            daily_profit_lock: s.daily_profit_lock.map(to_f64),
             lock: s.lock.map(|l| TmLockDto { at: ms(l.at), reason: l.reason, until: ms(l.until) }),
             killed: s.killed,
             positions: s
@@ -532,6 +533,17 @@ impl Engine {
                     None => Vec::new(),
                 };
                 let _ = reply.send(list);
+            }
+            TmCommand::DayStats { reply } => {
+                let cs: HashMap<String, Decimal> = self.instruments.iter().map(|(k, i)| (k.clone(), i.contract_size)).collect();
+                let dto = match &self.pool {
+                    Some(pool) => super::journal::day_stats_dto(pool, self.account.id(), now, &cs).await.unwrap_or_else(|e| {
+                        warn!(error = %e, "day stats failed");
+                        TmDayStatsDto { day: now.date_naive().to_string(), ..TmDayStatsDto::default() }
+                    }),
+                    None => TmDayStatsDto { day: now.date_naive().to_string(), ..TmDayStatsDto::default() },
+                };
+                let _ = reply.send(dto);
             }
         }
     }

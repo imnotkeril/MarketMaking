@@ -9,6 +9,7 @@
 //!
 //! - `GET /api/health` (open)
 //! - `GET /api/tm/{instruments,account,orders?limit=,fills?hours=}`
+//! - `GET /api/tm/day_stats`: closed round trips of the UTC day (F2-14)
 //! - `GET /api/tm/klines?symbol=&interval=1m&limit=500`: venue public klines (F2-05)
 //! - `GET /api/tm/footprint?symbol=&bar=1m|t500|r20&step=0&minutes=60&reset=day`: footprint bars + CVD (F2-08)
 //! - `GET /api/tm/profile?symbol=&step=0&minutes=60` or `&from=&to=` (ms): volume profile (F2-08)
@@ -47,7 +48,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use crate::auth::{self, Claims};
-use crate::serializers::{TmAccountDto, TmSettingDto, TmFillDto, TmClustersDto, TmFootprintDto, TmInstrumentDto, TmKlineDto, TmOrderDto, TmOrderResultDto, TmProfileDto, TmUnlockDto, TmWsOut};
+use crate::serializers::{TmAccountDto, TmDayStatsDto, TmSettingDto, TmFillDto, TmClustersDto, TmFootprintDto, TmInstrumentDto, TmKlineDto, TmOrderDto, TmOrderResultDto, TmProfileDto, TmUnlockDto, TmWsOut};
 use crate::{check_host_origin, cors_layer, rest_handlers, ws_handler, ApiConfig};
 
 const TRADE_SUBJECT: &str = "trade";
@@ -69,6 +70,8 @@ pub enum TmCommand {
     Watch { symbol: String, step: Option<u32>, density: Option<DensityParams>, reply: Reply<Result<(), String>> },
     Orders { limit: i64, reply: Reply<Vec<TmOrderDto>> },
     Fills { hours: i64, reply: Reply<Vec<TmFillDto>> },
+    /// Closed round trips of the UTC day (F2-14).
+    DayStats { reply: Reply<TmDayStatsDto> },
 }
 
 /// Fetches public klines `(symbol, interval, limit)`; lives in `bot_core`.
@@ -260,6 +263,11 @@ async fn fills(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Query(q):
     require_jwt(&deps, &headers)?;
     let hours = q.hours.unwrap_or(24).clamp(1, 24 * 90);
     Ok(Json(ask(&deps, |reply| TmCommand::Fills { hours, reply }).await?))
+}
+
+async fn day_stats(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap) -> Result<Json<TmDayStatsDto>, StatusCode> {
+    require_jwt(&deps, &headers)?;
+    Ok(Json(ask(&deps, |reply| TmCommand::DayStats { reply }).await?))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -721,6 +729,7 @@ pub fn router(deps: Arc<TmApiDeps>) -> Router {
         .route("/api/tm/account", get(account))
         .route("/api/tm/orders", get(orders))
         .route("/api/tm/fills", get(fills))
+        .route("/api/tm/day_stats", get(day_stats))
         .route("/api/tm/klines", get(klines))
         .route("/api/tm/footprint", get(footprint))
         .route("/api/tm/profile", get(profile))
@@ -787,6 +796,9 @@ mod tests {
                     }
                     TmCommand::Fills { reply, .. } => {
                         let _ = reply.send(Vec::new());
+                    }
+                    TmCommand::DayStats { reply } => {
+                        let _ = reply.send(TmDayStatsDto { day: "2026-12-07".into(), trades: 2, ..TmDayStatsDto::default() });
                     }
                 }
             }

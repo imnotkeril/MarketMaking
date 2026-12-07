@@ -18,6 +18,7 @@ import type {
   TmAccount,
   TmBook,
   TmClusters,
+  TmDayStats,
   TmDensity,
   TmDepth,
   TmExec,
@@ -293,6 +294,12 @@ function scheduleSettingsSave(): void {
   }, SETTINGS_SAVE_MS);
 }
 
+/** Closed round trips of the UTC day (F2-14); null when unreachable. */
+export async function loadDayStats(): Promise<TmDayStats | null> {
+  const r = await call<TmDayStats>("GET", "/api/tm/day_stats");
+  return r.status === 200 ? r.data : null;
+}
+
 /** Saved layouts, most recently changed first. `null` when the terminal is unreachable. */
 export async function loadLayouts(): Promise<TmSetting<Layout>[] | null> {
   const r = await call<TmSetting<Layout>[]>("GET", "/api/tm/layouts");
@@ -397,9 +404,14 @@ export interface OrderInput {
 
 /** Sends a paper order for the selected symbol. */
 export async function placeOrder(o: OrderInput): Promise<boolean> {
-  const { trade, symbol, say, book } = useTmStore.getState();
+  const { trade, symbol, say, book, account } = useTmStore.getState();
   const inst = currentInstrument();
   if (!inst) return false;
+  // Day lock or kill (F2-14): only reduce-only orders pass (the server enforces the same).
+  if ((account?.lock || account?.killed) && !o.reduceOnly) {
+    say(`Trading is locked for the day: ${account?.lock?.reason ?? "killed"}`, "err");
+    return false;
+  }
   if (!trade || trade.expiresAt <= Date.now()) {
     say("Trading is locked: unlock with the PIN first", "err");
     return false;

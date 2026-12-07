@@ -8,6 +8,8 @@
 "use client";
 
 import { useEffect } from "react";
+import { DayStats } from "@/components/terminal/DayStats";
+import { LockScreen } from "@/components/terminal/LockScreen";
 import { ladderCursor, recenterLadder } from "@/components/terminal/Ladder";
 import { ControlStrip, stepUp } from "@/components/terminal/TerminalPanels";
 import { Workspace } from "@/components/terminal/Workspace";
@@ -59,7 +61,11 @@ export default function TerminalPage() {
   return (
     <div className="flex h-full flex-col bg-bg-primary">
       <ControlStrip />
-      <Workspace />
+      <DayStats />
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <Workspace />
+        <LockScreen />
+      </div>
     </div>
   );
 }

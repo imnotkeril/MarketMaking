@@ -59,6 +59,8 @@ pub struct AccountSnapshot {
     pub daily_pnl: Decimal,
     /// Loss that triggers the lock, in quote units (positive).
     pub daily_loss_limit: Decimal,
+    /// Profit that locks trading when a profit lock is configured.
+    pub daily_profit_lock: Option<Decimal>,
     pub lock: Option<LockInfo>,
     pub killed: bool,
     pub positions: Vec<PositionSnap>,
@@ -339,6 +341,7 @@ impl Account {
             day_start_equity: self.day.start_equity,
             daily_pnl: equity - self.day.start_equity,
             daily_loss_limit: self.day.start_equity * self.gate.cfg().daily_loss_pct,
+            daily_profit_lock: self.gate.cfg().profit_lock_pct.map(|p| self.day.start_equity * p),
             lock: self.day.lock.clone(),
             killed: self.killed,
             positions,

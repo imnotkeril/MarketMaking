@@ -1237,6 +1237,8 @@ export interface TmAccount {
   day_start_equity: number;
   daily_pnl: number;
   daily_loss_limit: number;
+  /** Configured daily profit lock (quote), else null. */
+  daily_profit_lock: number | null;
   lock: TmLock | null;
   killed: boolean;
   positions: TmPosition[];
@@ -1275,6 +1277,40 @@ export interface TmOrderResult {
   replayed: boolean;
   order: TmOrder | null;
   events: TmExec[];
+}
+
+/** Round trip built from paper fills (F2-14 / F2-15). */
+export interface TmRoundTrip {
+  id: string;
+  symbol: string;
+  long: boolean;
+  open_ts: number;
+  close_ts: number | null;
+  max_qty: number;
+  entry_qty: number;
+  exit_qty: number;
+  entry_avg: number;
+  exit_avg: number;
+  gross: number;
+  fees: number;
+  net: number;
+  fills: number;
+  contract_size: number;
+}
+
+/** Closed-trip stats of the UTC day (F2-14). */
+export interface TmDayStats {
+  day: string;
+  trades: number;
+  wins: number;
+  losses: number;
+  win_rate: number | null;
+  gross: number;
+  fees: number;
+  net: number;
+  max_dd: number;
+  best: number;
+  worst: number;
 }
 
 export interface TmUnlock {

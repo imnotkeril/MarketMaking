@@ -1,0 +1,362 @@
+//! Round trips from paper fills (F2-14 day stats, F2-15 journal).
+//!
+//! Per symbol, a trip opens when the position leaves zero and closes when it
+//! returns to zero. Adds average the entry; reducing fills realize
+//! `(exit - avg entry) x qty x contract size` with the sign of the position. A
+//! fill that crosses zero (flip) is split: the closing part ends the trip, the
+//! rest opens the next one at the same price; its fee is split pro rata. Fees
+//! of every fill in the trip are summed, `net = gross - fees`.
+//! Deterministic and pure: the engine loads the fills, this module counts.
+
+use std::collections::HashMap;
+
+use chrono::{DateTime, NaiveDate, Utc};
+use dashboard_api::serializers::{TmDayStatsDto, TmRoundTripDto};
+use rust_decimal::Decimal;
+use shared_core::math::decimal::to_f64;
+use sqlx::PgPool;
+
+/// One fill as the journal sees it (`qty` > 0, `buy` = aggressor side of our order).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JFill {
+    pub client_id: String,
+    pub symbol: String,
+    pub buy: bool,
+    pub price: Decimal,
+    pub qty: Decimal,
+    /// Fee paid (positive = cost).
+    pub fee: Decimal,
+    pub ts: DateTime<Utc>,
+}
+
+/// A position from flat to flat (or still open).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoundTrip {
+    /// `<symbol>:<open ms>:<first client id>`; stable across rebuilds.
+    pub id: String,
+    pub symbol: String,
+    pub long: bool,
+    pub open_ts: DateTime<Utc>,
+    /// `None` while open.
+    pub close_ts: Option<DateTime<Utc>>,
+    /// Largest absolute position in contracts.
+    pub max_qty: Decimal,
+    /// Contracts opened (entries) and closed (exits).
+    pub entry_qty: Decimal,
+    pub exit_qty: Decimal,
+    pub entry_avg: Decimal,
+    /// Zero while nothing is closed.
+    pub exit_avg: Decimal,
+    pub gross: Decimal,
+    pub fees: Decimal,
+    pub net: Decimal,
+    pub fills: u32,
+    /// Coins per contract (for R and MAE/MFE in quote units).
+    pub contract_size: Decimal,
+}
+
+#[derive(Default)]
+struct Open {
+    pos: Decimal,
+    avg: Decimal,
+    trip: Option<RoundTrip>,
+    entry_value: Decimal,
+    exit_value: Decimal,
+}
+
+fn start(f: &JFill, long: bool, cs: Decimal) -> RoundTrip {
+    RoundTrip {
+        id: format!("{}:{}:{}", f.symbol, f.ts.timestamp_millis(), f.client_id),
+        symbol: f.symbol.clone(),
+        long,
+        open_ts: f.ts,
+        close_ts: None,
+        max_qty: Decimal::ZERO,
+        entry_qty: Decimal::ZERO,
+        exit_qty: Decimal::ZERO,
+        entry_avg: Decimal::ZERO,
+        exit_avg: Decimal::ZERO,
+        gross: Decimal::ZERO,
+        fees: Decimal::ZERO,
+        net: Decimal::ZERO,
+        fills: 0,
+        contract_size: cs,
+    }
+}
+
+/// Builds round trips from fills sorted by time (oldest first). Closed trips in
+/// close order come first, then the open ones.
+#[must_use]
+pub fn build(fills: &[JFill], contract_size: impl Fn(&str) -> Decimal) -> Vec<RoundTrip> {
+    let mut state: HashMap<String, Open> = HashMap::new();
+    let mut closed = Vec::new();
+    for f in fills {
+        if f.qty <= Decimal::ZERO {
+            continue;
+        }
+        let cs = contract_size(&f.symbol);
+        let o = state.entry(f.symbol.clone()).or_default();
+        let signed = if f.buy { f.qty } else { -f.qty };
+        let mut rest = f.qty;
+        let mut fee_rest = f.fee;
+        // Reduce first.
+        if !o.pos.is_zero() && (o.pos > Decimal::ZERO) != f.buy {
+            let close = rest.min(o.pos.abs());
+            let fee = if close == rest { fee_rest } else { f.fee * close / f.qty };
+            let sign = if o.pos > Decimal::ZERO { Decimal::ONE } else { -Decimal::ONE };
+            if let Some(t) = o.trip.as_mut() {
+                t.gross += (f.price - o.avg) * close * sign * cs;
+                t.fees += fee;
+                t.exit_qty += close;
+                t.fills += 1;
+            }
+            o.exit_value += f.price * close;
+            o.pos += if f.buy { close } else { -close };
+            rest -= close;
+            fee_rest -= fee;
+            if o.pos.is_zero() {
+                if let Some(mut t) = o.trip.take() {
+                    t.close_ts = Some(f.ts);
+                    t.exit_avg = if t.exit_qty.is_zero() { Decimal::ZERO } else { o.exit_value / t.exit_qty };
+                    t.net = t.gross - t.fees;
+                    closed.push(t);
+                }
+                o.avg = Decimal::ZERO;
+                o.entry_value = Decimal::ZERO;
+                o.exit_value = Decimal::ZERO;
+            }
+        }
+        // Open or add with what is left.
+        if rest > Decimal::ZERO {
+            if o.pos.is_zero() {
+                o.trip = Some(start(f, signed > Decimal::ZERO, cs));
+            }
+            let abs = o.pos.abs();
+            o.avg = (o.avg * abs + f.price * rest) / (abs + rest);
+            o.pos += if f.buy { rest } else { -rest };
+            o.entry_value += f.price * rest;
+            if let Some(t) = o.trip.as_mut() {
+                t.entry_qty += rest;
+                t.entry_avg = o.entry_value / t.entry_qty;
+                t.fees += fee_rest;
+                t.fills += 1;
+            }
+        }
+        if let Some(t) = o.trip.as_mut() {
+            t.max_qty = t.max_qty.max(o.pos.abs());
+        }
+    }
+    let mut open: Vec<RoundTrip> = state
+        .into_values()
+        .filter_map(|mut o| {
+            o.trip.take().map(|mut t| {
+                t.exit_avg = if t.exit_qty.is_zero() { Decimal::ZERO } else { o.exit_value / t.exit_qty };
+                t.net = t.gross - t.fees;
+                t
+            })
+        })
+        .collect();
+    open.sort_by_key(|t| t.open_ts);
+    closed.extend(open);
+    closed
+}
+
+/// Closed-trip statistics for one UTC day.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DayStats {
+    pub trades: u32,
+    pub wins: u32,
+    pub losses: u32,
+    pub gross: Decimal,
+    pub fees: Decimal,
+    pub net: Decimal,
+    /// Deepest fall of cumulative net from its running peak (starting at 0), positive.
+    pub max_dd: Decimal,
+    pub best: Decimal,
+    pub worst: Decimal,
+}
+
+/// Stats of the trips closed on `day` (UTC), in close order.
+#[must_use]
+pub fn day_stats(trips: &[RoundTrip], day: NaiveDate) -> DayStats {
+    let mut s = DayStats::default();
+    let (mut cum, mut peak) = (Decimal::ZERO, Decimal::ZERO);
+    let mut first = true;
+    for t in trips.iter().filter(|t| t.close_ts.is_some_and(|c| c.date_naive() == day)) {
+        s.trades += 1;
+        if t.net > Decimal::ZERO {
+            s.wins += 1;
+        } else {
+            s.losses += 1;
+        }
+        s.gross += t.gross;
+        s.fees += t.fees;
+        s.net += t.net;
+        if first || t.net > s.best {
+            s.best = t.net;
+        }
+        if first || t.net < s.worst {
+            s.worst = t.net;
+        }
+        first = false;
+        cum += t.net;
+        peak = peak.max(cum);
+        s.max_dd = s.max_dd.max(peak - cum);
+    }
+    s
+}
+
+/// Days of fills read back to find the entries of trips closed today.
+pub const LOOKBACK_DAYS: i64 = 7;
+
+/// Fills of `account` since `from`, oldest first.
+///
+/// # Errors
+/// On any SQL error.
+pub async fn load_fills(pool: &PgPool, account: &str, from: DateTime<Utc>) -> Result<Vec<JFill>, sqlx::Error> {
+    let rows = super::store::fills(pool, account, from, 50_000).await?;
+    Ok(rows
+        .into_iter()
+        .rev()
+        .map(|f| JFill {
+            client_id: f.client_id,
+            symbol: f.instrument.rsplit(':').next().unwrap_or_default().to_string(),
+            buy: f.side.eq_ignore_ascii_case("buy"),
+            price: f.price,
+            qty: f.qty,
+            fee: f.fee,
+            ts: f.ts,
+        })
+        .collect())
+}
+
+fn start_of_day(now: DateTime<Utc>) -> DateTime<Utc> {
+    now.date_naive().and_hms_opt(0, 0, 0).map_or(now, |d| d.and_utc())
+}
+
+/// Round trips over the fills of the last `days` days (contract sizes by symbol, default 1).
+///
+/// # Errors
+/// On any SQL error.
+pub async fn trips<S: std::hash::BuildHasher + Sync>(pool: &PgPool, account: &str, now: DateTime<Utc>, days: i64, cs: &HashMap<String, Decimal, S>) -> Result<Vec<RoundTrip>, String> {
+    let fills = load_fills(pool, account, start_of_day(now) - chrono::Duration::days(days)).await.map_err(|e| e.to_string())?;
+    Ok(build(&fills, |s| cs.get(s).copied().unwrap_or(Decimal::ONE)))
+}
+
+/// Today's closed-trip stats for the API.
+///
+/// # Errors
+/// On any SQL error.
+pub async fn day_stats_dto<S: std::hash::BuildHasher + Sync>(pool: &PgPool, account: &str, now: DateTime<Utc>, cs: &HashMap<String, Decimal, S>) -> Result<TmDayStatsDto, String> {
+    let t = trips(pool, account, now, LOOKBACK_DAYS, cs).await?;
+    let s = day_stats(&t, now.date_naive());
+    Ok(TmDayStatsDto {
+        day: now.date_naive().to_string(),
+        trades: s.trades,
+        wins: s.wins,
+        losses: s.losses,
+        win_rate: (s.trades > 0).then(|| f64::from(s.wins) / f64::from(s.trades)),
+        gross: to_f64(s.gross),
+        fees: to_f64(s.fees),
+        net: to_f64(s.net),
+        max_dd: to_f64(s.max_dd),
+        best: to_f64(s.best),
+        worst: to_f64(s.worst),
+    })
+}
+
+/// API shape of a trip.
+#[must_use]
+pub fn trip_dto(t: &RoundTrip) -> TmRoundTripDto {
+    TmRoundTripDto {
+        id: t.id.clone(),
+        symbol: t.symbol.clone(),
+        long: t.long,
+        open_ts: t.open_ts.timestamp_millis(),
+        close_ts: t.close_ts.map(|c| c.timestamp_millis()),
+        max_qty: to_f64(t.max_qty),
+        entry_qty: to_f64(t.entry_qty),
+        exit_qty: to_f64(t.exit_qty),
+        entry_avg: to_f64(t.entry_avg),
+        exit_avg: to_f64(t.exit_avg),
+        gross: to_f64(t.gross),
+        fees: to_f64(t.fees),
+        net: to_f64(t.net),
+        fills: t.fills,
+        contract_size: to_f64(t.contract_size),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use rust_decimal_macros::dec;
+
+    fn f(id: &str, sym: &str, buy: bool, price: Decimal, qty: Decimal, fee: Decimal, sec: i64) -> JFill {
+        JFill { client_id: id.into(), symbol: sym.into(), buy, price, qty, fee, ts: Utc.timestamp_opt(1_800_000_000 + sec, 0).unwrap() }
+    }
+
+    #[test]
+    fn partial_exits_close_one_trip_with_averaged_prices() {
+        // buy 1 @100, buy 1 @110 (avg 105), sell 0.5 @120, sell 1.5 @100
+        let fills = [
+            f("a", "X", true, dec!(100), dec!(1), dec!(0.1), 0),
+            f("b", "X", true, dec!(110), dec!(1), dec!(0.1), 1),
+            f("c", "X", false, dec!(120), dec!(0.5), dec!(0.05), 2),
+            f("d", "X", false, dec!(100), dec!(1.5), dec!(0.15), 3),
+        ];
+        let t = build(&fills, |_| Decimal::ONE);
+        assert_eq!(t.len(), 1);
+        let r = &t[0];
+        assert!(r.long);
+        assert_eq!(r.entry_avg, dec!(105));
+        // exits: 0.5 x 120 + 1.5 x 100 = 210 over 2 -> 105
+        assert_eq!(r.exit_avg, dec!(105));
+        // 0.5 x 15 + 1.5 x (-5) = 0
+        assert_eq!(r.gross, dec!(0));
+        assert_eq!(r.fees, dec!(0.40));
+        assert_eq!(r.net, dec!(-0.40));
+        assert_eq!(r.max_qty, dec!(2));
+        assert_eq!(r.fills, 4);
+        assert!(r.close_ts.is_some());
+        assert_eq!(r.id, format!("X:{}:a", fills[0].ts.timestamp_millis()));
+    }
+
+    #[test]
+    fn flip_splits_the_fill_and_its_fee() {
+        // short 1 @50 (fee 1), buy 3 @40 (fee 3): closes +10, opens long 2 @40 with fee 2
+        let fills = [f("s", "Y", false, dec!(50), dec!(1), dec!(1), 0), f("b", "Y", true, dec!(40), dec!(3), dec!(3), 5)];
+        let t = build(&fills, |_| dec!(10));
+        assert_eq!(t.len(), 2);
+        assert!(!t[0].long);
+        assert_eq!(t[0].gross, dec!(100)); // (40 - 50) x 1 x -1 x 10
+        assert_eq!(t[0].fees, dec!(2)); // 1 + 3 x 1/3
+        assert_eq!(t[0].net, dec!(98));
+        assert!(t[1].long);
+        assert!(t[1].close_ts.is_none());
+        assert_eq!(t[1].entry_qty, dec!(2));
+        assert_eq!(t[1].entry_avg, dec!(40));
+        assert_eq!(t[1].fees, dec!(2));
+    }
+
+    #[test]
+    fn symbols_do_not_mix_and_day_stats_track_drawdown() {
+        let fills = [
+            f("1", "A", true, dec!(10), dec!(1), dec!(0), 0),
+            f("2", "B", false, dec!(20), dec!(1), dec!(0), 1),
+            f("3", "A", false, dec!(13), dec!(1), dec!(0), 2), // +3
+            f("4", "B", true, dec!(25), dec!(1), dec!(0), 3),  // -5
+            f("5", "A", true, dec!(10), dec!(1), dec!(0), 4),
+            f("6", "A", false, dec!(11), dec!(1), dec!(0), 5), // +1
+        ];
+        let t = build(&fills, |_| Decimal::ONE);
+        assert_eq!(t.iter().map(|r| r.net).collect::<Vec<_>>(), vec![dec!(3), dec!(-5), dec!(1)]);
+        let s = day_stats(&t, fills[0].ts.date_naive());
+        assert_eq!((s.trades, s.wins, s.losses), (3, 2, 1));
+        assert_eq!(s.net, dec!(-1));
+        assert_eq!(s.max_dd, dec!(5)); // peak 3 -> -2
+        assert_eq!((s.best, s.worst), (dec!(3), dec!(-5)));
+        assert_eq!(day_stats(&t, NaiveDate::from_ymd_opt(2001, 1, 1).unwrap()), DayStats::default());
+    }
+}

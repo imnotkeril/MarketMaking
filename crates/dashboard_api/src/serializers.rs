@@ -1545,6 +1545,8 @@ pub struct TmAccountDto {
     pub daily_pnl: f64,
     /// Positive quote amount whose loss locks trading.
     pub daily_loss_limit: f64,
+    /// Daily profit that locks trading (configured profit lock), else `None`.
+    pub daily_profit_lock: Option<f64>,
     pub lock: Option<TmLockDto>,
     pub killed: bool,
     pub positions: Vec<TmPositionDto>,
@@ -1593,6 +1595,44 @@ pub struct TmOrderResultDto {
     pub replayed: bool,
     pub order: Option<TmOrderDto>,
     pub events: Vec<TmExecDto>,
+}
+
+/// A round trip built from paper fills (F2-14 / F2-15).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmRoundTripDto {
+    pub id: String,
+    pub symbol: String,
+    pub long: bool,
+    pub open_ts: i64,
+    /// `None` while open.
+    pub close_ts: Option<i64>,
+    pub max_qty: f64,
+    pub entry_qty: f64,
+    pub exit_qty: f64,
+    pub entry_avg: f64,
+    pub exit_avg: f64,
+    pub gross: f64,
+    pub fees: f64,
+    pub net: f64,
+    pub fills: u32,
+    pub contract_size: f64,
+}
+
+/// Closed-trip statistics of the UTC day (F2-14), `GET /api/tm/day_stats`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmDayStatsDto {
+    pub day: String,
+    pub trades: u32,
+    pub wins: u32,
+    pub losses: u32,
+    /// `None` without closed trades.
+    pub win_rate: Option<f64>,
+    pub gross: f64,
+    pub fees: f64,
+    pub net: f64,
+    pub max_dd: f64,
+    pub best: f64,
+    pub worst: f64,
 }
 
 /// Reply to `POST /api/tm/unlock`.

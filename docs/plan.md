@@ -857,7 +857,7 @@ Decisions (F2-00, recorded in BLUEPRINT ADR-P7 addendum):
   owner: frontend-dev · model: sonnet · tier B · depends: F2-05
   owns: dashboard/components/terminal/{PositionCalc,PositionTool}*.tsx, dashboard/lib/positionMath.ts
   check: unit tests on positionMath (hand-computed cases incl. fees and lot rounding); tsc/lint/build
-- [ ] F2-14 · FE+BE · Daily discipline UI: lock screen when the loss lock fires (reason, time to unlock, no override from
+- [x] F2-14 (3 journal round-trip tests + router; scratch qa_lock14: lock fired at -1.01/-1.00, day_stats net -1.178 == daily_pnl; owner strip 9 trades net -0.94 == P&L; lock-screen browser check on a test account moved to F2-V02, see STATE) · FE+BE · Daily discipline UI: lock screen when the loss lock fires (reason, time to unlock, no override from
   the UI), optional profit lock, daily stats strip (P&L incl. fees, trades, win rate, max DD, % of the limit used).
   owner: frontend-dev · model: sonnet · tier A (risk display) · depends: F2-04
   owns: dashboard/components/terminal/{LockScreen,DayStats}*.tsx
