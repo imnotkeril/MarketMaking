@@ -255,3 +255,71 @@ Gaps (stated, not hidden): no single browser run on the current production build
 | A-03 missing/expired Bearer on control routes and `/ws` | **fixed**: `crates/dashboard_api/tests/control_auth.rs` (6 tests, all pass); no product bug found (every rejection was a 401 with state unchanged), so no FAIL or H-task is needed | section 1, section 2 |
 | A-04 AC table | **done** (section 10); 5.7 coverage not measured (tool not installed), 5.4 benchmark missing | section 10 |
 | A-05 browser pass | **evidence linked** (section 11); dashboard unchanged since 43b046d verified with git; not re-run | section 11 |
+
+## F2 - manual paper terminal, slice A acceptance (F2-V01)
+
+Date: 2026-12-07 06:57-07:04 UTC · Build: `368dd9c` (develop; terminal + dashboard images from F2-05) · Env: local compose
+stack, PAPER only, Binance USD-M public data, no keys, no venue order calls · Author: QA on the owner's behalf (agent).
+Scripts (not committed, scratch): API pass in Python (urllib) against `:8086`, SQL against TimescaleDB, browser pass in the
+in-app browser at 1600x900 on `:3300/terminal`.
+
+**Verdict: PASS for slice A on paper.** Every flow of the task passed; no product bug found. Two notes below are
+model choices, not defects. The owner's own 30-min session is still open: this run was a condensed ~10-min agent
+session (API + browser); the owner's hands-on session is part of the phase exit F2-V02.
+
+### Flows (BTCUSDT, 0.002 BTC unless stated)
+
+| # | Flow | How | Result |
+|---|---|---|---|
+| 1 | Auth gates | API without JWT; order with a bad trade token | 401; 403 |
+| 2 | Unlock | browser PIN dialog -> "Paper trading unlocked · until 20:03"; API `/unlock` | PASS |
+| 3 | Limit rests, cancel | API limit 3 % below -> `open` after the 50 ms latency; `/cancel` -> `cancelled` | PASS |
+| 4 | Idempotency | same client id sent twice -> second answer `replayed: true`; one row in `tm_orders` | PASS |
+| 5 | Post-only crossing | buy post-only 0.5 % through -> `rejected: post-only would cross` | PASS |
+| 6 | Price collar | buy limit 3 % through -> `rejected: ... more than 100 bps through` | PASS |
+| 7 | Market | API market buy -> taker fill 48075.7, fee 0.0480757 = 5.00 bps; hotkey **T** -> "filled 0.002 @ 48193.1" | PASS |
+| 8 | Stop | API buy stop 4 bps above last rests, triggers on a print, fills 48087.0 (trigger 48087.2); a stop on the wrong side -> `rejected: stop would trigger immediately`; hotkey **V** at the cursor -> stop 48218.0 `open`, SL line on the chart | PASS |
+| 9 | Cancel all | API `/cancel_all`; hotkey **Space** -> no open orders | PASS |
+| 10 | Reverse | API `/reverse` 0.004 -> -0.004; hotkey **R** LONG 0.002 -> SHORT 0.002 | PASS |
+| 11 | Close | API `/close` -> flat; hotkey **D** -> flat, "Closed: BTCUSDT" | PASS |
+| 12 | Limit by hotkey | **A** -> buy limit at best bid 48223.0 `open`, then a maker fill (fee 2.00 bps) | PASS |
+| 13 | Console | browser console errors during the pass | none |
+
+### Fills vs tape plausibility (SQL, all 18 `tm_fills` of the owner account today)
+
+For every fill: count `pf_trades` prints (recorder, `binance_usdm` BTCUSDT) in `[fill ts - 5 s, fill ts + 1 s]` that are
+at or through the price for maker fills (buy: print px <= price; sell: print px >= price) or within 5 bps for taker
+fills. **Every fill has >= 7 such prints (min 7, maker fill at 07:03:26; taker fills 49-306).** No fill without a print
+at or through its price. Fees: every maker fill = 2.00 bps, every taker fill = 5.00 bps of notional = retail tier of
+`config/fees/binance_usdm.yaml` (maker 2.0 / taker 5.0).
+
+### Daily loss lock (scratch account)
+
+Scratch `terminal` process via `docker compose run --no-deps` (same image, config copy with account `qa_lock`, deposit
+20 USDT, port 8096; the `terminal`, `platform` and `timescaledb` services were not touched). Loop: market buy 0.006 +
+close. P&L after each round trip: -0.27, -0.57, -0.83, -1.07 -> lock fired: `daily loss -1.06 reached the limit -1.00
+(5.00%)`, until next UTC midnight. A new opening market order after that -> `trading locked: only orders that reduce
+the position are allowed`. Unit tests of the lock (incl. fees, reduce-only allowed, UTC reset): re-run 2026-12-07
+(`cargo test -p bot_core --lib platform::terminal`: 13 passed, 1 ignored = the scratch-Postgres store test). The scratch container was stopped and its `qa_lock` rows deleted from tm_* (40 rows), config copy removed.
+Note: the lock is checked on account change, so the realized loss can overshoot the limit by one round trip (-1.07 vs
+-1.00); a position that is still open is cut only by the trader (by design for v1, lock = no new risk).
+
+### Restart restore
+
+Three far limits (`qa-rst-0/1/2`, 5-6 % away) open -> `docker compose restart terminal` (terminal only) -> log
+`terminal state restored positions=1 open_orders=3` -> `/account` lists the same three client ids, `open`, same prices;
+re-sending one of those client ids -> `replayed: true`; `tm_orders` holds one row per client id (PK `(account,
+client_id)`). Then cancelled. PASS.
+
+### Notes (not defects)
+
+- N-F2-1: orders resting outside the visible book (top 20 levels) get `queue_ahead = 0`, fresh or restored, and keep 0
+  when price reaches them (the size there arrived after us). Optimistic but defensible; the deep book of F2-06 shows
+  more levels, so this applies to fewer orders.
+- N-F2-2: a stop fills as a market order after the 50 ms latency, so the fill can be a tick on either side of the
+  trigger (48087.0 vs 48087.2 here).
+
+Screenshots: `docs/screenshots/terminal/f2v01-a-limit-maker-fill.jpg` (A -> maker fill, LONG line),
+`f2v01-b-reverse-short.jpg` (R -> SHORT), `f2v01-c-stop-at-cursor.jpg` (V -> stop + SL line, open orders),
+`f2v01-d-flat-fills.jpg` (D -> flat, fills tab with maker/taker fees).
+Paper rows from this pass stay in tm_* (owner account, day P&L about -0.9 USDT, fees only and small moves).

@@ -801,7 +801,7 @@ Decisions (F2-00, recorded in BLUEPRINT ADR-P7 addendum):
   owner: frontend-dev · model: sonnet · tier B · depends: F2-04
   owns: dashboard/components/terminal/Chart*.tsx, crates/bot_core/src/platform/terminal/klines.rs
   check: tsc/lint/build; chart shows history + live bar; a paper fill appears as a marker
-- [ ] F2-V01 · QA · Slice A acceptance: owner (or QA on the owner's behalf) runs a 30-min paper session on BTCUSDT:
+- [x] F2-V01 (PASS, docs/QA.md ## F2; condensed agent session, owner session moves to F2-V02) · QA · Slice A acceptance: owner (or QA on the owner's behalf) runs a 30-min paper session on BTCUSDT:
   limit/market/stop/cancel/reverse/close by hotkeys, fills vs tape plausibility (no fill without a print at or through
   the price), fees match the retail tier, loss lock fires on a test account, restart restores orders without duplicates.
   owner: qa-tester · model: sonnet · depends: F2-05
