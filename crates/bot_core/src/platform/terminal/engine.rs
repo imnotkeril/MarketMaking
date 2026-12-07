@@ -6,7 +6,7 @@
 //! time by [`Engine::run`], so fills, risk state and persistence never race.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use dashboard_api::serializers::{
     TmAccountDto, TmBookDto, TmExecDto, TmFillDto, TmLockDto, TmMarketDto, TmOrderDto, TmOrderResultDto, TmPositionDto,
     TmTradeDto, TmTradesDto, TmWsOut,
 };
-use dashboard_api::terminal::{encode_ws, TmCommand};
+use dashboard_api::terminal::{encode_ws, DensityParams, TmCommand};
 use rust_decimal::Decimal;
 use shared_core::market::{
     ExecEvent, ExecKind, Execution, Instrument, InstrumentId, MarketData, MdEvent, MdPayload, OrderRequest, OrderStatus,
@@ -30,7 +30,10 @@ use tracing::{error, info, warn};
 use super::account::Account;
 use super::flow::PrintRing;
 use super::{book, store};
+use crate::platform::indicators::density::DensityMode;
+use crate::platform::indicators::iceberg::IcebergCfg;
 use crate::platform::indicators::Print;
+use book::FlowCfg;
 
 /// Streams the terminal needs per watched symbol.
 pub const STREAMS: [Stream; 6] =
@@ -87,7 +90,7 @@ pub struct Engine {
     trades: HashMap<String, Vec<TmTradeDto>>,
     market: HashMap<String, MarketCtx>,
     /// Deep-book tasks per symbol: ladder step (ticks) + feed/book handles.
-    depth: HashMap<String, (Arc<AtomicU32>, Vec<JoinHandle<()>>)>,
+    depth: HashMap<String, book::DepthHandle>,
     http: reqwest::Client,
     io: EngineIo,
     /// Live prints for the order-flow API (F2-08).
@@ -211,9 +214,8 @@ impl Engine {
         };
         if handle.is_some() && self.cfg.deep_book {
             let tick = self.instruments.get(symbol).map_or(Decimal::ONE, |i| i.tick_size);
-            let step = Arc::new(AtomicU32::new(1));
-            let tasks = book::spawn(symbol, tick, step.clone(), self.http.clone(), self.io.out_tx.clone());
-            self.depth.insert(symbol.to_string(), (step, tasks));
+            let h = book::spawn(symbol, tick, self.http.clone(), self.io.out_tx.clone());
+            self.depth.insert(symbol.to_string(), h);
         }
         info!(symbol, "terminal feed started");
         self.feeds.insert(symbol.to_string(), (now, handle));
@@ -222,8 +224,28 @@ impl Engine {
 
     /// Sets the deep-book ladder step (ticks; 1/5/10/50, else 1).
     pub fn set_step(&self, symbol: &str, step: u32) {
-        if let Some((s, _)) = self.depth.get(symbol) {
-            s.store(book::clamp_step(step), Ordering::Relaxed);
+        if let Some(h) = self.depth.get(symbol) {
+            h.shared.step.store(book::clamp_step(step), Ordering::Relaxed);
+        }
+    }
+
+    /// Sets the density thresholds / iceberg filter of a watched symbol.
+    pub fn set_density(&self, symbol: &str, p: &DensityParams) {
+        let Some(h) = self.depth.get(symbol) else { return };
+        let d = |x: f64| Decimal::try_from(x).unwrap_or_default().max(Decimal::ZERO);
+        let density = match p.mode.as_str() {
+            "volume" => DensityMode::Volume { k_big: d(p.big), k_huge: d(p.huge) },
+            "manual" => DensityMode::Manual { big: d(p.big), huge: d(p.huge) },
+            _ => DensityMode::Median { k_big: d(p.big), k_huge: d(p.huge) },
+        };
+        let base = IcebergCfg::default();
+        let iceberg = IcebergCfg {
+            mult: p.ice_mult.map_or(base.mult, |m| d(m).max(Decimal::ONE)),
+            min_size: p.ice_min.map_or(base.min_size, d),
+            ..base
+        };
+        if let Ok(mut g) = h.shared.flow.lock() {
+            *g = FlowCfg { density, iceberg };
         }
     }
 
@@ -239,8 +261,8 @@ impl Engine {
             if let Some((_, Some(h))) = self.feeds.remove(&s) {
                 h.abort();
             }
-            if let Some((_, tasks)) = self.depth.remove(&s) {
-                tasks.iter().for_each(JoinHandle::abort);
+            if let Some(h) = self.depth.remove(&s) {
+                h.tasks.iter().for_each(JoinHandle::abort);
             }
             self.market.remove(&s);
             self.trades.remove(&s);
@@ -462,10 +484,13 @@ impl Engine {
                 let r = self.position_cmd(&symbol, client_id, now, true).await;
                 let _ = reply.send(r);
             }
-            TmCommand::Watch { symbol, step, reply } => {
+            TmCommand::Watch { symbol, step, density, reply } => {
                 let r = self.watch(&symbol, now).await;
                 if let (Ok(()), Some(st)) = (&r, step) {
                     self.set_step(&symbol, st);
+                }
+                if let (Ok(()), Some(dp)) = (&r, &density) {
+                    self.set_density(&symbol, dp);
                 }
                 if r.is_ok() {
                     self.publish_account();
@@ -548,6 +573,10 @@ impl Engine {
                 if let Some(r) = &self.prints {
                     let buy = t.aggressor == shared_core::types::Side::Buy;
                     r.push(&symbol, Print { ts: ms(ev.ts_exchange), price: t.price, qty: t.qty, buy });
+                }
+                if let Some(h) = self.depth.get(&symbol) {
+                    let buy = t.aggressor == shared_core::types::Side::Buy;
+                    let _ = h.prints.try_send(Print { ts: ms(ev.ts_exchange), price: t.price, qty: t.qty, buy });
                 }
                 self.trades.entry(symbol.clone()).or_default().push(TmTradeDto {
                     ts: ms(ev.ts_exchange),

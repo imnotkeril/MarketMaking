@@ -1294,6 +1294,49 @@ pub struct TmDepthDto {
     pub asks: Vec<(f64, f64, i64)>,
 }
 
+/// One density row (F2-07).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmDensLvlDto {
+    /// Ladder row price (at the frame's step).
+    pub p: f64,
+    pub s: f64,
+    pub bid: bool,
+    pub huge: bool,
+    /// Resting since, ms.
+    pub since: i64,
+    /// Separate times price traded into it.
+    pub touches: u32,
+}
+
+/// Densities on the ladder, 2 Hz (F2-07).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmDensityDto {
+    pub symbol: String,
+    pub ts: i64,
+    pub step: u32,
+    /// `median` / `volume` / `manual`.
+    pub mode: String,
+    pub big: f64,
+    pub huge: f64,
+    pub median: f64,
+    /// Traded volume per minute (5-min average).
+    pub vol_min: f64,
+    pub levels: Vec<TmDensLvlDto>,
+}
+
+/// Iceberg suspect at an exact price (F2-07).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmIcebergDto {
+    pub symbol: String,
+    pub ts: i64,
+    pub p: f64,
+    /// Resting side: `true` = bid absorbing sells.
+    pub bid: bool,
+    pub traded: f64,
+    pub shown: f64,
+    pub refills: u32,
+}
+
 /// One candle of `GET /api/tm/klines` (venue public klines, F2-05).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct TmKlineDto {
@@ -1536,6 +1579,8 @@ pub struct TmUnlockDto {
 pub enum TmWsOut {
     TmBook(TmBookDto),
     TmDepth(TmDepthDto),
+    TmDensity(TmDensityDto),
+    TmIceberg(TmIcebergDto),
     TmTrades(TmTradesDto),
     TmMarket(TmMarketDto),
     TmAccount(TmAccountDto),

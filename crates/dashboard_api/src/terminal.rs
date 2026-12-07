@@ -12,7 +12,7 @@
 //! - `GET /api/tm/klines?symbol=&interval=1m&limit=500`: venue public klines (F2-05)
 //! - `GET /api/tm/footprint?symbol=&bar=1m|t500|r20&step=0&minutes=60&reset=day`: footprint bars + CVD (F2-08)
 //! - `GET /api/tm/profile?symbol=&step=0&minutes=60` or `&from=&to=` (ms): volume profile (F2-08)
-//! - `POST /api/tm/watch {symbol, step?}`: stream this symbol + its deep book at `step` ticks (idle ones drop after 5 min)
+//! - `POST /api/tm/watch {symbol, step?, density?: {mode, big, huge, ice_mult?, ice_min?}}`: stream this symbol + its deep book at `step` ticks (idle ones drop after 5 min)
 //! - `POST /api/tm/unlock {pin}`
 //! - `POST /api/tm/order {trade_token, client_id, symbol, side, qty, kind, price?, trigger?, tif?, reduce_only?}`
 //! - `POST /api/tm/reverse {trade_token, symbol, client_id}`
@@ -63,7 +63,7 @@ pub enum TmCommand {
     CancelAll { symbol: Option<String>, reply: Reply<TmOrderResultDto> },
     Close { symbol: String, client_id: String, reply: Reply<TmOrderResultDto> },
     Reverse { symbol: String, client_id: String, reply: Reply<TmOrderResultDto> },
-    Watch { symbol: String, step: Option<u32>, reply: Reply<Result<(), String>> },
+    Watch { symbol: String, step: Option<u32>, density: Option<DensityParams>, reply: Reply<Result<(), String>> },
     Orders { limit: i64, reply: Reply<Vec<TmOrderDto>> },
     Fills { hours: i64, reply: Reply<Vec<TmFillDto>> },
 }
@@ -320,13 +320,30 @@ pub struct WatchBody {
     /// Deep-book ladder step in ticks (1/5/10/50), F2-06.
     #[serde(default)]
     pub step: Option<u32>,
+    /// Density thresholds and iceberg filter, F2-07.
+    #[serde(default)]
+    pub density: Option<DensityParams>,
+}
+
+/// Ladder density / iceberg settings (F2-07).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct DensityParams {
+    /// `median` (k x median row size), `volume` (k x traded per minute, 5-min avg), `manual` (sizes).
+    pub mode: String,
+    pub big: f64,
+    pub huge: f64,
+    /// Iceberg: traded >= `ice_mult` x shown and >= `ice_min` (base asset).
+    #[serde(default)]
+    pub ice_mult: Option<f64>,
+    #[serde(default)]
+    pub ice_min: Option<f64>,
 }
 
 async fn watch_symbol(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b): Json<WatchBody>) -> Response {
     if let Err(s) = require_jwt(&deps, &headers) {
         return s.into_response();
     }
-    match ask(&deps, |reply| TmCommand::Watch { symbol: b.symbol.to_ascii_uppercase(), step: b.step, reply }).await {
+    match ask(&deps, |reply| TmCommand::Watch { symbol: b.symbol.to_ascii_uppercase(), step: b.step, density: b.density, reply }).await {
         Ok(Ok(())) => Json(serde_json::json!({ "ok": true })).into_response(),
         Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "reason": e }))).into_response(),
         Err(s) => s.into_response(),

@@ -814,7 +814,7 @@ Decisions (F2-00, recorded in BLUEPRINT ADR-P7 addendum):
   owner: backend-dev · model: opus · tier B · depends: F2-03
   owns: crates/bot_core/src/platform/connectors/binance_depth.rs, crates/bot_core/src/platform/terminal/book.rs
   check: parser + continuity tests on recorded fixtures (gap -> resync); live smoke: local book == REST snapshot within 1 s
-- [ ] F2-07 · BE+FE · Densities and icebergs on the ladder: big/huge thresholds per symbol (auto = k x median level size or
+- [x] F2-07 (2 density + 2 iceberg tests; live BTC: tm_density 2 Hz, tm_iceberg events, ladder big/huge + T touches + ICE; ETH thresholds k x median) · BE+FE · Densities and icebergs on the ladder: big/huge thresholds per symbol (auto = k x median level size or
   x avg 5-min traded volume, manual override), colors + optional sound, density age and touch count; iceberg suspect =
   prints at a price exceed the displayed size there and the level refills (min size, multiplier); horizontal
   volume-at-price histogram on the ladder (session).

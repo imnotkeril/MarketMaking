@@ -16,14 +16,17 @@ import { useAuthStore } from "@/stores/authStore";
 import type {
   TmAccount,
   TmBook,
+  TmDensity,
   TmDepth,
   TmExec,
   TmFill,
+  TmIceberg,
   TmInstrument,
   TmKline,
   TmMarket,
   TmOrderKind,
   TmOrderResult,
+  TmProfile,
   TmSide,
   TmTif,
   TmTrade,
@@ -43,6 +46,58 @@ const SYMBOL_KEY = "mm_tm_symbol";
 const PRESETS_KEY = "mm_tm_presets";
 
 export const DEFAULT_PRESETS = [100, 500, 1000, 5000, 10000];
+
+const DENS_KEY = "mm_tm_dens_";
+const ICEBERG_KEEP_MS = 120_000;
+const VAP_MINUTES = 360;
+
+/** Ladder density thresholds + iceberg filter (F2-07), per symbol in localStorage. */
+export interface DensCfg {
+  /** `median`: k x median row; `volume`: k x traded per minute (5-min avg); `manual`: sizes. */
+  mode: "median" | "volume" | "manual";
+  big: number;
+  huge: number;
+  /** Iceberg: traded >= mult x shown; min size 0 = the big threshold. */
+  iceMult: number;
+  iceMin: number;
+  sound: boolean;
+}
+
+export const DEFAULT_DENS: DensCfg = { mode: "median", big: 20, huge: 60, iceMult: 2, iceMin: 0, sound: false };
+
+function readDens(symbol: string): DensCfg {
+  try {
+    const raw = window.localStorage.getItem(DENS_KEY + symbol);
+    if (raw) return { ...DEFAULT_DENS, ...(JSON.parse(raw) as Partial<DensCfg>) };
+  } catch {
+    /* default */
+  }
+  return DEFAULT_DENS;
+}
+
+/** Session volume at price by ladder row index (`floor(price / step)`): buy / sell volume. */
+export interface Vap {
+  symbol: string;
+  step: number;
+  levels: Map<number, { b: number; s: number }>;
+}
+
+let audio: AudioContext | null = null;
+/** Short beep (density / iceberg alert). */
+export function beep(freq = 880): void {
+  try {
+    audio = audio ?? new AudioContext();
+    const o = audio.createOscillator();
+    const gain = audio.createGain();
+    o.frequency.value = freq;
+    gain.gain.value = 0.05;
+    o.connect(gain).connect(audio.destination);
+    o.start();
+    o.stop(audio.currentTime + 0.12);
+  } catch {
+    /* no audio */
+  }
+}
 
 interface TradeToken {
   token: string;
@@ -103,6 +158,12 @@ interface TmStore {
   /** Deep local book at `step` (F2-06), price -> [size, since_ms]. */
   depth: DepthBook | null;
   tape: TmTrade[];
+  /** Densities at the current step (F2-07). */
+  density: TmDensity | null;
+  /** Iceberg suspects of the last 2 min. */
+  icebergs: TmIceberg[];
+  densCfg: DensCfg;
+  vap: Vap | null;
   market: TmMarket | null;
   account: TmAccount | null;
   execs: TmExec[];
@@ -120,6 +181,7 @@ interface TmStore {
   setPreset: (i: number) => void;
   setPresets: (p: number[]) => void;
   setStepMult: (m: number) => void;
+  setDensCfg: (c: DensCfg) => void;
   say: (text: string, tone: "ok" | "err") => void;
 }
 
@@ -130,6 +192,10 @@ export const useTmStore = create<TmStore>((set) => ({
   book: null,
   depth: null,
   tape: [],
+  density: null,
+  icebergs: [],
+  densCfg: DEFAULT_DENS,
+  vap: null,
   market: null,
   account: null,
   execs: [],
@@ -146,7 +212,7 @@ export const useTmStore = create<TmStore>((set) => ({
     } catch {
       /* ignore */
     }
-    set({ symbol: s, book: null, depth: null, tape: [], market: null, stepMult: 1 });
+    set({ symbol: s, book: null, depth: null, tape: [], market: null, stepMult: 1, density: null, icebergs: [], vap: null, densCfg: readDens(s) });
   },
   setPreset: (i) => set({ preset: i }),
   setPresets: (p) => {
@@ -158,6 +224,15 @@ export const useTmStore = create<TmStore>((set) => ({
     set({ presets: p });
   },
   setStepMult: (m) => set({ stepMult: m }),
+  setDensCfg: (c) =>
+    set((st) => {
+      try {
+        window.localStorage.setItem(DENS_KEY + st.symbol, JSON.stringify(c));
+      } catch {
+        /* ignore */
+      }
+      return { densCfg: c };
+    }),
   say: (text, tone) => set({ message: { text, tone } }),
 }));
 
@@ -377,6 +452,7 @@ export function useTmFeed(): void {
   const jwt = useAuthStore((s) => s.token);
   const symbol = useTmStore((s) => s.symbol);
   const stepMult = useTmStore((s) => s.stepMult);
+  const densCfg = useTmStore((s) => s.densCfg);
 
   // One-time client state + instruments.
   useEffect(() => {
@@ -386,7 +462,8 @@ export function useTmFeed(): void {
     } catch {
       /* ignore */
     }
-    useTmStore.setState({ trade: readToken(), presets: readPresets(), ...(saved ? { symbol: saved } : {}) });
+    const sym = saved ?? useTmStore.getState().symbol;
+    useTmStore.setState({ trade: readToken(), presets: readPresets(), densCfg: readDens(sym), ...(saved ? { symbol: saved } : {}) });
   }, []);
 
   useEffect(() => {
@@ -398,10 +475,27 @@ export function useTmFeed(): void {
   // Watch heartbeat for the selected symbol.
   useEffect(() => {
     if (!jwt) return;
-    const watch = () => void call("POST", "/api/tm/watch", { symbol, step: stepMult });
+    const density = { mode: densCfg.mode, big: densCfg.big, huge: densCfg.huge, ice_mult: densCfg.iceMult, ice_min: densCfg.iceMin };
+    const watch = () => void call("POST", "/api/tm/watch", { symbol, step: stepMult, density });
     watch();
     const t = window.setInterval(watch, WATCH_EVERY_MS);
     return () => window.clearInterval(t);
+  }, [jwt, symbol, stepMult, densCfg]);
+
+  // Session volume-at-price: last 6 h profile at the ladder step, then live prints.
+  useEffect(() => {
+    if (!jwt) return;
+    let alive = true;
+    useTmStore.setState({ vap: null });
+    void call<TmProfile>("GET", `/api/tm/profile?symbol=${symbol}&step=${stepMult}&minutes=${VAP_MINUTES}`).then((r) => {
+      if (!alive || !r.data) return;
+      const levels = new Map<number, { b: number; s: number }>();
+      r.data.levels.forEach((l) => levels.set(Math.floor(l.p / r.data!.step + 1e-9), { b: l.a, s: l.b }));
+      useTmStore.setState({ vap: { symbol, step: r.data.step, levels } });
+    });
+    return () => {
+      alive = false;
+    };
   }, [jwt, symbol, stepMult]);
 
   // WebSocket.
@@ -431,9 +525,35 @@ export function useTmFeed(): void {
             break;
           case "tm_trades":
             tradeListeners.forEach((fn) => fn(msg.data.symbol, msg.data.trades));
+            if (s.vap && s.vap.symbol === msg.data.symbol) {
+              for (const t of msg.data.trades) {
+                if (t.liq) continue;
+                const k = Math.floor(t.price / s.vap.step + 1e-9);
+                const e = s.vap.levels.get(k) ?? { b: 0, s: 0 };
+                if (t.side === "BUY") e.b += t.qty;
+                else e.s += t.qty;
+                s.vap.levels.set(k, e);
+              }
+            }
             if (msg.data.symbol === s.symbol) {
               const fresh = [...msg.data.trades].reverse();
               useTmStore.setState({ tape: [...fresh, ...s.tape].slice(0, TAPE_MAX) });
+            }
+            break;
+          case "tm_density":
+            if (msg.data.symbol === s.symbol) {
+              if (s.densCfg.sound && s.density) {
+                const before = new Set(s.density.levels.filter((l) => l.huge).map((l) => l.p));
+                if (msg.data.levels.some((l) => l.huge && !before.has(l.p))) beep(660);
+              }
+              useTmStore.setState({ density: msg.data });
+            }
+            break;
+          case "tm_iceberg":
+            if (msg.data.symbol === s.symbol) {
+              if (s.densCfg.sound) beep(990);
+              const cut = msg.data.ts - ICEBERG_KEEP_MS;
+              useTmStore.setState({ icebergs: [msg.data, ...s.icebergs.filter((i) => i.ts >= cut && i.p !== msg.data.p)].slice(0, 50) });
             }
             break;
           case "tm_market":

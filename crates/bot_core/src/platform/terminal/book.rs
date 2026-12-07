@@ -14,10 +14,10 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dashboard_api::serializers::{TmDepthDto, TmWsOut};
+use dashboard_api::serializers::{TmDensLvlDto, TmDensityDto, TmDepthDto, TmIcebergDto, TmWsOut};
 use dashboard_api::terminal::encode_ws;
 use rust_decimal::Decimal;
 use shared_core::math::decimal::to_f64;
@@ -25,9 +25,14 @@ use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
 
 use crate::platform::connectors::binance_depth::{DepthCtl, DepthDiff, DepthMsg, DepthSnapshot};
+use crate::platform::indicators::density::{thresholds, DensityMode, DensityTracker};
+use crate::platform::indicators::iceberg::{IcebergCfg, IcebergDetector};
+use crate::platform::indicators::Print;
 
 /// Buffered diffs kept while waiting for a snapshot (~3 min at 10 Hz).
 const MAX_BUFFER: usize = 2000;
+/// Density / iceberg frames every this many 50 ms timer ticks (2 Hz).
+const FLOW_EVERY: u64 = 10;
 /// Ladder aggregation steps (multiples of the tick).
 pub const STEPS: [u32; 4] = [1, 5, 10, 50];
 
@@ -138,6 +143,13 @@ impl LocalBook {
             fold(self.bids.iter().rev(), |p| (p / bucket).floor() * bucket, rows),
             fold(self.asks.iter(), |p| (p / bucket).ceil() * bucket, rows),
         )
+    }
+
+    /// Resting size at an exact price (0 when absent).
+    #[must_use]
+    pub fn level(&self, bid: bool, price: Decimal) -> Decimal {
+        let side = if bid { &self.bids } else { &self.asks };
+        side.get(&price).map_or(Decimal::ZERO, |l| l.size)
     }
 }
 
@@ -332,16 +344,112 @@ pub fn clamp_step(step: u32) -> u32 {
     }
 }
 
+/// Density and iceberg settings of one symbol, changed by `POST /api/tm/watch`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FlowCfg {
+    pub density: DensityMode,
+    pub iceberg: IcebergCfg,
+}
+
+impl FlowCfg {
+    /// Name of the density mode as the UI shows it.
+    #[must_use]
+    pub const fn mode_name(&self) -> &'static str {
+        match self.density {
+            DensityMode::Median { .. } => "median",
+            DensityMode::Volume { .. } => "volume",
+            DensityMode::Manual { .. } => "manual",
+        }
+    }
+}
+
+/// Live knobs of a book task.
+#[derive(Debug, Clone, Default)]
+pub struct BookShared {
+    /// Ladder step in ticks.
+    pub step: Arc<AtomicU32>,
+    pub flow: Arc<Mutex<FlowCfg>>,
+}
+
+/// Inputs and output of a book task.
+pub struct BookIo {
+    pub ctl: Arc<DepthCtl>,
+    pub rx: mpsc::Receiver<DepthMsg>,
+    /// Trade prints of the symbol (densities touches, icebergs).
+    pub prints: mpsc::Receiver<Print>,
+    pub out: broadcast::Sender<Arc<Vec<u8>>>,
+}
+
+/// Densities + icebergs state of a book task.
+#[derive(Default)]
+struct FlowState {
+    dens: DensityTracker,
+    ice: IcebergDetector,
+}
+
+impl FlowState {
+    fn on_diff(&mut self, d: &DepthDiff) {
+        for &(p, q) in &d.bids {
+            self.ice.on_level(true, p, q);
+        }
+        for &(p, q) in &d.asks {
+            self.ice.on_level(false, p, q);
+        }
+    }
+
+    fn on_print(&mut self, p: &Print, book: &LocalBook, bucket: Decimal) {
+        self.ice.on_print(p, book.level(!p.buy, p.price));
+        if bucket > Decimal::ZERO {
+            self.dens.on_print(p, (p.price / bucket).floor() * bucket, (p.price / bucket).ceil() * bucket);
+        }
+    }
+
+    /// Density frame + iceberg events (2 Hz).
+    fn frames(&mut self, symbol: &str, ts: i64, (st, bucket): (u32, Decimal), book: &LocalBook, cfg: FlowCfg, rows: usize) -> Vec<TmWsOut> {
+        let (bids, asks) = book.aggregate(bucket, rows);
+        let sizes: Vec<Decimal> = bids.iter().chain(&asks).map(|r| r.size).collect();
+        let thr = thresholds(cfg.density, &sizes, self.dens.vol_per_min());
+        // No iceberg minimum set: only absorptions of at least a density count.
+        let ice = IcebergCfg { min_size: if cfg.iceberg.min_size.is_zero() { thr.big } else { cfg.iceberg.min_size }, ..cfg.iceberg };
+        self.ice = std::mem::take(&mut self.ice).with_cfg(ice);
+        let tri = |v: &[Row]| v.iter().map(|r| (r.price, r.size, r.since)).collect::<Vec<_>>();
+        let levels = self.dens.evaluate(&tri(&bids), &tri(&asks), thr);
+        let mut out = vec![TmWsOut::TmDensity(TmDensityDto {
+            symbol: symbol.to_string(),
+            ts,
+            step: st,
+            mode: cfg.mode_name().to_string(),
+            big: to_f64(thr.big),
+            huge: to_f64(thr.huge),
+            median: to_f64(thr.median),
+            vol_min: to_f64(self.dens.vol_per_min()),
+            levels: levels
+                .iter()
+                .map(|d| TmDensLvlDto { p: to_f64(d.price), s: to_f64(d.size), bid: d.bid, huge: d.huge, since: d.since, touches: d.touches })
+                .collect(),
+        })];
+        for i in self.ice.poll(ts, |bid, p| book.level(bid, p)) {
+            out.push(TmWsOut::TmIceberg(TmIcebergDto {
+                symbol: symbol.to_string(),
+                ts: i.ts,
+                p: to_f64(i.price),
+                bid: i.bid,
+                traded: to_f64(i.traded),
+                shown: to_f64(i.shown),
+                refills: i.refills,
+            }));
+        }
+        out
+    }
+}
+
 /// Per-symbol book task: sync, aggregate, publish. Ends when `rx` closes.
-pub async fn run(
-    symbol: String,
-    tick: Decimal,
-    step: Arc<AtomicU32>,
-    ctl: Arc<DepthCtl>,
-    mut rx: mpsc::Receiver<DepthMsg>,
-    out: broadcast::Sender<Arc<Vec<u8>>>,
-    cfg: BookCfg,
-) {
+#[allow(clippy::too_many_lines)]
+pub async fn run(symbol: String, tick: Decimal, shared: BookShared, io: BookIo, cfg: BookCfg) {
+    let BookIo { ctl, mut rx, mut prints, out } = io;
+    let step = shared.step;
+    let mut flow = FlowState::default();
+    let mut ticks: u64 = 0;
     let mut sync = DepthSync::default();
     let mut enc = DeltaEncoder::default();
     let mut timer = tokio::time::interval(cfg.min_interval);
@@ -361,7 +469,13 @@ pub async fn run(
                         sync.reset();
                         Outcome::Buffered
                     }
-                    DepthMsg::Diff(d) => { last_ts = d.ts; sync.on_diff(d) }
+                    DepthMsg::Diff(d) => {
+                        last_ts = d.ts;
+                        if sync.is_live() {
+                            flow.on_diff(&d);
+                        }
+                        sync.on_diff(d)
+                    }
                     DepthMsg::Snapshot(s) => { last_ts = last_ts.max(s.ts); sync.on_snapshot(&s) }
                 };
                 match outcome {
@@ -380,8 +494,23 @@ pub async fn run(
                     Outcome::Buffered => {}
                 }
             }
+            Some(p) = prints.recv() => {
+                if sync.is_live() {
+                    let bucket = tick * Decimal::from(clamp_step(step.load(Ordering::Relaxed)));
+                    flow.on_print(&p, sync.book(), bucket);
+                }
+            }
             _ = timer.tick() => {
                 let st = clamp_step(step.load(Ordering::Relaxed));
+                ticks += 1;
+                if sync.is_live() && ticks.is_multiple_of(FLOW_EVERY) {
+                    let fc = shared.flow.lock().map(|g| *g).unwrap_or_default();
+                    for m in flow.frames(&symbol, last_ts, (st, tick * Decimal::from(st)), sync.book(), fc, cfg.rows) {
+                        if let Some(bytes) = encode_ws(&m) {
+                            let _ = out.send(bytes);
+                        }
+                    }
+                }
                 let full = force_full || st != sent_step || last_full.elapsed() >= cfg.full_every;
                 if !(dirty || full) {
                     continue;
@@ -417,21 +546,26 @@ pub async fn run(
     }
 }
 
-/// Starts the feed + book tasks for one symbol; abort both to stop.
+/// A running book: its knobs, its print input and its tasks (abort to stop).
+pub struct DepthHandle {
+    pub shared: BookShared,
+    pub prints: mpsc::Sender<Print>,
+    pub tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+/// Starts the feed + book tasks for one symbol.
 #[must_use]
-pub fn spawn(
-    symbol: &str,
-    tick: Decimal,
-    step: Arc<AtomicU32>,
-    http: reqwest::Client,
-    out: broadcast::Sender<Arc<Vec<u8>>>,
-) -> Vec<tokio::task::JoinHandle<()>> {
+pub fn spawn(symbol: &str, tick: Decimal, http: reqwest::Client, out: broadcast::Sender<Arc<Vec<u8>>>) -> DepthHandle {
     let ctl = Arc::new(DepthCtl::default());
     let (tx, rx) = mpsc::channel(4096);
-    vec![
-        tokio::spawn(crate::platform::connectors::binance_depth::run(symbol.to_string(), http, ctl.clone(), tx)),
-        tokio::spawn(run(symbol.to_string(), tick, step, ctl, rx, out, BookCfg::default())),
-    ]
+    let (ptx, prx) = mpsc::channel(16_384);
+    let shared = BookShared { step: Arc::new(AtomicU32::new(1)), flow: Arc::new(Mutex::new(FlowCfg::default())) };
+    let io = BookIo { ctl: ctl.clone(), rx, prints: prx, out };
+    let tasks = vec![
+        tokio::spawn(crate::platform::connectors::binance_depth::run(symbol.to_string(), http, ctl, tx)),
+        tokio::spawn(run(symbol.to_string(), tick, shared.clone(), io, BookCfg::default())),
+    ];
+    DepthHandle { shared, prints: ptx, tasks }
 }
 
 #[cfg(test)]

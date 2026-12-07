@@ -1,7 +1,13 @@
 /**
  * DOM ladder (F2-04): canvas rows at `tick x stepMult`, bid / ask sizes with
- * bars, best bid / ask, recent traded volume per row, own orders and stops,
+ * bars, best bid / ask, session volume at price per row, own orders and stops,
  * the position entry line with live P&L. Paper only.
+ *
+ * F2-07: densities from `tm_density` (server thresholds: auto k x median row,
+ * k x traded per minute, or manual sizes) are colored big / huge with their
+ * resting age and touch count; iceberg suspects (`tm_iceberg`, last 2 min)
+ * get an ICE mark at their price. The volume column is the session
+ * volume-at-price histogram (6 h profile + live prints, buy / sell split).
  *
  * Sizes come from the deep local book (`tm_depth`, F2-06: server-side rows at
  * the step, with the resting age of each row) when it is synced at the current
@@ -21,7 +27,7 @@ import type { TmOrder } from "@/types";
 const ROW_H = 16;
 const COL_ORDERS = 64;
 const COL_PRICE = 84;
-const COL_VOL = 64;
+const COL_VOL = 72;
 
 const C = {
   bg: "#070a0f",
@@ -30,6 +36,8 @@ const C = {
   bidBar: "rgba(61,220,132,0.35)",
   askBar: "rgba(255,92,92,0.35)",
   big: "rgba(251,191,36,0.55)",
+  huge: "rgba(217,70,239,0.7)",
+  ice: "#22d3ee",
   bestBid: "rgba(61,220,132,0.22)",
   bestAsk: "rgba(255,92,92,0.22)",
   grid: "#141b26",
@@ -165,17 +173,32 @@ export function Ladder() {
       const median = sizes.length ? sizes[Math.floor(sizes.length / 2)] : 0;
       const maxSize = sizes.length ? sizes[sizes.length - 1] : 1;
 
-      // Recent traded volume per row (tape window).
-      const vol = new Map<number, { b: number; s: number }>();
-      for (const t of s.tape) {
-        if (t.liq) continue;
-        const k = key(Math.round(t.price / step) * step);
-        const e = vol.get(k) ?? { b: 0, s: 0 };
-        if (t.side === "BUY") e.b += t.qty;
-        else e.s += t.qty;
-        vol.set(k, e);
+      // Session volume at price (row index = floor(price / step)), else the tape window.
+      let vol = new Map<number, { b: number; s: number }>();
+      if (s.vap && s.vap.symbol === s.symbol && Math.abs(s.vap.step - step) < step * 1e-6) {
+        vol = s.vap.levels;
+      } else {
+        for (const t of s.tape) {
+          if (t.liq) continue;
+          const k = Math.floor(t.price / step + 1e-9);
+          const e = vol.get(k) ?? { b: 0, s: 0 };
+          if (t.side === "BUY") e.b += t.qty;
+          else e.s += t.qty;
+          vol.set(k, e);
+        }
       }
-      const maxVol = Math.max(1e-12, ...Array.from(vol.values()).map((e) => e.b + e.s));
+      let maxVol = 1e-12;
+      for (let r = 0; r < rows; r++) {
+        const e = vol.get(key(rowPrice(r, rows, step)));
+        if (e) maxVol = Math.max(maxVol, e.b + e.s);
+      }
+
+      // Densities (server, at this step) and iceberg suspects.
+      const dens = new Map<number, { huge: boolean; touches: number }>();
+      const densOn = !!s.density && s.density.symbol === s.symbol && s.density.step === s.stepMult;
+      if (densOn && s.density) for (const l of s.density.levels) dens.set(key(l.p), { huge: l.huge, touches: l.touches });
+      const ice = new Map<number, number>();
+      for (const i of s.icebergs) ice.set(key(Math.floor(i.p / step + 1e-9) * step), i.traded);
 
       // Own orders by row.
       const mine = new Map<number, TmOrder[]>();
@@ -218,28 +241,43 @@ export function Ladder() {
         const size = a ?? b;
         if (size !== undefined) {
           const bw = Math.max(1, (size / maxSize) * (sizeW - 4));
-          g.fillStyle = median > 0 && size >= median * 4 ? C.big : a !== undefined ? C.askBar : C.bidBar;
+          const dn = dens.get(k);
+          const bigLocal = !densOn && median > 0 && size >= median * 4;
+          g.fillStyle = dn ? (dn.huge ? C.huge : C.big) : bigLocal ? C.big : a !== undefined ? C.askBar : C.bidBar;
           g.fillRect(priceX - bw, y + 2, bw, ROW_H - 4);
           g.fillStyle = C.text;
           g.textAlign = "right";
           g.fillText(fmtSize(size), priceX - 4, y + ROW_H / 2);
           const t0 = since.get(k);
           const age = t0 && deep ? (deep.ts - t0) / 1000 : 0;
-          if (age >= 5 && sizeW > 90) {
-            g.fillStyle = C.muted;
+          if ((age >= 5 || dn) && sizeW > 90) {
+            g.fillStyle = dn ? C.text : C.muted;
             g.textAlign = "left";
-            g.fillText(fmtAge(age), sizeX + 4, y + ROW_H / 2);
+            const touch = dn && dn.touches > 0 ? ` T${dn.touches}` : "";
+            g.fillText(`${age >= 1 ? fmtAge(age) : ""}${touch}`, sizeX + 4, y + ROW_H / 2);
           }
         }
         g.textAlign = "center";
         g.fillStyle = isAsk ? C.sell : isBid ? C.buy : C.muted;
         g.fillText(price.toFixed(decimals), priceX + COL_PRICE / 2, y + ROW_H / 2);
+        if (ice.has(k)) {
+          g.strokeStyle = C.ice;
+          g.strokeRect(priceX + 1, y + 1, COL_PRICE - 2, ROW_H - 2);
+          g.fillStyle = C.ice;
+          g.textAlign = "left";
+          g.font = "9px JetBrains Mono, monospace";
+          g.fillText("ICE", priceX + 2, y + ROW_H / 2);
+          g.font = "11px JetBrains Mono, monospace";
+        }
         const tv = vol.get(k);
         if (tv) {
           const total = tv.b + tv.s;
           const vw = (total / maxVol) * (COL_VOL - 6);
-          g.fillStyle = tv.b >= tv.s ? C.bidBar : C.askBar;
-          g.fillRect(volX + 2, y + 3, vw, ROW_H - 6);
+          const bwv = total > 0 ? (tv.b / total) * vw : 0;
+          g.fillStyle = C.bidBar;
+          g.fillRect(volX + 2, y + 3, bwv, ROW_H - 6);
+          g.fillStyle = C.askBar;
+          g.fillRect(volX + 2 + bwv, y + 3, vw - bwv, ROW_H - 6);
           g.fillStyle = C.text;
           g.textAlign = "left";
           g.fillText(fmtSize(total), volX + 4, y + ROW_H / 2);

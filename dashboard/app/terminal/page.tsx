@@ -10,6 +10,7 @@
 import { useEffect } from "react";
 import { CandleChart } from "@/components/terminal/Chart";
 import { Ladder, ladderCursor, recenterLadder } from "@/components/terminal/Ladder";
+import { LadderSettings } from "@/components/terminal/LadderSettings";
 import { AccountPanel, ControlStrip, HotkeyHelp, OrdersPanel, Tape, stepUp } from "@/components/terminal/TerminalPanels";
 import { cancelAll, closePosition, placeOrder, reversePosition, useTmFeed, useTmStore } from "@/lib/tmApi";
 
@@ -60,6 +61,7 @@ export default function TerminalPage() {
       <div className="grid flex-1 min-h-0 grid-cols-[minmax(320px,420px)_minmax(260px,320px)_1fr] gap-px bg-bg-border">
         <section className="min-h-0 bg-bg-primary flex flex-col">
           <div className="px-2 py-1 text-xs font-ui uppercase tracking-wide text-text-muted border-b border-bg-border">DOM · paper</div>
+          <LadderSettings />
           <div className="flex-1 min-h-0">
             <Ladder />
           </div>

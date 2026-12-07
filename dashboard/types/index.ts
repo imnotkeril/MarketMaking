@@ -1061,6 +1061,40 @@ export interface TmKline {
   v: number;
 }
 
+/** One density row (F2-07). */
+export interface TmDensLvl {
+  p: number;
+  s: number;
+  bid: boolean;
+  huge: boolean;
+  since: number;
+  touches: number;
+}
+
+/** Densities on the ladder, 2 Hz (F2-07). */
+export interface TmDensity {
+  symbol: string;
+  ts: number;
+  step: number;
+  mode: string;
+  big: number;
+  huge: number;
+  median: number;
+  vol_min: number;
+  levels: TmDensLvl[];
+}
+
+/** Iceberg suspect at an exact price (F2-07). */
+export interface TmIceberg {
+  symbol: string;
+  ts: number;
+  p: number;
+  bid: boolean;
+  traded: number;
+  shown: number;
+  refills: number;
+}
+
 /** One price cell of a footprint bar / profile (F2-08). */
 export interface TmFpCell {
   /** Bucket price (lower edge). */
@@ -1229,6 +1263,8 @@ export interface TmUnlock {
 export type TmWsMessage =
   | { type: "tm_book"; data: TmBook } // per book update (~10 Hz)
   | { type: "tm_depth"; data: TmDepth } // deep book, delta frames <= 20 Hz
+  | { type: "tm_density"; data: TmDensity } // densities, 2 Hz (F2-07)
+  | { type: "tm_iceberg"; data: TmIceberg } // iceberg suspect (F2-07)
   | { type: "tm_trades"; data: TmTrades } // 50 ms batches
   | { type: "tm_market"; data: TmMarket } // 1 s
   | { type: "tm_account"; data: TmAccount } // on change + 1 s

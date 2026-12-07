@@ -6,7 +6,9 @@
 //! owner sees exactly what a plugin sees.
 
 pub mod cvd;
+pub mod density;
 pub mod footprint;
+pub mod iceberg;
 pub mod profile;
 
 use std::collections::BTreeMap;
