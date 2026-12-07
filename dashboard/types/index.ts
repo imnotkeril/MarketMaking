@@ -860,3 +860,137 @@ export interface ArbBasisPoint {
 export type ArbWsMessage =
   | { type: "arb_state"; data: ArbState } // 1 s
   | { type: "arb_trade"; data: ArbTrade }; // on resolution
+
+// ---------------------------------------------------------------------------
+// F1 platform data layer (`platform`, :8085, REST + msgpack WS). Mirrors the
+// `Pf*` DTOs in crates/dashboard_api/src/serializers.rs. Public market data only.
+// Money USD, spreads / fees / funding in bps, times RFC3339; null = no data.
+// ---------------------------------------------------------------------------
+
+export type PfClass = "T1" | "T2" | "T3";
+export type PfRecordMode = "full" | "bbo" | "off";
+
+/** One catalog instrument (`platform_instruments` row). */
+export interface PfInstrument {
+  venue: string;
+  symbol: string;
+  /** spot | perp */
+  kind: string;
+  base: string;
+  quote: string;
+  status: string;
+  tick_size: string;
+  contract_size: string;
+  funding_interval_h: number | null;
+  /** Per-pair maker fee (Gate, MEXC). */
+  maker_fee_bps: number | null;
+  vol_24h_usd: number | null;
+  median_spread_bps: number | null;
+  depth_10bps_usd: number | null;
+  depth_50bps_usd: number | null;
+  oi_usd: number | null;
+  class: PfClass | null;
+  record_mode: PfRecordMode;
+}
+
+export interface PfVenueCount {
+  venue: string;
+  instruments: number;
+  t1: number;
+  t2: number;
+  t3: number;
+  full: number;
+  bbo: number;
+  /** Error of the last refresh (previous rows kept). */
+  error: string | null;
+}
+
+/** `GET /api/pf/catalog?venue=&kind=&class=&mode=&q=&limit=` */
+export interface PfCatalog {
+  refreshed_at: string | null;
+  refresh_min: number;
+  venues: PfVenueCount[];
+  rows: PfInstrument[];
+  /** Rows matching the filter before the limit. */
+  total: number;
+}
+
+/** Health of one (venue, stream). */
+export interface PfStream {
+  venue: string;
+  stream: string;
+  rows_per_min: number;
+  last_age_s: number | null;
+  gaps: number;
+  last_gap: string | null;
+  /** Venue clock minus host clock, ms. */
+  clock_offset_ms: number | null;
+}
+
+export interface PfFunding {
+  venue: string;
+  symbol: string;
+  rate_bps: number | null;
+  apr_pct: number | null;
+  next_funding: string | null;
+  mark: number | null;
+  index: number | null;
+  basis_bps: number | null;
+  oi_usd: number | null;
+}
+
+export interface PfLiquidation {
+  time: string;
+  venue: string;
+  symbol: string;
+  /** Side of the liquidation ORDER: sell = a long was liquidated. */
+  side: "buy" | "sell";
+  price: number;
+  qty: number;
+  usd: number;
+}
+
+export interface PfLiqTotal {
+  venue: string;
+  count: number;
+  long_usd: number;
+  short_usd: number;
+}
+
+export interface PfRecorder {
+  db: boolean;
+  full_instruments: number;
+  bbo_instruments: number;
+  events_total: number;
+  events_per_s: number;
+}
+
+/** `pf_state` (1 Hz) and `GET /api/pf/state`. */
+export interface PfState {
+  run_id: string;
+  started_at: string;
+  timestamp: string;
+  public_data_only: boolean;
+  recorder: PfRecorder;
+  streams: PfStream[];
+  funding: PfFunding[];
+  /** Newest first. */
+  liquidations: PfLiquidation[];
+  liq_totals: PfLiqTotal[];
+}
+
+/** `GET /api/pf/fees`: one tier x symbol group. */
+export interface PfFee {
+  venue: string;
+  tier: string;
+  group: string;
+  symbols: string[];
+  maker_bps: number;
+  taker_bps: number;
+  requirement: string | null;
+  what_if: boolean;
+  checked: string;
+  source: string;
+}
+
+export type PfWsMessage = { type: "pf_state"; data: PfState }; // 1 s

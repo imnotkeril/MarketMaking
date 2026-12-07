@@ -513,13 +513,21 @@ impl Catalog {
         &self.full
     }
 
-    /// Fixes the record modes to what the binary actually subscribed.
-    pub fn pin(&self, modes: HashMap<InstrumentId, RecordMode>) {
-        let mut st = self.state.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-        st.pinned = Some(modes);
-        let pinned = st.pinned.clone().unwrap_or_default();
-        for rows in st.rows.values_mut() {
-            apply_modes(rows, &pinned);
+    /// Fixes the record modes to what the binary actually subscribed and
+    /// writes them to the DB at once (the next refresh is 30 min away).
+    pub async fn pin(&self, modes: HashMap<InstrumentId, RecordMode>) {
+        let rows: Vec<CatalogRow> = {
+            let mut st = self.state.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for rows in st.rows.values_mut() {
+                apply_modes(rows, &modes);
+            }
+            st.pinned = Some(modes);
+            st.rows.values().flatten().cloned().collect()
+        };
+        if let Some(pool) = &self.pool {
+            if let Err(e) = upsert(pool, &rows).await {
+                warn!(error = %e, "catalog upsert after pin failed");
+            }
         }
     }
 

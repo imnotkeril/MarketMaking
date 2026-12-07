@@ -710,7 +710,7 @@ Schema = migration 021, applied idempotently by the binary (pattern of 018-020).
   owner: backend-dev · model: opus · tier A · depends: F1-03
   owns: crates/bot_core/src/platform/{recorder,dq}.rs, migrations/20260101000021_platform.*
   check: schema idempotency test; `cargo test --workspace`; clippy -D clean
-- [ ] F1-07 · BE+FE · Binary `platform` + compose service `platform` (127.0.0.1:8085) + API (`/api/health`,
+- [x] F1-07 (recording since 2026-12-07 01:53 UTC) · BE+FE · Binary `platform` + compose service `platform` (127.0.0.1:8085) + API (`/api/health`,
   `/api/pf/catalog`, `/api/pf/streams` (venue x stream matrix: rows/min, last event age, clock offset, gaps),
   `/api/pf/fees`, WS msgpack `pf_state` 1 Hz) + page `/data` (catalog table with class/record mode, stream health
   matrix, funding/OI/liquidations panels, fee tiers table). DTOs `Pf*` synced serializers.rs <-> types/index.ts.

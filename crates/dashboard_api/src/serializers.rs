@@ -1087,3 +1087,162 @@ pub struct ScrStatusDto {
     pub quote_usd: f64,
     pub venues: Vec<ScrVenueStatusDto>,
 }
+
+// ---------------------------------------------------------------------------
+// F1 platform data layer (`platform`, :8085). Mirrors the `Pf*` types in
+// dashboard/types/index.ts. Public market data only: nothing is traded.
+// Money USD, spreads / fees / funding in bps, times RFC3339.
+// ---------------------------------------------------------------------------
+
+/// `platform` WS message union, `{ "type": "pf_state", "data": ... }`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum PfWsOut {
+    PfState(PfStateDto),
+}
+
+/// One catalog instrument (`platform_instruments` row).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct PfInstrumentDto {
+    pub venue: String,
+    pub symbol: String,
+    /// spot | perp
+    pub kind: String,
+    pub base: String,
+    pub quote: String,
+    pub status: String,
+    pub tick_size: String,
+    pub contract_size: String,
+    pub funding_interval_h: Option<u32>,
+    /// Per-pair maker fee where the venue publishes one (Gate, MEXC).
+    pub maker_fee_bps: Option<f64>,
+    pub vol_24h_usd: Option<f64>,
+    pub median_spread_bps: Option<f64>,
+    pub depth_10bps_usd: Option<f64>,
+    pub depth_50bps_usd: Option<f64>,
+    pub oi_usd: Option<f64>,
+    /// T1 | T2 | T3, null without volume.
+    pub class: Option<String>,
+    /// full | bbo | off
+    pub record_mode: String,
+}
+
+/// Instrument counts of one venue.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct PfVenueCountDto {
+    pub venue: String,
+    pub instruments: u32,
+    pub t1: u32,
+    pub t2: u32,
+    pub t3: u32,
+    pub full: u32,
+    pub bbo: u32,
+    /// Error of the last refresh (the venue keeps its previous rows).
+    pub error: Option<String>,
+}
+
+/// `GET /api/pf/catalog`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct PfCatalogDto {
+    pub refreshed_at: Option<String>,
+    pub refresh_min: u64,
+    pub venues: Vec<PfVenueCountDto>,
+    /// Matching rows, best 24 h volume first (after the query's filter / limit).
+    pub rows: Vec<PfInstrumentDto>,
+    /// Rows matching the filter before the limit.
+    pub total: u32,
+}
+
+/// Health of one (venue, stream), see `bot_core::platform::dq`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct PfStreamDto {
+    pub venue: String,
+    pub stream: String,
+    pub rows_per_min: u64,
+    pub last_age_s: Option<f64>,
+    pub gaps: u64,
+    pub last_gap: Option<String>,
+    /// Venue clock minus host clock, ms.
+    pub clock_offset_ms: Option<i64>,
+}
+
+/// Latest funding / mark / OI of one recorded perp.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct PfFundingDto {
+    pub venue: String,
+    pub symbol: String,
+    /// Current (predicted) rate per interval, bps.
+    pub rate_bps: Option<f64>,
+    /// Rate annualised from the funding interval, percent.
+    pub apr_pct: Option<f64>,
+    pub next_funding: Option<String>,
+    pub mark: Option<f64>,
+    pub index: Option<f64>,
+    /// (mark - index) / index, bps.
+    pub basis_bps: Option<f64>,
+    pub oi_usd: Option<f64>,
+}
+
+/// One forced liquidation.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct PfLiquidationDto {
+    pub time: String,
+    pub venue: String,
+    pub symbol: String,
+    /// Side of the liquidation ORDER: `sell` = a long was liquidated.
+    pub side: String,
+    pub price: f64,
+    pub qty: f64,
+    pub usd: f64,
+}
+
+/// Rolling liquidation totals of one venue (since start, capped window).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct PfLiqTotalDto {
+    pub venue: String,
+    pub count: u64,
+    pub long_usd: f64,
+    pub short_usd: f64,
+}
+
+/// Recorder counters.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct PfRecorderDto {
+    pub db: bool,
+    pub full_instruments: u32,
+    pub bbo_instruments: u32,
+    pub events_total: u64,
+    pub events_per_s: f64,
+}
+
+/// `pf_state` (1 Hz) and `GET /api/pf/state`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct PfStateDto {
+    pub run_id: String,
+    pub started_at: String,
+    pub timestamp: String,
+    pub public_data_only: bool,
+    pub recorder: PfRecorderDto,
+    pub streams: Vec<PfStreamDto>,
+    pub funding: Vec<PfFundingDto>,
+    /// Newest first.
+    pub liquidations: Vec<PfLiquidationDto>,
+    pub liq_totals: Vec<PfLiqTotalDto>,
+}
+
+/// One fee tier x symbol group (`GET /api/pf/fees`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct PfFeeDto {
+    pub venue: String,
+    pub tier: String,
+    /// Symbol group (`default` = every symbol not listed elsewhere).
+    pub group: String,
+    /// Symbols of the group (empty for `default`).
+    pub symbols: Vec<String>,
+    pub maker_bps: f64,
+    pub taker_bps: f64,
+    pub requirement: Option<String>,
+    pub what_if: bool,
+    pub checked: String,
+    pub source: String,
+}

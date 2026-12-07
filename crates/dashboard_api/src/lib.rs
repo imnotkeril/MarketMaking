@@ -8,6 +8,7 @@ pub mod halt;
 pub mod history;
 pub mod markouts;
 pub mod arbitrage;
+pub mod platform;
 pub mod polymarket;
 pub mod research;
 pub mod screener;
