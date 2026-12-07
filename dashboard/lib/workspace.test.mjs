@@ -1,7 +1,7 @@
 // Workspace model tests (F2-12). Run: node dashboard/lib/workspace.test.mjs (Node >= 22.6 strips the TS types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { actionFor, addWidget, defaultLayout, followTrading, MAX_CHARTS, retarget, sanitize, sanitizeHotkeys, DEFAULT_HOTKEYS } from "./workspace.ts";
+import { actionFor, addWidget, defaultLayout, followTrading, MAX_CHARTS, MAX_ROWS, rowsOf, retarget, sanitize, sanitizeHotkeys, DEFAULT_HOTKEYS } from "./workspace.ts";
 
 test("retarget moves every chart of the link group and reports the trading link", () => {
   const l = defaultLayout("BTCUSDT");
@@ -42,7 +42,7 @@ test("sanitize drops junk, caps charts, clamps into the grid", () => {
   const s = sanitize(raw, "BTCUSDT");
   assert.equal(s.widgets.filter((w) => w.kind === "chart").length, MAX_CHARTS);
   const lad = s.widgets[0];
-  assert.deepEqual([lad.x, lad.w, lad.h, lad.group], [7, 5, 12, null]);
+  assert.deepEqual([lad.x, lad.w, lad.h, lad.group], [7, 5, MAX_ROWS, null]);
   assert.equal(s.widgets[1].symbol, "BTCUSDT");
   assert.equal(sanitize("x", "BTCUSDT"), null);
   let l = defaultLayout("BTCUSDT");
@@ -79,4 +79,14 @@ test("hotkey remap onto a taken key: unbound stays unbound (R-01)", () => {
   const n = sanitizeHotkeys({ buyMkt: "shift", sellMkt: "tab" });
   assert.equal(n.buyMkt, DEFAULT_HOTKEYS.buyMkt);
   assert.equal(n.sellMkt, DEFAULT_HOTKEYS.sellMkt);
+});
+
+test("overlapping widgets are moved to a free spot; a full screen grows rows below", () => {
+  const l = defaultLayout("BTCUSDT"); // fills the 12 x 12 screen
+  const s = sanitize({ widgets: [...l.widgets, { id: "k", kind: "calc", x: 8, y: 6, w: 4, h: 4 }] }, "BTCUSDT");
+  const k = s.widgets.find((w) => w.id === "k");
+  assert.deepEqual([k.x, k.y], [0, 12]);
+  assert.equal(rowsOf(s), 16);
+  const added = addWidget(l, "tape", "BTCUSDT").widgets.at(-1);
+  assert.equal(added.y, 12);
 });

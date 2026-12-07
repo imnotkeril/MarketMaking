@@ -352,3 +352,11 @@ Verdict: every fill is in exactly one trip (flips in two halves), trip net == da
 ### Still open for the phase exit
 - The owner trades a paper session with ladder + footprint + linked charts (owner action).
 - Browser view of the lock screen on a locked test account (F2-14 carry-over): API lock verified on a scratch account, the overlay itself not yet seen in a browser.
+
+### Owner bug: workspace clipped, no scroll, "Layouts: terminal unreachable" (2026-12-07)
+- Cause 1: the grid always squeezed 12 rows into the viewport, so widgets were cut inside their cells and there was nothing to scroll to; the calc widget I added in F2-13 testing overlapped the footprint (the 12 x 12 screen was full) and the account had shrunk to 2 rows.
+- Cause 2: the terminal page could be scrolled sideways inside `main`, which clipped the first letters of every strip.
+- Cause 3: the layout list is fetched once on page load; a single failure (terminal restarting during a rebuild, token not ready) fell back to the unsaved default with that banner.
+- Fix: the workspace has its own vertical scroll area; rows are at least 60 px and layouts may grow below the first 12 rows (`MAX_ROWS` 36), so every panel is reachable; overlapping widgets are moved to a free spot on load (`unstack`) and new widgets go below a full screen; the page root clips sideways overflow (`overflow-clip`); layout list retried 1/2/4 s before the fallback; calc form capped at 360 px. Saved "Default" repaired (calc under the 3 small charts, account 4 rows). Node test for unstack/rows.
+- Verified (headless Edge, fresh login): 1440x900, 1920x1080, 2000x1000: no sideways overflow (`main` scrollWidth == clientWidth), no layouts error, workspace scrolls to the full account + orders panel. Before: `docs/screenshots/terminal/f2v02-layout-before.webp`; after: `f2v02-layout-1440.jpg`, `f2v02-layout-1920.jpg`, `f2v02-layout-1920-scrolled.jpg`, `f2v02-layout-2000-scrolled.jpg`.
+- Not changed: footprint column widths (each column is sized by its own bid x ask text).

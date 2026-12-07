@@ -59,7 +59,7 @@ export default function TerminalPage() {
   useTmFeed();
   useHotkeys();
   return (
-    <div className="flex h-full flex-col bg-bg-primary">
+    <div className="flex h-full flex-col overflow-clip bg-bg-primary">
       <ControlStrip />
       <DayStats />
       <div className="relative flex min-h-0 flex-1 flex-col">

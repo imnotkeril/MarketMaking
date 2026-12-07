@@ -8,6 +8,8 @@
  */
 
 export const GRID = 12;
+/** Rows a layout may use: the first GRID rows fill the screen, more scroll below. */
+export const MAX_ROWS = 36;
 export const MAX_CHARTS = 6;
 export const LINK_GROUPS = ["red", "green", "blue", "yellow"] as const;
 export type LinkGroup = (typeof LINK_GROUPS)[number];
@@ -71,19 +73,35 @@ export function sanitize(raw: unknown, symbol: string): Layout | null {
     const id = typeof o.id === "string" && o.id && !ids.has(o.id) ? o.id : `w${out.length}_${Math.random().toString(36).slice(2, 7)}`;
     ids.add(id);
     const w = clamp(Number(o.w) || 3, 1, GRID);
-    const h = clamp(Number(o.h) || 3, 1, GRID);
+    const h = clamp(Number(o.h) || 3, 1, MAX_ROWS);
     out.push({
       id,
       kind: o.kind,
       group: o.group && LINK_GROUPS.includes(o.group) ? o.group : null,
       ...(o.kind === "chart" ? { symbol: typeof o.symbol === "string" && o.symbol ? o.symbol : symbol, interval: typeof o.interval === "string" ? o.interval : "1m" } : {}),
       x: clamp(Number(o.x) || 0, 0, GRID - w),
-      y: clamp(Number(o.y) || 0, 0, GRID - h),
+      y: clamp(Number(o.y) || 0, 0, MAX_ROWS - h),
       w,
       h,
     });
   }
-  return { v: 1, widgets: out };
+  return { v: 1, widgets: unstack(out) };
+}
+
+const overlaps = (a: Widget, b: Widget) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+
+/** Moves every widget that overlaps an earlier one to the first free spot (below, if the screen is full). */
+export function unstack(ws: Widget[]): Widget[] {
+  const placed: Widget[] = [];
+  for (const w of ws) {
+    placed.push(placed.some((o) => overlaps(o, w)) ? { ...w, ...freeSpot({ v: 1, widgets: placed }, w.w, w.h) } : w);
+  }
+  return placed;
+}
+
+/** Rows the layout spans (at least GRID). */
+export function rowsOf(layout: Layout): number {
+  return Math.max(GRID, ...layout.widgets.map((w) => w.y + w.h));
 }
 
 /** Widgets that move with `id`: its link group, or itself alone. */
@@ -129,8 +147,8 @@ export function linkedTradingSymbol(layout: Layout): string | null {
 export function freeSpot(layout: Layout, w: number, h: number): { x: number; y: number } {
   const busy = (x: number, y: number) =>
     layout.widgets.some((o) => x < o.x + o.w && x + w > o.x && y < o.y + o.h && y + h > o.y);
-  for (let y = 0; y <= GRID - h; y++) for (let x = 0; x <= GRID - w; x++) if (!busy(x, y)) return { x, y };
-  return { x: 0, y: 0 };
+  for (let y = 0; y <= MAX_ROWS - h; y++) for (let x = 0; x <= GRID - w; x++) if (!busy(x, y)) return { x, y };
+  return { x: 0, y: Math.max(0, MAX_ROWS - h) };
 }
 
 /** Adds a widget of `kind` (charts capped at [`MAX_CHARTS`]). */
@@ -150,8 +168,8 @@ export function nudge(layout: Layout, id: string, d: { x?: number; y?: number; w
     widgets: layout.widgets.map((o) => {
       if (o.id !== id) return o;
       const w = clamp(o.w + (d.w ?? 0), 1, GRID);
-      const h = clamp(o.h + (d.h ?? 0), 1, GRID);
-      return { ...o, w, h, x: clamp(o.x + (d.x ?? 0), 0, GRID - w), y: clamp(o.y + (d.y ?? 0), 0, GRID - h) };
+      const h = clamp(o.h + (d.h ?? 0), 1, MAX_ROWS);
+      return { ...o, w, h, x: clamp(o.x + (d.x ?? 0), 0, GRID - w), y: clamp(o.y + (d.y ?? 0), 0, MAX_ROWS - h) };
     }),
   };
 }

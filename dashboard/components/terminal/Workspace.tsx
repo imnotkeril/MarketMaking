@@ -24,6 +24,7 @@ import {
   defaultLayout,
   followTrading,
   GRID,
+  rowsOf,
   isTrading,
   linkedTradingSymbol,
   LINK_GROUPS,
@@ -40,6 +41,10 @@ import {
 } from "@/lib/workspace";
 
 const ACTIVE_KEY = "mm_tm_layout";
+/** Smallest row: below it the workspace scrolls instead of squeezing widgets. */
+const MIN_ROW_PX = 60;
+/** Waits between layout-list retries before falling back to the default. */
+const RETRY_MS = [1000, 2000, 4000];
 const DEFAULT_NAME = "Default";
 const SAVE_MS = 600;
 
@@ -181,6 +186,16 @@ export function Workspace() {
   const [edit, setEdit] = useState(false);
   /** Changes to persist (false while a layout is being loaded). */
   const dirty = useRef(false);
+  // rows: the first GRID fill the visible area (but never below MIN_ROW_PX), extra rows scroll
+  const area = useRef<HTMLDivElement>(null);
+  const [areaH, setAreaH] = useState(0);
+  useEffect(() => {
+    const el = area.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setAreaH(el.clientHeight));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [layout === null]); // eslint-disable-line react-hooks/exhaustive-deps -- the area mounts once the layout is loaded
 
   const setLayout = (f: (l: Layout) => Layout) => {
     dirty.current = true;
@@ -190,7 +205,16 @@ export function Workspace() {
   // Load the layout list once; open the one this browser used last, else the newest, else the default.
   useEffect(() => {
     let alive = true;
-    void loadLayouts().then((rows) => {
+    // retry: the terminal may be restarting or the login token not ready yet
+    const load = async () => {
+      for (const wait of RETRY_MS) {
+        const rows = await loadLayouts();
+        if (rows !== null || !alive) return rows;
+        await new Promise((r) => window.setTimeout(r, wait));
+      }
+      return loadLayouts();
+    };
+    void load().then((rows) => {
       if (!alive) return;
       const sym = useTmStore.getState().symbol;
       const list = rows ?? [];
@@ -283,6 +307,8 @@ export function Workspace() {
   if (!layout) return <div className="flex-1 p-4 text-sm text-text-muted">Loading workspace…</div>;
 
   const charts = layout.widgets.filter((w) => w.kind === "chart").length;
+  const rows = rowsOf(layout);
+  const rowPx = Math.max(MIN_ROW_PX, Math.floor((areaH - (GRID - 1)) / GRID));
   const btn = "rounded px-1.5 text-text-muted hover:bg-bg-secondary hover:text-text-primary";
 
   return (
@@ -344,9 +370,13 @@ export function Workspace() {
           </>
         )}
       </div>
+      <div ref={area} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
       <div
-        className="grid min-h-0 flex-1 gap-px bg-bg-border"
-        style={{ gridTemplateColumns: `repeat(${GRID}, minmax(0, 1fr))`, gridTemplateRows: `repeat(${GRID}, minmax(0, 1fr))` }}
+        className="grid gap-px bg-bg-border"
+        style={{
+          gridTemplateColumns: `repeat(${GRID}, minmax(0, 1fr))`,
+          gridTemplateRows: `repeat(${rows}, ${rowPx}px)`,
+        }}
       >
         {layout.widgets.map((w, i) => (
           <section
@@ -402,6 +432,7 @@ export function Workspace() {
             <div className="min-h-0 flex-1">{body(w, setLayout)}</div>
           </section>
         ))}
+      </div>
       </div>
     </div>
   );

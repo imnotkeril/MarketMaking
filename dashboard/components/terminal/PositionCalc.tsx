@@ -143,7 +143,7 @@ export function PositionCalc() {
   }, [qty, symbol]);
 
   return (
-    <div className="flex h-full flex-col gap-1 overflow-auto p-2 text-xs font-ui">
+    <div className="flex h-full max-w-[360px] flex-col gap-1 overflow-auto p-2 text-xs font-ui">
       <Num label={`Deposit${c.deposit === null ? " (equity)" : ""}`} value={c.deposit ?? equity} onChange={(v) => c.set({ deposit: v })} />
       <Num label="Risk %" value={c.riskPct} onChange={(v) => c.set({ riskPct: v ?? 0 })} step="0.1" />
       <Num label="Taker fee %" value={c.feePct} onChange={(v) => c.set({ feePct: v ?? 0 })} step="0.01" />
