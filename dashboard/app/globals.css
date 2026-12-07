@@ -76,3 +76,55 @@ body {
     @apply px-2.5 py-1 border-t border-bg-border text-xs text-text-muted font-data shrink-0;
   }
 }
+
+/* Terminal workspace grid (react-grid-layout): dark placeholder and edge handles */
+.tm-grid .react-grid-item.react-grid-placeholder {
+  background: #5aa9ff;
+  opacity: 0.15;
+  border-radius: 2px;
+}
+.tm-grid .react-grid-item > .react-resizable-handle {
+  z-index: 5;
+}
+.tm-grid .react-grid-item > .react-resizable-handle::after {
+  border-color: #5d6878;
+}
+.tm-grid .react-grid-item > .react-resizable-handle.react-resizable-handle-e,
+.tm-grid .react-grid-item > .react-resizable-handle.react-resizable-handle-w {
+  top: 24px;
+  bottom: 12px;
+  height: auto;
+  width: 6px;
+  margin-top: 0;
+  transform: none;
+  opacity: 1;
+}
+.tm-grid .react-grid-item > .react-resizable-handle.react-resizable-handle-e {
+  right: 0;
+}
+.tm-grid .react-grid-item > .react-resizable-handle.react-resizable-handle-w {
+  left: 0;
+}
+.tm-grid .react-grid-item > .react-resizable-handle.react-resizable-handle-s {
+  left: 12px;
+  right: 12px;
+  width: auto;
+  height: 6px;
+  margin-left: 0;
+  transform: none;
+  opacity: 1;
+}
+.tm-grid .react-grid-item > .react-resizable-handle-e::after,
+.tm-grid .react-grid-item > .react-resizable-handle-w::after,
+.tm-grid .react-grid-item > .react-resizable-handle-s::after {
+  display: none;
+}
+.tm-grid .react-grid-item > .react-resizable-handle-e:hover,
+.tm-grid .react-grid-item > .react-resizable-handle-w:hover,
+.tm-grid .react-grid-item > .react-resizable-handle-s:hover {
+  background: rgba(90, 169, 255, 0.35);
+}
+.tm-grid .react-grid-item.resizing,
+.tm-grid .react-grid-item.react-draggable-dragging {
+  outline: 1px solid #5aa9ff;
+}

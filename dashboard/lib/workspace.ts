@@ -1,5 +1,5 @@
 /**
- * Terminal workspace model (F2-12): a 12 x 12 grid of widgets with color link
+ * Terminal workspace model (F2-12): a 24 x 24 grid of widgets with color link
  * groups. Ladder, tape, footprint and cluster search follow the single trading
  * symbol of the feed; charts carry their own symbol. Changing the symbol of a
  * widget retargets every widget of its link group: charts take the new symbol,
@@ -7,9 +7,12 @@
  * Pure functions, no imports: tested by `node dashboard/lib/workspace.test.mjs`.
  */
 
-export const GRID = 12;
+export const GRID = 24;
 /** Rows a layout may use: the first GRID rows fill the screen, more scroll below. */
-export const MAX_ROWS = 36;
+export const MAX_ROWS = 72;
+/** Smallest widget, in grid cells. */
+export const MIN_W = 2;
+export const MIN_H = 3;
 export const MAX_CHARTS = 6;
 export const LINK_GROUPS = ["red", "green", "blue", "yellow"] as const;
 export type LinkGroup = (typeof LINK_GROUPS)[number];
@@ -31,8 +34,9 @@ export interface Widget {
   h: number;
 }
 
+/** v2: 24 x 24 grid (v1 layouts were 12 x 12 and are scaled x2 on load). */
 export interface Layout {
-  v: 1;
+  v: 2;
   widgets: Widget[];
 }
 
@@ -42,15 +46,15 @@ export const isTrading = (w: Widget): boolean => TRADING_KINDS.includes(w.kind);
 export function defaultLayout(symbol: string): Layout {
   const r: LinkGroup = "red";
   return {
-    v: 1,
+    v: 2,
     widgets: [
-      { id: "ladder", kind: "ladder", group: r, x: 0, y: 0, w: 3, h: 12 },
-      { id: "tape", kind: "tape", group: r, x: 3, y: 0, w: 2, h: 12 },
-      { id: "c1", kind: "chart", group: r, symbol, interval: "1m", x: 5, y: 0, w: 4, h: 6 },
-      { id: "c2", kind: "chart", group: r, symbol, interval: "5m", x: 9, y: 0, w: 3, h: 3 },
-      { id: "c3", kind: "chart", group: r, symbol, interval: "1h", x: 9, y: 3, w: 3, h: 3 },
-      { id: "fp", kind: "footprint", group: r, x: 5, y: 6, w: 4, h: 6 },
-      { id: "acct", kind: "account", group: null, x: 9, y: 6, w: 3, h: 6 },
+      { id: "ladder", kind: "ladder", group: r, x: 0, y: 0, w: 5, h: 24 },
+      { id: "tape", kind: "tape", group: r, x: 5, y: 0, w: 4, h: 24 },
+      { id: "c1", kind: "chart", group: r, symbol, interval: "1m", x: 9, y: 0, w: 9, h: 12 },
+      { id: "c2", kind: "chart", group: r, symbol, interval: "5m", x: 18, y: 0, w: 6, h: 6 },
+      { id: "c3", kind: "chart", group: r, symbol, interval: "1h", x: 18, y: 6, w: 6, h: 6 },
+      { id: "fp", kind: "footprint", group: r, x: 9, y: 12, w: 9, h: 12 },
+      { id: "acct", kind: "account", group: null, x: 18, y: 12, w: 6, h: 12 },
     ],
   };
 }
@@ -62,6 +66,7 @@ export function sanitize(raw: unknown, symbol: string): Layout | null {
   if (!raw || typeof raw !== "object") return null;
   const ws = (raw as { widgets?: unknown }).widgets;
   if (!Array.isArray(ws)) return null;
+  const scale = (raw as { v?: unknown }).v === 2 ? 1 : 2;
   const out: Widget[] = [];
   const ids = new Set<string>();
   let charts = 0;
@@ -72,20 +77,20 @@ export function sanitize(raw: unknown, symbol: string): Layout | null {
     if (o.kind === "chart" && ++charts > MAX_CHARTS) continue;
     const id = typeof o.id === "string" && o.id && !ids.has(o.id) ? o.id : `w${out.length}_${Math.random().toString(36).slice(2, 7)}`;
     ids.add(id);
-    const w = clamp(Number(o.w) || 3, 1, GRID);
-    const h = clamp(Number(o.h) || 3, 1, MAX_ROWS);
+    const w = clamp((Number(o.w) || 3) * scale, MIN_W, GRID);
+    const h = clamp((Number(o.h) || 3) * scale, MIN_H, MAX_ROWS);
     out.push({
       id,
       kind: o.kind,
       group: o.group && LINK_GROUPS.includes(o.group) ? o.group : null,
       ...(o.kind === "chart" ? { symbol: typeof o.symbol === "string" && o.symbol ? o.symbol : symbol, interval: typeof o.interval === "string" ? o.interval : "1m" } : {}),
-      x: clamp(Number(o.x) || 0, 0, GRID - w),
-      y: clamp(Number(o.y) || 0, 0, MAX_ROWS - h),
+      x: clamp((Number(o.x) || 0) * scale, 0, GRID - w),
+      y: clamp((Number(o.y) || 0) * scale, 0, MAX_ROWS - h),
       w,
       h,
     });
   }
-  return { v: 1, widgets: unstack(out) };
+  return { v: 2, widgets: unstack(out) };
 }
 
 const overlaps = (a: Widget, b: Widget) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
@@ -94,7 +99,7 @@ const overlaps = (a: Widget, b: Widget) => a.x < b.x + b.w && a.x + a.w > b.x &&
 export function unstack(ws: Widget[]): Widget[] {
   const placed: Widget[] = [];
   for (const w of ws) {
-    placed.push(placed.some((o) => overlaps(o, w)) ? { ...w, ...freeSpot({ v: 1, widgets: placed }, w.w, w.h) } : w);
+    placed.push(placed.some((o) => overlaps(o, w)) ? { ...w, ...freeSpot({ v: 2, widgets: placed }, w.w, w.h) } : w);
   }
   return placed;
 }
@@ -154,24 +159,28 @@ export function freeSpot(layout: Layout, w: number, h: number): { x: number; y: 
 /** Adds a widget of `kind` (charts capped at [`MAX_CHARTS`]). */
 export function addWidget(layout: Layout, kind: WidgetKind, symbol: string): Layout {
   if (kind === "chart" && layout.widgets.filter((w) => w.kind === "chart").length >= MAX_CHARTS) return layout;
-  const size = { w: 3, h: 4 };
+  const size = { w: 6, h: 8 };
   const at = freeSpot(layout, size.w, size.h);
   const id = `${kind}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
   const wdg: Widget = { id, kind, group: kind === "account" || kind === "hotkeys" || kind === "calc" ? null : "red", ...at, ...size, ...(kind === "chart" ? { symbol, interval: "1m" } : {}) };
   return { ...layout, widgets: [...layout.widgets, wdg] };
 }
 
-/** Moves / resizes widget `id` by deltas, kept inside the grid. */
-export function nudge(layout: Layout, id: string, d: { x?: number; y?: number; w?: number; h?: number }): Layout {
-  return {
-    ...layout,
-    widgets: layout.widgets.map((o) => {
-      if (o.id !== id) return o;
-      const w = clamp(o.w + (d.w ?? 0), 1, GRID);
-      const h = clamp(o.h + (d.h ?? 0), 1, MAX_ROWS);
-      return { ...o, w, h, x: clamp(o.x + (d.x ?? 0), 0, GRID - w), y: clamp(o.y + (d.y ?? 0), 0, MAX_ROWS - h) };
-    }),
-  };
+/** Applies grid geometry (drag / resize result); returns the same object when nothing moved. */
+export function applyGeometry(layout: Layout, items: readonly { i: string; x: number; y: number; w: number; h: number }[]): Layout {
+  const by = new Map(items.map((it) => [it.i, it]));
+  let changed = false;
+  const widgets = layout.widgets.map((o) => {
+    const it = by.get(o.id);
+    if (!it) return o;
+    const w = clamp(it.w, MIN_W, GRID);
+    const h = clamp(it.h, MIN_H, MAX_ROWS);
+    const g = { w, h, x: clamp(it.x, 0, GRID - w), y: clamp(it.y, 0, MAX_ROWS - h) };
+    if (g.x === o.x && g.y === o.y && g.w === o.w && g.h === o.h) return o;
+    changed = true;
+    return { ...o, ...g };
+  });
+  return changed ? { ...layout, widgets } : layout;
 }
 
 export function patchWidget(layout: Layout, id: string, p: Partial<Widget>): Layout {

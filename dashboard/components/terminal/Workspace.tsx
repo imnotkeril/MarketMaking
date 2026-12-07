@@ -1,14 +1,21 @@
 /**
- * F2-12 terminal workspace: a 12 x 12 grid of widgets (ladder, tape, footprint,
+ * F2-12 terminal workspace: a 24 x 24 grid of widgets (ladder, tape, footprint,
  * cluster search, 1-6 candle charts, account + orders, hotkeys) with color link
  * groups. Named layouts live server-side (`tm_layouts`): the active one saves
  * itself on every change, so it survives a reload and opens the same in a
  * second browser (the browser remembers which name it last used; a new
  * browser opens the most recently changed layout).
+ *
+ * Widgets move by dragging their header and resize from the right / bottom /
+ * left edges and corners (react-grid-layout, vertical compaction); "Lock"
+ * freezes the geometry. The first 24 rows fill the visible height, a layout
+ * taller than that scrolls.
  */
 "use client";
 
+import "react-grid-layout/css/styles.css";
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { GridLayout, verticalCompactor, type Layout as GridItems } from "react-grid-layout";
 import { CandleChart, CHART_INTERVALS, chartInterval } from "@/components/terminal/Chart";
 import { ClusterSearch } from "@/components/terminal/ClusterSearch";
 import { Footprint } from "@/components/terminal/Footprint";
@@ -21,14 +28,16 @@ import { deleteLayout, loadLayouts, saveLayout, useTmStore } from "@/lib/tmApi";
 import { cn } from "@/lib/utils";
 import {
   addWidget,
+  applyGeometry,
   defaultLayout,
   followTrading,
   GRID,
-  rowsOf,
   isTrading,
   linkedTradingSymbol,
   LINK_GROUPS,
-  nudge,
+  MAX_ROWS,
+  MIN_H,
+  MIN_W,
   patchWidget,
   removeWidget,
   retarget,
@@ -41,8 +50,11 @@ import {
 } from "@/lib/workspace";
 
 const ACTIVE_KEY = "mm_tm_layout";
+const LOCK_KEY = "mm_tm_layout_lock";
 /** Smallest row: below it the workspace scrolls instead of squeezing widgets. */
-const MIN_ROW_PX = 60;
+const MIN_ROW_PX = 28;
+/** Gap between widgets, px. */
+const GAP = 2;
 /** Waits between layout-list retries before falling back to the default. */
 const RETRY_MS = [1000, 2000, 4000];
 const DEFAULT_NAME = "Default";
@@ -60,17 +72,17 @@ const TITLE: Record<WidgetKind, string> = {
   calc: "Position calc",
 };
 
-function readActive(): string | null {
+function readKey(key: string): string | null {
   try {
-    return window.localStorage.getItem(ACTIVE_KEY);
+    return window.localStorage.getItem(key);
   } catch {
     return null;
   }
 }
 
-function writeActive(name: string): void {
+function writeKey(key: string, value: string): void {
   try {
-    window.localStorage.setItem(ACTIVE_KEY, name);
+    window.localStorage.setItem(key, value);
   } catch {
     /* ignore */
   }
@@ -161,9 +173,10 @@ function body(w: Widget, setLayout: (f: (l: Layout) => Layout) => void): ReactNo
       return <ClusterSearch />;
     case "account":
       return (
-        <div className="flex h-full flex-col">
+        // short widget: the whole column scrolls, the orders list keeps a usable height
+        <div className="flex h-full flex-col overflow-y-auto">
           <AccountPanel />
-          <div className="min-h-0 flex-1 border-t border-bg-border">
+          <div className="flex min-h-[160px] flex-1 flex-col border-t border-bg-border">
             <OrdersPanel />
           </div>
         </div>
@@ -184,15 +197,21 @@ export function Workspace() {
   const [name, setName] = useState<string>(DEFAULT_NAME);
   const [layout, setLayoutState] = useState<Layout | null>(null);
   const [edit, setEdit] = useState(false);
+  const [locked, setLocked] = useState(false);
+  useEffect(() => setLocked(readKey(LOCK_KEY) === "1"), []);
   /** Changes to persist (false while a layout is being loaded). */
   const dirty = useRef(false);
   // rows: the first GRID fill the visible area (but never below MIN_ROW_PX), extra rows scroll
   const area = useRef<HTMLDivElement>(null);
   const [areaH, setAreaH] = useState(0);
+  const [areaW, setAreaW] = useState(0);
   useEffect(() => {
     const el = area.current;
     if (!el) return;
-    const ro = new ResizeObserver(() => setAreaH(el.clientHeight));
+    const ro = new ResizeObserver(() => {
+      setAreaH(el.clientHeight);
+      setAreaW(el.clientWidth);
+    });
     ro.observe(el);
     return () => ro.disconnect();
   }, [layout === null]); // eslint-disable-line react-hooks/exhaustive-deps -- the area mounts once the layout is loaded
@@ -219,7 +238,7 @@ export function Workspace() {
       const sym = useTmStore.getState().symbol;
       const list = rows ?? [];
       setNames(list.map((r) => r.name));
-      const want = readActive();
+      const want = readKey(ACTIVE_KEY);
       const row = list.find((r) => r.name === want) ?? list[0];
       const l = row ? sanitize(row.body, sym) : null;
       dirty.current = rows !== null && !row; // first run: store the default
@@ -237,7 +256,7 @@ export function Workspace() {
     if (!layout || !dirty.current) return;
     const t = window.setTimeout(() => {
       dirty.current = false;
-      writeActive(name);
+      writeKey(ACTIVE_KEY, name);
       void saveLayout(name, layout).then((ok) => {
         if (!ok) say(`Layout "${name}" not saved`, "err");
         else setNames((n) => (n.includes(name) ? n : [name, ...n]));
@@ -268,7 +287,7 @@ export function Workspace() {
     const row = rows?.find((r) => r.name === n);
     if (!row) return say(`Layout "${n}" not found`, "err");
     dirty.current = false;
-    writeActive(n);
+    writeKey(ACTIVE_KEY, n);
     setName(n);
     const l = sanitize(row.body, useTmStore.getState().symbol);
     setLayoutState(l ? adopt(l) : defaultLayout(useTmStore.getState().symbol));
@@ -296,6 +315,20 @@ export function Workspace() {
     }
   };
 
+  /** Drag / resize result from the grid: stored only when a widget really moved. */
+  const onGrid = (items: GridItems) =>
+    setLayoutState((l) => {
+      if (!l) return l;
+      const n = applyGeometry(l, items);
+      if (n !== l) dirty.current = true;
+      return n;
+    });
+
+  const toggleLock = () => {
+    writeKey(LOCK_KEY, locked ? "0" : "1");
+    setLocked(!locked);
+  };
+
   const retargetWidget = (w: Widget, s: string) => {
     if (!layout) return;
     const r = retarget(layout, w.id, s);
@@ -307,9 +340,9 @@ export function Workspace() {
   if (!layout) return <div className="flex-1 p-4 text-sm text-text-muted">Loading workspace…</div>;
 
   const charts = layout.widgets.filter((w) => w.kind === "chart").length;
-  const rows = rowsOf(layout);
-  const rowPx = Math.max(MIN_ROW_PX, Math.floor((areaH - (GRID - 1)) / GRID));
-  const btn = "rounded px-1.5 text-text-muted hover:bg-bg-secondary hover:text-text-primary";
+  const rowPx = Math.max(MIN_ROW_PX, Math.floor((areaH - (GRID - 1) * GAP) / GRID));
+  const btn = "rounded px-2 py-0.5 text-text-secondary hover:bg-bg-tertiary hover:text-text-primary";
+  const items: GridItems = layout.widgets.map((w) => ({ i: w.id, x: w.x, y: w.y, w: w.w, h: w.h, minW: MIN_W, minH: MIN_H }));
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -318,13 +351,13 @@ export function Workspace() {
           <option key={i.symbol} value={i.symbol} />
         ))}
       </datalist>
-      <div className="flex items-center gap-2 border-b border-bg-border px-2 py-1 text-xs font-ui">
-        <span className="uppercase tracking-wide text-text-muted">Layout</span>
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-bg-border bg-bg-secondary px-3 py-1 text-sm font-ui">
+        <span className="text-xs uppercase tracking-wide text-text-muted">Layout</span>
         <select
           aria-label="Layout"
           value={name}
           onChange={(e) => void open(e.target.value)}
-          className="rounded bg-bg-secondary px-1 text-text-primary"
+          className="rounded border border-bg-border bg-bg-primary px-1.5 py-0.5 text-text-primary"
         >
           {(names.includes(name) ? names : [name, ...names]).map((n) => (
             <option key={n} value={n}>
@@ -338,101 +371,98 @@ export function Workspace() {
         <button type="button" className={btn} onClick={() => void remove()}>
           Delete
         </button>
+        <span className="h-4 w-px bg-bg-border" />
+        <button type="button" className={cn(btn, edit && "bg-bg-tertiary text-text-primary")} onClick={() => setEdit(!edit)} aria-expanded={edit}>
+          + Widgets
+        </button>
+        <button
+          type="button"
+          className={btn}
+          onClick={() => {
+            if (window.confirm("Reset this layout to the default?")) setLayout(() => defaultLayout(symbol));
+          }}
+        >
+          Reset
+        </button>
+        <button
+          type="button"
+          title={locked ? "Layout locked: unlock to drag and resize widgets" : "Drag a widget by its header, resize from its edges; lock to freeze"}
+          className={cn(btn, locked && "text-warn")}
+          onClick={toggleLock}
+        >
+          {locked ? "Locked" : "Lock"}
+        </button>
+        <span className="h-4 w-px bg-bg-border" />
         <a href="/terminal/journal" className={btn}>
           Journal
         </a>
-        <button type="button" className={cn(btn, edit && "bg-bg-elevated text-text-primary")} onClick={() => setEdit(!edit)}>
-          {edit ? "Done" : "Edit"}
-        </button>
+        {!locked && <span className="ml-auto hidden text-xs text-text-muted xl:inline">drag header to move · drag edges to resize</span>}
         {edit && (
-          <>
-            <span className="text-text-muted">add:</span>
+          <div className="flex w-full flex-wrap items-center gap-1 pb-0.5">
+            <span className="text-xs text-text-muted">add:</span>
             {WIDGET_KINDS.map((k) => (
               <button
                 key={k}
                 type="button"
                 disabled={k === "chart" && charts >= 6}
-                className={cn(btn, "disabled:opacity-40")}
+                className={cn(btn, "border border-bg-border disabled:opacity-40")}
                 onClick={() => setLayout((l) => addWidget(l, k, symbol))}
               >
-                +{k}
+                {TITLE[k]}
               </button>
             ))}
-            <button
-              type="button"
-              className={btn}
-              onClick={() => {
-                if (window.confirm("Reset this layout to the default?")) setLayout(() => defaultLayout(symbol));
-              }}
-            >
-              reset
-            </button>
-          </>
+          </div>
         )}
       </div>
-      <div ref={area} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
-      <div
-        className="grid gap-px bg-bg-border"
-        style={{
-          gridTemplateColumns: `repeat(${GRID}, minmax(0, 1fr))`,
-          gridTemplateRows: `repeat(${rows}, ${rowPx}px)`,
-        }}
-      >
-        {layout.widgets.map((w, i) => (
-          <section
-            key={w.id}
-            data-widget={w.kind}
-            className="relative flex min-h-0 min-w-0 flex-col overflow-hidden bg-bg-primary"
-            style={{ gridColumn: `${w.x + 1} / span ${w.w}`, gridRow: `${w.y + 1} / span ${w.h}`, zIndex: i + 1 }}
+      <div ref={area} className="tm-grid min-h-0 flex-1 overflow-y-auto overflow-x-hidden bg-bg-border">
+        {areaW > 0 && (
+          <GridLayout
+            width={areaW}
+            layout={items}
+            gridConfig={{ cols: GRID, rowHeight: rowPx, margin: [GAP, GAP], containerPadding: [0, 0], maxRows: MAX_ROWS }}
+            dragConfig={{ enabled: !locked, handle: ".tm-drag", cancel: "input,select,button,textarea,a,.tm-nodrag", threshold: 4 }}
+            resizeConfig={{ enabled: !locked, handles: ["se", "sw", "e", "w", "s"] }}
+            compactor={verticalCompactor}
+            onLayoutChange={onGrid}
           >
-            <div className="flex items-center gap-1.5 border-b border-bg-border px-2 py-0.5 text-[11px] font-ui">
-              {w.kind !== "account" && w.kind !== "hotkeys" && w.kind !== "calc" && (
-                <GroupDot group={w.group} onChange={(g) => setLayout((l) => patchWidget(l, w.id, { group: g }))} />
-              )}
-              <span className="uppercase tracking-wide text-text-muted">{TITLE[w.kind]}</span>
-              {w.kind === "chart" || isTrading(w) ? (
-                <SymbolField value={w.kind === "chart" ? (w.symbol ?? symbol) : symbol} onCommit={(s) => retargetWidget(w, s)} />
-              ) : null}
-              {w.kind === "chart" &&
-                CHART_INTERVALS.map((iv) => (
-                  <button
-                    key={iv}
-                    type="button"
-                    onClick={() => setLayout((l) => patchWidget(l, w.id, { interval: iv }))}
-                    className={iv === chartInterval(w.interval) ? "rounded bg-bg-secondary px-1 text-text-primary" : "rounded px-1 text-text-muted hover:text-text-primary"}
-                  >
-                    {iv}
-                  </button>
-                ))}
-              <span className="flex-1" />
-              {edit && (
-                <span className="flex gap-0.5 text-text-muted">
-                  {(
-                    [
-                      ["←", { x: -1 }],
-                      ["→", { x: 1 }],
-                      ["↑", { y: -1 }],
-                      ["↓", { y: 1 }],
-                      ["w−", { w: -1 }],
-                      ["w+", { w: 1 }],
-                      ["h−", { h: -1 }],
-                      ["h+", { h: 1 }],
-                    ] as const
-                  ).map(([label, d]) => (
-                    <button key={label} type="button" className={btn} onClick={() => setLayout((l) => nudge(l, w.id, d))}>
-                      {label}
+            {layout.widgets.map((w) => (
+              <section key={w.id} data-widget={w.kind} className="flex min-h-0 min-w-0 flex-col overflow-hidden bg-bg-primary">
+                <div
+                  className={cn(
+                    "tm-drag flex shrink-0 items-center gap-1.5 overflow-hidden whitespace-nowrap border-b border-bg-border bg-bg-secondary px-2 py-0.5 text-[11px] font-ui",
+                    !locked && "cursor-move",
+                  )}
+                >
+                  {w.kind !== "account" && w.kind !== "hotkeys" && w.kind !== "calc" && (
+                    <GroupDot group={w.group} onChange={(g) => setLayout((l) => patchWidget(l, w.id, { group: g }))} />
+                  )}
+                  <span className="uppercase tracking-wide text-text-secondary">{TITLE[w.kind]}</span>
+                  {w.kind === "chart" || isTrading(w) ? (
+                    <SymbolField value={w.kind === "chart" ? (w.symbol ?? symbol) : symbol} onCommit={(s) => retargetWidget(w, s)} />
+                  ) : null}
+                  {w.kind === "chart" &&
+                    CHART_INTERVALS.map((iv) => (
+                      <button
+                        key={iv}
+                        type="button"
+                        onClick={() => setLayout((l) => patchWidget(l, w.id, { interval: iv }))}
+                        className={iv === chartInterval(w.interval) ? "rounded bg-bg-tertiary px-1 text-text-primary" : "rounded px-1 text-text-muted hover:text-text-primary"}
+                      >
+                        {iv}
+                      </button>
+                    ))}
+                  <span className="flex-1" />
+                  {edit && (
+                    <button type="button" aria-label="Remove widget" title="Remove widget" className="rounded px-1 text-text-muted hover:text-sell" onClick={() => setLayout((l) => removeWidget(l, w.id))}>
+                      ✕
                     </button>
-                  ))}
-                  <button type="button" aria-label="Remove widget" className={cn(btn, "text-sell")} onClick={() => setLayout((l) => removeWidget(l, w.id))}>
-                    ✕
-                  </button>
-                </span>
-              )}
-            </div>
-            <div className="min-h-0 flex-1">{body(w, setLayout)}</div>
-          </section>
-        ))}
-      </div>
+                  )}
+                </div>
+                <div className="min-h-0 flex-1">{body(w, setLayout)}</div>
+              </section>
+            ))}
+          </GridLayout>
+        )}
       </div>
     </div>
   );

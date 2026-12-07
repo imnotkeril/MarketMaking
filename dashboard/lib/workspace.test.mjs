@@ -1,7 +1,7 @@
 // Workspace model tests (F2-12). Run: node dashboard/lib/workspace.test.mjs (Node >= 22.6 strips the TS types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { actionFor, addWidget, defaultLayout, followTrading, MAX_CHARTS, MAX_ROWS, rowsOf, retarget, sanitize, sanitizeHotkeys, DEFAULT_HOTKEYS } from "./workspace.ts";
+import { actionFor, addWidget, applyGeometry, defaultLayout, followTrading, MAX_CHARTS, MAX_ROWS, rowsOf, retarget, sanitize, sanitizeHotkeys, DEFAULT_HOTKEYS } from "./workspace.ts";
 
 test("retarget moves every chart of the link group and reports the trading link", () => {
   const l = defaultLayout("BTCUSDT");
@@ -42,7 +42,8 @@ test("sanitize drops junk, caps charts, clamps into the grid", () => {
   const s = sanitize(raw, "BTCUSDT");
   assert.equal(s.widgets.filter((w) => w.kind === "chart").length, MAX_CHARTS);
   const lad = s.widgets[0];
-  assert.deepEqual([lad.x, lad.w, lad.h, lad.group], [7, 5, MAX_ROWS, null]);
+  // no "v": a v1 (12 x 12) layout, scaled x2 into the 24 grid
+  assert.deepEqual([lad.x, lad.w, lad.h, lad.group], [14, 10, MAX_ROWS, null]);
   assert.equal(s.widgets[1].symbol, "BTCUSDT");
   assert.equal(sanitize("x", "BTCUSDT"), null);
   let l = defaultLayout("BTCUSDT");
@@ -82,11 +83,21 @@ test("hotkey remap onto a taken key: unbound stays unbound (R-01)", () => {
 });
 
 test("overlapping widgets are moved to a free spot; a full screen grows rows below", () => {
-  const l = defaultLayout("BTCUSDT"); // fills the 12 x 12 screen
-  const s = sanitize({ widgets: [...l.widgets, { id: "k", kind: "calc", x: 8, y: 6, w: 4, h: 4 }] }, "BTCUSDT");
+  const l = defaultLayout("BTCUSDT"); // fills the 24 x 24 screen
+  const s = sanitize({ v: 2, widgets: [...l.widgets, { id: "k", kind: "calc", x: 16, y: 12, w: 8, h: 8 }] }, "BTCUSDT");
   const k = s.widgets.find((w) => w.id === "k");
-  assert.deepEqual([k.x, k.y], [0, 12]);
-  assert.equal(rowsOf(s), 16);
+  assert.deepEqual([k.x, k.y], [0, 24]);
+  assert.equal(rowsOf(s), 32);
   const added = addWidget(l, "tape", "BTCUSDT").widgets.at(-1);
-  assert.equal(added.y, 12);
+  assert.equal(added.y, 24);
+});
+
+test("v1 layouts scale x2; applyGeometry clamps and keeps identity when unchanged", () => {
+  const v1 = sanitize({ v: 1, widgets: [{ id: "a", kind: "tape", x: 3, y: 2, w: 2, h: 5 }] }, "BTCUSDT");
+  assert.deepEqual([v1.v, v1.widgets[0].x, v1.widgets[0].y, v1.widgets[0].w, v1.widgets[0].h], [2, 6, 4, 4, 10]);
+  const l = defaultLayout("BTCUSDT");
+  assert.equal(applyGeometry(l, l.widgets.map((w) => ({ i: w.id, x: w.x, y: w.y, w: w.w, h: w.h }))), l);
+  const m = applyGeometry(l, [{ i: "tape", x: 30, y: 0, w: 1, h: 2 }]);
+  const t = m.widgets.find((w) => w.id === "tape");
+  assert.deepEqual([t.x, t.w, t.h], [22, 2, 3]);
 });
