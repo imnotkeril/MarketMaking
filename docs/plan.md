@@ -662,7 +662,7 @@ Scope (owner, 2026-12-07): perps Binance USD-M, Bybit linear, OKX swap; spot Gat
 Process: new binary `platform` (BLUEPRINT ADR-P9) on 127.0.0.1:8085, own compose service; existing containers untouched.
 Schema = migration 021, applied idempotently by the binary (pattern of 018-020). Paper / public data only: no keys.
 
-- [ ] F1-00 · BE+FE · Daily-loss gauge basis. Finding (2026-12-07): the risk engine is right (equity incl. fees vs
+- [x] F1-00 (code + test done; NOT deployed: ships with the next bot + dashboard rebuild) · BE+FE · Daily-loss gauge basis. Finding (2026-12-07): the risk engine is right (equity incl. fees vs
   day-start equity; ETH bot halted 2026-12-06 22:23 UTC at loss 303.84 > 300); the Live page gauge divides the RUN net
   P&L (`pnl.net`) by the daily limit, so it showed 110 % while the daily window was under the limit. Fix: publish
   `daily_pnl` (risk manager window) in `PnLState` and use it in `InventoryRisk.tsx`. Deploy with the next bot rebuild.

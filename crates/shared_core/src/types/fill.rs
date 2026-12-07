@@ -92,6 +92,12 @@ pub struct PnLState {
     pub spread_capture: Decimal,
     pub inventory_risk: Decimal,
     pub adverse_selection: Decimal,
+    /// P&L of the risk manager's daily window (equity incl. fees vs the
+    /// day-start equity): the number the daily-loss limit checks. `net`
+    /// above is the RUN P&L and must not be compared with the daily limit.
+    /// `None` from the bare P&L account (no equity context).
+    #[serde(default)]
+    pub daily_pnl: Option<Decimal>,
     pub timestamp: DateTime<Utc>,
 }
 

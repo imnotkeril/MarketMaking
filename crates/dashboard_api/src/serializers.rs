@@ -218,6 +218,8 @@ pub struct PnlDto {
     pub spread_capture: f64,
     pub inventory_risk: f64,
     pub adverse_selection: f64,
+    /// Risk-manager daily window P&L (what the daily-loss limit checks).
+    pub daily_pnl: Option<f64>,
     pub equity_curve: Vec<SeriesPointDto>,
     pub timestamp: String,
 }
@@ -504,6 +506,7 @@ pub fn pnl_dto(state: &PnLState, equity_curve: Vec<SeriesPointDto>) -> PnlDto {
         spread_capture: to_f64(state.spread_capture),
         inventory_risk: to_f64(state.inventory_risk),
         adverse_selection: to_f64(state.adverse_selection),
+        daily_pnl: state.daily_pnl.map(to_f64),
         equity_curve,
         timestamp: state.timestamp.to_rfc3339(),
     }

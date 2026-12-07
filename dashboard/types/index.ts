@@ -237,6 +237,8 @@ export interface PnLState {
   spread_capture: number;
   inventory_risk: number;
   adverse_selection: number;
+  /** Risk-manager daily window P&L (equity incl. fees vs day start): what the daily-loss limit checks. Absent from older bots. */
+  daily_pnl?: number | null;
   equity_curve: EquityPoint[]; // recent window for Panel 1.6 chart
   timestamp: string;
 }

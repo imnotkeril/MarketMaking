@@ -396,8 +396,10 @@ impl RiskManager {
     /// the latest mid price.
     #[must_use]
     pub fn pnl_snapshot(&self, mid_price: Decimal) -> shared_core::types::PnLState {
-        self.pnl
-            .snapshot(self.position.net_base(), self.position.avg_entry(), mid_price, Utc::now())
+        shared_core::types::PnLState {
+            daily_pnl: Some(self.daily_pnl(mid_price)),
+            ..self.pnl.snapshot(self.position.net_base(), self.position.avg_entry(), mid_price, Utc::now())
+        }
     }
 
     /// Total account equity = `capital + net_usd + net_base * mark` (capital,
@@ -815,6 +817,22 @@ mod tests {
         // Position survives the rollover.
         mgr.on_fill(&fill_at(Side::Buy, dec!(1), dec!(1990)), dec!(1990));
         assert_eq!(mgr.position_snapshot().net_eth, dec!(1));
+    }
+
+    #[test]
+    fn should_publish_the_daily_window_pnl_not_the_run_pnl() {
+        let (mut mgr, now) = manager_with_clock();
+        mgr.on_fill(&Fill { fee: dec!(2), ..fill_at(Side::Buy, dec!(1), dec!(2000)) }, dec!(2000));
+        let pnl = mgr.pnl_snapshot(dec!(1990));
+        // -10 mark-to-market and -2 fee against the day-start equity.
+        assert_eq!(pnl.daily_pnl, Some(dec!(-12)));
+        assert_eq!(pnl.daily_pnl, Some(mgr.daily_pnl(dec!(1990))));
+        advance(&now, 2);
+        let _ = mgr.update_drawdown(dec!(1990));
+        let pnl = mgr.pnl_snapshot(dec!(1980));
+        // New day: the window restarts at the carried equity, the run P&L does not.
+        assert_eq!(pnl.daily_pnl, Some(mgr.daily_pnl(dec!(1980))));
+        assert_ne!(pnl.daily_pnl, Some(pnl.net));
     }
 
     #[test]
