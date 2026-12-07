@@ -1282,6 +1282,13 @@ export interface TmUnlock {
   expires_at: number;
 }
 
+/** Saved terminal setting (F2-12): named layout or per-symbol settings; `body` is UI-owned JSON. */
+export interface TmSetting<B = unknown> {
+  name: string;
+  body: B;
+  updated_at: number;
+}
+
 export type TmWsMessage =
   | { type: "tm_book"; data: TmBook } // per book update (~10 Hz)
   | { type: "tm_depth"; data: TmDepth } // deep book, delta frames <= 20 Hz

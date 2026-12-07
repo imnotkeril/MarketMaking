@@ -18,6 +18,8 @@
 //! - `POST /api/tm/order {trade_token, client_id, symbol, side, qty, kind, price?, trigger?, tif?, reduce_only?}`
 //! - `POST /api/tm/reverse {trade_token, symbol, client_id}`
 //! - `POST /api/tm/{cancel {client_id}, cancel_all {symbol?}, close {symbol, client_id}}`
+//! - `GET /api/tm/layouts`, `POST /api/tm/layouts {name, body}`, `POST /api/tm/layouts/delete {name}` (F2-12)
+//! - `GET /api/tm/symbol_settings?symbol=`, `POST /api/tm/symbol_settings {symbol, body}` (F2-12, JWT only)
 //! - `GET /ws?token=`: msgpack `tm_book`, `tm_trades`, `tm_market`, `tm_account`, `tm_exec`
 
 use std::collections::VecDeque;
@@ -45,7 +47,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use crate::auth::{self, Claims};
-use crate::serializers::{TmAccountDto, TmFillDto, TmClustersDto, TmFootprintDto, TmInstrumentDto, TmKlineDto, TmOrderDto, TmOrderResultDto, TmProfileDto, TmUnlockDto, TmWsOut};
+use crate::serializers::{TmAccountDto, TmSettingDto, TmFillDto, TmClustersDto, TmFootprintDto, TmInstrumentDto, TmKlineDto, TmOrderDto, TmOrderResultDto, TmProfileDto, TmUnlockDto, TmWsOut};
 use crate::{check_host_origin, cors_layer, rest_handlers, ws_handler, ApiConfig};
 
 const TRADE_SUBJECT: &str = "trade";
@@ -117,6 +119,31 @@ pub struct ClusterQuery {
 /// Runs a cluster search; lives in `bot_core`.
 pub type ClustersFn = Arc<dyn Fn(ClusterQuery) -> BoxFut<TmClustersDto> + Send + Sync>;
 
+/// Saved-settings operation (F2-12); runs in `bot_core` against `tm_layouts` / `tm_symbol_settings`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SettingsOp {
+    Layouts,
+    PutLayout { name: String, body: serde_json::Value },
+    DeleteLayout { name: String },
+    /// `Ok(vec![])` when the symbol has no saved settings.
+    Symbol { symbol: String },
+    PutSymbol { symbol: String, body: serde_json::Value },
+}
+
+/// Runs a settings operation; returns the rows it read (empty for writes).
+pub type SettingsFn = Arc<dyn Fn(SettingsOp) -> BoxFut<Vec<TmSettingDto>> + Send + Sync>;
+
+/// Largest settings body (serialized JSON bytes).
+pub const SETTINGS_MAX_BYTES: usize = 64 * 1024;
+
+/// `true` for a layout name: 1-40 chars of letters, digits, space, `_-.`.
+#[must_use]
+pub fn valid_layout_name(name: &str) -> bool {
+    (1..=40).contains(&name.chars().count())
+        && name.trim() == name
+        && name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.'))
+}
+
 /// Longest order-flow window.
 pub const FLOW_MAX_MINUTES: i64 = 360;
 
@@ -144,6 +171,8 @@ pub struct TmApiDeps {
     pub profile: Option<ProfileFn>,
     /// `None`: clusters endpoint answers 503.
     pub clusters: Option<ClustersFn>,
+    /// `None`: layout / symbol-settings endpoints answer 503.
+    pub settings: Option<SettingsFn>,
 }
 
 /// Encodes a WS message as the dashboard decodes it (named msgpack map).
@@ -386,6 +415,94 @@ async fn clusters(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Query(
     run_flow(f(q)).await
 }
 
+async fn run_settings(deps: &TmApiDeps, op: SettingsOp) -> Response {
+    let Some(f) = deps.settings.clone() else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+    match f(op).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => {
+            warn!(error = %e, "terminal settings failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": "settings store failed" }))).into_response()
+        }
+    }
+}
+
+fn body_ok(body: &serde_json::Value) -> bool {
+    body.is_object() && serde_json::to_vec(body).is_ok_and(|b| b.len() <= SETTINGS_MAX_BYTES)
+}
+
+async fn layouts(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap) -> Response {
+    if let Err(s) = require_jwt(&deps, &headers) {
+        return s.into_response();
+    }
+    run_settings(&deps, SettingsOp::Layouts).await
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LayoutBody {
+    pub name: String,
+    #[serde(default)]
+    pub body: serde_json::Value,
+}
+
+async fn put_layout(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b): Json<LayoutBody>) -> Response {
+    if let Err(s) = require_jwt(&deps, &headers) {
+        return s.into_response();
+    }
+    if !valid_layout_name(&b.name) {
+        return bad("name: 1-40 letters, digits, space, _-.");
+    }
+    if !body_ok(&b.body) {
+        return bad("body: a JSON object up to 64 KiB");
+    }
+    run_settings(&deps, SettingsOp::PutLayout { name: b.name, body: b.body }).await
+}
+
+async fn delete_layout(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b): Json<LayoutBody>) -> Response {
+    if let Err(s) = require_jwt(&deps, &headers) {
+        return s.into_response();
+    }
+    if !valid_layout_name(&b.name) {
+        return bad("name: 1-40 letters, digits, space, _-.");
+    }
+    run_settings(&deps, SettingsOp::DeleteLayout { name: b.name }).await
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SymbolQuery {
+    pub symbol: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SymbolSettingsBody {
+    pub symbol: String,
+    #[serde(default)]
+    pub body: serde_json::Value,
+}
+
+fn known_symbol(deps: &TmApiDeps, symbol: &str) -> Option<String> {
+    let s = symbol.to_ascii_uppercase();
+    deps.instruments.iter().any(|i| i.symbol == s).then_some(s)
+}
+
+async fn symbol_settings(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Query(q): Query<SymbolQuery>) -> Response {
+    if let Err(s) = require_jwt(&deps, &headers) {
+        return s.into_response();
+    }
+    let Some(symbol) = known_symbol(&deps, &q.symbol) else { return bad("unknown symbol") };
+    run_settings(&deps, SettingsOp::Symbol { symbol }).await
+}
+
+async fn put_symbol_settings(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b): Json<SymbolSettingsBody>) -> Response {
+    if let Err(s) = require_jwt(&deps, &headers) {
+        return s.into_response();
+    }
+    let Some(symbol) = known_symbol(&deps, &b.symbol) else { return bad("unknown symbol") };
+    if !body_ok(&b.body) {
+        return bad("body: a JSON object up to 64 KiB");
+    }
+    run_settings(&deps, SettingsOp::PutSymbol { symbol, body: b.body }).await
+}
+
 #[derive(Debug, Deserialize)]
 pub struct WatchBody {
     pub symbol: String,
@@ -608,6 +725,9 @@ pub fn router(deps: Arc<TmApiDeps>) -> Router {
         .route("/api/tm/footprint", get(footprint))
         .route("/api/tm/profile", get(profile))
         .route("/api/tm/clusters", get(clusters))
+        .route("/api/tm/layouts", get(layouts).post(put_layout))
+        .route("/api/tm/layouts/delete", post(delete_layout))
+        .route("/api/tm/symbol_settings", get(symbol_settings).post(put_symbol_settings))
         .route("/api/tm/watch", post(watch_symbol))
         .route("/api/tm/unlock", post(unlock))
         .route("/api/tm/order", post(order))
@@ -693,6 +813,35 @@ mod tests {
             clusters: Some(Arc::new(|q: ClusterQuery| {
                 Box::pin(async move { Ok(TmClustersDto { symbol: q.symbol, bar: q.bar, days: q.days, top: q.top, ..TmClustersDto::default() }) })
             })),
+            settings: Some(fake_settings()),
+        })
+    }
+
+    /// In-memory settings store keyed by `l:<name>` / `s:<symbol>`.
+    fn fake_settings() -> SettingsFn {
+        let rows: Arc<Mutex<std::collections::BTreeMap<String, serde_json::Value>>> = Arc::default();
+        Arc::new(move |op: SettingsOp| {
+            let rows = Arc::clone(&rows);
+            Box::pin(async move {
+                let mut m = rows.lock().expect("lock");
+                let row = |k: &str, v: &serde_json::Value| TmSettingDto { name: k[2..].to_owned(), body: v.clone(), updated_at: 0 };
+                Ok(match op {
+                    SettingsOp::Layouts => m.iter().filter(|(k, _)| k.starts_with("l:")).map(|(k, v)| row(k, v)).collect(),
+                    SettingsOp::PutLayout { name, body } => {
+                        m.insert(format!("l:{name}"), body);
+                        Vec::new()
+                    }
+                    SettingsOp::DeleteLayout { name } => {
+                        m.remove(&format!("l:{name}"));
+                        Vec::new()
+                    }
+                    SettingsOp::Symbol { symbol } => m.get(&format!("s:{symbol}")).map(|v| row(&format!("s:{symbol}"), v)).into_iter().collect(),
+                    SettingsOp::PutSymbol { symbol, body } => {
+                        m.insert(format!("s:{symbol}"), body);
+                        Vec::new()
+                    }
+                })
+            })
         })
     }
 
@@ -810,6 +959,40 @@ mod tests {
             let uri = format!("/api/tm/clusters?symbol=BTCUSDT&{bad}");
             assert_eq!(call(&d, req(Method::GET, &uri, Some(&j), None)).await.0, StatusCode::BAD_REQUEST, "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn layouts_and_symbol_settings_round_trip() {
+        let d = deps();
+        let t = jwt();
+        let (s, _) = call(&d, req(Method::GET, "/api/tm/layouts", None, None)).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let body = serde_json::json!({ "cols": 3, "widgets": [{ "id": "w1", "kind": "chart" }] });
+        let (s, _) = call(&d, req(Method::POST, "/api/tm/layouts", Some(&t), Some(serde_json::json!({ "name": "Scalp 1", "body": body })))).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, v) = call(&d, req(Method::GET, "/api/tm/layouts", Some(&t), None)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v[0]["name"], "Scalp 1");
+        assert_eq!(v[0]["body"], body);
+        for bad in [serde_json::json!({ "name": "", "body": {} }), serde_json::json!({ "name": "x/y", "body": {} }), serde_json::json!({ "name": "ok", "body": [1] })] {
+            let (s, _) = call(&d, req(Method::POST, "/api/tm/layouts", Some(&t), Some(bad))).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST);
+        }
+        let huge = serde_json::json!({ "name": "big", "body": { "x": "a".repeat(SETTINGS_MAX_BYTES) } });
+        let (s, _) = call(&d, req(Method::POST, "/api/tm/layouts", Some(&t), Some(huge))).await;
+        assert_ne!(s, StatusCode::OK);
+        let (s, _) = call(&d, req(Method::POST, "/api/tm/layouts/delete", Some(&t), Some(serde_json::json!({ "name": "Scalp 1" })))).await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, v) = call(&d, req(Method::GET, "/api/tm/layouts", Some(&t), None)).await;
+        assert_eq!(v, serde_json::json!([]));
+
+        let (s, _) = call(&d, req(Method::GET, "/api/tm/symbol_settings?symbol=NOPE", Some(&t), None)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let sb = serde_json::json!({ "stepMult": 5, "presets": [1, 2, 3, 4, 5] });
+        let (s, _) = call(&d, req(Method::POST, "/api/tm/symbol_settings", Some(&t), Some(serde_json::json!({ "symbol": "btcusdt", "body": sb })))).await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, v) = call(&d, req(Method::GET, "/api/tm/symbol_settings?symbol=BTCUSDT", Some(&t), None)).await;
+        assert_eq!(v[0]["body"], sb);
     }
 
     #[tokio::test]

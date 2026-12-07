@@ -37,12 +37,33 @@ function volColor(k: TmKline): string {
   return k.c >= k.o ? "rgba(61,220,132,0.35)" : "rgba(255,92,92,0.35)";
 }
 
-export function CandleChart() {
-  const symbol = useTmStore((s) => s.symbol);
+/** Interval of a chart widget; unknown values fall back to M1. */
+export function chartInterval(v: string | undefined): Interval {
+  return CHART_INTERVALS.includes(v as Interval) ? (v as Interval) : "1m";
+}
+
+/** Polls the last klines of a symbol the feed does not stream (linked chart on another symbol). */
+const POLL_MS = 5_000;
+
+interface ChartProps {
+  /** Default: the feed's trading symbol. */
+  symbol?: string;
+  /** Controlled interval (workspace widget); default: local state in localStorage. */
+  interval?: string;
+  onInterval?: (v: Interval) => void;
+  /** Hide the built-in header (the workspace frame draws its own). */
+  bare?: boolean;
+}
+
+export function CandleChart(props: ChartProps = {}) {
+  const tradingSymbol = useTmStore((s) => s.symbol);
+  const symbol = props.symbol ?? tradingSymbol;
+  const live = symbol === tradingSymbol;
   const instruments = useTmStore((s) => s.instruments);
   const fills = useTmStore((s) => s.fills);
   const account = useTmStore((s) => s.account);
-  const [interval, setIntervalState] = useState<Interval>("1m");
+  const [ownInterval, setIntervalState] = useState<Interval>("1m");
+  const interval = props.interval === undefined ? ownInterval : chartInterval(props.interval);
   const [status, setStatus] = useState<string>("loading");
 
   const box = useRef<HTMLDivElement>(null);
@@ -55,15 +76,20 @@ export function CandleChart() {
   const last = useRef<TmKline | null>(null);
 
   useEffect(() => {
+    if (props.interval !== undefined) return;
     try {
       const v = window.localStorage.getItem(INTERVAL_KEY) as Interval | null;
       if (v && CHART_INTERVALS.includes(v)) setIntervalState(v);
     } catch {
       /* default */
     }
-  }, []);
+  }, [props.interval]);
 
   const setInterval = (v: Interval) => {
+    if (props.onInterval) {
+      props.onInterval(v);
+      return;
+    }
     try {
       window.localStorage.setItem(INTERVAL_KEY, v);
     } catch {
@@ -136,8 +162,27 @@ export function CandleChart() {
       chartRef.current?.timeScale().scrollToRealTime();
       setStatus("");
     });
+    const draw = () => {
+      const k = last.current;
+      if (!k || !candles.current || !volume.current) return;
+      candles.current.update({ time: sec(k.t), open: k.o, high: k.h, low: k.l, close: k.c });
+      volume.current.update({ time: sec(k.t), value: k.v, color: volColor(k) });
+    };
+    // Not the streamed symbol: refresh the last two bars from REST.
+    const poll = live
+      ? undefined
+      : window.setInterval(() => {
+          void loadKlines(symbol, interval, 2).then((ks) => {
+            if (!alive || !ks || !last.current) return;
+            for (const k of ks) {
+              if (k.t < last.current.t) continue;
+              last.current = { ...k };
+              draw();
+            }
+          });
+        }, POLL_MS);
     const off = onTrades((sym, trades) => {
-      if (sym !== symbol || !candles.current || !volume.current) return;
+      if (!live || sym !== symbol || !candles.current || !volume.current) return;
       for (const t of trades) {
         const bar = last.current;
         if (!bar || t.liq) continue;
@@ -146,16 +191,14 @@ export function CandleChart() {
         if (open > bar.t) last.current = { t: open, o: t.price, h: t.price, l: t.price, c: t.price, v: t.qty };
         else last.current = { ...bar, h: Math.max(bar.h, t.price), l: Math.min(bar.l, t.price), c: t.price, v: bar.v + t.qty };
       }
-      const k = last.current;
-      if (!k) return;
-      candles.current.update({ time: sec(k.t), open: k.o, high: k.h, low: k.l, close: k.c });
-      volume.current.update({ time: sec(k.t), value: k.v, color: volColor(k) });
+      draw();
     });
     return () => {
       alive = false;
       off();
+      if (poll !== undefined) window.clearInterval(poll);
     };
-  }, [symbol, interval]);
+  }, [symbol, interval, live]);
 
   // Own fills as markers (at the bar they fell into).
   useEffect(() => {
@@ -209,8 +252,9 @@ export function CandleChart() {
   }, [account, symbol]);
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <div className="flex items-center gap-1 border-b border-bg-border px-2 py-1 text-xs font-ui">
+    <div className="relative flex h-full min-h-0 flex-col">
+      {props.bare && status && <span className="absolute right-2 top-1 z-10 text-xs text-text-muted">{status}</span>}
+      <div className={props.bare ? "hidden" : "flex items-center gap-1 border-b border-bg-border px-2 py-1 text-xs font-ui"}>
         <span className="uppercase tracking-wide text-text-muted">Chart · {symbol}</span>
         <span className="flex-1" />
         {status && <span className="text-text-muted">{status}</span>}

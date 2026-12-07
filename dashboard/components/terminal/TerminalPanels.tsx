@@ -19,6 +19,7 @@ import {
   useTmStore,
 } from "@/lib/tmApi";
 import { cn, pnlColor } from "@/lib/utils";
+import { DEFAULT_HOTKEYS, HOTKEY_ACTIONS, sanitizeHotkeys, type HotkeyAction } from "@/lib/workspace";
 
 /** Ladder steps the server aggregates the deep book at (F2-06). */
 const STEPS = [1, 5, 10, 50];
@@ -369,12 +370,51 @@ export function OrdersPanel() {
   );
 }
 
-/** Hotkey legend. */
+const keyLabel = (k: string) => (k === " " ? "Space" : k === "" ? "–" : k.toUpperCase());
+
+/** Hotkey map (F2-12): legend, click a key then press the new one; saved with the symbol settings. */
 export function HotkeyHelp() {
+  const hotkeys = useTmStore((s) => s.hotkeys);
+  const setHotkeys = useTmStore((s) => s.setHotkeys);
+  const [wait, setWait] = useState<HotkeyAction | null>(null);
+  const capture = (e: React.KeyboardEvent, a: HotkeyAction) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === "Escape") return setWait(null);
+    const k = e.key.toLowerCase();
+    if (/^[1-5]$/.test(k) || e.ctrlKey || e.metaKey || e.altKey) return;
+    // a key moved here is taken off the action that had it
+    const next = { ...hotkeys };
+    for (const [b] of HOTKEY_ACTIONS) if (next[b] === k) next[b] = "";
+    next[a] = k;
+    setHotkeys(sanitizeHotkeys(next));
+    setWait(null);
+  };
   return (
-    <div className="px-2 py-1 text-text-muted font-data text-xs leading-5">
-      A buy@bid · S sell@ask · T buy mkt · Y sell mkt · R reverse · D close · Space cancel all · V stop at cursor · 1-5 size · +/− step · C center ·
-      click: L buy / R sell limit, shift = stop, orders column = cancel
+    <div className="h-full overflow-auto px-2 py-1 font-data text-xs leading-5 text-text-muted">
+      <div className="flex flex-wrap gap-x-3">
+        {HOTKEY_ACTIONS.map(([a, label]) => (
+          <span key={a} className="whitespace-nowrap">
+            <button
+              type="button"
+              title="Click, then press the new key (Esc: keep)"
+              onClick={() => setWait(a)}
+              onKeyDown={(e) => wait === a && capture(e, a)}
+              onBlur={() => wait === a && setWait(null)}
+              className={cn("min-w-[2.2em] rounded border px-1", wait === a ? "border-accent text-text-primary" : "border-bg-border text-text-primary")}
+            >
+              {wait === a ? "…" : keyLabel(hotkeys[a])}
+            </button>{" "}
+            {label}
+          </span>
+        ))}
+      </div>
+      <div>
+        1-5 size · click: L buy / R sell limit, shift = stop, orders column = cancel ·{" "}
+        <button type="button" className="underline hover:text-text-primary" onClick={() => setHotkeys(DEFAULT_HOTKEYS)}>
+          CScalp defaults
+        </button>
+      </div>
     </div>
   );
 }

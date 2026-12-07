@@ -13,6 +13,7 @@ import { useEffect } from "react";
 import { decode } from "@msgpack/msgpack";
 import { create } from "zustand";
 import { useAuthStore } from "@/stores/authStore";
+import { DEFAULT_HOTKEYS, sanitizeHotkeys, type HotkeyMap, type Layout } from "@/lib/workspace";
 import type {
   TmAccount,
   TmBook,
@@ -29,6 +30,7 @@ import type {
   TmOrderKind,
   TmOrderResult,
   TmProfile,
+  TmSetting,
   TmSide,
   TmTif,
   TmTrade,
@@ -41,6 +43,7 @@ export const TM_WS = process.env.NEXT_PUBLIC_TM_WS_URL ?? "ws://localhost:8086/w
 
 const RECONNECT_MS = 3_000;
 const WATCH_EVERY_MS = 60_000;
+const SETTINGS_SAVE_MS = 800;
 const TAPE_MAX = 3000;
 const EXEC_MAX = 100;
 const TOKEN_KEY = "mm_tm_trade_token";
@@ -178,6 +181,9 @@ interface TmStore {
   preset: number;
   /** Ladder price step as a multiple of the tick. */
   stepMult: number;
+  hotkeys: HotkeyMap;
+  /** Symbol whose saved settings are loaded (F2-12); edits save only after the load. */
+  settingsFor: string | null;
   message: { text: string; tone: "ok" | "err" } | null;
   /** Last submitted order: its status line follows `tm_exec` for this client id. */
   pending: { clientId: string; text: string } | null;
@@ -186,6 +192,7 @@ interface TmStore {
   setPresets: (p: number[]) => void;
   setStepMult: (m: number) => void;
   setDensCfg: (c: DensCfg) => void;
+  setHotkeys: (m: HotkeyMap) => void;
   say: (text: string, tone: "ok" | "err") => void;
 }
 
@@ -209,6 +216,8 @@ export const useTmStore = create<TmStore>((set) => ({
   presets: DEFAULT_PRESETS,
   preset: 0,
   stepMult: 1,
+  hotkeys: DEFAULT_HOTKEYS,
+  settingsFor: null,
   message: null,
   pending: null,
   setSymbol: (s) => {
@@ -217,7 +226,7 @@ export const useTmStore = create<TmStore>((set) => ({
     } catch {
       /* ignore */
     }
-    set({ symbol: s, book: null, depth: null, tape: [], market: null, stepMult: 1, density: null, icebergs: [], vap: null, clusters: null, densCfg: readDens(s) });
+    set({ symbol: s, book: null, depth: null, tape: [], market: null, stepMult: 1, density: null, icebergs: [], vap: null, clusters: null, densCfg: readDens(s), settingsFor: null });
   },
   setPreset: (i) => set({ preset: i }),
   setPresets: (p) => {
@@ -238,8 +247,64 @@ export const useTmStore = create<TmStore>((set) => ({
       }
       return { densCfg: c };
     }),
+  setHotkeys: (m) => set({ hotkeys: m }),
   say: (text, tone) => set({ message: { text, tone } }),
 }));
+
+/** Per-symbol terminal settings stored server-side (F2-12, `tm_symbol_settings`). */
+export interface SymbolSettings {
+  stepMult: number;
+  dens: DensCfg;
+  presets: number[];
+  hotkeys: HotkeyMap;
+}
+
+function currentSettings(): SymbolSettings {
+  const s = useTmStore.getState();
+  return { stepMult: s.stepMult, dens: s.densCfg, presets: s.presets, hotkeys: s.hotkeys };
+}
+
+/** Loads the symbol's saved settings; a symbol without a row keeps presets / hotkeys and its local densities. */
+async function loadSymbolSettings(symbol: string): Promise<void> {
+  const r = await call<TmSetting<Partial<SymbolSettings>>[]>("GET", `/api/tm/symbol_settings?symbol=${encodeURIComponent(symbol)}`);
+  const st = useTmStore.getState();
+  if (st.symbol !== symbol || r.status !== 200 || !r.data) return; // unreachable: stay on local values, do not save
+  const b = r.data[0]?.body ?? {};
+  const presets = Array.isArray(b.presets) && b.presets.length === 5 && b.presets.every((x) => typeof x === "number" && x > 0) ? b.presets : st.presets;
+  useTmStore.setState({
+    stepMult: typeof b.stepMult === "number" && b.stepMult >= 1 ? b.stepMult : st.stepMult,
+    densCfg: b.dens ? { ...DEFAULT_DENS, ...b.dens } : st.densCfg,
+    presets,
+    hotkeys: b.hotkeys ? sanitizeHotkeys(b.hotkeys) : st.hotkeys,
+    settingsFor: symbol,
+  });
+}
+
+let saveTimer: number | undefined;
+function scheduleSettingsSave(): void {
+  window.clearTimeout(saveTimer);
+  saveTimer = window.setTimeout(() => {
+    const st = useTmStore.getState();
+    if (st.settingsFor !== st.symbol) return;
+    void call("POST", "/api/tm/symbol_settings", { symbol: st.symbol, body: currentSettings() });
+  }, SETTINGS_SAVE_MS);
+}
+
+/** Saved layouts, most recently changed first. `null` when the terminal is unreachable. */
+export async function loadLayouts(): Promise<TmSetting<Layout>[] | null> {
+  const r = await call<TmSetting<Layout>[]>("GET", "/api/tm/layouts");
+  return r.status === 200 && r.data ? r.data : null;
+}
+
+export async function saveLayout(name: string, layout: Layout): Promise<boolean> {
+  const r = await call("POST", "/api/tm/layouts", { name, body: layout });
+  return r.status === 200;
+}
+
+export async function deleteLayout(name: string): Promise<boolean> {
+  const r = await call("POST", "/api/tm/layouts/delete", { name });
+  return r.status === 200;
+}
 
 function token(): string | null {
   return useAuthStore.getState().token;
@@ -501,6 +566,20 @@ export function useTmFeed(): void {
     void call<TmInstrument[]>("GET", "/api/tm/instruments").then((r) => r.data && useTmStore.setState({ instruments: r.data }));
     void loadFills();
   }, [jwt]);
+
+  // Saved per-symbol settings: load on symbol change, save edits (debounced).
+  useEffect(() => {
+    if (!jwt) return;
+    void loadSymbolSettings(symbol);
+  }, [jwt, symbol]);
+  useEffect(
+    () =>
+      useTmStore.subscribe((s, p) => {
+        if (s.settingsFor === null || s.settingsFor !== s.symbol || p.settingsFor !== s.settingsFor) return;
+        if (s.stepMult !== p.stepMult || s.densCfg !== p.densCfg || s.presets !== p.presets || s.hotkeys !== p.hotkeys) scheduleSettingsSave();
+      }),
+    [],
+  );
 
   // Watch heartbeat for the selected symbol.
   useEffect(() => {

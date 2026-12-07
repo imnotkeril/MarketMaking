@@ -845,7 +845,7 @@ Decisions (F2-00, recorded in BLUEPRINT ADR-P7 addendum):
   check: known-answer percentile test; browser marks match the list
 
 ### Slice C - workspace and discipline
-- [ ] F2-12 · FE+BE · Linked M1/M5/H1 charts + saved layouts: grid workspace (ladder, tape, footprint, 1-6 charts),
+- [x] F2-12 (router test + 6 node tests on lib/workspace.ts; live: tm_layouts/tm_symbol_settings rows, red group retargets 3 charts + ladder/tape/footprint, layout + intervals survive reload and a fresh browser) · FE+BE · Linked M1/M5/H1 charts + saved layouts: grid workspace (ladder, tape, footprint, 1-6 charts),
   color link groups (changing the symbol in one widget retargets its group), named layouts and per-symbol settings
   (ladder step, thresholds, size presets, hotkey map) stored server-side (`tm_layouts`, `tm_symbol_settings`).
   owner: frontend-dev · model: sonnet · tier B · depends: F2-05, F2-09

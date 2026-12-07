@@ -74,3 +74,21 @@ CREATE TABLE IF NOT EXISTS tm_events (
     detail      JSONB       NOT NULL
 );
 CREATE INDEX IF NOT EXISTS tm_events_account_ts ON tm_events (account, ts);
+
+-- F2-12 workspace: named grid layouts and per-symbol terminal settings (ladder step, densities, size presets, hotkeys).
+-- Bodies are UI-owned JSON objects (validated and size-capped by the API).
+CREATE TABLE IF NOT EXISTS tm_layouts (
+    account     TEXT        NOT NULL,
+    name        TEXT        NOT NULL,
+    body        JSONB       NOT NULL,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (account, name)
+);
+
+CREATE TABLE IF NOT EXISTS tm_symbol_settings (
+    account     TEXT        NOT NULL,
+    symbol      TEXT        NOT NULL,
+    body        JSONB       NOT NULL,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (account, symbol)
+);

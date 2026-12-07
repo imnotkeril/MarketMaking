@@ -1602,6 +1602,17 @@ pub struct TmUnlockDto {
     pub expires_at: i64,
 }
 
+/// A saved terminal setting (F2-12): a named grid layout or a per-symbol settings body.
+/// `body` is the UI's own JSON object, stored as-is (`tm_layouts` / `tm_symbol_settings`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmSettingDto {
+    /// Layout name or symbol.
+    pub name: String,
+    pub body: serde_json::Value,
+    /// ms since epoch.
+    pub updated_at: i64,
+}
+
 /// `terminal` WS message union, `{ "type": "tm_book", "data": ... }`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]

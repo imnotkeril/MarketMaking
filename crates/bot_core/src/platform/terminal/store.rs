@@ -391,6 +391,100 @@ pub async fn fills(pool: &PgPool, account: &str, from: DateTime<Utc>, limit: i64
         .collect()
 }
 
+/// Most named layouts per account.
+pub const MAX_LAYOUTS: i64 = 50;
+
+fn setting_row(r: &sqlx::postgres::PgRow) -> Result<dashboard_api::serializers::TmSettingDto, sqlx::Error> {
+    let body: String = r.try_get("body")?;
+    let at: DateTime<Utc> = r.try_get("updated_at")?;
+    Ok(dashboard_api::serializers::TmSettingDto {
+        name: r.try_get("name")?,
+        body: serde_json::from_str(&body).unwrap_or(serde_json::Value::Null),
+        updated_at: at.timestamp_millis(),
+    })
+}
+
+/// Runs one saved-settings operation (F2-12) for `account`.
+///
+/// # Errors
+/// On any SQL error, or a new layout past [`MAX_LAYOUTS`].
+pub async fn settings_op(
+    pool: &PgPool,
+    account: &str,
+    op: dashboard_api::terminal::SettingsOp,
+) -> Result<Vec<dashboard_api::serializers::TmSettingDto>, String> {
+    use dashboard_api::terminal::SettingsOp;
+    let e = |e: sqlx::Error| e.to_string();
+    match op {
+        SettingsOp::Layouts => {
+            let rows = sqlx::query("SELECT name, body::text AS body, updated_at FROM tm_layouts WHERE account = $1 ORDER BY updated_at DESC")
+                .bind(account)
+                .fetch_all(pool)
+                .await
+                .map_err(e)?;
+            rows.iter().map(setting_row).collect::<Result<_, _>>().map_err(e)
+        }
+        SettingsOp::PutLayout { name, body } => {
+            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM tm_layouts WHERE account = $1 AND name <> $2")
+                .bind(account)
+                .bind(&name)
+                .fetch_one(pool)
+                .await
+                .map_err(e)?;
+            if n >= MAX_LAYOUTS {
+                return Err(format!("at most {MAX_LAYOUTS} layouts"));
+            }
+            sqlx::query(
+                "INSERT INTO tm_layouts (account, name, body, updated_at) VALUES ($1, $2, $3::jsonb, now()) \
+                 ON CONFLICT (account, name) DO UPDATE SET body = EXCLUDED.body, updated_at = now()",
+            )
+            .bind(account)
+            .bind(&name)
+            .bind(json_text(&body))
+            .execute(pool)
+            .await
+            .map_err(e)?;
+            Ok(Vec::new())
+        }
+        SettingsOp::DeleteLayout { name } => {
+            sqlx::query("DELETE FROM tm_layouts WHERE account = $1 AND name = $2").bind(account).bind(&name).execute(pool).await.map_err(e)?;
+            Ok(Vec::new())
+        }
+        SettingsOp::Symbol { symbol } => {
+            let rows = sqlx::query("SELECT symbol AS name, body::text AS body, updated_at FROM tm_symbol_settings WHERE account = $1 AND symbol = $2")
+                .bind(account)
+                .bind(&symbol)
+                .fetch_all(pool)
+                .await
+                .map_err(e)?;
+            rows.iter().map(setting_row).collect::<Result<_, _>>().map_err(e)
+        }
+        SettingsOp::PutSymbol { symbol, body } => {
+            sqlx::query(
+                "INSERT INTO tm_symbol_settings (account, symbol, body, updated_at) VALUES ($1, $2, $3::jsonb, now()) \
+                 ON CONFLICT (account, symbol) DO UPDATE SET body = EXCLUDED.body, updated_at = now()",
+            )
+            .bind(account)
+            .bind(&symbol)
+            .bind(json_text(&body))
+            .execute(pool)
+            .await
+            .map_err(e)?;
+            Ok(Vec::new())
+        }
+    }
+}
+
+/// The API's settings function over `pool` for `account`.
+#[must_use]
+pub fn settings_handler(pool: PgPool, account: String) -> dashboard_api::terminal::SettingsFn {
+    std::sync::Arc::new(move |op| {
+        let pool = pool.clone();
+        let account = account.clone();
+        Box::pin(async move { settings_op(&pool, &account, op).await })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

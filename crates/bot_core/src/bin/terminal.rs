@@ -271,6 +271,7 @@ fn api_deps(
         allowed_origins: cfg.api.allowed_origins.clone(),
         allowed_hosts: cfg.api.allowed_hosts.clone(),
     };
+    let settings = flow.pool.clone().map(|p| store::settings_handler(p, cfg.account.id.clone()));
     let clusters = flow::clusters_handler(flow.clone());
     let (footprint, profile) = flow::handlers(flow);
     Ok(Arc::new(TmApiDeps {
@@ -286,5 +287,6 @@ fn api_deps(
         footprint: Some(footprint),
         profile: Some(profile),
         clusters: Some(clusters),
+        settings,
     }))
 }
