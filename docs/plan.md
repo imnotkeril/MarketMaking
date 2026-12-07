@@ -697,7 +697,7 @@ Schema = migration 021, applied idempotently by the binary (pattern of 018-020).
   owner: backend-dev · model: sonnet · tier B · depends: F1-01
   owns: crates/bot_core/src/platform/connectors/{gate,mexc}.rs
   check: parser tests; live smoke
-- [ ] F1-05 · BE · Catalog task: refresh 30 min from all connectors -> `platform_instruments` (24 h volume, median
+- [x] F1-05 (8 tests + live refresh 6158 rows / 5 venues) · BE · Catalog task: refresh 30 min from all connectors -> `platform_instruments` (24 h volume, median
   spread, depth at 10/50 bps, OI, liquidity class T1/T2/T3 by config thresholds, `record_mode` full | bbo | off;
   full = config list of ~20, default: BTC, ETH, SOL, XRP, DOGE perps on all 3 venues + 5 T2 perps on Binance).
   owner: backend-dev · model: sonnet · tier B · depends: F1-03, F1-04
