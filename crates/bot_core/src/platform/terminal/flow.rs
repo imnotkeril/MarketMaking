@@ -30,6 +30,8 @@ const AUTO_ROWS_PROFILE: i64 = 120;
 #[derive(Debug, Default)]
 pub struct PrintRing {
     inner: Mutex<HashMap<String, VecDeque<Print>>>,
+    /// Open-interest samples `(ts, qty)` per symbol.
+    oi: Mutex<HashMap<String, VecDeque<(i64, Decimal)>>>,
 }
 
 impl PrintRing {
@@ -48,9 +50,30 @@ impl PrintRing {
         }
     }
 
+    /// Appends an open-interest sample (same retention as prints).
+    pub fn push_oi(&self, symbol: &str, ts: i64, qty: Decimal) {
+        let Ok(mut m) = self.oi.lock() else { return };
+        let q = m.entry(symbol.to_string()).or_default();
+        q.push_back((ts, qty));
+        while q.front().is_some_and(|f| f.0 < ts - RING_KEEP_MS) {
+            q.pop_front();
+        }
+    }
+
+    /// Open-interest samples in `[from, to)` and the first sample time.
+    #[must_use]
+    pub fn oi_range(&self, symbol: &str, from: i64, to: i64) -> (Vec<(i64, Decimal)>, Option<i64>) {
+        let Ok(m) = self.oi.lock() else { return (Vec::new(), None) };
+        let Some(q) = m.get(symbol) else { return (Vec::new(), None) };
+        (q.iter().filter(|(t, _)| *t >= from && *t < to).copied().collect(), q.front().map(|x| x.0))
+    }
+
     /// Forgets a symbol (its feed stopped: later prints would leave a hole).
     pub fn drop_symbol(&self, symbol: &str) {
         if let Ok(mut m) = self.inner.lock() {
+            m.remove(symbol);
+        }
+        if let Ok(mut m) = self.oi.lock() {
             m.remove(symbol);
         }
     }
@@ -103,7 +126,44 @@ async fn recorded(pool: &PgPool, venue: &str, symbol: &str, from: i64, to: i64) 
     Ok(out)
 }
 
+async fn recorded_oi(pool: &PgPool, venue: &str, symbol: &str, from: i64, to: i64) -> Result<Vec<(i64, Decimal)>, String> {
+    let rows = sqlx::query(
+        "SELECT (EXTRACT(EPOCH FROM ts) * 1000)::BIGINT AS ms, qty FROM pf_oi          WHERE venue = $1 AND symbol = $2 AND ts >= to_timestamp($3::double precision / 1000)          AND ts < to_timestamp($4::double precision / 1000) ORDER BY ts LIMIT 200000",
+    )
+    .bind(venue)
+    .bind(symbol)
+    .bind(from)
+    .bind(to)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("pf_oi: {e}"))?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let ms: i64 = r.try_get("ms").map_err(|e| e.to_string())?;
+        let q: f64 = r.try_get("qty").map_err(|e| e.to_string())?;
+        if let Ok(d) = Decimal::try_from(q) {
+            out.push((ms, d));
+        }
+    }
+    Ok(out)
+}
+
 impl FlowSource {
+    /// Open-interest samples: recorded up to the first live sample, then live.
+    ///
+    /// # Errors
+    /// On a database error.
+    pub async fn oi(&self, symbol: &str, from: i64, to: i64) -> Result<Vec<(i64, Decimal)>, String> {
+        let (live, first) = self.ring.oi_range(symbol, from, to);
+        let db_to = first.map_or(to, |f| f.clamp(from, to));
+        let mut out = match &self.pool {
+            Some(pool) if db_to > from => recorded_oi(pool, &self.venue, symbol, from, db_to).await?,
+            _ => Vec::new(),
+        };
+        out.extend(live);
+        Ok(out)
+    }
+
     /// Recorded prints up to the ring's first live print, then the ring.
     ///
     /// # Errors
@@ -203,7 +263,7 @@ fn cells(b: &FootprintBar, cfg: &FootprintCfg) -> Vec<TmFpCellDto> {
 ///
 /// # Errors
 /// On a bad bar spec or tick.
-pub fn footprint_dto(q: &FlowQuery, prints: &[Print], source: String) -> Result<TmFootprintDto, String> {
+pub fn footprint_dto(q: &FlowQuery, prints: &[Print], oi: &[(i64, Decimal)], source: String) -> Result<TmFootprintDto, String> {
     let tick: Decimal = q.tick.parse().map_err(|_| "bad tick")?;
     let bar = bar_spec(&q.bar, tick).ok_or("bad bar")?;
     let step = if q.step_ticks > 0 { tick * Decimal::from(q.step_ticks) } else { nice_step(median_range(prints, bar), tick, AUTO_ROWS_BAR) };
@@ -229,6 +289,7 @@ pub fn footprint_dto(q: &FlowQuery, prints: &[Print], source: String) -> Result<
                 v: f(b.volume()),
                 d: f(c.delta),
                 cvd: f(c.cum),
+                oi: oi_at(oi, b.close_ts).map(f),
                 n: b.trades,
                 poc: va.map_or(0.0, |v| f(v.poc)),
                 va_lo: va.map_or(0.0, |v| f(v.low)),
@@ -247,6 +308,12 @@ pub fn footprint_dto(q: &FlowQuery, prints: &[Print], source: String) -> Result<
         source,
         bars: out,
     })
+}
+
+/// Last open-interest sample at or before `ts` (samples in time order).
+fn oi_at(oi: &[(i64, Decimal)], ts: i64) -> Option<Decimal> {
+    let i = oi.partition_point(|(t, _)| *t <= ts);
+    i.checked_sub(1).map(|i| oi[i].1)
 }
 
 /// Builds the profile answer from prints.
@@ -291,7 +358,9 @@ pub fn handlers(src: FlowSource) -> (FootprintFn, ProfileFn) {
         let s = s1.clone();
         Box::pin(async move {
             let (prints, source) = s.prints(&q.symbol, q.from_ms, q.to_ms).await?;
-            tokio::task::spawn_blocking(move || footprint_dto(&q, &prints, source)).await.map_err(|e| e.to_string())?
+            // OI from a minute before the window so the first bar has a value.
+            let oi = s.oi(&q.symbol, q.from_ms - 60_000, q.to_ms).await.unwrap_or_default();
+            tokio::task::spawn_blocking(move || footprint_dto(&q, &prints, &oi, source)).await.map_err(|e| e.to_string())?
         })
     });
     let pf: ProfileFn = Arc::new(move |q: FlowQuery| {
@@ -341,8 +410,10 @@ mod tests {
     #[test]
     fn should_build_dtos_whose_cells_sum_to_bar_volume() {
         let pr = vec![p(1_000, "100.0", "1", true), p(2_000, "100.3", "2", false), p(61_000, "101.0", "4", true)];
-        let fp = footprint_dto(&q("1m", 2), &pr, "live".into()).unwrap();
+        let oi = [(500, dec!(10)), (59_000, dec!(12)), (70_000, dec!(13))];
+        let fp = footprint_dto(&q("1m", 2), &pr, &oi, "live".into()).unwrap();
         assert_eq!((fp.step, fp.bars.len(), fp.prints), (0.2, 2, 3));
+        assert_eq!((fp.bars[0].oi, fp.bars[1].oi), (Some(10.0), Some(12.0)), "last sample at or before the bar's last print");
         let b = &fp.bars[0];
         assert!((b.cells.iter().map(|c| c.a + c.b).sum::<f64>() - b.v).abs() < 1e-9);
         assert_eq!((b.d, b.cvd, fp.bars[1].cvd), (-1.0, -1.0, 3.0));

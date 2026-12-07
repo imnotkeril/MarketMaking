@@ -1117,6 +1117,8 @@ export interface TmFpBar {
   v: number;
   d: number;
   cvd: number;
+  /** Open interest at the bar's close, when known. */
+  oi: number | null;
   n: number;
   poc: number;
   va_lo: number;

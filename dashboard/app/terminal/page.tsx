@@ -7,8 +7,9 @@
  */
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { CandleChart } from "@/components/terminal/Chart";
+import { Footprint } from "@/components/terminal/Footprint";
 import { Ladder, ladderCursor, recenterLadder } from "@/components/terminal/Ladder";
 import { LadderSettings } from "@/components/terminal/LadderSettings";
 import { AccountPanel, ControlStrip, HotkeyHelp, OrdersPanel, Tape, stepUp } from "@/components/terminal/TerminalPanels";
@@ -55,6 +56,7 @@ function useHotkeys(): void {
 export default function TerminalPage() {
   useTmFeed();
   useHotkeys();
+  const [view, setView] = useState<"chart" | "footprint">("chart");
   return (
     <div className="flex h-full flex-col bg-bg-primary">
       <ControlStrip />
@@ -73,9 +75,19 @@ export default function TerminalPage() {
           </div>
         </section>
         <section className="min-h-0 bg-bg-primary flex flex-col">
-          <div className="flex-[3] min-h-[200px]">
-            <CandleChart />
+          <div className="flex gap-px border-b border-bg-border text-[11px] font-ui uppercase tracking-wide">
+            {(["chart", "footprint"] as const).map((t) => (
+              <button
+                key={t}
+                type="button"
+                className={`px-3 py-1 ${view === t ? "text-text-primary bg-bg-elevated" : "text-text-muted hover:text-text-primary"}`}
+                onClick={() => setView(t)}
+              >
+                {t}
+              </button>
+            ))}
           </div>
+          <div className={view === "footprint" ? "flex-[5] min-h-[320px]" : "flex-[3] min-h-[200px]"}>{view === "chart" ? <CandleChart /> : <Footprint />}</div>
           <div className="border-t border-bg-border">
             <AccountPanel />
           </div>

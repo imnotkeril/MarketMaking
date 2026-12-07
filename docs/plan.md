@@ -828,7 +828,7 @@ Decisions (F2-00, recorded in BLUEPRINT ADR-P7 addendum):
   owner: backend-dev · model: opus · tier B · depends: F2-03
   owns: crates/bot_core/src/platform/indicators/{footprint,cvd,profile,mod}.rs, terminal API `/api/tm/footprint`, `/profile`
   check: known-answer tests on hand-built prints (POC, VA bounds, imbalance and stacked flags, CVD sign by aggressor)
-- [ ] F2-09 · FE · Footprint chart (canvas): cells bid x ask / delta / volume modes, POC + VA marks, imbalance highlight,
+- [x] F2-09 (browser BTC 1m: 61 bars, cells == bar volume on all bars via API, CVD + OI panes, profile) · FE · Footprint chart (canvas): cells bid x ask / delta / volume modes, POC + VA marks, imbalance highlight,
   per-bar delta and volume rows, CVD pane + OI pane under it, volume profile on the right; linked to the ladder symbol.
   owner: frontend-dev · model: sonnet · tier B · depends: F2-08
   owns: dashboard/components/terminal/{Footprint,Cvd,Oi,Profile}*.tsx

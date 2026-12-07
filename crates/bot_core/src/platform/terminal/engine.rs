@@ -605,7 +605,12 @@ impl Engine {
                 c.funding_rate = Some(f.rate);
                 c.next_funding = f.funding_time;
             }
-            MdPayload::OpenInterest(o) => self.market.entry(symbol.clone()).or_default().oi = Some(o.qty),
+            MdPayload::OpenInterest(o) => {
+                self.market.entry(symbol.clone()).or_default().oi = Some(o.qty);
+                if let Some(r) = &self.prints {
+                    r.push_oi(&symbol, ms(ev.ts_exchange), o.qty);
+                }
+            }
             MdPayload::Funding(_) | MdPayload::Bbo(_) | MdPayload::Gap(_) => {}
         }
         let events = self.account.on_market(ev);

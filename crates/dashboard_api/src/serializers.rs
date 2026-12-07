@@ -1379,6 +1379,8 @@ pub struct TmFpBarDto {
     pub d: f64,
     /// CVD at the bar's close.
     pub cvd: f64,
+    /// Open interest at the bar's close (last sample at or before it), when known.
+    pub oi: Option<f64>,
     pub n: u32,
     pub poc: f64,
     pub va_lo: f64,
