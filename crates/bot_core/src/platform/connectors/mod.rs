@@ -11,6 +11,7 @@
 //!
 //! Public endpoints only: no keys, no order entry.
 
+pub mod binance_depth;
 pub mod binance_usdm;
 pub mod bybit;
 pub mod clock;

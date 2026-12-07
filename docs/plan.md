@@ -808,7 +808,7 @@ Decisions (F2-00, recorded in BLUEPRINT ADR-P7 addendum):
   check: QA note in docs/QA.md (F2 section) with screenshots; findings -> STATE
 
 ### Slice B - order flow (the reason the owner uses ATAS/CScalp)
-- [ ] F2-06 · BE · Deep local book for Binance USD-M: REST snapshot (`/fapi/v1/depth?limit=1000`) + `@depth@100ms` diffs
+- [x] F2-06 (7 unit + 3 parser tests, live smoke 3/3: 199-200 of 200 levels == REST) · BE · Deep local book for Binance USD-M: REST snapshot (`/fapi/v1/depth?limit=1000`) + `@depth@100ms` diffs
   with `U/u/pu` continuity, resync + `Gap` on break; ladder aggregation steps (1x/5x/10x/50x tick) server-side;
   per-row resting-order age; book frames delta-encoded to the UI (<= 20 Hz).
   owner: backend-dev · model: opus · tier B · depends: F2-03

@@ -3,6 +3,10 @@
  * bars, best bid / ask, recent traded volume per row, own orders and stops,
  * the position entry line with live P&L. Paper only.
  *
+ * Sizes come from the deep local book (`tm_depth`, F2-06: server-side rows at
+ * the step, with the resting age of each row) when it is synced at the current
+ * step, else from the top-20 `tm_book` aggregated here.
+ *
  * Mouse: left click = buy limit at the row, right click = sell limit,
  * shift + click = stop market (buy above / sell below the last price),
  * click in the orders column = cancel the orders on that row.
@@ -55,6 +59,13 @@ function fmtSize(v: number): string {
   if (v >= 100) return v.toFixed(0);
   if (v >= 1) return v.toFixed(2);
   return v.toFixed(4).replace(/0+$/, "");
+}
+
+/** Resting age of a row: 12s, 4m, 2h. */
+function fmtAge(sec: number): string {
+  if (sec < 60) return `${Math.floor(sec)}s`;
+  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
+  return `${Math.floor(sec / 3600)}h`;
 }
 
 export function Ladder() {
@@ -123,13 +134,34 @@ export function Ladder() {
       const offRows = Math.abs(mid - (v.center ?? mid)) / step;
       if (offRows > half * 0.5) v.center = snap(mid);
 
-      // Aggregate levels into rows: bids floor, asks ceil to the step.
+      // Rows: deep book at this step, else aggregate tm_book (bids floor, asks ceil).
       const key = (p: number) => Math.round(p / step);
       const bids = new Map<number, number>();
       const asks = new Map<number, number>();
-      for (const [p, q] of book.bids) bids.set(key(Math.floor(p / step + 1e-9) * step), (bids.get(key(Math.floor(p / step + 1e-9) * step)) ?? 0) + q);
-      for (const [p, q] of book.asks) asks.set(key(Math.ceil(p / step - 1e-9) * step), (asks.get(key(Math.ceil(p / step - 1e-9) * step)) ?? 0) + q);
-      const sizes = Array.from(bids.values()).concat(Array.from(asks.values())).sort((a, b) => a - b);
+      const since = new Map<number, number>();
+      const deep = s.depth;
+      const useDeep = !!deep && deep.synced && deep.symbol === s.symbol && deep.step === s.stepMult;
+      if (useDeep && deep) {
+        deep.bids.forEach(([q, t], p) => {
+          bids.set(key(p), q);
+          since.set(key(p), t);
+        });
+        deep.asks.forEach(([q, t], p) => {
+          asks.set(key(p), q);
+          since.set(key(p), t);
+        });
+      } else {
+        for (const [p, q] of book.bids) bids.set(key(Math.floor(p / step + 1e-9) * step), (bids.get(key(Math.floor(p / step + 1e-9) * step)) ?? 0) + q);
+        for (const [p, q] of book.asks) asks.set(key(Math.ceil(p / step - 1e-9) * step), (asks.get(key(Math.ceil(p / step - 1e-9) * step)) ?? 0) + q);
+      }
+      // Bar scale and the big-size median over the visible rows only.
+      const visible: number[] = [];
+      for (let r = 0; r < rows; r++) {
+        const k = key(rowPrice(r, rows, step));
+        const q = asks.get(k) ?? bids.get(k);
+        if (q !== undefined) visible.push(q);
+      }
+      const sizes = visible.sort((a, b) => a - b);
       const median = sizes.length ? sizes[Math.floor(sizes.length / 2)] : 0;
       const maxSize = sizes.length ? sizes[sizes.length - 1] : 1;
 
@@ -191,6 +223,13 @@ export function Ladder() {
           g.fillStyle = C.text;
           g.textAlign = "right";
           g.fillText(fmtSize(size), priceX - 4, y + ROW_H / 2);
+          const t0 = since.get(k);
+          const age = t0 && deep ? (deep.ts - t0) / 1000 : 0;
+          if (age >= 5 && sizeW > 90) {
+            g.fillStyle = C.muted;
+            g.textAlign = "left";
+            g.fillText(fmtAge(age), sizeX + 4, y + ROW_H / 2);
+          }
         }
         g.textAlign = "center";
         g.fillStyle = isAsk ? C.sell : isBid ? C.buy : C.muted;

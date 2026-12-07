@@ -10,7 +10,7 @@
 //! - `GET /api/health` (open)
 //! - `GET /api/tm/{instruments,account,orders?limit=,fills?hours=}`
 //! - `GET /api/tm/klines?symbol=&interval=1m&limit=500`: venue public klines (F2-05)
-//! - `POST /api/tm/watch {symbol}`: stream this symbol (idle ones drop after 5 min)
+//! - `POST /api/tm/watch {symbol, step?}`: stream this symbol + its deep book at `step` ticks (idle ones drop after 5 min)
 //! - `POST /api/tm/unlock {pin}`
 //! - `POST /api/tm/order {trade_token, client_id, symbol, side, qty, kind, price?, trigger?, tif?, reduce_only?}`
 //! - `POST /api/tm/reverse {trade_token, symbol, client_id}`
@@ -61,7 +61,7 @@ pub enum TmCommand {
     CancelAll { symbol: Option<String>, reply: Reply<TmOrderResultDto> },
     Close { symbol: String, client_id: String, reply: Reply<TmOrderResultDto> },
     Reverse { symbol: String, client_id: String, reply: Reply<TmOrderResultDto> },
-    Watch { symbol: String, reply: Reply<Result<(), String>> },
+    Watch { symbol: String, step: Option<u32>, reply: Reply<Result<(), String>> },
     Orders { limit: i64, reply: Reply<Vec<TmOrderDto>> },
     Fills { hours: i64, reply: Reply<Vec<TmFillDto>> },
 }
@@ -208,13 +208,16 @@ async fn klines(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Query(q)
 #[derive(Debug, Deserialize)]
 pub struct WatchBody {
     pub symbol: String,
+    /// Deep-book ladder step in ticks (1/5/10/50), F2-06.
+    #[serde(default)]
+    pub step: Option<u32>,
 }
 
 async fn watch_symbol(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b): Json<WatchBody>) -> Response {
     if let Err(s) = require_jwt(&deps, &headers) {
         return s.into_response();
     }
-    match ask(&deps, |reply| TmCommand::Watch { symbol: b.symbol.to_ascii_uppercase(), reply }).await {
+    match ask(&deps, |reply| TmCommand::Watch { symbol: b.symbol.to_ascii_uppercase(), step: b.step, reply }).await {
         Ok(Ok(())) => Json(serde_json::json!({ "ok": true })).into_response(),
         Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "reason": e }))).into_response(),
         Err(s) => s.into_response(),

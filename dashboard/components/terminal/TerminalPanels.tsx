@@ -20,7 +20,8 @@ import {
 } from "@/lib/tmApi";
 import { cn, pnlColor } from "@/lib/utils";
 
-const STEPS = [1, 2, 5, 10, 25, 50, 100];
+/** Ladder steps the server aggregates the deep book at (F2-06). */
+const STEPS = [1, 5, 10, 50];
 const BIG_PRINT_USD = 50_000;
 
 function hhmmss(ms: number): string {

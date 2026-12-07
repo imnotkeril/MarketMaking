@@ -1278,6 +1278,22 @@ pub struct TmBookDto {
     pub asks: Vec<(f64, f64)>,
 }
 
+/// Deep-book ladder frame (F2-06): rows at `bucket` = `step` x tick,
+/// `[price, size, since_ms]`; bids descending, asks ascending. `full` frames
+/// replace the client copy; delta frames carry changed rows and removals
+/// (`size` 0). `synced` false = the local book is resyncing (show `tm_book`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmDepthDto {
+    pub symbol: String,
+    pub ts: i64,
+    pub step: u32,
+    pub bucket: f64,
+    pub full: bool,
+    pub synced: bool,
+    pub bids: Vec<(f64, f64, i64)>,
+    pub asks: Vec<(f64, f64, i64)>,
+}
+
 /// One candle of `GET /api/tm/klines` (venue public klines, F2-05).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct TmKlineDto {
@@ -1449,6 +1465,7 @@ pub struct TmUnlockDto {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum TmWsOut {
     TmBook(TmBookDto),
+    TmDepth(TmDepthDto),
     TmTrades(TmTradesDto),
     TmMarket(TmMarketDto),
     TmAccount(TmAccountDto),

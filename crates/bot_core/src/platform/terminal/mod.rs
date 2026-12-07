@@ -3,6 +3,7 @@
 //! Paper only: orders never leave the process.
 
 pub mod account;
+pub mod book;
 pub mod engine;
 pub mod klines;
 pub mod risk;

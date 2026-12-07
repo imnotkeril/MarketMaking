@@ -6,6 +6,7 @@
 //! time by [`Engine::run`], so fills, risk state and persistence never race.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,7 +28,7 @@ use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use super::account::Account;
-use super::store;
+use super::{book, store};
 
 /// Streams the terminal needs per watched symbol.
 pub const STREAMS: [Stream; 6] =
@@ -42,11 +43,13 @@ pub struct EngineCfg {
     pub trade_batch: Duration,
     /// Top-N levels per side in book frames.
     pub book_levels: usize,
+    /// Run the deep local book (`tm_depth`, F2-06) next to each live feed.
+    pub deep_book: bool,
 }
 
 impl Default for EngineCfg {
     fn default() -> Self {
-        Self { idle_drop: chrono::Duration::minutes(5), trade_batch: Duration::from_millis(50), book_levels: 20 }
+        Self { idle_drop: chrono::Duration::minutes(5), trade_batch: Duration::from_millis(50), book_levels: 20, deep_book: true }
     }
 }
 
@@ -81,6 +84,9 @@ pub struct Engine {
     feeds: HashMap<String, (DateTime<Utc>, Option<JoinHandle<()>>)>,
     trades: HashMap<String, Vec<TmTradeDto>>,
     market: HashMap<String, MarketCtx>,
+    /// Deep-book tasks per symbol: ladder step (ticks) + feed/book handles.
+    depth: HashMap<String, (Arc<AtomicU32>, Vec<JoinHandle<()>>)>,
+    http: reqwest::Client,
     io: EngineIo,
 }
 
@@ -114,6 +120,12 @@ impl Engine {
             feeds: HashMap::new(),
             trades: HashMap::new(),
             market: HashMap::new(),
+            depth: HashMap::new(),
+            http: reqwest::Client::builder()
+                .user_agent("mm-terminal/0.1")
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap_or_default(),
             io,
         }
     }
@@ -187,9 +199,22 @@ impl Engine {
             }
             None => None,
         };
+        if handle.is_some() && self.cfg.deep_book {
+            let tick = self.instruments.get(symbol).map_or(Decimal::ONE, |i| i.tick_size);
+            let step = Arc::new(AtomicU32::new(1));
+            let tasks = book::spawn(symbol, tick, step.clone(), self.http.clone(), self.io.out_tx.clone());
+            self.depth.insert(symbol.to_string(), (step, tasks));
+        }
         info!(symbol, "terminal feed started");
         self.feeds.insert(symbol.to_string(), (now, handle));
         Ok(())
+    }
+
+    /// Sets the deep-book ladder step (ticks; 1/5/10/50, else 1).
+    pub fn set_step(&self, symbol: &str, step: u32) {
+        if let Some((s, _)) = self.depth.get(symbol) {
+            s.store(book::clamp_step(step), Ordering::Relaxed);
+        }
     }
 
     fn drop_idle(&mut self, now: DateTime<Utc>) {
@@ -203,6 +228,9 @@ impl Engine {
         for s in idle {
             if let Some((_, Some(h))) = self.feeds.remove(&s) {
                 h.abort();
+            }
+            if let Some((_, tasks)) = self.depth.remove(&s) {
+                tasks.iter().for_each(JoinHandle::abort);
             }
             self.market.remove(&s);
             self.trades.remove(&s);
@@ -421,8 +449,11 @@ impl Engine {
                 let r = self.position_cmd(&symbol, client_id, now, true).await;
                 let _ = reply.send(r);
             }
-            TmCommand::Watch { symbol, reply } => {
+            TmCommand::Watch { symbol, step, reply } => {
                 let r = self.watch(&symbol, now).await;
+                if let (Ok(()), Some(st)) = (&r, step) {
+                    self.set_step(&symbol, st);
+                }
                 if r.is_ok() {
                     self.publish_account();
                 }

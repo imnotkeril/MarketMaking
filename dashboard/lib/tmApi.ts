@@ -16,6 +16,7 @@ import { useAuthStore } from "@/stores/authStore";
 import type {
   TmAccount,
   TmBook,
+  TmDepth,
   TmExec,
   TmFill,
   TmInstrument,
@@ -70,11 +71,37 @@ function readPresets(): number[] {
   return DEFAULT_PRESETS;
 }
 
+export interface DepthBook {
+  symbol: string;
+  step: number;
+  synced: boolean;
+  ts: number;
+  bids: Map<number, [number, number]>;
+  asks: Map<number, [number, number]>;
+}
+
+function applyDepth(prev: DepthBook | null, d: TmDepth): DepthBook | null {
+  let cur = prev;
+  if (d.full || !cur || cur.symbol !== d.symbol || cur.step !== d.step) {
+    if (!d.full) return prev; // wait for the next full frame
+    cur = { symbol: d.symbol, step: d.step, synced: d.synced, ts: d.ts, bids: new Map(), asks: new Map() };
+  }
+  for (const [side, rows] of [[cur.bids, d.bids], [cur.asks, d.asks]] as const) {
+    for (const [p, q, since] of rows) {
+      if (q === 0) side.delete(p);
+      else side.set(p, [q, since]);
+    }
+  }
+  return { ...cur, synced: d.synced, ts: d.ts };
+}
+
 interface TmStore {
   connected: boolean;
   instruments: TmInstrument[];
   symbol: string;
   book: TmBook | null;
+  /** Deep local book at `step` (F2-06), price -> [size, since_ms]. */
+  depth: DepthBook | null;
   tape: TmTrade[];
   market: TmMarket | null;
   account: TmAccount | null;
@@ -101,6 +128,7 @@ export const useTmStore = create<TmStore>((set) => ({
   instruments: [],
   symbol: "BTCUSDT",
   book: null,
+  depth: null,
   tape: [],
   market: null,
   account: null,
@@ -118,7 +146,7 @@ export const useTmStore = create<TmStore>((set) => ({
     } catch {
       /* ignore */
     }
-    set({ symbol: s, book: null, tape: [], market: null, stepMult: 1 });
+    set({ symbol: s, book: null, depth: null, tape: [], market: null, stepMult: 1 });
   },
   setPreset: (i) => set({ preset: i }),
   setPresets: (p) => {
@@ -348,6 +376,7 @@ export async function loadFills(): Promise<void> {
 export function useTmFeed(): void {
   const jwt = useAuthStore((s) => s.token);
   const symbol = useTmStore((s) => s.symbol);
+  const stepMult = useTmStore((s) => s.stepMult);
 
   // One-time client state + instruments.
   useEffect(() => {
@@ -369,11 +398,11 @@ export function useTmFeed(): void {
   // Watch heartbeat for the selected symbol.
   useEffect(() => {
     if (!jwt) return;
-    const watch = () => void call("POST", "/api/tm/watch", { symbol });
+    const watch = () => void call("POST", "/api/tm/watch", { symbol, step: stepMult });
     watch();
     const t = window.setInterval(watch, WATCH_EVERY_MS);
     return () => window.clearInterval(t);
-  }, [jwt, symbol]);
+  }, [jwt, symbol, stepMult]);
 
   // WebSocket.
   useEffect(() => {
@@ -396,6 +425,9 @@ export function useTmFeed(): void {
         switch (msg.type) {
           case "tm_book":
             if (msg.data.symbol === s.symbol) useTmStore.setState({ book: msg.data });
+            break;
+          case "tm_depth":
+            if (msg.data.symbol === s.symbol) useTmStore.setState({ depth: applyDepth(s.depth, msg.data) });
             break;
           case "tm_trades":
             tradeListeners.forEach((fn) => fn(msg.data.symbol, msg.data.trades));

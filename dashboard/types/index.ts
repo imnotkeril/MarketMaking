@@ -1027,6 +1027,20 @@ export interface TmBook {
   asks: [number, number][];
 }
 
+/** Deep-book ladder frame (F2-06): `[price, size, since_ms]` rows at `bucket`
+ * = `step` x tick. `full` replaces the client copy; otherwise rows are changes
+ * and `size` 0 removes the row. `synced` false = resyncing (use `tm_book`). */
+export interface TmDepth {
+  symbol: string;
+  ts: number;
+  step: number;
+  bucket: number;
+  full: boolean;
+  synced: boolean;
+  bids: [number, number, number][];
+  asks: [number, number, number][];
+}
+
 export interface TmTrade {
   ts: number;
   price: number;
@@ -1159,6 +1173,7 @@ export interface TmUnlock {
 
 export type TmWsMessage =
   | { type: "tm_book"; data: TmBook } // per book update (~10 Hz)
+  | { type: "tm_depth"; data: TmDepth } // deep book, delta frames <= 20 Hz
   | { type: "tm_trades"; data: TmTrades } // 50 ms batches
   | { type: "tm_market"; data: TmMarket } // 1 s
   | { type: "tm_account"; data: TmAccount } // on change + 1 s
