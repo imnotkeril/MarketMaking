@@ -756,7 +756,7 @@ Decisions (F2-00, recorded in BLUEPRINT ADR-P7 addendum):
   owner: architect · model: opus · check: plan committed, owner approves or cuts along the way
 
 ### Slice A - MVP: trade BTC by hand on paper (ladder + tape + chart + orders + loss lock)
-- [ ] F2-01 · BE · `Execution` trait + `PaperExecution`: `OrderRequest { client_id, instrument, side, qty, kind: Limit{px}
+- [x] F2-01 (14 + 4 tests, clippy -D clean; trait is sync + clock-explicit per ADR-P2) · BE · `Execution` trait + `PaperExecution`: `OrderRequest { client_id, instrument, side, qty, kind: Limit{px}
   | Market | StopMarket{trigger}, tif: Gtc | Ioc | PostOnly, reduce_only }`, `ExecEvent` (Ack, Reject{reason},
   PartialFill, Fill, Cancelled, Triggered); fill model: limit rests at the back of the displayed queue, prints at our
   price eat the queue ahead first, trade-through fills, post-only rejects when crossing; market walks the current book

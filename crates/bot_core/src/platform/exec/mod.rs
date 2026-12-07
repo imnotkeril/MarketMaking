@@ -1,0 +1,9 @@
+//! Paper order execution (platform BLUEPRINT ADR-P1, F2-01).
+//!
+//! [`PaperExecution`] implements [`shared_core::market::Execution`] over the
+//! normalized public events of the F1 connectors. It is the only `Execution`
+//! in the codebase: no keys, no venue order calls.
+
+mod paper;
+
+pub use paper::{FeeBook, PaperConfig, PaperExecution};
