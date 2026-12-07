@@ -1,0 +1,397 @@
+/**
+ * F2 manual PAPER trading terminal client: the `terminal` backend (:8086).
+ * `useTmFeed()` (mounted once by the page) keeps a msgpack WebSocket open for
+ * book / trades / market / account / exec frames, loads the instrument list,
+ * and keeps the selected symbol watched (POST /api/tm/watch every minute).
+ * Order commands need the trade token from the PIN unlock; it lives in
+ * sessionStorage only (gone when the tab closes). Cancels and close-position
+ * need only the dashboard JWT. Paper only: nothing reaches an exchange.
+ */
+"use client";
+
+import { useEffect } from "react";
+import { decode } from "@msgpack/msgpack";
+import { create } from "zustand";
+import { useAuthStore } from "@/stores/authStore";
+import type {
+  TmAccount,
+  TmBook,
+  TmExec,
+  TmFill,
+  TmInstrument,
+  TmMarket,
+  TmOrderKind,
+  TmOrderResult,
+  TmSide,
+  TmTif,
+  TmTrade,
+  TmUnlock,
+  TmWsMessage,
+} from "@/types";
+
+export const TM_API = process.env.NEXT_PUBLIC_TM_API_URL ?? "http://localhost:8086";
+export const TM_WS = process.env.NEXT_PUBLIC_TM_WS_URL ?? "ws://localhost:8086/ws";
+
+const RECONNECT_MS = 3_000;
+const WATCH_EVERY_MS = 60_000;
+const TAPE_MAX = 400;
+const EXEC_MAX = 100;
+const TOKEN_KEY = "mm_tm_trade_token";
+const SYMBOL_KEY = "mm_tm_symbol";
+const PRESETS_KEY = "mm_tm_presets";
+
+export const DEFAULT_PRESETS = [100, 500, 1000, 5000, 10000];
+
+interface TradeToken {
+  token: string;
+  expiresAt: number;
+}
+
+function readToken(): TradeToken | null {
+  try {
+    const raw = window.sessionStorage.getItem(TOKEN_KEY);
+    if (!raw) return null;
+    const t = JSON.parse(raw) as TradeToken;
+    return t.expiresAt > Date.now() ? t : null;
+  } catch {
+    return null;
+  }
+}
+
+function readPresets(): number[] {
+  try {
+    const raw = window.localStorage.getItem(PRESETS_KEY);
+    const v = raw ? (JSON.parse(raw) as unknown) : null;
+    if (Array.isArray(v) && v.length === 5 && v.every((x) => typeof x === "number" && x > 0)) return v as number[];
+  } catch {
+    /* default */
+  }
+  return DEFAULT_PRESETS;
+}
+
+interface TmStore {
+  connected: boolean;
+  instruments: TmInstrument[];
+  symbol: string;
+  book: TmBook | null;
+  tape: TmTrade[];
+  market: TmMarket | null;
+  account: TmAccount | null;
+  execs: TmExec[];
+  fills: TmFill[];
+  trade: TradeToken | null;
+  /** USDT notional per preset key 1-5. */
+  presets: number[];
+  preset: number;
+  /** Ladder price step as a multiple of the tick. */
+  stepMult: number;
+  message: { text: string; tone: "ok" | "err" } | null;
+  setSymbol: (s: string) => void;
+  setPreset: (i: number) => void;
+  setPresets: (p: number[]) => void;
+  setStepMult: (m: number) => void;
+  say: (text: string, tone: "ok" | "err") => void;
+}
+
+export const useTmStore = create<TmStore>((set) => ({
+  connected: false,
+  instruments: [],
+  symbol: "BTCUSDT",
+  book: null,
+  tape: [],
+  market: null,
+  account: null,
+  execs: [],
+  fills: [],
+  trade: null,
+  presets: DEFAULT_PRESETS,
+  preset: 0,
+  stepMult: 1,
+  message: null,
+  setSymbol: (s) => {
+    try {
+      window.localStorage.setItem(SYMBOL_KEY, s);
+    } catch {
+      /* ignore */
+    }
+    set({ symbol: s, book: null, tape: [], market: null, stepMult: 1 });
+  },
+  setPreset: (i) => set({ preset: i }),
+  setPresets: (p) => {
+    try {
+      window.localStorage.setItem(PRESETS_KEY, JSON.stringify(p));
+    } catch {
+      /* ignore */
+    }
+    set({ presets: p });
+  },
+  setStepMult: (m) => set({ stepMult: m }),
+  say: (text, tone) => set({ message: { text, tone } }),
+}));
+
+function token(): string | null {
+  return useAuthStore.getState().token;
+}
+
+async function call<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<{ status: number; data: T | null }> {
+  const t = token();
+  if (!t) return { status: 401, data: null };
+  try {
+    const r = await fetch(`${TM_API}${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${t}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    if (r.status === 401) {
+      useAuthStore.getState().logout();
+      return { status: 401, data: null };
+    }
+    const data = r.headers.get("content-type")?.includes("json") ? ((await r.json()) as T) : null;
+    return { status: r.status, data };
+  } catch {
+    return { status: 0, data: null };
+  }
+}
+
+/** Decimal string of `v` on the `step` grid (rounded down), without float noise. */
+export function onGrid(v: number, step: string): string {
+  const s = Number(step);
+  if (!(s > 0) || !Number.isFinite(v)) return "0";
+  const decimals = step.includes(".") ? step.split(".")[1].replace(/0+$/, "").length : 0;
+  const n = Math.floor(v / s + 1e-9);
+  return (n * s).toFixed(decimals);
+}
+
+/** Decimal places of a grid step string. */
+export function decimalsOf(step: string): number {
+  return step.includes(".") ? step.split(".")[1].replace(/0+$/, "").length : 0;
+}
+
+export function currentInstrument(): TmInstrument | undefined {
+  const { instruments, symbol } = useTmStore.getState();
+  return instruments.find((i) => i.symbol === symbol);
+}
+
+/** Quantity (decimal string) of the active preset at `price`. */
+export function presetQty(price: number): string | null {
+  const inst = currentInstrument();
+  const { presets, preset } = useTmStore.getState();
+  if (!inst || !(price > 0)) return null;
+  const q = onGrid(presets[preset] / (price * inst.contract_size), inst.lot);
+  return Number(q) > 0 ? q : null;
+}
+
+function report(r: { status: number; data: TmOrderResult | null }, what: string): boolean {
+  const { say } = useTmStore.getState();
+  if (r.status === 403) {
+    useTmStore.setState({ trade: null });
+    try {
+      window.sessionStorage.removeItem(TOKEN_KEY);
+    } catch {
+      /* ignore */
+    }
+    say("Trading is locked: unlock with the PIN first", "err");
+    return false;
+  }
+  if (!r.data) {
+    say(`${what}: terminal unreachable (HTTP ${r.status})`, "err");
+    return false;
+  }
+  if (!r.data.ok) {
+    say(`${what}: ${r.data.reason ?? "refused"}`, "err");
+    return false;
+  }
+  return true;
+}
+
+export interface OrderInput {
+  side: TmSide;
+  kind: TmOrderKind;
+  price?: number;
+  trigger?: number;
+  qty?: string;
+  tif?: TmTif;
+  reduceOnly?: boolean;
+}
+
+/** Sends a paper order for the selected symbol. */
+export async function placeOrder(o: OrderInput): Promise<boolean> {
+  const { trade, symbol, say, book } = useTmStore.getState();
+  const inst = currentInstrument();
+  if (!inst) return false;
+  if (!trade || trade.expiresAt <= Date.now()) {
+    say("Trading is locked: unlock with the PIN first", "err");
+    return false;
+  }
+  const ref = o.price ?? o.trigger ?? (o.side === "BUY" ? book?.asks[0]?.[0] : book?.bids[0]?.[0]) ?? 0;
+  const qty = o.qty ?? presetQty(ref);
+  if (!qty) {
+    say("Size is below one lot at this price", "err");
+    return false;
+  }
+  const body = {
+    trade_token: trade.token,
+    client_id: crypto.randomUUID(),
+    symbol,
+    side: o.side,
+    qty,
+    kind: o.kind,
+    price: o.price === undefined ? undefined : onGrid(o.price, inst.tick),
+    trigger: o.trigger === undefined ? undefined : onGrid(o.trigger, inst.tick),
+    tif: o.tif ?? "gtc",
+    reduce_only: o.reduceOnly ?? false,
+  };
+  const r = await call<TmOrderResult>("POST", "/api/tm/order", body);
+  const ok = report(r, `${o.side} ${o.kind}`);
+  if (ok) say(`${o.side} ${qty} ${o.kind}${body.price ? ` @ ${body.price}` : body.trigger ? ` stop ${body.trigger}` : ""}: ${r.data?.order?.status}`, "ok");
+  return ok;
+}
+
+export async function cancelOrder(clientId: string): Promise<void> {
+  report(await call<TmOrderResult>("POST", "/api/tm/cancel", { client_id: clientId }), "Cancel");
+}
+
+export async function cancelAll(symbol?: string): Promise<void> {
+  const r = await call<TmOrderResult>("POST", "/api/tm/cancel_all", symbol ? { symbol } : {});
+  if (report(r, "Cancel all")) useTmStore.getState().say(`Cancelled ${r.data?.events.filter((e) => e.kind === "cancelled").length ?? 0}`, "ok");
+}
+
+export async function closePosition(): Promise<void> {
+  const { symbol, say } = useTmStore.getState();
+  const r = await call<TmOrderResult>("POST", "/api/tm/close", { symbol, client_id: crypto.randomUUID() });
+  if (report(r, "Close")) say(`Closed ${symbol}`, "ok");
+}
+
+export async function reversePosition(): Promise<void> {
+  const { symbol, trade, say } = useTmStore.getState();
+  if (!trade) {
+    say("Trading is locked: unlock with the PIN first", "err");
+    return;
+  }
+  const r = await call<TmOrderResult>("POST", "/api/tm/reverse", { trade_token: trade.token, symbol, client_id: crypto.randomUUID() });
+  if (report(r, "Reverse")) say(`Reversed ${symbol}`, "ok");
+}
+
+/** PIN -> trade token. */
+export async function unlock(pin: string): Promise<{ ok: boolean; message?: string }> {
+  const r = await call<TmUnlock & { error?: string }>("POST", "/api/tm/unlock", { pin });
+  if (r.status === 200 && r.data?.trade_token) {
+    const t = { token: r.data.trade_token, expiresAt: r.data.expires_at };
+    try {
+      window.sessionStorage.setItem(TOKEN_KEY, JSON.stringify(t));
+    } catch {
+      /* ignore */
+    }
+    useTmStore.setState({ trade: t });
+    return { ok: true };
+  }
+  return { ok: false, message: r.data?.error ?? `Unlock failed (HTTP ${r.status})` };
+}
+
+export function lockTrading(): void {
+  try {
+    window.sessionStorage.removeItem(TOKEN_KEY);
+  } catch {
+    /* ignore */
+  }
+  useTmStore.setState({ trade: null });
+}
+
+export async function loadFills(): Promise<void> {
+  const r = await call<TmFill[]>("GET", "/api/tm/fills?hours=24");
+  if (r.data) useTmStore.setState({ fills: r.data });
+}
+
+/** Opens the terminal feed while the page is mounted. */
+export function useTmFeed(): void {
+  const jwt = useAuthStore((s) => s.token);
+  const symbol = useTmStore((s) => s.symbol);
+
+  // One-time client state + instruments.
+  useEffect(() => {
+    let saved: string | null = null;
+    try {
+      saved = window.localStorage.getItem(SYMBOL_KEY);
+    } catch {
+      /* ignore */
+    }
+    useTmStore.setState({ trade: readToken(), presets: readPresets(), ...(saved ? { symbol: saved } : {}) });
+  }, []);
+
+  useEffect(() => {
+    if (!jwt) return;
+    void call<TmInstrument[]>("GET", "/api/tm/instruments").then((r) => r.data && useTmStore.setState({ instruments: r.data }));
+    void loadFills();
+  }, [jwt]);
+
+  // Watch heartbeat for the selected symbol.
+  useEffect(() => {
+    if (!jwt) return;
+    const watch = () => void call("POST", "/api/tm/watch", { symbol });
+    watch();
+    const t = window.setInterval(watch, WATCH_EVERY_MS);
+    return () => window.clearInterval(t);
+  }, [jwt, symbol]);
+
+  // WebSocket.
+  useEffect(() => {
+    if (!jwt) return;
+    let alive = true;
+    let ws: WebSocket | null = null;
+    let retry: number | undefined;
+    const connect = () => {
+      ws = new WebSocket(`${TM_WS}?token=${encodeURIComponent(jwt)}`);
+      ws.binaryType = "arraybuffer";
+      ws.onopen = () => useTmStore.setState({ connected: true });
+      ws.onmessage = (e: MessageEvent<ArrayBuffer>) => {
+        let msg: TmWsMessage;
+        try {
+          msg = decode(new Uint8Array(e.data)) as TmWsMessage;
+        } catch {
+          return;
+        }
+        const s = useTmStore.getState();
+        switch (msg.type) {
+          case "tm_book":
+            if (msg.data.symbol === s.symbol) useTmStore.setState({ book: msg.data });
+            break;
+          case "tm_trades":
+            if (msg.data.symbol === s.symbol) {
+              const fresh = [...msg.data.trades].reverse();
+              useTmStore.setState({ tape: [...fresh, ...s.tape].slice(0, TAPE_MAX) });
+            }
+            break;
+          case "tm_market":
+            if (msg.data.symbol === s.symbol) useTmStore.setState({ market: msg.data });
+            break;
+          case "tm_account":
+            useTmStore.setState({ account: msg.data });
+            break;
+          case "tm_exec":
+            useTmStore.setState({ execs: [msg.data, ...s.execs].slice(0, EXEC_MAX) });
+            if (msg.data.kind === "fill") void loadFills();
+            break;
+        }
+      };
+      ws.onclose = () => {
+        useTmStore.setState({ connected: false });
+        if (alive) retry = window.setTimeout(connect, RECONNECT_MS);
+      };
+    };
+    connect();
+    return () => {
+      alive = false;
+      if (retry !== undefined) window.clearTimeout(retry);
+      ws?.close();
+    };
+  }, [jwt]);
+
+  // Drop an expired trade token.
+  useEffect(() => {
+    const t = window.setInterval(() => {
+      const tr = useTmStore.getState().trade;
+      if (tr && tr.expiresAt <= Date.now()) lockTrading();
+    }, 10_000);
+    return () => window.clearInterval(t);
+  }, []);
+}

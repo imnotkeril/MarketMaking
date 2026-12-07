@@ -787,7 +787,7 @@ Decisions (F2-00, recorded in BLUEPRINT ADR-P7 addendum):
   crates/dashboard_api/src/terminal.rs, serializers.rs (Tm*), docker-compose.yml (terminal service)
   check: router tests (401 without JWT, 403 order without trade token, idempotent replay returns the same order);
   `cargo test --workspace`; clippy -D clean; container healthy; `platform` container NOT restarted
-- [ ] F2-04 · FE · `/terminal` page v1: canvas DOM ladder (price rows at tick step, bid/ask sizes, best bid/ask, spread,
+- [x] F2-04 · FE · `/terminal` page v1: canvas DOM ladder (price rows at tick step, bid/ask sizes, best bid/ask, spread,
   own orders and stops on rows, position entry line + live PnL), click-to-trade (left = buy limit, right = sell limit,
   shift = stop), hotkeys (CScalp map, focus-safe), size presets 1-5 (coin or USDT), order panel, position/PnL bar with
   fees, open orders list, tape panel (buy/sell colors, size column), unlock dialog (PIN), lock banner when the daily loss
