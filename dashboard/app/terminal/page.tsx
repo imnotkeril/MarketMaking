@@ -12,7 +12,8 @@ import { CandleChart } from "@/components/terminal/Chart";
 import { Footprint } from "@/components/terminal/Footprint";
 import { Ladder, ladderCursor, recenterLadder } from "@/components/terminal/Ladder";
 import { LadderSettings } from "@/components/terminal/LadderSettings";
-import { AccountPanel, ControlStrip, HotkeyHelp, OrdersPanel, Tape, stepUp } from "@/components/terminal/TerminalPanels";
+import { Tape } from "@/components/terminal/Tape";
+import { AccountPanel, ControlStrip, HotkeyHelp, OrdersPanel, stepUp } from "@/components/terminal/TerminalPanels";
 import { cancelAll, closePosition, placeOrder, reversePosition, useTmFeed, useTmStore } from "@/lib/tmApi";
 
 function typing(target: EventTarget | null): boolean {

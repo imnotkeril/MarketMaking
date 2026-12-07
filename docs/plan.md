@@ -833,7 +833,7 @@ Decisions (F2-00, recorded in BLUEPRINT ADR-P7 addendum):
   owner: frontend-dev · model: sonnet · tier B · depends: F2-08
   owns: dashboard/components/terminal/{Footprint,Cvd,Oi,Profile}*.tsx
   check: tsc/lint/build; browser on BTCUSDT M1: cells sum to bar volume (spot-check vs API), CVD moves with the tape
-- [ ] F2-10 · BE+FE · Tape filters: min size (coin / USDT), aggregation of same-ms same-side prints, big-print highlight,
+- [x] F2-10 (3 node tests on dashboard/lib/tape.ts; browser min 10k USDT: 131 rows, 0 non-liq below the min, 42 aggregated rows; aggregation is client-side, no tape.rs needed) · BE+FE · Tape filters: min size (coin / USDT), aggregation of same-ms same-side prints, big-print highlight,
   tape speed (prints/s and USDT/s with a short sparkline), liquidation prints in the tape (perps).
   owner: frontend-dev · model: sonnet · tier B · depends: F2-04
   owns: dashboard/components/terminal/Tape*.tsx, crates/bot_core/src/platform/terminal/tape.rs

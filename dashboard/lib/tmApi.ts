@@ -40,7 +40,7 @@ export const TM_WS = process.env.NEXT_PUBLIC_TM_WS_URL ?? "ws://localhost:8086/w
 
 const RECONNECT_MS = 3_000;
 const WATCH_EVERY_MS = 60_000;
-const TAPE_MAX = 400;
+const TAPE_MAX = 3000;
 const EXEC_MAX = 100;
 const TOKEN_KEY = "mm_tm_trade_token";
 const SYMBOL_KEY = "mm_tm_symbol";

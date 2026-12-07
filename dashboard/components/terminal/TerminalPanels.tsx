@@ -5,7 +5,7 @@
  */
 "use client";
 
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { ConfirmModal } from "@/components/ui/ConfirmModal";
 import {
   cancelAll,
@@ -22,7 +22,6 @@ import { cn, pnlColor } from "@/lib/utils";
 
 /** Ladder steps the server aggregates the deep book at (F2-06). */
 const STEPS = [1, 5, 10, 50];
-const BIG_PRINT_USD = 50_000;
 
 function hhmmss(ms: number): string {
   return new Date(ms).toISOString().slice(11, 19);
@@ -275,43 +274,6 @@ function Action({ label, onClick, disabled }: { label: string; onClick: () => vo
 }
 
 /** Time and sales of the selected symbol. */
-export function Tape() {
-  const tape = useTmStore((s) => s.tape);
-  const symbol = useTmStore((s) => s.symbol);
-  const instruments = useTmStore((s) => s.instruments);
-  const inst = instruments.find((i) => i.symbol === symbol);
-  const d = inst ? decimalsOf(inst.tick) : 2;
-  const rows = useMemo(() => tape.slice(0, 150), [tape]);
-  return (
-    <div className="h-full overflow-auto font-data text-xs" aria-label="Tape">
-      <table className="w-full">
-        <thead className="sticky top-0 bg-bg-secondary text-text-muted">
-          <tr>
-            <th className="text-left px-1.5 font-normal">time</th>
-            <th className="text-right px-1.5 font-normal">price</th>
-            <th className="text-right px-1.5 font-normal">size</th>
-            <th className="text-right px-1.5 font-normal">USDT</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((t, i) => {
-            const usd = t.price * t.qty * (inst?.contract_size ?? 1);
-            return (
-              <tr key={`${t.ts}-${i}`} className={cn(t.side === "BUY" ? "text-buy" : "text-sell", usd >= BIG_PRINT_USD && "font-bold bg-bg-tertiary")}>
-                <td className="px-1.5 text-text-muted">{hhmmss(t.ts)}</td>
-                <td className="px-1.5 text-right">{t.price.toFixed(d)}</td>
-                <td className="px-1.5 text-right">{t.liq ? "LIQ " : ""}{t.qty}</td>
-                <td className="px-1.5 text-right">{usd >= 1000 ? `${(usd / 1000).toFixed(1)}k` : usd.toFixed(0)}</td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
-      {rows.length === 0 && <div className="p-2 text-text-muted">waiting for prints…</div>}
-    </div>
-  );
-}
-
 /** Open orders, execution log, fills (24 h). */
 export function OrdersPanel() {
   const account = useTmStore((s) => s.account);
