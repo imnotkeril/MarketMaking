@@ -46,3 +46,8 @@ test("duration formats", () => {
   assert.equal(duration(125_000), "2m 05s");
   assert.equal(duration(3_720_000), "1h 02m");
 });
+
+test("csv neutralizes leading tab and CR", () => {
+  const csv = toCsv([{ trip: { id: "x", symbol: "\tBTC", long: true, open_ts: 0, close_ts: 1, max_qty: 1, entry_qty: 1, exit_qty: 1, entry_avg: 1, exit_avg: 1, gross: 0, fees: 0, net: 0, fills: 2, contract_size: 1 }, mae: null, mfe: null, r: null, note: null }]);
+  assert.ok(!csv.split("\n")[1].includes(",\tBTC"));
+});

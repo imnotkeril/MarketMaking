@@ -68,3 +68,15 @@ test("a layout carries its trading symbol through the ladder group", async () =>
   const solo = { ...l, widgets: l.widgets.map((w) => ({ ...w, group: w.kind === "chart" ? "blue" : w.group })) };
   assert.equal(linkedTradingSymbol(solo), null);
 });
+
+test("hotkey remap onto a taken key: unbound stays unbound (R-01)", () => {
+  // editor flow: sellAsk takes "a", buyBid loses it
+  const m = sanitizeHotkeys({ ...DEFAULT_HOTKEYS, buyBid: "", sellAsk: "a" });
+  assert.equal(m.sellAsk, "a");
+  assert.equal(m.buyBid, "");
+  assert.equal(actionFor(m, "a"), "sellAsk");
+  // non-printable keys are refused
+  const n = sanitizeHotkeys({ buyMkt: "shift", sellMkt: "tab" });
+  assert.equal(n.buyMkt, DEFAULT_HOTKEYS.buyMkt);
+  assert.equal(n.sellMkt, DEFAULT_HOTKEYS.sellMkt);
+});

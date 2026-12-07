@@ -203,17 +203,25 @@ export function actionFor(map: HotkeyMap, key: string): HotkeyAction | null {
   return null;
 }
 
-/** Merges a stored map over the defaults; a key bound twice keeps only its first action. */
+/** A bindable key: one printable character (no Shift/Tab/Enter/F-keys), not a size preset digit. */
+export const bindableKey = (k: string) => k.length === 1 && !/^[1-5]$/.test(k);
+
+/**
+ * Merges a stored map over the defaults. `""` means unbound and is kept
+ * (it is not replaced by the default key); a key bound twice keeps only
+ * its first action.
+ */
 export function sanitizeHotkeys(raw: unknown): HotkeyMap {
   const out: HotkeyMap = { ...DEFAULT_HOTKEYS };
   if (raw && typeof raw === "object") {
     for (const [a] of HOTKEY_ACTIONS) {
       const v = (raw as Record<string, unknown>)[a];
-      if (typeof v === "string" && v.length >= 1 && v.length <= 12 && !/^[1-5]$/.test(v)) out[a] = v.toLowerCase();
+      if (typeof v === "string" && (v === "" || bindableKey(v))) out[a] = v.toLowerCase();
     }
   }
   const seen = new Set<string>();
   for (const [a] of HOTKEY_ACTIONS) {
+    if (out[a] === "") continue;
     if (seen.has(out[a])) out[a] = "";
     else seen.add(out[a]);
   }

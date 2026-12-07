@@ -170,7 +170,7 @@ pub fn check_note(n: &TmJournalNoteDto) -> Result<(), &'static str> {
         return Err("risk");
     }
     let u = n.snapshot_url.as_str();
-    if long(u, 500) || !(u.is_empty() || u.starts_with("https://") || u.starts_with("http://localhost") || u.starts_with("http://127.0.0.1")) {
+    if long(u, 500) || !(u.is_empty() || u.starts_with("https://") || local_http(u)) {
         return Err("snapshot_url: https:// or localhost");
     }
     Ok(())
@@ -657,6 +657,14 @@ async fn unlock(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b):
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response(),
     }
+}
+
+/// `http://localhost` / `http://127.0.0.1` with nothing but a port or path
+/// after the host (not `http://localhost.evil.example`).
+fn local_http(u: &str) -> bool {
+    ["http://localhost", "http://127.0.0.1"].iter().any(|h| {
+        u.strip_prefix(h).is_some_and(|rest| rest.is_empty() || rest.starts_with(':') || rest.starts_with('/'))
+    })
 }
 
 /// Order command body; numbers are decimal strings.
@@ -1160,5 +1168,8 @@ mod tests {
         assert!(valid_trade_token(&t.trade_token, SECRET));
         assert!(!valid_trade_token(&t.trade_token, "another-secret-0123456789-abcdefghijkl"));
         assert!(!valid_trade_token(&jwt(), SECRET));
+        // S-01: a trade token is not a dashboard login.
+        assert!(auth::validate_token(&t.trade_token, SECRET).is_err());
+        assert!(auth::validate_token(&jwt(), SECRET).is_ok());
     }
 }

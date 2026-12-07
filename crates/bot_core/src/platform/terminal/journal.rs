@@ -185,9 +185,10 @@ pub fn day_stats(trips: &[RoundTrip], day: NaiveDate) -> DayStats {
     let mut first = true;
     for t in trips.iter().filter(|t| t.close_ts.is_some_and(|c| c.date_naive() == day)) {
         s.trades += 1;
+        // an exact zero net is a scratch: neither win nor loss (R-12)
         if t.net > Decimal::ZERO {
             s.wins += 1;
-        } else {
+        } else if t.net < Decimal::ZERO {
             s.losses += 1;
         }
         s.gross += t.gross;
@@ -294,7 +295,13 @@ pub const MAX_ROWS: usize = 500;
 
 /// Recorded low / high price of `symbol` in `[from, to]` (`pf_trades`).
 async fn range(pool: &PgPool, venue: &str, symbol: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Option<(f64, f64)>, sqlx::Error> {
-    let r: (Option<f64>, Option<f64>) = sqlx::query_as("SELECT min(px), max(px) FROM pf_trades WHERE venue = $1 AND symbol = $2 AND ts >= $3 AND ts <= $4")
+    // Fills carry host time, so filter on ts_local (R-06); the wider `ts`
+    // bound keeps chunk pruning on the hypertable's time column.
+    let r: (Option<f64>, Option<f64>) = sqlx::query_as(
+        "SELECT min(px), max(px) FROM pf_trades WHERE venue = $1 AND symbol = $2 \
+         AND ts >= $3 - interval '1 minute' AND ts <= $4 + interval '1 minute' \
+         AND ts_local >= $3 AND ts_local <= $4",
+    )
         .bind(venue)
         .bind(symbol)
         .bind(from)

@@ -5,7 +5,7 @@
  */
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ConfirmModal } from "@/components/ui/ConfirmModal";
 import {
   cancelAll,
@@ -19,7 +19,7 @@ import {
   useTmStore,
 } from "@/lib/tmApi";
 import { cn, pnlColor } from "@/lib/utils";
-import { DEFAULT_HOTKEYS, HOTKEY_ACTIONS, sanitizeHotkeys, type HotkeyAction } from "@/lib/workspace";
+import { DEFAULT_HOTKEYS, HOTKEY_ACTIONS, sanitizeHotkeys, bindableKey, type HotkeyAction } from "@/lib/workspace";
 
 /** Ladder steps the server aggregates the deep book at (F2-06). */
 const STEPS = [1, 5, 10, 50];
@@ -56,6 +56,8 @@ export function ControlStrip() {
   const connected = useTmStore((s) => s.connected);
   const book = useTmStore((s) => s.book);
   const [draft, setDraft] = useState(symbol);
+  // follow symbol changes made elsewhere (linked widget, loaded layout), else a blur re-picks the stale draft
+  useEffect(() => setDraft(symbol), [symbol]);
   const [unlockOpen, setUnlockOpen] = useState(false);
   const [editing, setEditing] = useState(false);
   const inst = instruments.find((i) => i.symbol === symbol);
@@ -393,7 +395,7 @@ export function HotkeyHelp() {
     e.stopPropagation();
     if (e.key === "Escape") return setWait(null);
     const k = e.key.toLowerCase();
-    if (/^[1-5]$/.test(k) || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (!bindableKey(k) || e.ctrlKey || e.metaKey || e.altKey) return;
     // a key moved here is taken off the action that had it
     const next = { ...hotkeys };
     for (const [b] of HOTKEY_ACTIONS) if (next[b] === k) next[b] = "";

@@ -323,3 +323,32 @@ Screenshots: `docs/screenshots/terminal/f2v01-a-limit-maker-fill.jpg` (A -> make
 `f2v01-b-reverse-short.jpg` (R -> SHORT), `f2v01-c-stop-at-cursor.jpg` (V -> stop + SL line, open orders),
 `f2v01-d-flat-fills.jpg` (D -> flat, fills tab with maker/taker fees).
 Paper rows from this pass stay in tm_* (owner account, day P&L about -0.9 USDT, fees only and small moves).
+
+## F2 - phase exit (F2-V02), QA part (2026-12-07)
+
+Scope: F2-12..F2-15 on the owner paper account (`terminal` :8086, dashboard :3300). The owner's own paper session is still open (see below).
+
+### Every fill in the journal and in P&L (API + SQL)
+| Check | Result |
+|---|---|
+| `tm_fills` rows, owner, today | 18 |
+| Journal rows (`GET /api/tm/journal?days=7`) | 9 closed BTCUSDT round trips, 0 open, 20 fill references = 18 fills + 2 flip fills split across the closing and the opening trip (by design, fee pro-rata) |
+| Sum of trip net | -0.9423 |
+| `GET /api/tm/day_stats` net / trades | -0.94231428 / 9 |
+| Account `daily_pnl` | -0.94231428 |
+
+Verdict: every fill is in exactly one trip (flips in two halves), trip net == day stats net == daily P&L.
+
+### Reviews
+- Correctness: `docs/reviews/F2-V02-review.md` (1 P1, 11 P2). Security: `docs/reviews/F2-V02-security.md` (0 P0, 2 P1, 2 P2).
+- Fixed: S-01 dashboard JWT check now requires `sub == "dashboard"` (a trade token is no longer a login; unit test); S-02 control endpoint checks the action before the PIN (unknown action 404 for any PIN; integration test) and shares a process-wide limit of 5 wrong PINs/min (429; unit test); R-01 hotkey remap kept the old binding (`""` now means unbound; only single printable keys bind, which also closes R-02; node test); R-03 lock countdown restarted on every account message; R-06 MAE/MFE range filtered on exchange time (now `ts_local`, with a widened `ts` bound for chunk pruning); R-12 a zero-net trip counted as a loss; snapshot URL `http://localhost.evil...` passed a prefix check (exact host now); CSV export did not neutralise a leading tab / CR (node test).
+- Found in QA (screenshots, fresh browser): the control-strip Symbol field kept its first value when the trading symbol changed elsewhere (loaded layout, linked widget), and a blur would re-pick that stale symbol; it now follows the store. Fixed + re-shot.
+- Deferred (P2, recorded, not blocking paper use): S-03 lock does not revoke issued trade tokens (4 h max); S-04 no cap on watched symbols; R-04 day stats DB read runs inside the engine loop; R-05 a 7-day / 50 000-fill window cut mid-position can create a phantom trip; R-07 journal runs up to 500 range queries in sequence; R-08..R-11 UI nits (use-size tracking without a calc widget, position lines on a new chart, layout save gaps, saved layout with a delisted symbol).
+- Deploy note: S-01/S-02 live in `dashboard_api`, shared by the platform service; terminal + dashboard are rebuilt, the platform picks them up on its next rebuild (not restarted here: F1-V01 gate).
+
+### Screenshots
+`docs/screenshots/terminal/f2v02-a-workspace-linked.jpg`, `f2v02-b-journal.jpg`, `f2v02-c-journal-review.jpg` (headless Edge, 1700x1000).
+
+### Still open for the phase exit
+- The owner trades a paper session with ladder + footprint + linked charts (owner action).
+- Browser view of the lock screen on a locked test account (F2-14 carry-over): API lock verified on a scratch account, the overlay itself not yet seen in a browser.

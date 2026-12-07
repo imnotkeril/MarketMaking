@@ -97,8 +97,8 @@ const iso = (ms: number | null) => (ms === null ? "" : new Date(ms).toISOString(
 function cell(v: string | number | null): string {
   if (v === null) return "";
   const s = String(v);
-  // quote when needed; a leading = + - @ is neutralized against spreadsheet formula injection
-  const safe = /^[=+\-@]/.test(s) && typeof v === "string" ? `'${s}` : s;
+  // quote when needed; a leading = + - @ tab CR is neutralized against spreadsheet formula injection
+  const safe = /^[=+\-@\t\r]/.test(s) && typeof v === "string" ? `'${s}` : s;
   return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }
 

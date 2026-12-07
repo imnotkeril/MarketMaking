@@ -869,7 +869,7 @@ Decisions (F2-00, recorded in BLUEPRINT ADR-P7 addendum):
   owner: backend-dev + frontend-dev · model: sonnet · tier B · depends: F2-02, F2-04
   owns: crates/bot_core/src/platform/terminal/journal.rs, migration 022 `tm_journal`, dashboard/app/terminal/journal/*
   check: unit test round-trip building (partial exits, flip); tsc/lint/build; browser shows the session's trades
-- [ ] F2-V02 · QA · Phase exit: owner trades a paper session using ladder + footprint + linked charts; every fill in the
+- [ ] F2-V02 · QA · Phase exit: owner trades a paper session using ladder + footprint + linked charts; every fill in the — QA part + reviews done 2026-12-07 (docs/QA.md F2-V02, fixes S-01/S-02/R-01/R-02/R-03/R-06/R-12 + symbol field); OPEN: owner paper session, lock-screen browser view
   journal and in P&L; review (reviewer + security-reviewer on the order path and trade token).
   owner: qa-tester + reviewer · model: opus · depends: all F2
   check: QA note + review findings closed; screenshots in docs/screenshots/terminal/

@@ -64,7 +64,9 @@ pub fn issue_token(jwt_secret: &str, expiry_secs: u64) -> Result<(String, chrono
     Ok((token, expires_at))
 }
 
-/// Validates a JWT (signature + expiry).
+/// Validates a dashboard JWT (signature + expiry + dashboard subject).
+/// Tokens signed with the same secret for another purpose (the terminal
+/// trade token) are rejected here.
 ///
 /// # Errors
 /// [`AuthError::InvalidToken`] on any validation failure.
@@ -76,6 +78,7 @@ pub fn validate_token(token: &str, jwt_secret: &str) -> Result<Claims, AuthError
     )
     .map(|data| data.claims)
     .map_err(|_| AuthError::InvalidToken)
+    .and_then(|c| if c.sub == JWT_SUBJECT { Ok(c) } else { Err(AuthError::InvalidToken) })
 }
 
 /// Constant-time PIN comparison for control endpoints.
@@ -91,6 +94,44 @@ pub fn pin_matches(submitted: &str, expected: &str) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+/// Wrong PINs allowed per minute by [`check_pin_throttled`].
+pub const MAX_PIN_FAILURES_PER_MIN: usize = 5;
+
+static PIN_FAILURES: std::sync::Mutex<std::collections::VecDeque<i64>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Outcome of a throttled PIN check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinCheck {
+    Ok,
+    Wrong,
+    Throttled,
+}
+
+/// PIN check with a process-wide limit of [`MAX_PIN_FAILURES_PER_MIN`]
+/// wrong PINs per rolling minute (F2-V02 S-02), so the 6-digit PIN cannot
+/// be enumerated through an endpoint without its own limiter.
+#[must_use]
+pub fn check_pin_throttled(submitted: &str, expected: &str) -> PinCheck {
+    let mut f = PIN_FAILURES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    pin_check_in(&mut f, Utc::now().timestamp_millis(), submitted, expected)
+}
+
+fn pin_check_in(f: &mut std::collections::VecDeque<i64>, now: i64, submitted: &str, expected: &str) -> PinCheck {
+    while f.front().is_some_and(|t| *t < now - 60_000) {
+        f.pop_front();
+    }
+    if f.len() >= MAX_PIN_FAILURES_PER_MIN {
+        return PinCheck::Throttled;
+    }
+    if pin_matches(submitted, expected) {
+        PinCheck::Ok
+    } else {
+        f.push_back(now);
+        PinCheck::Wrong
+    }
 }
 
 #[cfg(test)]
@@ -137,5 +178,17 @@ mod tests {
         assert!(pin_matches("123456", "123456"));
         assert!(!pin_matches("123457", "123456"));
         assert!(!pin_matches("12345", "123456"));
+    }
+
+    #[test]
+    fn pin_throttle_blocks_after_five_wrong_per_minute() {
+        let mut f = std::collections::VecDeque::new();
+        for i in 0..MAX_PIN_FAILURES_PER_MIN {
+            assert_eq!(pin_check_in(&mut f, i64::try_from(i).unwrap(), "111111", "000000"), PinCheck::Wrong);
+        }
+        // Even the right PIN is refused while throttled.
+        assert_eq!(pin_check_in(&mut f, 10, "000000", "000000"), PinCheck::Throttled);
+        // A minute later the window has rolled.
+        assert_eq!(pin_check_in(&mut f, 60_010, "000000", "000000"), PinCheck::Ok);
     }
 }

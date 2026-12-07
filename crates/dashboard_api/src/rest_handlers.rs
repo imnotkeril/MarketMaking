@@ -183,13 +183,29 @@ pub async fn control(
 ) -> Result<Json<ControlResponse>, StatusCode> {
     require_jwt(&deps, &headers)?;
 
-    if !auth::pin_matches(&req.pin, &deps.cfg.control_pin) {
-        let mode = *deps.mode.read().await;
-        return Ok(Json(ControlResponse {
-            ok: false,
-            mode: mode_str(mode),
-            message: Some("Incorrect PIN".to_string()),
-        }));
+    // Unknown action is rejected before the PIN is looked at, so the reply
+    // never tells a right PIN from a wrong one (F2-V02 S-02).
+    if !matches!(
+        action.as_str(),
+        "pause" | "unpause" | "resume" | "kill" | "clear-kill" | "clear_kill"
+    ) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+
+    match auth::check_pin_throttled(&req.pin, &deps.cfg.control_pin) {
+        auth::PinCheck::Ok => {}
+        auth::PinCheck::Throttled => {
+            warn!("control: PIN throttled");
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        auth::PinCheck::Wrong => {
+            let mode = *deps.mode.read().await;
+            return Ok(Json(ControlResponse {
+                ok: false,
+                mode: mode_str(mode),
+                message: Some("Incorrect PIN".to_string()),
+            }));
+        }
     }
 
     if matches!(action.as_str(), "clear-kill" | "clear_kill") {

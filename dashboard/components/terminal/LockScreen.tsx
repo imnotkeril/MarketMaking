@@ -27,11 +27,14 @@ export function LockScreen() {
   const symbol = useTmStore((s) => s.symbol);
   const [now, setNow] = useState(() => Date.now());
 
+  // depend on a primitive: `lock` is a new object on every account message,
+  // which would restart the 1 s timer and stall the countdown (R-03)
+  const active = lock !== null || killed;
   useEffect(() => {
-    if (!lock && !killed) return;
+    if (!active) return;
     const t = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(t);
-  }, [lock, killed]);
+  }, [active]);
 
   if (!lock && !killed) return null;
   const here = pos.find((p) => p.symbol === symbol);
