@@ -20,11 +20,12 @@ use bot_core::platform::connectors::{BinanceUsdm, ConnectorConfig};
 use bot_core::platform::exec::{FeeBook, PaperConfig, PaperExecution};
 use bot_core::platform::fees;
 use bot_core::platform::terminal::engine::{Engine, EngineCfg, EngineIo};
+use bot_core::platform::terminal::flow::{self, FlowSource, PrintRing};
 use bot_core::platform::terminal::{klines, store, Account, RiskCfg};
 use chrono::Utc;
 use config::{Config, File};
 use dashboard_api::serializers::{TmAccountDto, TmInstrumentDto};
-use dashboard_api::terminal::{serve, TmApiDeps};
+use dashboard_api::terminal::{serve, TmApiDeps, TmCommand};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use shared_core::market::{Instrument, InstrumentStatus, Kind, MarketData, VenueId};
@@ -198,6 +199,7 @@ async fn run() -> Result<(), String> {
     let inst_dtos: Vec<TmInstrumentDto> = instruments.iter().map(|i| instrument_dto(i, &cfg.risk)).collect();
 
     let pool = open_db().await;
+    let pool_ro = pool.clone();
     if let Some(p) = &pool {
         store::upsert_account(p, &cfg.account.id, cfg.account.deposit_usdt, &cfg.account.fee_tier).await.map_err(|e| e.to_string())?;
     }
@@ -226,6 +228,35 @@ async fn run() -> Result<(), String> {
     );
     engine.restore(now).await.map_err(|e| format!("restore: {e}"))?;
 
+    let ring = PrintRing::new();
+    engine.set_prints(ring.clone());
+    let flow = FlowSource { ring, pool: pool_ro, venue: venue.as_str().to_string() };
+    let deps = api_deps(&cfg, jwt_secret, control_pin, venue, inst_dtos, account_rx, cmd_tx, out_tx, flow)?;
+    tokio::spawn(async move {
+        if let Err(e) = serve(deps).await {
+            error!(error = %e, "terminal api stopped");
+        }
+    });
+
+    tokio::select! {
+        () = engine.run(cmd_rx, md_rx) => {}
+        _ = tokio::signal::ctrl_c() => info!("terminal stopping"),
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn api_deps(
+    cfg: &TmConfig,
+    jwt_secret: String,
+    control_pin: String,
+    venue: VenueId,
+    inst_dtos: Vec<TmInstrumentDto>,
+    account_rx: watch::Receiver<Arc<TmAccountDto>>,
+    cmd_tx: mpsc::Sender<TmCommand>,
+    out_tx: broadcast::Sender<Arc<Vec<u8>>>,
+    flow: FlowSource,
+) -> Result<Arc<TmApiDeps>, String> {
     let api = dashboard_api::ApiConfig {
         host: cfg.api.host.clone(),
         port: cfg.api.port,
@@ -240,7 +271,8 @@ async fn run() -> Result<(), String> {
         allowed_origins: cfg.api.allowed_origins.clone(),
         allowed_hosts: cfg.api.allowed_hosts.clone(),
     };
-    let deps = Arc::new(TmApiDeps {
+    let (footprint, profile) = flow::handlers(flow);
+    Ok(Arc::new(TmApiDeps {
         cfg: api,
         venue,
         instruments: Arc::new(inst_dtos),
@@ -250,16 +282,7 @@ async fn run() -> Result<(), String> {
         trade_token_secs: cfg.api.trade_token_hours.saturating_mul(3600),
         pin_failures: Mutex::new(VecDeque::new()),
         klines: Some(klines::fetcher()?),
-    });
-    tokio::spawn(async move {
-        if let Err(e) = serve(deps).await {
-            error!(error = %e, "terminal api stopped");
-        }
-    });
-
-    tokio::select! {
-        () = engine.run(cmd_rx, md_rx) => {}
-        _ = tokio::signal::ctrl_c() => info!("terminal stopping"),
-    }
-    Ok(())
+        footprint: Some(footprint),
+        profile: Some(profile),
+    }))
 }

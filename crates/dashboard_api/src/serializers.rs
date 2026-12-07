@@ -1307,6 +1307,76 @@ pub struct TmKlineDto {
     pub v: f64,
 }
 
+/// One price cell of a footprint bar / profile (F2-08).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmFpCellDto {
+    /// Bucket price (lower edge).
+    pub p: f64,
+    /// Sell-aggressor volume (on the bid).
+    pub b: f64,
+    /// Buy-aggressor volume (on the ask).
+    pub a: f64,
+    /// Imbalance: 1 buy, -1 sell, 2 / -2 stacked buy / sell, 0 none.
+    pub imb: i8,
+}
+
+/// One footprint bar of `GET /api/tm/footprint`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmFpBarDto {
+    /// Open time (time bars: bucket start), ms.
+    pub t: i64,
+    /// Last print time, ms.
+    pub te: i64,
+    pub o: f64,
+    pub h: f64,
+    pub l: f64,
+    pub c: f64,
+    pub v: f64,
+    /// Delta (ask - bid volume).
+    pub d: f64,
+    /// CVD at the bar's close.
+    pub cvd: f64,
+    pub n: u32,
+    pub poc: f64,
+    pub va_lo: f64,
+    pub va_hi: f64,
+    pub cells: Vec<TmFpCellDto>,
+}
+
+/// `GET /api/tm/footprint` answer.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmFootprintDto {
+    pub symbol: String,
+    /// Bar spec as asked (`1m`, `t500`, `r20`).
+    pub bar: String,
+    /// Price bucket.
+    pub step: f64,
+    /// Window, ms.
+    pub from: i64,
+    pub to: i64,
+    /// Prints used; `source` = `recorded+live` / `live` / `recorded`.
+    pub prints: u64,
+    pub source: String,
+    pub bars: Vec<TmFpBarDto>,
+}
+
+/// `GET /api/tm/profile` answer.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmProfileDto {
+    pub symbol: String,
+    pub step: f64,
+    pub from: i64,
+    pub to: i64,
+    pub prints: u64,
+    pub source: String,
+    pub v: f64,
+    pub d: f64,
+    pub poc: f64,
+    pub va_lo: f64,
+    pub va_hi: f64,
+    pub levels: Vec<TmFpCellDto>,
+}
+
 /// One print.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct TmTradeDto {

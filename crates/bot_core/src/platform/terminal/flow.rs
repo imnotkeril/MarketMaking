@@ -1,0 +1,352 @@
+//! Order-flow data for the terminal (F2-08): a live ring of prints per
+//! watched symbol (fed by the engine) joined with recorded `pf_trades`
+//! history, run through the shared indicators into footprint / profile DTOs.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use dashboard_api::serializers::{TmFootprintDto, TmFpBarDto, TmFpCellDto, TmProfileDto};
+use dashboard_api::terminal::{FlowQuery, FootprintFn, ProfileFn};
+use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use sqlx::{PgPool, Row};
+
+use crate::platform::indicators::cvd;
+use crate::platform::indicators::footprint::{BarSpec, Footprint, FootprintBar, FootprintCfg};
+use crate::platform::indicators::profile::Profile;
+use crate::platform::indicators::{Indicator, Print};
+
+/// Live prints kept per symbol.
+const RING_KEEP_MS: i64 = 6 * 3_600_000;
+const RING_MAX: usize = 3_000_000;
+/// Recorded rows read per request.
+const DB_MAX_ROWS: i64 = 2_500_000;
+/// Auto step aims at this many buckets over a typical bar (footprint) or the window (profile).
+const AUTO_ROWS_BAR: i64 = 24;
+const AUTO_ROWS_PROFILE: i64 = 120;
+
+/// Live prints per symbol, shared by the engine (writer) and the API (reader).
+#[derive(Debug, Default)]
+pub struct PrintRing {
+    inner: Mutex<HashMap<String, VecDeque<Print>>>,
+}
+
+impl PrintRing {
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Appends a print; drops prints older than 6 h or past the cap.
+    pub fn push(&self, symbol: &str, p: Print) {
+        let Ok(mut m) = self.inner.lock() else { return };
+        let q = m.entry(symbol.to_string()).or_default();
+        q.push_back(p);
+        while q.len() > RING_MAX || q.front().is_some_and(|f| f.ts < p.ts - RING_KEEP_MS) {
+            q.pop_front();
+        }
+    }
+
+    /// Forgets a symbol (its feed stopped: later prints would leave a hole).
+    pub fn drop_symbol(&self, symbol: &str) {
+        if let Ok(mut m) = self.inner.lock() {
+            m.remove(symbol);
+        }
+    }
+
+    /// Prints in `[from, to)` and the time of the ring's first print.
+    #[must_use]
+    pub fn range(&self, symbol: &str, from: i64, to: i64) -> (Vec<Print>, Option<i64>) {
+        let Ok(m) = self.inner.lock() else { return (Vec::new(), None) };
+        let Some(q) = m.get(symbol) else { return (Vec::new(), None) };
+        let first = q.front().map(|p| p.ts);
+        let start = q.partition_point(|p| p.ts < from);
+        (q.range(start..).take_while(|p| p.ts < to).copied().collect(), first)
+    }
+}
+
+/// Where prints come from.
+#[derive(Clone)]
+pub struct FlowSource {
+    pub ring: Arc<PrintRing>,
+    pub pool: Option<PgPool>,
+    pub venue: String,
+}
+
+async fn recorded(pool: &PgPool, venue: &str, symbol: &str, from: i64, to: i64) -> Result<Vec<Print>, String> {
+    let rows = sqlx::query(
+        "SELECT (EXTRACT(EPOCH FROM ts) * 1000)::BIGINT AS ms, px, qty, side FROM pf_trades \
+         WHERE venue = $1 AND symbol = $2 AND ts >= to_timestamp($3::double precision / 1000) \
+         AND ts < to_timestamp($4::double precision / 1000) ORDER BY ts LIMIT $5",
+    )
+    .bind(venue)
+    .bind(symbol)
+    .bind(from)
+    .bind(to)
+    .bind(DB_MAX_ROWS)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("pf_trades: {e}"))?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let side: String = r.try_get("side").map_err(|e| e.to_string())?;
+        if let Some(p) = Print::from_f64(
+            r.try_get("ms").map_err(|e| e.to_string())?,
+            r.try_get("px").map_err(|e| e.to_string())?,
+            r.try_get("qty").map_err(|e| e.to_string())?,
+            side.eq_ignore_ascii_case("buy"),
+        ) {
+            out.push(p);
+        }
+    }
+    Ok(out)
+}
+
+impl FlowSource {
+    /// Recorded prints up to the ring's first live print, then the ring.
+    ///
+    /// # Errors
+    /// On a database error.
+    pub async fn prints(&self, symbol: &str, from: i64, to: i64) -> Result<(Vec<Print>, String), String> {
+        let (live, first) = self.ring.range(symbol, from, to);
+        let db_to = first.map_or(to, |f| f.clamp(from, to));
+        let mut out = match &self.pool {
+            Some(pool) if db_to > from => recorded(pool, &self.venue, symbol, from, db_to).await?,
+            _ => Vec::new(),
+        };
+        let source = match (out.is_empty(), live.is_empty()) {
+            (false, false) => "recorded+live",
+            (false, true) => "recorded",
+            (true, false) => "live",
+            (true, true) => "none",
+        };
+        out.extend(live);
+        Ok((out, source.to_string()))
+    }
+}
+
+fn f(d: Decimal) -> f64 {
+    d.to_f64().unwrap_or(0.0)
+}
+
+/// Parses a bar spec (`1m`, `t500`, `r20` = 20 ticks).
+#[must_use]
+pub fn bar_spec(bar: &str, tick: Decimal) -> Option<BarSpec> {
+    let mins = |m: i64| Some(BarSpec::Time { ms: m * 60_000 });
+    match bar {
+        "1m" => mins(1),
+        "5m" => mins(5),
+        "15m" => mins(15),
+        "30m" => mins(30),
+        "1h" => mins(60),
+        _ => {
+            let n: u32 = bar.get(1..)?.parse().ok().filter(|n| *n > 0)?;
+            match bar.as_bytes()[0] {
+                b't' => Some(BarSpec::Tick { n }),
+                b'r' => Some(BarSpec::Range { range: tick * Decimal::from(n) }),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// Smallest "nice" tick multiple (1, 2, 5 x 10^k) with `span / step <= rows`.
+#[must_use]
+pub fn nice_step(span: Decimal, tick: Decimal, rows: i64) -> Decimal {
+    if tick <= Decimal::ZERO {
+        return Decimal::ONE;
+    }
+    let need = span / tick / Decimal::from(rows.max(1));
+    let mut base = Decimal::ONE;
+    loop {
+        for m in [dec!(1), dec!(2), dec!(5)] {
+            if base * m >= need || base * m >= dec!(1_000_000) {
+                return tick * base * m;
+            }
+        }
+        base *= dec!(10);
+    }
+}
+
+fn median_range(prints: &[Print], bar: BarSpec) -> Decimal {
+    // A bucket as wide as the price keeps one cell per bar: only the range matters here.
+    let mut fp = Footprint::new(FootprintCfg::new(bar, dec!(1_000_000_000)));
+    for p in prints {
+        fp.on_print(p);
+    }
+    let mut probe: Vec<Decimal> = fp.into_bars().iter().map(|b| b.high - b.low).collect();
+    probe.sort();
+    probe.get(probe.len() / 2).copied().unwrap_or_default()
+}
+
+fn cells(b: &FootprintBar, cfg: &FootprintCfg) -> Vec<TmFpCellDto> {
+    let imb = b.imbalances(cfg);
+    b.cells
+        .iter()
+        .map(|(p, c)| {
+            let flag = imb.iter().filter(|i| i.price == *p).fold(0_i8, |acc, i| {
+                let v: i8 = match (i.buy, i.stacked) {
+                    (true, true) => 2,
+                    (true, false) => 1,
+                    (false, true) => -2,
+                    (false, false) => -1,
+                };
+                if acc == 0 || v.abs() > acc.abs() { v } else { acc }
+            });
+            TmFpCellDto { p: f(*p), b: f(c.bid), a: f(c.ask), imb: flag }
+        })
+        .collect()
+}
+
+/// Builds the footprint answer from prints.
+///
+/// # Errors
+/// On a bad bar spec or tick.
+pub fn footprint_dto(q: &FlowQuery, prints: &[Print], source: String) -> Result<TmFootprintDto, String> {
+    let tick: Decimal = q.tick.parse().map_err(|_| "bad tick")?;
+    let bar = bar_spec(&q.bar, tick).ok_or("bad bar")?;
+    let step = if q.step_ticks > 0 { tick * Decimal::from(q.step_ticks) } else { nice_step(median_range(prints, bar), tick, AUTO_ROWS_BAR) };
+    let cfg = FootprintCfg::new(bar, step);
+    let mut fp = Footprint::new(cfg);
+    for p in prints {
+        fp.on_print(p);
+    }
+    let bars = fp.into_bars();
+    let cvd = cvd::from_bars(&bars, q.cvd_reset_day);
+    let out = bars
+        .iter()
+        .zip(cvd)
+        .map(|(b, c)| {
+            let va = b.value_area(cfg.va_share);
+            TmFpBarDto {
+                t: b.open_ts,
+                te: b.close_ts,
+                o: f(b.open),
+                h: f(b.high),
+                l: f(b.low),
+                c: f(b.close),
+                v: f(b.volume()),
+                d: f(c.delta),
+                cvd: f(c.cum),
+                n: b.trades,
+                poc: va.map_or(0.0, |v| f(v.poc)),
+                va_lo: va.map_or(0.0, |v| f(v.low)),
+                va_hi: va.map_or(0.0, |v| f(v.high)),
+                cells: cells(b, &cfg),
+            }
+        })
+        .collect();
+    Ok(TmFootprintDto {
+        symbol: q.symbol.clone(),
+        bar: q.bar.clone(),
+        step: f(step),
+        from: q.from_ms,
+        to: q.to_ms,
+        prints: prints.len() as u64,
+        source,
+        bars: out,
+    })
+}
+
+/// Builds the profile answer from prints.
+///
+/// # Errors
+/// On a bad tick.
+pub fn profile_dto(q: &FlowQuery, prints: &[Print], source: String) -> Result<TmProfileDto, String> {
+    let tick: Decimal = q.tick.parse().map_err(|_| "bad tick")?;
+    let step = if q.step_ticks > 0 {
+        tick * Decimal::from(q.step_ticks)
+    } else {
+        let hi = prints.iter().map(|p| p.price).max().unwrap_or_default();
+        let lo = prints.iter().map(|p| p.price).min().unwrap_or_default();
+        nice_step(hi - lo, tick, AUTO_ROWS_PROFILE)
+    };
+    let mut pf = Profile::new(step, dec!(0.7), Some(q.from_ms), Some(q.to_ms));
+    for p in prints {
+        pf.on_print(p);
+    }
+    let o = pf.output();
+    Ok(TmProfileDto {
+        symbol: q.symbol.clone(),
+        step: f(step),
+        from: q.from_ms,
+        to: q.to_ms,
+        prints: prints.len() as u64,
+        source,
+        v: f(o.volume),
+        d: f(o.delta),
+        poc: o.va.map_or(0.0, |v| f(v.poc)),
+        va_lo: o.va.map_or(0.0, |v| f(v.low)),
+        va_hi: o.va.map_or(0.0, |v| f(v.high)),
+        levels: o.levels.iter().map(|(p, c)| TmFpCellDto { p: f(*p), b: f(c.bid), a: f(c.ask), imb: 0 }).collect(),
+    })
+}
+
+/// The API's footprint and profile functions over `src`.
+#[must_use]
+pub fn handlers(src: FlowSource) -> (FootprintFn, ProfileFn) {
+    let s1 = src.clone();
+    let fp: FootprintFn = Arc::new(move |q: FlowQuery| {
+        let s = s1.clone();
+        Box::pin(async move {
+            let (prints, source) = s.prints(&q.symbol, q.from_ms, q.to_ms).await?;
+            tokio::task::spawn_blocking(move || footprint_dto(&q, &prints, source)).await.map_err(|e| e.to_string())?
+        })
+    });
+    let pf: ProfileFn = Arc::new(move |q: FlowQuery| {
+        let s = src.clone();
+        Box::pin(async move {
+            let (prints, source) = s.prints(&q.symbol, q.from_ms, q.to_ms).await?;
+            tokio::task::spawn_blocking(move || profile_dto(&q, &prints, source)).await.map_err(|e| e.to_string())?
+        })
+    });
+    (fp, pf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::indicators::testutil::p;
+
+    fn q(bar: &str, step: u32) -> FlowQuery {
+        FlowQuery { symbol: "BTCUSDT".into(), tick: "0.1".into(), bar: bar.into(), step_ticks: step, from_ms: 0, to_ms: 1_000_000, cvd_reset_day: false }
+    }
+
+    #[test]
+    fn should_keep_ring_window_and_join_ranges() {
+        let r = PrintRing::new();
+        for t in [10, 20, 30, 40] {
+            r.push("X", p(t, "1", "1", true));
+        }
+        let (v, first) = r.range("X", 15, 40);
+        assert_eq!((v.iter().map(|x| x.ts).collect::<Vec<_>>(), first), (vec![20, 30], Some(10)));
+        r.push("X", p(RING_KEEP_MS + 25, "1", "1", true));
+        assert_eq!(r.range("X", 0, i64::MAX).0.first().map(|x| x.ts), Some(30), "older than 6 h dropped");
+        r.drop_symbol("X");
+        assert_eq!(r.range("X", 0, i64::MAX).1, None);
+    }
+
+    #[test]
+    fn should_parse_bars_and_pick_nice_steps() {
+        assert_eq!(bar_spec("5m", dec!(0.1)), Some(BarSpec::Time { ms: 300_000 }));
+        assert_eq!(bar_spec("t50", dec!(0.1)), Some(BarSpec::Tick { n: 50 }));
+        assert_eq!(bar_spec("r20", dec!(0.1)), Some(BarSpec::Range { range: dec!(2.0) }));
+        assert_eq!(bar_spec("x5", dec!(0.1)), None);
+        assert_eq!(nice_step(dec!(48), dec!(0.1), 24), dec!(2.0), "480 ticks / 24 = 20 ticks");
+        assert_eq!(nice_step(dec!(50), dec!(0.1), 24), dec!(5.0), "20.8 -> 50 ticks");
+        assert_eq!(nice_step(dec!(0), dec!(0.1), 24), dec!(0.1));
+    }
+
+    #[test]
+    fn should_build_dtos_whose_cells_sum_to_bar_volume() {
+        let pr = vec![p(1_000, "100.0", "1", true), p(2_000, "100.3", "2", false), p(61_000, "101.0", "4", true)];
+        let fp = footprint_dto(&q("1m", 2), &pr, "live".into()).unwrap();
+        assert_eq!((fp.step, fp.bars.len(), fp.prints), (0.2, 2, 3));
+        let b = &fp.bars[0];
+        assert!((b.cells.iter().map(|c| c.a + c.b).sum::<f64>() - b.v).abs() < 1e-9);
+        assert_eq!((b.d, b.cvd, fp.bars[1].cvd), (-1.0, -1.0, 3.0));
+        let pf = profile_dto(&q("1m", 10), &pr, "live".into()).unwrap();
+        assert_eq!((pf.v, pf.d, pf.poc), (7.0, 3.0, 101.0));
+    }
+}

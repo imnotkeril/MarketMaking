@@ -7,5 +7,6 @@ pub mod connectors;
 pub mod dq;
 pub mod exec;
 pub mod fees;
+pub mod indicators;
 pub mod recorder;
 pub mod terminal;

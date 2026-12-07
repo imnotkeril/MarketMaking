@@ -1061,6 +1061,61 @@ export interface TmKline {
   v: number;
 }
 
+/** One price cell of a footprint bar / profile (F2-08). */
+export interface TmFpCell {
+  /** Bucket price (lower edge). */
+  p: number;
+  /** Sell-aggressor volume (on the bid). */
+  b: number;
+  /** Buy-aggressor volume (on the ask). */
+  a: number;
+  /** Imbalance: 1 buy, -1 sell, 2 / -2 stacked buy / sell, 0 none. */
+  imb: number;
+}
+
+export interface TmFpBar {
+  t: number;
+  te: number;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+  v: number;
+  d: number;
+  cvd: number;
+  n: number;
+  poc: number;
+  va_lo: number;
+  va_hi: number;
+  cells: TmFpCell[];
+}
+
+export interface TmFootprint {
+  symbol: string;
+  bar: string;
+  step: number;
+  from: number;
+  to: number;
+  prints: number;
+  source: string;
+  bars: TmFpBar[];
+}
+
+export interface TmProfile {
+  symbol: string;
+  step: number;
+  from: number;
+  to: number;
+  prints: number;
+  source: string;
+  v: number;
+  d: number;
+  poc: number;
+  va_lo: number;
+  va_hi: number;
+  levels: TmFpCell[];
+}
+
 export interface TmTrades {
   symbol: string;
   trades: TmTrade[];

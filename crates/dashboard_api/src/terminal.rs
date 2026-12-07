@@ -10,6 +10,8 @@
 //! - `GET /api/health` (open)
 //! - `GET /api/tm/{instruments,account,orders?limit=,fills?hours=}`
 //! - `GET /api/tm/klines?symbol=&interval=1m&limit=500`: venue public klines (F2-05)
+//! - `GET /api/tm/footprint?symbol=&bar=1m|t500|r20&step=0&minutes=60&reset=day`: footprint bars + CVD (F2-08)
+//! - `GET /api/tm/profile?symbol=&step=0&minutes=60` or `&from=&to=` (ms): volume profile (F2-08)
 //! - `POST /api/tm/watch {symbol, step?}`: stream this symbol + its deep book at `step` ticks (idle ones drop after 5 min)
 //! - `POST /api/tm/unlock {pin}`
 //! - `POST /api/tm/order {trade_token, client_id, symbol, side, qty, kind, price?, trigger?, tif?, reduce_only?}`
@@ -42,7 +44,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use crate::auth::{self, Claims};
-use crate::serializers::{TmAccountDto, TmFillDto, TmInstrumentDto, TmKlineDto, TmOrderDto, TmOrderResultDto, TmUnlockDto, TmWsOut};
+use crate::serializers::{TmAccountDto, TmFillDto, TmFootprintDto, TmInstrumentDto, TmKlineDto, TmOrderDto, TmOrderResultDto, TmProfileDto, TmUnlockDto, TmWsOut};
 use crate::{check_host_origin, cors_layer, rest_handlers, ws_handler, ApiConfig};
 
 const TRADE_SUBJECT: &str = "trade";
@@ -73,6 +75,38 @@ pub type KlinesFn =
 /// Candle intervals the chart may ask for.
 pub const KLINE_INTERVALS: [&str; 8] = ["1m", "3m", "5m", "15m", "30m", "1h", "4h", "1d"];
 
+/// Order-flow request, validated by the API, computed in `bot_core`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlowQuery {
+    pub symbol: String,
+    /// Instrument tick (decimal string).
+    pub tick: String,
+    /// Footprint bar: `1m`/`5m`/`15m`/`1h` (time), `t<N>` (prints), `r<N>` (range in ticks).
+    pub bar: String,
+    /// Price bucket in ticks; 0 = auto.
+    pub step_ticks: u32,
+    pub from_ms: i64,
+    pub to_ms: i64,
+    /// Restart the CVD at each UTC day.
+    pub cvd_reset_day: bool,
+}
+
+type BoxFut<T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
+/// Computes footprint bars for a query; lives in `bot_core`.
+pub type FootprintFn = Arc<dyn Fn(FlowQuery) -> BoxFut<TmFootprintDto> + Send + Sync>;
+/// Computes a volume profile for a query; lives in `bot_core`.
+pub type ProfileFn = Arc<dyn Fn(FlowQuery) -> BoxFut<TmProfileDto> + Send + Sync>;
+
+/// Longest order-flow window.
+pub const FLOW_MAX_MINUTES: i64 = 360;
+
+/// `true` for a bar spec the footprint understands.
+#[must_use]
+pub fn valid_bar(bar: &str) -> bool {
+    let n = |s: &str| s.parse::<u32>().is_ok_and(|n| (1..=100_000).contains(&n));
+    matches!(bar, "1m" | "5m" | "15m" | "30m" | "1h") || bar.strip_prefix('t').is_some_and(n) || bar.strip_prefix('r').is_some_and(n)
+}
+
 pub struct TmApiDeps {
     pub cfg: ApiConfig,
     pub venue: VenueId,
@@ -85,6 +119,9 @@ pub struct TmApiDeps {
     pub pin_failures: Mutex<VecDeque<chrono::DateTime<Utc>>>,
     /// `None`: klines endpoint answers 503.
     pub klines: Option<KlinesFn>,
+    /// `None`: footprint / profile endpoints answer 503.
+    pub footprint: Option<FootprintFn>,
+    pub profile: Option<ProfileFn>,
 }
 
 /// Encodes a WS message as the dashboard decodes it (named msgpack map).
@@ -203,6 +240,78 @@ async fn klines(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Query(q)
         }
         Err(_) => StatusCode::GATEWAY_TIMEOUT.into_response(),
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct FlowParams {
+    pub symbol: String,
+    pub bar: Option<String>,
+    pub step: Option<u32>,
+    pub minutes: Option<i64>,
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+    pub reset: Option<String>,
+}
+
+fn bad(msg: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))).into_response()
+}
+
+/// Validates the params into a query (window ends now unless `from`/`to`).
+fn flow_query(deps: &TmApiDeps, q: FlowParams, now_ms: i64) -> Result<FlowQuery, &'static str> {
+    let symbol = q.symbol.to_ascii_uppercase();
+    let tick = deps.instruments.iter().find(|i| i.symbol == symbol).map(|i| i.tick.clone()).ok_or("unknown symbol")?;
+    let bar = q.bar.unwrap_or_else(|| "1m".into());
+    if !valid_bar(&bar) {
+        return Err("unsupported bar");
+    }
+    let (from_ms, to_ms) = match (q.from, q.to) {
+        (Some(f), t) => (f, t.unwrap_or(now_ms)),
+        (None, _) => (now_ms - q.minutes.unwrap_or(60).clamp(1, FLOW_MAX_MINUTES) * 60_000, now_ms),
+    };
+    if to_ms <= from_ms || to_ms - from_ms > FLOW_MAX_MINUTES * 60_000 {
+        return Err("window must be 1 ms .. 6 h");
+    }
+    let step_ticks = q.step.unwrap_or(0);
+    if step_ticks > 100_000 {
+        return Err("step too large");
+    }
+    Ok(FlowQuery { symbol, tick, bar, step_ticks, from_ms, to_ms, cvd_reset_day: q.reset.as_deref() == Some("day") })
+}
+
+async fn run_flow<T: serde::Serialize>(fut: BoxFut<T>) -> Response {
+    match tokio::time::timeout(REPLY_TIMEOUT * 6, fut).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => {
+            warn!(error = %e, "terminal order flow failed");
+            (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e }))).into_response()
+        }
+        Err(_) => StatusCode::GATEWAY_TIMEOUT.into_response(),
+    }
+}
+
+async fn footprint(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Query(q): Query<FlowParams>) -> Response {
+    if let Err(s) = require_jwt(&deps, &headers) {
+        return s.into_response();
+    }
+    let q = match flow_query(&deps, q, Utc::now().timestamp_millis()) {
+        Ok(q) => q,
+        Err(m) => return bad(m),
+    };
+    let Some(f) = deps.footprint.clone() else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+    run_flow(f(q)).await
+}
+
+async fn profile(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Query(q): Query<FlowParams>) -> Response {
+    if let Err(s) = require_jwt(&deps, &headers) {
+        return s.into_response();
+    }
+    let q = match flow_query(&deps, q, Utc::now().timestamp_millis()) {
+        Ok(q) => q,
+        Err(m) => return bad(m),
+    };
+    let Some(f) = deps.profile.clone() else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+    run_flow(f(q)).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -407,6 +516,8 @@ pub fn router(deps: Arc<TmApiDeps>) -> Router {
         .route("/api/tm/orders", get(orders))
         .route("/api/tm/fills", get(fills))
         .route("/api/tm/klines", get(klines))
+        .route("/api/tm/footprint", get(footprint))
+        .route("/api/tm/profile", get(profile))
         .route("/api/tm/watch", post(watch_symbol))
         .route("/api/tm/unlock", post(unlock))
         .route("/api/tm/order", post(order))
@@ -485,6 +596,10 @@ mod tests {
             klines: Some(Arc::new(|_, _, limit| {
                 Box::pin(async move { Ok((0..i64::from(limit)).map(|t| TmKlineDto { t, ..TmKlineDto::default() }).collect()) })
             })),
+            footprint: Some(Arc::new(|q: FlowQuery| {
+                Box::pin(async move { Ok(TmFootprintDto { symbol: q.symbol, bar: q.bar, from: q.from_ms, to: q.to_ms, ..TmFootprintDto::default() }) })
+            })),
+            profile: None,
         })
     }
 
@@ -569,6 +684,26 @@ mod tests {
         assert_eq!(v.as_array().map(Vec::len), Some(1500));
         assert_eq!(call(&d, req(Method::GET, "/api/tm/klines?symbol=NOPEUSDT", Some(&j), None)).await.0, StatusCode::BAD_REQUEST);
         assert_eq!(call(&d, req(Method::GET, "/api/tm/klines?symbol=BTCUSDT&interval=7m", Some(&j), None)).await.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn flow_endpoints_validate_window_bar_and_symbol() {
+        let d = deps();
+        let j = jwt();
+        assert_eq!(call(&d, req(Method::GET, "/api/tm/footprint?symbol=BTCUSDT", None, None)).await.0, StatusCode::UNAUTHORIZED);
+        let (s, v) = call(&d, req(Method::GET, "/api/tm/footprint?symbol=btcusdt&bar=t500&minutes=30", Some(&j), None)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["bar"], "t500");
+        assert_eq!(v["to"].as_i64().unwrap() - v["from"].as_i64().unwrap(), 30 * 60_000);
+        let (s, v) = call(&d, req(Method::GET, "/api/tm/footprint?symbol=BTCUSDT&from=1000&to=61000", Some(&j), None)).await;
+        assert_eq!((s, v["from"].as_i64(), v["to"].as_i64()), (StatusCode::OK, Some(1000), Some(61_000)));
+        for bad in ["bar=7m", "bar=t0", "bar=rx", "from=10&to=5", "from=0&to=99999999", "step=999999"] {
+            let uri = format!("/api/tm/footprint?symbol=BTCUSDT&{bad}");
+            assert_eq!(call(&d, req(Method::GET, &uri, Some(&j), None)).await.0, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        assert_eq!(call(&d, req(Method::GET, "/api/tm/footprint?symbol=NOPEUSDT", Some(&j), None)).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(call(&d, req(Method::GET, "/api/tm/profile?symbol=BTCUSDT", Some(&j), None)).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(valid_bar("1h") && valid_bar("r20") && !valid_bar("2m"));
     }
 
     #[tokio::test]

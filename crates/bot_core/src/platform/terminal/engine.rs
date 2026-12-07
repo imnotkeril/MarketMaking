@@ -28,7 +28,9 @@ use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use super::account::Account;
+use super::flow::PrintRing;
 use super::{book, store};
+use crate::platform::indicators::Print;
 
 /// Streams the terminal needs per watched symbol.
 pub const STREAMS: [Stream; 6] =
@@ -88,6 +90,8 @@ pub struct Engine {
     depth: HashMap<String, (Arc<AtomicU32>, Vec<JoinHandle<()>>)>,
     http: reqwest::Client,
     io: EngineIo,
+    /// Live prints for the order-flow API (F2-08).
+    prints: Option<Arc<PrintRing>>,
 }
 
 fn ms(t: DateTime<Utc>) -> i64 {
@@ -127,7 +131,13 @@ impl Engine {
                 .build()
                 .unwrap_or_default(),
             io,
+            prints: None,
         }
+    }
+
+    /// Feeds every trade print into `ring` (footprint / profile API).
+    pub fn set_prints(&mut self, ring: Arc<PrintRing>) {
+        self.prints = Some(ring);
     }
 
     #[must_use]
@@ -234,6 +244,9 @@ impl Engine {
             }
             self.market.remove(&s);
             self.trades.remove(&s);
+            if let Some(r) = &self.prints {
+                r.drop_symbol(&s);
+            }
             info!(symbol = %s, "terminal feed dropped (idle)");
         }
     }
@@ -532,6 +545,10 @@ impl Engine {
             }
             MdPayload::Trade(t) => {
                 self.market.entry(symbol.clone()).or_default().last = Some(t.price);
+                if let Some(r) = &self.prints {
+                    let buy = t.aggressor == shared_core::types::Side::Buy;
+                    r.push(&symbol, Print { ts: ms(ev.ts_exchange), price: t.price, qty: t.qty, buy });
+                }
                 self.trades.entry(symbol.clone()).or_default().push(TmTradeDto {
                     ts: ms(ev.ts_exchange),
                     price: to_f64(t.price),

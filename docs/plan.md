@@ -821,7 +821,7 @@ Decisions (F2-00, recorded in BLUEPRINT ADR-P7 addendum):
   owner: backend-dev + frontend-dev · model: opus · tier B · depends: F2-06
   owns: crates/bot_core/src/platform/indicators/{density,iceberg}.rs, dashboard/components/terminal/Ladder*.tsx
   check: unit tests on synthetic books/prints (refill = iceberg, plain fill != iceberg); browser shows markers on BTC/ETH
-- [ ] F2-08 · BE · Shared indicators (ADR-P2 `Indicator`, deterministic): footprint bars (time/tick/range bars; bid x ask
+- [x] F2-08 (9 indicator + 3 flow + 1 router tests; live: 1 h BTC 141k prints -> 61 bars in 0.6 s, cells sum = bar volume) · BE · Shared indicators (ADR-P2 `Indicator`, deterministic): footprint bars (time/tick/range bars; bid x ask
   per price at a price step, delta, volume, POC, value area 70 %, imbalances ratio 150 % + min diff + stacked >= 3),
   CVD (per bar + cumulative, session reset option), volume profile (session / custom range, POC, VA); backfill from
   `pf_trades` for recorded instruments, live from the trades stream.
