@@ -20,7 +20,7 @@ use bot_core::platform::connectors::{BinanceUsdm, ConnectorConfig};
 use bot_core::platform::exec::{FeeBook, PaperConfig, PaperExecution};
 use bot_core::platform::fees;
 use bot_core::platform::terminal::engine::{Engine, EngineCfg, EngineIo};
-use bot_core::platform::terminal::{store, Account, RiskCfg};
+use bot_core::platform::terminal::{klines, store, Account, RiskCfg};
 use chrono::Utc;
 use config::{Config, File};
 use dashboard_api::serializers::{TmAccountDto, TmInstrumentDto};
@@ -149,25 +149,8 @@ fn instrument_dto(i: &Instrument, risk: &RiskCfg) -> TmInstrumentDto {
     }
 }
 
-async fn run() -> Result<(), String> {
-    let cfg = load()?;
-    let jwt_secret = env("JWT_SECRET")?;
-    let control_pin = env("CONTROL_PIN")?;
-    let dev_insecure = std::env::var("MM_DEV_INSECURE").is_ok_and(|v| v == "1");
-    for w in check_secrets(&jwt_secret, &control_pin, ExecutionMode::Paper, dev_insecure).map_err(|e| e.to_string())? {
-        warn!("MM_DEV_INSECURE=1: {w}. NEVER use this outside local paper development");
-    }
-    info!(venue = %cfg.venue, account = %cfg.account.id, "terminal starting (PAPER ONLY)");
-
-    let schedules = fees::load_dir(Path::new(&cfg.fees_dir)).map_err(|e| e.to_string())?;
-    let venue = VenueId::new(&cfg.venue).map_err(|e| e.to_string())?;
-    schedules
-        .get(venue.as_str())
-        .ok_or_else(|| format!("no fee schedule for {venue}"))?
-        .rates("BTCUSDT", &cfg.account.fee_tier)
-        .map_err(|e| e.to_string())?;
-
-    let source = Arc::new(BinanceUsdm::new(ConnectorConfig::default()).map_err(|e| e.to_string())?);
+/// Tradable USDT perps, sorted; retries the venue 5 times.
+async fn load_instruments(source: &BinanceUsdm) -> Result<Vec<Instrument>, String> {
     let mut instruments = Vec::new();
     for attempt in 1..=5u32 {
         match source.instruments().await {
@@ -188,6 +171,29 @@ async fn run() -> Result<(), String> {
         return Err("no tradable instruments from the venue".into());
     }
     instruments.sort_by(|a, b| a.id.symbol.cmp(&b.id.symbol));
+    Ok(instruments)
+}
+
+async fn run() -> Result<(), String> {
+    let cfg = load()?;
+    let jwt_secret = env("JWT_SECRET")?;
+    let control_pin = env("CONTROL_PIN")?;
+    let dev_insecure = std::env::var("MM_DEV_INSECURE").is_ok_and(|v| v == "1");
+    for w in check_secrets(&jwt_secret, &control_pin, ExecutionMode::Paper, dev_insecure).map_err(|e| e.to_string())? {
+        warn!("MM_DEV_INSECURE=1: {w}. NEVER use this outside local paper development");
+    }
+    info!(venue = %cfg.venue, account = %cfg.account.id, "terminal starting (PAPER ONLY)");
+
+    let schedules = fees::load_dir(Path::new(&cfg.fees_dir)).map_err(|e| e.to_string())?;
+    let venue = VenueId::new(&cfg.venue).map_err(|e| e.to_string())?;
+    schedules
+        .get(venue.as_str())
+        .ok_or_else(|| format!("no fee schedule for {venue}"))?
+        .rates("BTCUSDT", &cfg.account.fee_tier)
+        .map_err(|e| e.to_string())?;
+
+    let source = Arc::new(BinanceUsdm::new(ConnectorConfig::default()).map_err(|e| e.to_string())?);
+    let instruments = load_instruments(&source).await?;
     info!(n = instruments.len(), "instruments loaded");
     let inst_dtos: Vec<TmInstrumentDto> = instruments.iter().map(|i| instrument_dto(i, &cfg.risk)).collect();
 
@@ -243,6 +249,7 @@ async fn run() -> Result<(), String> {
         out_tx,
         trade_token_secs: cfg.api.trade_token_hours.saturating_mul(3600),
         pin_failures: Mutex::new(VecDeque::new()),
+        klines: Some(klines::fetcher()?),
     });
     tokio::spawn(async move {
         if let Err(e) = serve(deps).await {

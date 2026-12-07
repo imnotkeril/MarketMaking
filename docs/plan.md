@@ -796,7 +796,7 @@ Decisions (F2-00, recorded in BLUEPRINT ADR-P7 addendum):
   owns: dashboard/app/terminal/*, dashboard/components/terminal/*, dashboard/lib/tmApi.ts, dashboard/stores/terminalStore.ts, NavBar
   check: tsc/lint/build; browser: unlock, buy limit by click, market by hotkey, cancel all, fill shows in position and
   fills list with fee; lock banner after a forced loss in a test account
-- [ ] F2-05 · FE+BE · Linked candle chart v1 next to the ladder: lightweight-charts, M1 default, history from public REST
+- [x] F2-05 (klines parse + API tests; browser: history + live bar, fill markers, entry line) · FE+BE · Linked candle chart v1 next to the ladder: lightweight-charts, M1 default, history from public REST
   klines through the terminal API, live bar from trades, own fills + entry/SL/TP lines overlay, symbol linked to the ladder.
   owner: frontend-dev · model: sonnet · tier B · depends: F2-04
   owns: dashboard/components/terminal/Chart*.tsx, crates/bot_core/src/platform/terminal/klines.rs

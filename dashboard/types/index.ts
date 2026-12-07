@@ -1036,6 +1036,17 @@ export interface TmTrade {
   liq: boolean;
 }
 
+/** One candle of GET /api/tm/klines (venue public klines). */
+export interface TmKline {
+  /** Open time, ms. */
+  t: number;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+  v: number;
+}
+
 export interface TmTrades {
   symbol: string;
   trades: TmTrade[];

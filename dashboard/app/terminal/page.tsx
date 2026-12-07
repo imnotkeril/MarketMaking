@@ -1,6 +1,6 @@
 /**
  * PAGE 13: Terminal (F2 manual PAPER trading). The `terminal` binary (:8086):
- * DOM ladder, tape, position and orders for one Binance USD-M perp at a time,
+ * DOM ladder, tape, linked candle chart, position and orders for one Binance USD-M perp at a time,
  * order entry by mouse and CScalp-style hotkeys after a PIN unlock.
  * Paper only: orders go to the simulated engine (queue model, retail fees),
  * never to an exchange. Every other page stays read-only (ADR-008).
@@ -8,6 +8,7 @@
 "use client";
 
 import { useEffect } from "react";
+import { CandleChart } from "@/components/terminal/Chart";
 import { Ladder, ladderCursor, recenterLadder } from "@/components/terminal/Ladder";
 import { AccountPanel, ControlStrip, HotkeyHelp, OrdersPanel, Tape, stepUp } from "@/components/terminal/TerminalPanels";
 import { cancelAll, closePosition, placeOrder, reversePosition, useTmFeed, useTmStore } from "@/lib/tmApi";
@@ -70,8 +71,13 @@ export default function TerminalPage() {
           </div>
         </section>
         <section className="min-h-0 bg-bg-primary flex flex-col">
-          <AccountPanel />
-          <div className="flex-1 min-h-0 border-t border-bg-border">
+          <div className="flex-[3] min-h-[200px]">
+            <CandleChart />
+          </div>
+          <div className="border-t border-bg-border">
+            <AccountPanel />
+          </div>
+          <div className="flex-[2] min-h-0 border-t border-bg-border">
             <OrdersPanel />
           </div>
           <div className="border-t border-bg-border">

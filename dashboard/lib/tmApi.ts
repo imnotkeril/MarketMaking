@@ -19,6 +19,7 @@ import type {
   TmExec,
   TmFill,
   TmInstrument,
+  TmKline,
   TmMarket,
   TmOrderKind,
   TmOrderResult,
@@ -86,6 +87,8 @@ interface TmStore {
   /** Ladder price step as a multiple of the tick. */
   stepMult: number;
   message: { text: string; tone: "ok" | "err" } | null;
+  /** Last submitted order: its status line follows `tm_exec` for this client id. */
+  pending: { clientId: string; text: string } | null;
   setSymbol: (s: string) => void;
   setPreset: (i: number) => void;
   setPresets: (p: number[]) => void;
@@ -108,6 +111,7 @@ export const useTmStore = create<TmStore>((set) => ({
   preset: 0,
   stepMult: 1,
   message: null,
+  pending: null,
   setSymbol: (s) => {
     try {
       window.localStorage.setItem(SYMBOL_KEY, s);
@@ -241,10 +245,48 @@ export async function placeOrder(o: OrderInput): Promise<boolean> {
     tif: o.tif ?? "gtc",
     reduce_only: o.reduceOnly ?? false,
   };
+  const text = `${o.side} ${qty} ${o.kind}${body.price ? ` @ ${body.price}` : body.trigger ? ` stop ${body.trigger}` : ""}`;
+  useTmStore.setState({ pending: { clientId: body.client_id, text } });
   const r = await call<TmOrderResult>("POST", "/api/tm/order", body);
   const ok = report(r, `${o.side} ${o.kind}`);
-  if (ok) say(`${o.side} ${qty} ${o.kind}${body.price ? ` @ ${body.price}` : body.trigger ? ` stop ${body.trigger}` : ""}: ${r.data?.order?.status}`, "ok");
+  // An exec frame may have beaten the HTTP reply: keep that newer status.
+  if (ok && !useTmStore.getState().message?.text.startsWith(`${text}: `)) say(`${text}: ${r.data?.order?.status}`, "ok");
   return ok;
+}
+
+/** Status line for an exec event of the last submitted order. */
+function execStatus(e: TmExec): { text: string; tone: "ok" | "err" } | null {
+  switch (e.kind) {
+    case "ack":
+      return { text: "open", tone: "ok" };
+    case "fill":
+      return { text: `filled ${e.qty ?? ""} @ ${e.price ?? ""}${e.remaining ? `, ${e.remaining} left` : ""}`, tone: "ok" };
+    case "triggered":
+      return { text: "triggered", tone: "ok" };
+    case "cancelled":
+      return { text: `cancelled${e.reason ? ` (${e.reason})` : ""}`, tone: "ok" };
+    case "reject":
+      return { text: `rejected: ${e.reason ?? "?"}`, tone: "err" };
+    default:
+      return null;
+  }
+}
+
+type TradeListener = (symbol: string, trades: TmTrade[]) => void;
+const tradeListeners = new Set<TradeListener>();
+
+/** Raw `tm_trades` batches (oldest first) for live consumers such as the chart. */
+export function onTrades(fn: TradeListener): () => void {
+  tradeListeners.add(fn);
+  return () => {
+    tradeListeners.delete(fn);
+  };
+}
+
+/** Public candle history of the venue (served by the terminal, no keys). */
+export async function loadKlines(symbol: string, interval: string, limit = 500): Promise<TmKline[] | null> {
+  const r = await call<TmKline[]>("GET", `/api/tm/klines?symbol=${encodeURIComponent(symbol)}&interval=${interval}&limit=${limit}`);
+  return r.status === 200 && Array.isArray(r.data) ? r.data : null;
 }
 
 export async function cancelOrder(clientId: string): Promise<void> {
@@ -356,6 +398,7 @@ export function useTmFeed(): void {
             if (msg.data.symbol === s.symbol) useTmStore.setState({ book: msg.data });
             break;
           case "tm_trades":
+            tradeListeners.forEach((fn) => fn(msg.data.symbol, msg.data.trades));
             if (msg.data.symbol === s.symbol) {
               const fresh = [...msg.data.trades].reverse();
               useTmStore.setState({ tape: [...fresh, ...s.tape].slice(0, TAPE_MAX) });
@@ -369,6 +412,10 @@ export function useTmFeed(): void {
             break;
           case "tm_exec":
             useTmStore.setState({ execs: [msg.data, ...s.execs].slice(0, EXEC_MAX) });
+            if (s.pending && s.pending.clientId === msg.data.client_id) {
+              const st = execStatus(msg.data);
+              if (st) s.say(`${s.pending.text}: ${st.text}`, st.tone);
+            }
             if (msg.data.kind === "fill") void loadFills();
             break;
         }

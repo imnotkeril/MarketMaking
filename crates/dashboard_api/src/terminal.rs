@@ -9,6 +9,7 @@
 //!
 //! - `GET /api/health` (open)
 //! - `GET /api/tm/{instruments,account,orders?limit=,fills?hours=}`
+//! - `GET /api/tm/klines?symbol=&interval=1m&limit=500`: venue public klines (F2-05)
 //! - `POST /api/tm/watch {symbol}`: stream this symbol (idle ones drop after 5 min)
 //! - `POST /api/tm/unlock {pin}`
 //! - `POST /api/tm/order {trade_token, client_id, symbol, side, qty, kind, price?, trigger?, tif?, reduce_only?}`
@@ -17,7 +18,9 @@
 //! - `GET /ws?token=`: msgpack `tm_book`, `tm_trades`, `tm_market`, `tm_account`, `tm_exec`
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -39,7 +42,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use crate::auth::{self, Claims};
-use crate::serializers::{TmAccountDto, TmFillDto, TmInstrumentDto, TmOrderDto, TmOrderResultDto, TmUnlockDto, TmWsOut};
+use crate::serializers::{TmAccountDto, TmFillDto, TmInstrumentDto, TmKlineDto, TmOrderDto, TmOrderResultDto, TmUnlockDto, TmWsOut};
 use crate::{check_host_origin, cors_layer, rest_handlers, ws_handler, ApiConfig};
 
 const TRADE_SUBJECT: &str = "trade";
@@ -63,6 +66,13 @@ pub enum TmCommand {
     Fills { hours: i64, reply: Reply<Vec<TmFillDto>> },
 }
 
+/// Fetches public klines `(symbol, interval, limit)`; lives in `bot_core`.
+pub type KlinesFn =
+    Arc<dyn Fn(String, String, u16) -> Pin<Box<dyn Future<Output = Result<Vec<TmKlineDto>, String>> + Send>> + Send + Sync>;
+
+/// Candle intervals the chart may ask for.
+pub const KLINE_INTERVALS: [&str; 8] = ["1m", "3m", "5m", "15m", "30m", "1h", "4h", "1d"];
+
 pub struct TmApiDeps {
     pub cfg: ApiConfig,
     pub venue: VenueId,
@@ -73,6 +83,8 @@ pub struct TmApiDeps {
     pub out_tx: broadcast::Sender<Arc<Vec<u8>>>,
     pub trade_token_secs: u64,
     pub pin_failures: Mutex<VecDeque<chrono::DateTime<Utc>>>,
+    /// `None`: klines endpoint answers 503.
+    pub klines: Option<KlinesFn>,
 }
 
 /// Encodes a WS message as the dashboard decodes it (named msgpack map).
@@ -160,6 +172,37 @@ async fn fills(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Query(q):
     require_jwt(&deps, &headers)?;
     let hours = q.hours.unwrap_or(24).clamp(1, 24 * 90);
     Ok(Json(ask(&deps, |reply| TmCommand::Fills { hours, reply }).await?))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct KlinesQuery {
+    pub symbol: String,
+    pub interval: Option<String>,
+    pub limit: Option<u16>,
+}
+
+async fn klines(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Query(q): Query<KlinesQuery>) -> Response {
+    if let Err(s) = require_jwt(&deps, &headers) {
+        return s.into_response();
+    }
+    let symbol = q.symbol.to_ascii_uppercase();
+    if !deps.instruments.iter().any(|i| i.symbol == symbol) {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "unknown symbol" }))).into_response();
+    }
+    let interval = q.interval.unwrap_or_else(|| "1m".into());
+    if !KLINE_INTERVALS.contains(&interval.as_str()) {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "unsupported interval" }))).into_response();
+    }
+    let Some(fetch) = deps.klines.clone() else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+    let limit = q.limit.unwrap_or(500).clamp(1, 1500);
+    match tokio::time::timeout(REPLY_TIMEOUT * 2, fetch(symbol, interval, limit)).await {
+        Ok(Ok(list)) => Json(list).into_response(),
+        Ok(Err(e)) => {
+            warn!(error = %e, "terminal klines failed");
+            (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e }))).into_response()
+        }
+        Err(_) => StatusCode::GATEWAY_TIMEOUT.into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -360,6 +403,7 @@ pub fn router(deps: Arc<TmApiDeps>) -> Router {
         .route("/api/tm/account", get(account))
         .route("/api/tm/orders", get(orders))
         .route("/api/tm/fills", get(fills))
+        .route("/api/tm/klines", get(klines))
         .route("/api/tm/watch", post(watch_symbol))
         .route("/api/tm/unlock", post(unlock))
         .route("/api/tm/order", post(order))
@@ -435,6 +479,9 @@ mod tests {
             out_tx: broadcast::channel(4).0,
             trade_token_secs: 3600,
             pin_failures: Mutex::new(VecDeque::new()),
+            klines: Some(Arc::new(|_, _, limit| {
+                Box::pin(async move { Ok((0..i64::from(limit)).map(|t| TmKlineDto { t, ..TmKlineDto::default() }).collect()) })
+            })),
         })
     }
 
@@ -504,6 +551,21 @@ mod tests {
         assert_eq!(call(&d, req(Method::POST, "/api/tm/close", Some(&j), Some(pos))).await.0, StatusCode::OK);
         let (s, _) = call(&d, req(Method::POST, "/api/tm/cancel_all", Some(&j), Some(serde_json::json!({})))).await;
         assert_eq!(s, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn klines_validate_symbol_interval_and_limit() {
+        let d = deps();
+        let j = jwt();
+        assert_eq!(call(&d, req(Method::GET, "/api/tm/klines?symbol=BTCUSDT", None, None)).await.0, StatusCode::UNAUTHORIZED);
+        let (s, v) = call(&d, req(Method::GET, "/api/tm/klines?symbol=btcusdt&limit=3", Some(&j), None)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v.as_array().map(Vec::len), Some(3));
+        let (s, v) = call(&d, req(Method::GET, "/api/tm/klines?symbol=BTCUSDT&limit=9999", Some(&j), None)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v.as_array().map(Vec::len), Some(1500));
+        assert_eq!(call(&d, req(Method::GET, "/api/tm/klines?symbol=NOPEUSDT", Some(&j), None)).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(call(&d, req(Method::GET, "/api/tm/klines?symbol=BTCUSDT&interval=7m", Some(&j), None)).await.0, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

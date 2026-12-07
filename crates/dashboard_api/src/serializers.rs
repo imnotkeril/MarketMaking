@@ -1278,6 +1278,19 @@ pub struct TmBookDto {
     pub asks: Vec<(f64, f64)>,
 }
 
+/// One candle of `GET /api/tm/klines` (venue public klines, F2-05).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmKlineDto {
+    /// Open time, ms.
+    pub t: i64,
+    pub o: f64,
+    pub h: f64,
+    pub l: f64,
+    pub c: f64,
+    /// Base-asset volume.
+    pub v: f64,
+}
+
 /// One print.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct TmTradeDto {

@@ -4,6 +4,7 @@
 
 pub mod account;
 pub mod engine;
+pub mod klines;
 pub mod risk;
 pub mod store;
 
