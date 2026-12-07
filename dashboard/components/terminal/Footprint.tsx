@@ -8,19 +8,25 @@
  *
  * Time bars refresh incrementally every 2 s (from the last bar's open), tick
  * and range bars reload the window every 5 s. Wheel pans price, shift + wheel
- * scrolls bars, double click returns to the live edge.
+ * scrolls bars, ctrl + wheel zooms rows, double click returns to the live edge
+ * and the auto fit (the visible bars' price range fills the price pane). The
+ * price area is clipped: cells, wicks and POC boxes never draw over the
+ * delta / volume rows or the CVD and OI panes.
  */
 "use client";
 
 import { useEffect, useRef, useState } from "react";
 import { decimalsOf, loadFootprint, loadProfile, useTmStore } from "@/lib/tmApi";
-import type { TmFpBar, TmProfile } from "@/types";
+import type { TmFpBar, TmFpCell, TmProfile } from "@/types";
 
 type Mode = "bidask" | "delta" | "volume";
 
 const BARS = ["1m", "5m", "15m", "t500", "t2000", "r50", "r200"];
 const WINDOWS = [30, 60, 120, 240];
-const ROW_H = 14;
+/** Price row height: auto-fit picks one in [ROW_MIN, ROW_MAX]; ctrl + wheel zooms. */
+const ROW_DEF = 14;
+const ROW_MIN = 4;
+const ROW_MAX = 18;
 const AXIS_W = 62;
 const PROF_W = 96;
 const ROWS_H = 28;
@@ -60,6 +66,27 @@ function hhmm(t: number): string {
   return `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
 }
 
+/** Smallest readable row in auto fit: below it cells are merged into bigger price buckets. */
+const ROW_READ = 12;
+
+/** Merges price cells into buckets of `k` steps (auto fit on a fine step); imbalance marks are dropped. */
+function mergeCells(cells: TmFpCell[], step: number, k: number): TmFpCell[] {
+  if (k <= 1) return cells;
+  const out = new Map<number, TmFpCell>();
+  for (const c of cells) {
+    const i = Math.floor(Math.round(c.p / step) / k);
+    const o = out.get(i);
+    if (o) {
+      o.a += c.a;
+      o.b += c.b;
+    } else out.set(i, { p: i * k * step, a: c.a, b: c.b, imb: 0 });
+  }
+  return Array.from(out.values());
+}
+
+/** Lower edge of the `k`-step bucket holding price `p`. */
+const bucketOf = (p: number, step: number, k: number) => Math.floor(Math.round(p / step) / k) * k * step;
+
 /** Merges a fresh tail into loaded bars (bars from `tail[0].t` on are replaced). */
 function merge(bars: TmFpBar[], tail: TmFpBar[]): TmFpBar[] {
   if (!tail.length) return bars;
@@ -76,7 +103,14 @@ export function Footprint() {
   const [stepTicks, setStepTicks] = useState(0);
   const [info, setInfo] = useState("");
   const data = useRef<{ bars: TmFpBar[]; step: number; profile: TmProfile | null; key: string }>({ bars: [], step: 0, profile: null, key: "" });
-  const view = useRef<{ center: number | null; off: number }>({ center: null, off: 0 });
+  /** center / rowH null: auto fit; `fit` is what the last frame drew (wheel starts from it). */
+  const view = useRef<{ center: number | null; rowH: number | null; k: number | null; off: number; fit: { center: number; rowH: number; k: number } | null }>({
+    center: null,
+    rowH: null,
+    k: null,
+    off: 0,
+    fit: null,
+  });
   const cv = useRef<HTMLCanvasElement>(null);
   const wrap = useRef<HTMLDivElement>(null);
   const redraw = useRef<() => void>(() => {});
@@ -84,13 +118,15 @@ export function Footprint() {
   modeRef.current = mode;
   const barRef = useRef(bar);
   barRef.current = bar;
+  const stepTicksRef = useRef(stepTicks);
+  stepTicksRef.current = stepTicks;
   const clusters = useTmStore((s) => s.clusters);
 
   // Data: full load on a change, then incremental (time bars) or full reloads.
   useEffect(() => {
     const key = `${symbol}|${bar}|${minutes}|${stepTicks}`;
     data.current = { bars: [], step: 0, profile: null, key };
-    view.current = { center: null, off: 0 };
+    view.current = { center: null, rowH: null, k: null, off: 0, fit: null };
     let alive = true;
     let busy = false;
     const timeBars = /^\d+[mh]$/.test(bar);
@@ -168,75 +204,114 @@ export function Footprint() {
       g.fillRect(0, 0, w, h);
       g.font = "10px JetBrains Mono, monospace";
       g.textBaseline = "middle";
-      const { bars, step, profile } = data.current;
-      if (!bars.length || !(step > 0)) {
+      const { bars, step: rawStep, profile: rawProfile } = data.current;
+      if (!bars.length || !(rawStep > 0)) {
         g.fillStyle = C.muted;
         g.fillText("loading footprint...", 12, 20);
         return;
       }
       const m = modeRef.current;
       const decimals = inst ? decimalsOf(inst.tick) : 2;
-      const colW = m === "bidask" ? 96 : 56;
-      const mainW = Math.max(colW, w - AXIS_W - PROF_W);
-      const mainH = Math.max(ROW_H * 4, h - ROWS_H - CVD_H - OI_H - TIME_H);
-      const nBars = Math.max(1, Math.floor(mainW / colW));
+      // Sub-panes shrink on a short widget so the price area keeps most of the height.
+      const sub = h < 420 ? 0.6 : 1;
+      const cvdH = Math.round(CVD_H * sub);
+      const oiH = Math.round(OI_H * sub);
+      const mainW = Math.max(40, w - AXIS_W - PROF_W);
+      const mainH = Math.max(ROW_MIN * 4, h - ROWS_H - cvdH - oiH - TIME_H);
+      const baseW = m === "bidask" ? 96 : 56;
+      const nBars = Math.max(1, Math.floor(mainW / baseW));
       const v = view.current;
       v.off = Math.max(0, Math.min(v.off, bars.length - 1));
       const end = bars.length - v.off;
       const vis = bars.slice(Math.max(0, end - nBars), end);
+      // Few bars: wider columns (up to 1.6x) instead of a half-empty pane.
+      const colW = Math.min(Math.floor(baseW * 1.6), Math.max(baseW, Math.floor(mainW / vis.length)));
       const lastClose = vis[vis.length - 1].c;
-      if (v.center === null) v.center = Math.floor(lastClose / step) * step;
-      const top = v.center + Math.floor(mainH / ROW_H / 2) * step;
-      const y = (p: number) => ((top - p) / step) * ROW_H;
+      // Auto fit: every visible bar's range in the pane (cells merged into k-step buckets
+      // when the server step is too fine to read, auto step only); manual (wheel) keeps
+      // the user's center, zoom and bucket.
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (const b of vis) {
+        lo = Math.min(lo, b.l);
+        hi = Math.max(hi, b.h);
+      }
+      const rawRows = Math.round(hi / rawStep) - Math.round(lo / rawStep) + 3;
+      let k = v.k ?? 1;
+      if (v.k === null && stepTicksRef.current === 0 && rawRows * ROW_READ > mainH) k = Math.ceil((rawRows * ROW_READ) / mainH);
+      const step = rawStep * k;
+      let rowH = v.rowH ?? ROW_DEF;
+      let center = v.center;
+      if (center === null) {
+        const rows = Math.ceil(rawRows / k) + 1;
+        if (v.rowH === null) rowH = Math.max(ROW_MIN, Math.min(ROW_MAX, Math.floor(mainH / rows)));
+        center = rows * rowH <= mainH ? bucketOf((lo + hi) / 2, rawStep, k) : bucketOf(lastClose, rawStep, k);
+      }
+      v.fit = { center, rowH, k };
+      const cellsOf = (b: TmFpBar) => mergeCells(b.cells, rawStep, k);
+      const at = (p: number) => bucketOf(p, rawStep, k);
+      const profile = rawProfile && Math.abs(rawProfile.step - rawStep) < rawStep * 1e-6 ? { ...rawProfile, step, poc: at(rawProfile.poc), va_lo: at(rawProfile.va_lo), va_hi: at(rawProfile.va_hi), levels: mergeCells(rawProfile.levels, rawStep, k) } : null;
+      const top = center + Math.floor(mainH / rowH / 2) * step;
+      const y = (p: number) => ((top - p) / step) * rowH;
       const x0 = (i: number) => mainW - (vis.length - i) * colW;
+      const fs = Math.max(8, Math.min(11, rowH - 3));
+      const font = (bold: boolean) => `${bold ? "bold " : ""}${fs}px JetBrains Mono, monospace`;
+      const showText = rowH >= 10;
 
       const cl = useTmStore.getState().clusters;
       const marks = new Set(cl && cl.symbol === useTmStore.getState().symbol && cl.bar === barRef.current ? cl.hits.map((x) => x.t) : []);
       let maxCell = 1e-12;
-      for (const b of vis) for (const c of b.cells) maxCell = Math.max(maxCell, c.a + c.b);
+      const visCells = vis.map(cellsOf);
+      for (const cs of visCells) for (const c of cs) maxCell = Math.max(maxCell, c.a + c.b);
 
-      // Cells.
+      // Price area: everything is clipped to it (no cells, wicks or POC boxes over the sub-panes).
+      g.save();
+      g.beginPath();
+      g.rect(0, 0, mainW, mainH);
+      g.clip();
       vis.forEach((b, i) => {
         const x = x0(i);
-        for (const c of b.cells) {
+        for (const c of visCells[i]) {
           const yy = y(c.p + step);
-          if (yy > mainH || yy + ROW_H < 0) continue;
+          if (yy > mainH || yy + rowH < 0) continue;
           const vol = c.a + c.b;
           const d = c.a - c.b;
           const rgb = m === "bidask" ? C.neutralBg : d >= 0 ? C.buyBg : C.sellBg;
           g.fillStyle = `rgba(${rgb},${0.06 + 0.5 * (vol / maxCell)})`;
-          g.fillRect(x + 4, yy, colW - 10, ROW_H - 1);
+          g.fillRect(x + 4, yy, colW - 10, rowH - 1);
           if (Math.abs(c.imb) === 2) {
             g.fillStyle = c.imb > 0 ? C.buy : C.sell;
-            g.fillRect(c.imb > 0 ? x + colW - 8 : x + 4, yy, 2, ROW_H - 1);
+            g.fillRect(c.imb > 0 ? x + colW - 8 : x + 4, yy, 2, rowH - 1);
           }
+          if (!showText) continue;
           if (m === "bidask") {
             const mid = x + 4 + (colW - 10) / 2;
             g.textAlign = "right";
-            g.font = c.imb < 0 ? "bold 10px JetBrains Mono, monospace" : "10px JetBrains Mono, monospace";
+            g.font = font(c.imb < 0);
             g.fillStyle = c.imb < 0 ? C.sell : C.text;
-            g.fillText(fmtV(c.b), mid - 4, yy + ROW_H / 2);
+            g.fillText(fmtV(c.b), mid - 4, yy + rowH / 2);
             g.fillStyle = C.muted;
             g.textAlign = "center";
-            g.font = "10px JetBrains Mono, monospace";
-            g.fillText("x", mid, yy + ROW_H / 2);
+            g.font = font(false);
+            g.fillText("x", mid, yy + rowH / 2);
             g.textAlign = "left";
-            g.font = c.imb > 0 ? "bold 10px JetBrains Mono, monospace" : "10px JetBrains Mono, monospace";
+            g.font = font(c.imb > 0);
             g.fillStyle = c.imb > 0 ? C.buy : C.text;
-            g.fillText(fmtV(c.a), mid + 4, yy + ROW_H / 2);
-            g.font = "10px JetBrains Mono, monospace";
+            g.fillText(fmtV(c.a), mid + 4, yy + rowH / 2);
+            g.font = font(false);
           } else {
             g.textAlign = "center";
+            g.font = font(false);
             g.fillStyle = m === "delta" ? (d >= 0 ? C.buy : C.sell) : C.text;
-            g.fillText(fmtV(m === "delta" ? d : vol), x + colW / 2, yy + ROW_H / 2);
+            g.fillText(fmtV(m === "delta" ? d : vol), x + colW / 2, yy + rowH / 2);
           }
         }
         // Value area + POC.
         if (b.va_hi > 0) {
           g.fillStyle = C.va;
-          g.fillRect(x + 1, y(b.va_hi + step), 2, y(b.va_lo) - y(b.va_hi + step));
+          g.fillRect(x + 1, y(at(b.va_hi) + step), 2, y(at(b.va_lo)) - y(at(b.va_hi) + step));
           g.strokeStyle = C.poc;
-          g.strokeRect(x + 4.5, y(b.poc + step) + 0.5, colW - 11, ROW_H - 2);
+          g.strokeRect(x + 4.5, y(at(b.poc) + step) + 0.5, colW - 11, rowH - 2);
         }
         // Cluster-search hit.
         if (marks.has(b.t)) {
@@ -255,24 +330,39 @@ export function Footprint() {
         g.fillRect(x + colW - 4, y(b.h), 1, Math.max(1, y(b.l) - y(b.h)));
         g.fillRect(x + colW - 5, Math.min(y(b.o), y(b.c)), 3, Math.max(1, Math.abs(y(b.o) - y(b.c))));
       });
+      g.restore();
+      g.font = "10px JetBrains Mono, monospace";
 
       // Price axis.
       g.fillStyle = C.bg;
       g.fillRect(mainW, 0, AXIS_W, mainH);
       g.textAlign = "left";
-      const every = Math.max(1, Math.ceil(28 / ROW_H));
-      for (let r = 0; r * ROW_H < mainH; r += every) {
+      const every = Math.max(1, Math.ceil(20 / rowH));
+      for (let r = Math.ceil(6 / rowH); r * rowH < mainH - 6; r += every) {
         const p = top - r * step;
         g.fillStyle = C.muted;
-        g.fillText(p.toFixed(decimals), mainW + 4, r * ROW_H + ROW_H / 2);
+        g.fillText(p.toFixed(decimals), mainW + 4, r * rowH + rowH / 2);
+      }
+      if (k > 1) {
+        g.fillStyle = C.bg;
+        g.fillRect(mainW, mainH - 14, AXIS_W, 14);
+        g.fillStyle = C.muted;
+        g.fillText(`row ${+step.toFixed(10)}`, mainW + 4, mainH - 7);
       }
       const lb = vis[vis.length - 1];
-      g.fillStyle = lb.c >= lb.o ? C.buy : C.sell;
-      g.fillRect(mainW, y(lastClose) - 1, AXIS_W, 2);
+      const ly = y(lastClose);
+      if (ly >= 0 && ly <= mainH) {
+        g.fillStyle = lb.c >= lb.o ? C.buy : C.sell;
+        g.fillRect(mainW, ly - 1, AXIS_W, 2);
+      }
 
       // Profile.
       const px = mainW + AXIS_W;
-      if (profile && Math.abs(profile.step - step) < step * 1e-6) {
+      if (profile) {
+        g.save();
+        g.beginPath();
+        g.rect(px, 0, PROF_W, mainH);
+        g.clip();
         let maxP = 1e-12;
         for (const l of profile.levels) maxP = Math.max(maxP, l.a + l.b);
         if (profile.va_hi > 0) {
@@ -281,14 +371,15 @@ export function Footprint() {
         }
         for (const l of profile.levels) {
           const yy = y(l.p + step);
-          if (yy > mainH || yy + ROW_H < 0) continue;
+          if (yy > mainH || yy + rowH < 0) continue;
           const tw = ((l.a + l.b) / maxP) * (PROF_W - 4);
           const bw = l.a + l.b > 0 ? (l.a / (l.a + l.b)) * tw : 0;
           g.fillStyle = l.p === profile.poc ? C.poc : `rgba(${C.buyBg},0.45)`;
-          g.fillRect(px + 2, yy + 1, bw, ROW_H - 3);
+          g.fillRect(px + 2, yy + Math.min(1, rowH / 8), bw, Math.max(1, rowH - 2));
           g.fillStyle = l.p === profile.poc ? C.poc : `rgba(${C.sellBg},0.45)`;
-          g.fillRect(px + 2 + bw, yy + 1, tw - bw, ROW_H - 3);
+          g.fillRect(px + 2 + bw, yy + Math.min(1, rowH / 8), tw - bw, Math.max(1, rowH - 2));
         }
+        g.restore();
       }
 
       // Delta + volume rows.
@@ -343,16 +434,16 @@ export function Footprint() {
         g.fillStyle = color;
         g.fillText(fmtV(nums[nums.length - 1]), mainW + 4, y0 + 24);
       };
-      pane(cvdVis, yb, CVD_H, C.cvd, "CVD");
-      yb += CVD_H;
+      pane(cvdVis, yb, cvdH, C.cvd, "CVD");
+      yb += cvdH;
       pane(
         vis.map((b) => b.oi),
         yb,
-        OI_H,
+        oiH,
         C.oi,
         "OI",
       );
-      yb += OI_H;
+      yb += oiH;
 
       // Time axis.
       g.fillStyle = C.grid;
@@ -373,12 +464,21 @@ export function Footprint() {
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       const st = data.current.step;
-      if (e.shiftKey) view.current.off = Math.max(0, view.current.off + (e.deltaY > 0 ? -1 : 1));
-      else if (st > 0 && view.current.center !== null) view.current.center += (e.deltaY > 0 ? -3 : 3) * st;
+      const v = view.current;
+      if (e.shiftKey) v.off = Math.max(0, v.off + (e.deltaY > 0 ? -1 : 1));
+      else if (e.ctrlKey && v.fit) {
+        v.center = v.fit.center;
+        v.k = v.fit.k;
+        v.rowH = Math.max(ROW_MIN, Math.min(ROW_MAX + 6, v.fit.rowH + (e.deltaY > 0 ? -1 : 1)));
+      } else if (st > 0 && v.fit) {
+        v.k = v.fit.k;
+        v.center = (v.center ?? v.fit.center) + (e.deltaY > 0 ? -3 : 3) * st * v.k;
+        v.rowH = v.rowH ?? v.fit.rowH;
+      }
       schedule();
     };
     const onDbl = () => {
-      view.current = { center: null, off: 0 };
+      view.current = { center: null, rowH: null, k: null, off: 0, fit: null };
       schedule();
     };
     canvas.addEventListener("wheel", onWheel, { passive: false });
@@ -398,7 +498,6 @@ export function Footprint() {
   return (
     <div className="flex h-full flex-col">
       <div className="flex items-center gap-2 border-b border-bg-border px-2 py-1 text-[11px] font-mono text-text-muted">
-        <span className="font-ui uppercase tracking-wide">Footprint</span>
         <select aria-label="Bar" className={sel} value={bar} onChange={(e) => setBar(e.target.value)}>
           {BARS.map((b) => (
             <option key={b} value={b}>
@@ -425,7 +524,9 @@ export function Footprint() {
             </option>
           ))}
         </select>
-        <span className="ml-auto truncate">{info}</span>
+        <span className="ml-auto min-w-0 truncate" title={`${info} · wheel: pan, shift+wheel: bars, ctrl+wheel: zoom, double click: fit`}>
+          {info}
+        </span>
       </div>
       <div ref={wrap} className="relative flex-1 min-h-0">
         <canvas ref={cv} className="absolute inset-0" aria-label="Footprint chart" />
