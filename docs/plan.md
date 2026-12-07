@@ -733,7 +733,7 @@ Schema = migration 021, applied idempotently by the binary (pattern of 018-020).
 
 Why: the manual order-flow terminal is the owner's original goal (docs/platform/inventory/archive.md B, C1-C8, top ten).
 Exit (ROADMAP): the owner trades paper by hand in it for a session; every fill is in the journal and in P&L with fees.
-Scope status: scope and build run in parallel (owner, 2026-12-07); the owner approves or cuts items along the way.
+Scope status: APPROVED by the owner 2026-12-07: full Phase F2 scope as written (F2-06..F2-15, F2-V02) and the F2-00 decisions.
 
 Decisions (F2-00, recorded in BLUEPRINT ADR-P7 addendum):
 - **Own binary + service `terminal` on 127.0.0.1:8086**, not inside `platform`. Reason: the recorder is the long-running
