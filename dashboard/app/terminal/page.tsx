@@ -9,6 +9,7 @@
 
 import { useEffect, useState } from "react";
 import { CandleChart } from "@/components/terminal/Chart";
+import { ClusterSearch } from "@/components/terminal/ClusterSearch";
 import { Footprint } from "@/components/terminal/Footprint";
 import { Ladder, ladderCursor, recenterLadder } from "@/components/terminal/Ladder";
 import { LadderSettings } from "@/components/terminal/LadderSettings";
@@ -89,6 +90,11 @@ export default function TerminalPage() {
             ))}
           </div>
           <div className={view === "footprint" ? "flex-[5] min-h-[320px]" : "flex-[3] min-h-[200px]"}>{view === "chart" ? <CandleChart /> : <Footprint />}</div>
+          {view === "footprint" && (
+            <div className="h-36 border-t border-bg-border">
+              <ClusterSearch />
+            </div>
+          )}
           <div className="border-t border-bg-border">
             <AccountPanel />
           </div>

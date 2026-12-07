@@ -838,7 +838,7 @@ Decisions (F2-00, recorded in BLUEPRINT ADR-P7 addendum):
   owner: frontend-dev · model: sonnet · tier B · depends: F2-04
   owns: dashboard/components/terminal/Tape*.tsx, crates/bot_core/src/platform/terminal/tape.rs
   check: tsc/lint/build; unit test on aggregation; browser filter hides prints under the threshold
-- [ ] F2-11 · BE+FE · Cluster search: bars whose volume / delta is in the top X % (1/5/10/20) of the last N days for the
+- [x] F2-11 (2 known-answer percentile tests + router test; live 5m/1d top 20 %: 17/84 bars listed and marked on the footprint) · BE+FE · Cluster search: bars whose volume / delta is in the top X % (1/5/10/20) of the last N days for the
   symbol (from `pf_trades`, recorded instruments), by candle direction and time of day; marks on the footprint and a list.
   owner: backend-dev + frontend-dev · model: sonnet · tier B · depends: F2-08, F2-09
   owns: crates/bot_core/src/platform/indicators/cluster_search.rs, terminal API `/api/tm/clusters`, dashboard/components/terminal/ClusterSearch*.tsx

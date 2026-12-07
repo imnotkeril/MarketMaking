@@ -3,7 +3,8 @@
  * indicators, F2-08) for the ladder symbol: per price cell bid x ask, delta or
  * volume; POC box and value-area line per bar; diagonal imbalances in bold
  * (stacked runs get an edge stripe); delta + volume rows under the bars; CVD
- * and open-interest panes; the window's volume profile on the right.
+ * and open-interest panes; the window's volume profile on the right; bars
+ * found by the cluster search (F2-11, same bar size) get a cyan mark.
  *
  * Time bars refresh incrementally every 2 s (from the last bar's open), tick
  * and range bars reload the window every 5 s. Wheel pans price, shift + wheel
@@ -41,6 +42,7 @@ const C = {
   va: "rgba(251,191,36,0.55)",
   cvd: "#60a5fa",
   oi: "#c084fc",
+  cluster: "#22d3ee",
 };
 
 function fmtV(v: number): string {
@@ -80,6 +82,9 @@ export function Footprint() {
   const redraw = useRef<() => void>(() => {});
   const modeRef = useRef(mode);
   modeRef.current = mode;
+  const barRef = useRef(bar);
+  barRef.current = bar;
+  const clusters = useTmStore((s) => s.clusters);
 
   // Data: full load on a change, then incremental (time bars) or full reloads.
   useEffect(() => {
@@ -185,6 +190,8 @@ export function Footprint() {
       const y = (p: number) => ((top - p) / step) * ROW_H;
       const x0 = (i: number) => mainW - (vis.length - i) * colW;
 
+      const cl = useTmStore.getState().clusters;
+      const marks = new Set(cl && cl.symbol === useTmStore.getState().symbol && cl.bar === barRef.current ? cl.hits.map((x) => x.t) : []);
       let maxCell = 1e-12;
       for (const b of vis) for (const c of b.cells) maxCell = Math.max(maxCell, c.a + c.b);
 
@@ -230,6 +237,17 @@ export function Footprint() {
           g.fillRect(x + 1, y(b.va_hi + step), 2, y(b.va_lo) - y(b.va_hi + step));
           g.strokeStyle = C.poc;
           g.strokeRect(x + 4.5, y(b.poc + step) + 0.5, colW - 11, ROW_H - 2);
+        }
+        // Cluster-search hit.
+        if (marks.has(b.t)) {
+          g.strokeStyle = C.cluster;
+          g.strokeRect(x + 2.5, 0.5, colW - 5, mainH - 1);
+          g.fillStyle = C.cluster;
+          g.beginPath();
+          g.moveTo(x + colW / 2 - 5, 2);
+          g.lineTo(x + colW / 2 + 5, 2);
+          g.lineTo(x + colW / 2, 10);
+          g.fill();
         }
         // Candle (wick + body) on the right edge.
         const up = b.c >= b.o;
@@ -374,7 +392,7 @@ export function Footprint() {
     };
   }, [inst]);
 
-  useEffect(() => redraw.current(), [mode]);
+  useEffect(() => redraw.current(), [mode, clusters]);
 
   const sel = "bg-bg-elevated border border-bg-border px-1 text-[11px] font-mono";
   return (

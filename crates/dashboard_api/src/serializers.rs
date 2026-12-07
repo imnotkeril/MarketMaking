@@ -1294,6 +1294,33 @@ pub struct TmDepthDto {
     pub asks: Vec<(f64, f64, i64)>,
 }
 
+/// One cluster-search hit (F2-11).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmClusterDto {
+    /// Bar open, ms.
+    pub t: i64,
+    pub o: f64,
+    pub c: f64,
+    pub v: f64,
+    pub d: f64,
+}
+
+/// `GET /api/tm/clusters` answer.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmClustersDto {
+    pub symbol: String,
+    pub bar: String,
+    pub days: u32,
+    pub metric: String,
+    pub top: u32,
+    /// Metric value at the top-X % rank.
+    pub threshold: f64,
+    /// Bars in the lookback.
+    pub scanned: u64,
+    /// Newest first (at most 500).
+    pub hits: Vec<TmClusterDto>,
+}
+
 /// One density row (F2-07).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct TmDensLvlDto {

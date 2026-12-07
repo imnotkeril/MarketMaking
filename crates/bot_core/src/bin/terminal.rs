@@ -271,6 +271,7 @@ fn api_deps(
         allowed_origins: cfg.api.allowed_origins.clone(),
         allowed_hosts: cfg.api.allowed_hosts.clone(),
     };
+    let clusters = flow::clusters_handler(flow.clone());
     let (footprint, profile) = flow::handlers(flow);
     Ok(Arc::new(TmApiDeps {
         cfg: api,
@@ -284,5 +285,6 @@ fn api_deps(
         klines: Some(klines::fetcher()?),
         footprint: Some(footprint),
         profile: Some(profile),
+        clusters: Some(clusters),
     }))
 }

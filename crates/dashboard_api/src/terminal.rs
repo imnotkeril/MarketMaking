@@ -12,6 +12,7 @@
 //! - `GET /api/tm/klines?symbol=&interval=1m&limit=500`: venue public klines (F2-05)
 //! - `GET /api/tm/footprint?symbol=&bar=1m|t500|r20&step=0&minutes=60&reset=day`: footprint bars + CVD (F2-08)
 //! - `GET /api/tm/profile?symbol=&step=0&minutes=60` or `&from=&to=` (ms): volume profile (F2-08)
+//! - `GET /api/tm/clusters?symbol=&bar=1m|5m|15m|1h&days=1..7&metric=volume|delta&top=1|5|10|20&dir=any|up|down&from_h=0&to_h=24` (F2-11)
 //! - `POST /api/tm/watch {symbol, step?, density?: {mode, big, huge, ice_mult?, ice_min?}}`: stream this symbol + its deep book at `step` ticks (idle ones drop after 5 min)
 //! - `POST /api/tm/unlock {pin}`
 //! - `POST /api/tm/order {trade_token, client_id, symbol, side, qty, kind, price?, trigger?, tif?, reduce_only?}`
@@ -44,7 +45,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use crate::auth::{self, Claims};
-use crate::serializers::{TmAccountDto, TmFillDto, TmFootprintDto, TmInstrumentDto, TmKlineDto, TmOrderDto, TmOrderResultDto, TmProfileDto, TmUnlockDto, TmWsOut};
+use crate::serializers::{TmAccountDto, TmFillDto, TmClustersDto, TmFootprintDto, TmInstrumentDto, TmKlineDto, TmOrderDto, TmOrderResultDto, TmProfileDto, TmUnlockDto, TmWsOut};
 use crate::{check_host_origin, cors_layer, rest_handlers, ws_handler, ApiConfig};
 
 const TRADE_SUBJECT: &str = "trade";
@@ -97,6 +98,25 @@ pub type FootprintFn = Arc<dyn Fn(FlowQuery) -> BoxFut<TmFootprintDto> + Send + 
 /// Computes a volume profile for a query; lives in `bot_core`.
 pub type ProfileFn = Arc<dyn Fn(FlowQuery) -> BoxFut<TmProfileDto> + Send + Sync>;
 
+/// Cluster-search request (validated).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterQuery {
+    pub symbol: String,
+    /// `1m` / `5m` / `15m` / `1h`.
+    pub bar: String,
+    pub days: u32,
+    /// `volume` / `delta`.
+    pub metric: String,
+    pub top: u32,
+    /// `any` / `up` / `down`.
+    pub dir: String,
+    pub from_h: u32,
+    pub to_h: u32,
+}
+
+/// Runs a cluster search; lives in `bot_core`.
+pub type ClustersFn = Arc<dyn Fn(ClusterQuery) -> BoxFut<TmClustersDto> + Send + Sync>;
+
 /// Longest order-flow window.
 pub const FLOW_MAX_MINUTES: i64 = 360;
 
@@ -122,6 +142,8 @@ pub struct TmApiDeps {
     /// `None`: footprint / profile endpoints answer 503.
     pub footprint: Option<FootprintFn>,
     pub profile: Option<ProfileFn>,
+    /// `None`: clusters endpoint answers 503.
+    pub clusters: Option<ClustersFn>,
 }
 
 /// Encodes a WS message as the dashboard decodes it (named msgpack map).
@@ -311,6 +333,56 @@ async fn profile(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Query(q
         Err(m) => return bad(m),
     };
     let Some(f) = deps.profile.clone() else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+    run_flow(f(q)).await
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ClusterParams {
+    pub symbol: String,
+    pub bar: Option<String>,
+    pub days: Option<u32>,
+    pub metric: Option<String>,
+    pub top: Option<u32>,
+    pub dir: Option<String>,
+    pub from_h: Option<u32>,
+    pub to_h: Option<u32>,
+}
+
+fn cluster_query(deps: &TmApiDeps, q: ClusterParams) -> Result<ClusterQuery, &'static str> {
+    let symbol = q.symbol.to_ascii_uppercase();
+    if !deps.instruments.iter().any(|i| i.symbol == symbol) {
+        return Err("unknown symbol");
+    }
+    let bar = q.bar.unwrap_or_else(|| "5m".into());
+    if !matches!(bar.as_str(), "1m" | "5m" | "15m" | "1h") {
+        return Err("bar must be 1m, 5m, 15m or 1h");
+    }
+    let days = q.days.unwrap_or(1);
+    if !(1..=7).contains(&days) {
+        return Err("days must be 1..7");
+    }
+    let metric = q.metric.unwrap_or_else(|| "volume".into());
+    let dir = q.dir.unwrap_or_else(|| "any".into());
+    let top = q.top.unwrap_or(5);
+    let (from_h, to_h) = (q.from_h.unwrap_or(0), q.to_h.unwrap_or(24));
+    if !matches!(metric.as_str(), "volume" | "delta") || !matches!(dir.as_str(), "any" | "up" | "down") || !matches!(top, 1 | 5 | 10 | 20) {
+        return Err("metric volume|delta, dir any|up|down, top 1|5|10|20");
+    }
+    if from_h > 23 || to_h > 24 {
+        return Err("hours must be 0..24");
+    }
+    Ok(ClusterQuery { symbol, bar, days, metric, top, dir, from_h, to_h })
+}
+
+async fn clusters(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Query(q): Query<ClusterParams>) -> Response {
+    if let Err(s) = require_jwt(&deps, &headers) {
+        return s.into_response();
+    }
+    let q = match cluster_query(&deps, q) {
+        Ok(q) => q,
+        Err(m) => return bad(m),
+    };
+    let Some(f) = deps.clusters.clone() else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
     run_flow(f(q)).await
 }
 
@@ -535,6 +607,7 @@ pub fn router(deps: Arc<TmApiDeps>) -> Router {
         .route("/api/tm/klines", get(klines))
         .route("/api/tm/footprint", get(footprint))
         .route("/api/tm/profile", get(profile))
+        .route("/api/tm/clusters", get(clusters))
         .route("/api/tm/watch", post(watch_symbol))
         .route("/api/tm/unlock", post(unlock))
         .route("/api/tm/order", post(order))
@@ -617,6 +690,9 @@ mod tests {
                 Box::pin(async move { Ok(TmFootprintDto { symbol: q.symbol, bar: q.bar, from: q.from_ms, to: q.to_ms, ..TmFootprintDto::default() }) })
             })),
             profile: None,
+            clusters: Some(Arc::new(|q: ClusterQuery| {
+                Box::pin(async move { Ok(TmClustersDto { symbol: q.symbol, bar: q.bar, days: q.days, top: q.top, ..TmClustersDto::default() }) })
+            })),
         })
     }
 
@@ -721,6 +797,19 @@ mod tests {
         assert_eq!(call(&d, req(Method::GET, "/api/tm/footprint?symbol=NOPEUSDT", Some(&j), None)).await.0, StatusCode::BAD_REQUEST);
         assert_eq!(call(&d, req(Method::GET, "/api/tm/profile?symbol=BTCUSDT", Some(&j), None)).await.0, StatusCode::SERVICE_UNAVAILABLE);
         assert!(valid_bar("1h") && valid_bar("r20") && !valid_bar("2m"));
+    }
+
+    #[tokio::test]
+    async fn clusters_validate_params() {
+        let d = deps();
+        let j = jwt();
+        assert_eq!(call(&d, req(Method::GET, "/api/tm/clusters?symbol=BTCUSDT", None, None)).await.0, StatusCode::UNAUTHORIZED);
+        let (s, v) = call(&d, req(Method::GET, "/api/tm/clusters?symbol=btcusdt&bar=15m&days=3&top=10", Some(&j), None)).await;
+        assert_eq!((s, v["bar"].as_str(), v["days"].as_u64(), v["top"].as_u64()), (StatusCode::OK, Some("15m"), Some(3), Some(10)));
+        for bad in ["bar=t500", "days=0", "days=8", "top=7", "metric=oi", "dir=side", "from_h=24", "to_h=25"] {
+            let uri = format!("/api/tm/clusters?symbol=BTCUSDT&{bad}");
+            assert_eq!(call(&d, req(Method::GET, &uri, Some(&j), None)).await.0, StatusCode::BAD_REQUEST, "{bad}");
+        }
     }
 
     #[tokio::test]

@@ -5,6 +5,7 @@
 //! (`/api/tm/footprint`, `/api/tm/profile`) and later strategy plugins, so the
 //! owner sees exactly what a plugin sees.
 
+pub mod cluster_search;
 pub mod cvd;
 pub mod density;
 pub mod footprint;

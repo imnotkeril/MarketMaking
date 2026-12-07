@@ -5,13 +5,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use dashboard_api::serializers::{TmFootprintDto, TmFpBarDto, TmFpCellDto, TmProfileDto};
-use dashboard_api::terminal::{FlowQuery, FootprintFn, ProfileFn};
+use dashboard_api::serializers::{TmClusterDto, TmClustersDto, TmFootprintDto, TmFpBarDto, TmFpCellDto, TmProfileDto};
+use dashboard_api::terminal::{ClusterQuery, ClustersFn, FlowQuery, FootprintFn, ProfileFn};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use sqlx::{PgPool, Row};
 
+use crate::platform::indicators::cluster_search::{self, BarStat, Direction, Metric};
 use crate::platform::indicators::cvd;
 use crate::platform::indicators::footprint::{BarSpec, Footprint, FootprintBar, FootprintCfg};
 use crate::platform::indicators::profile::Profile;
@@ -371,6 +372,102 @@ pub fn handlers(src: FlowSource) -> (FootprintFn, ProfileFn) {
         })
     });
     (fp, pf)
+}
+
+/// Bar totals from recorded trades (`TimescaleDB` `time_bucket`).
+async fn bar_stats(pool: &PgPool, venue: &str, symbol: &str, bucket: &str, days: u32) -> Result<Vec<BarStat>, String> {
+    let rows = sqlx::query(
+        "SELECT (EXTRACT(EPOCH FROM time_bucket($3::text::interval, ts)) * 1000)::BIGINT AS ms,          first(px, ts) AS o, last(px, ts) AS c, sum(qty) AS v,          sum(CASE WHEN side = 'buy' THEN qty ELSE -qty END) AS d          FROM pf_trades WHERE venue = $1 AND symbol = $2 AND ts >= now() - ($4::int * INTERVAL '1 day')          GROUP BY 1 ORDER BY 1",
+    )
+    .bind(venue)
+    .bind(symbol)
+    .bind(bucket)
+    .bind(i32::try_from(days).unwrap_or(1))
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("pf_trades bars: {e}"))?;
+    let dec = |r: &sqlx::postgres::PgRow, k: &str| -> Result<Decimal, String> {
+        let v: f64 = r.try_get(k).map_err(|e| e.to_string())?;
+        Ok(Decimal::try_from(v).unwrap_or_default().round_dp(8))
+    };
+    rows.iter()
+        .map(|r| {
+            Ok(BarStat {
+                ts: r.try_get("ms").map_err(|e| e.to_string())?,
+                open: dec(r, "o")?,
+                close: dec(r, "c")?,
+                volume: dec(r, "v")?,
+                delta: dec(r, "d")?,
+            })
+        })
+        .collect()
+}
+
+type BarCache = Mutex<HashMap<(String, String, u32), (std::time::Instant, Arc<Vec<BarStat>>)>>;
+const CLUSTER_CACHE: std::time::Duration = std::time::Duration::from_mins(2);
+const CLUSTER_MAX_HITS: usize = 500;
+
+/// Builds the cluster-search answer from bar totals.
+#[must_use]
+pub fn clusters_dto(q: &ClusterQuery, bars: &[BarStat]) -> TmClustersDto {
+    let cq = cluster_search::ClusterQuery {
+        metric: if q.metric == "delta" { Metric::Delta } else { Metric::Volume },
+        top_pct: q.top,
+        dir: match q.dir.as_str() {
+            "up" => Direction::Up,
+            "down" => Direction::Down,
+            _ => Direction::Any,
+        },
+        hours: (q.from_h, q.to_h),
+    };
+    let (thr, hits) = cluster_search::search(bars, &cq);
+    TmClustersDto {
+        symbol: q.symbol.clone(),
+        bar: q.bar.clone(),
+        days: q.days,
+        metric: q.metric.clone(),
+        top: q.top,
+        threshold: f(thr),
+        scanned: bars.len() as u64,
+        hits: hits
+            .iter()
+            .take(CLUSTER_MAX_HITS)
+            .map(|b| TmClusterDto { t: b.ts, o: f(b.open), c: f(b.close), v: f(b.volume), d: f(b.delta) })
+            .collect(),
+    }
+}
+
+/// The API's cluster-search function (recorded instruments only; bar totals cached 2 min).
+#[must_use]
+pub fn clusters_handler(src: FlowSource) -> ClustersFn {
+    let cache: Arc<BarCache> = Arc::new(Mutex::new(HashMap::new()));
+    Arc::new(move |q: ClusterQuery| {
+        let src = src.clone();
+        let cache = cache.clone();
+        Box::pin(async move {
+            let key = (q.symbol.clone(), q.bar.clone(), q.days);
+            let hit = cache.lock().ok().and_then(|m| m.get(&key).filter(|(t, _)| t.elapsed() < CLUSTER_CACHE).map(|(_, v)| v.clone()));
+            let bars = if let Some(b) = hit {
+                b
+            } else {
+                {
+                    let Some(pool) = &src.pool else { return Err("no database".to_string()) };
+                    let bucket = match q.bar.as_str() {
+                        "1m" => "1 minute",
+                        "15m" => "15 minutes",
+                        "1h" => "1 hour",
+                        _ => "5 minutes",
+                    };
+                    let b = Arc::new(bar_stats(pool, &src.venue, &q.symbol, bucket, q.days).await?);
+                    if let Ok(mut m) = cache.lock() {
+                        m.insert(key, (std::time::Instant::now(), b.clone()));
+                    }
+                    b
+                }
+            };
+            Ok(clusters_dto(&q, &bars))
+        })
+    })
 }
 
 #[cfg(test)]

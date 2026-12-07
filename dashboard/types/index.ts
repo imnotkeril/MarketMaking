@@ -1061,6 +1061,26 @@ export interface TmKline {
   v: number;
 }
 
+/** One cluster-search hit (F2-11). */
+export interface TmCluster {
+  t: number;
+  o: number;
+  c: number;
+  v: number;
+  d: number;
+}
+
+export interface TmClusters {
+  symbol: string;
+  bar: string;
+  days: number;
+  metric: string;
+  top: number;
+  threshold: number;
+  scanned: number;
+  hits: TmCluster[];
+}
+
 /** One density row (F2-07). */
 export interface TmDensLvl {
   p: number;

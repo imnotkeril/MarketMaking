@@ -16,6 +16,7 @@ import { useAuthStore } from "@/stores/authStore";
 import type {
   TmAccount,
   TmBook,
+  TmClusters,
   TmDensity,
   TmDepth,
   TmExec,
@@ -165,6 +166,8 @@ interface TmStore {
   icebergs: TmIceberg[];
   densCfg: DensCfg;
   vap: Vap | null;
+  /** Last cluster search (F2-11): marks on the footprint. */
+  clusters: TmClusters | null;
   market: TmMarket | null;
   account: TmAccount | null;
   execs: TmExec[];
@@ -197,6 +200,7 @@ export const useTmStore = create<TmStore>((set) => ({
   icebergs: [],
   densCfg: DEFAULT_DENS,
   vap: null,
+  clusters: null,
   market: null,
   account: null,
   execs: [],
@@ -213,7 +217,7 @@ export const useTmStore = create<TmStore>((set) => ({
     } catch {
       /* ignore */
     }
-    set({ symbol: s, book: null, depth: null, tape: [], market: null, stepMult: 1, density: null, icebergs: [], vap: null, densCfg: readDens(s) });
+    set({ symbol: s, book: null, depth: null, tape: [], market: null, stepMult: 1, density: null, icebergs: [], vap: null, clusters: null, densCfg: readDens(s) });
   },
   setPreset: (i) => set({ preset: i }),
   setPresets: (p) => {
@@ -392,6 +396,18 @@ export async function loadFootprint(symbol: string, bar: string, step: number, q
   const win = q.from !== undefined ? `from=${q.from}` : `minutes=${q.minutes ?? 60}`;
   const r = await call<TmFootprint>("GET", `/api/tm/footprint?symbol=${encodeURIComponent(symbol)}&bar=${bar}&step=${step}&${win}`);
   return r.status === 200 ? r.data : null;
+}
+
+/** Cluster search over recorded trades (F2-11); stores the answer for the footprint marks. */
+export async function searchClusters(p: { bar: string; days: number; metric: string; top: number; dir: string; fromH: number; toH: number }): Promise<string | null> {
+  const s = useTmStore.getState().symbol;
+  const q = `symbol=${encodeURIComponent(s)}&bar=${p.bar}&days=${p.days}&metric=${p.metric}&top=${p.top}&dir=${p.dir}&from_h=${p.fromH}&to_h=${p.toH}`;
+  const r = await call<TmClusters & { error?: string }>("GET", `/api/tm/clusters?${q}`);
+  if (r.status === 200 && r.data) {
+    useTmStore.setState({ clusters: r.data });
+    return null;
+  }
+  return r.data?.error ?? `HTTP ${r.status}`;
 }
 
 /** Volume profile over the last `minutes` at `step` ticks (0 = auto). */
