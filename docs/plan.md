@@ -703,7 +703,7 @@ Schema = migration 021, applied idempotently by the binary (pattern of 018-020).
   owner: backend-dev · model: sonnet · tier B · depends: F1-03, F1-04
   owns: crates/bot_core/src/platform/catalog.rs, config/platform.yaml
   check: unit tests on classification; catalog rows after one refresh
-- [ ] F1-06 · BE · Recorder + migration 021 (`platform_instruments`, hypertables `pf_book` (top-20 snapshots, 1 s
+- [x] F1-06 · BE · Recorder + migration 021 (`platform_instruments`, hypertables `pf_book` (top-20 snapshots, 1 s
   cadence per instrument), `pf_bbo`, `pf_trades`, `pf_funding`, `pf_mark`, `pf_oi`, `pf_liquidations`, `pf_gaps`,
   `pf_clock`; retention 30 d raw books, compression), batched writer, DQ: gap rows on reconnect/sequence gap, clock
   offset rows, per-stream rows/min metric; idempotent schema test.
