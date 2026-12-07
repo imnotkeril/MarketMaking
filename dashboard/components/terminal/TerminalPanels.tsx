@@ -50,6 +50,7 @@ export function ControlStrip() {
   const preset = useTmStore((s) => s.preset);
   const setPreset = useTmStore((s) => s.setPreset);
   const setPresets = useTmStore((s) => s.setPresets);
+  const override = useTmStore((s) => (s.sizeOverride?.symbol === s.symbol ? s.sizeOverride : null));
   const stepMult = useTmStore((s) => s.stepMult);
   const message = useTmStore((s) => s.message);
   const connected = useTmStore((s) => s.connected);
@@ -118,7 +119,7 @@ export function ControlStrip() {
               onClick={() => setPreset(i)}
               className={cn(
                 "px-1.5 py-0.5 rounded border font-data",
-                i === preset ? "border-info text-info bg-info/10" : "border-bg-border text-text-secondary hover:text-text-primary",
+                i === preset && !override ? "border-info text-info bg-info/10" : "border-bg-border text-text-secondary hover:text-text-primary",
               )}
               title={`Key ${i + 1}`}
             >
@@ -130,6 +131,16 @@ export function ControlStrip() {
           {editing ? "done" : "edit"}
         </button>
         <span className="text-text-muted font-data">= {presetQty(ref) ?? "–"} {inst?.base ?? ""}</span>
+        {override && (
+          <button
+            type="button"
+            title="Size from the position calculator; click or press 1-5 to go back to presets"
+            onClick={() => useTmStore.setState({ sizeOverride: null })}
+            className="rounded border border-info px-1 font-data text-info"
+          >
+            calc ✕
+          </button>
+        )}
       </span>
       <span className="flex items-center gap-1">
         <span className="text-text-muted">Step</span>

@@ -11,7 +11,7 @@ export const GRID = 12;
 export const MAX_CHARTS = 6;
 export const LINK_GROUPS = ["red", "green", "blue", "yellow"] as const;
 export type LinkGroup = (typeof LINK_GROUPS)[number];
-export const WIDGET_KINDS = ["ladder", "tape", "chart", "footprint", "clusters", "account", "hotkeys"] as const;
+export const WIDGET_KINDS = ["ladder", "tape", "chart", "footprint", "clusters", "account", "hotkeys", "calc"] as const;
 export type WidgetKind = (typeof WIDGET_KINDS)[number];
 /** Widgets bound to the feed's trading symbol. */
 export const TRADING_KINDS: readonly WidgetKind[] = ["ladder", "tape", "footprint", "clusters"];
@@ -139,7 +139,7 @@ export function addWidget(layout: Layout, kind: WidgetKind, symbol: string): Lay
   const size = { w: 3, h: 4 };
   const at = freeSpot(layout, size.w, size.h);
   const id = `${kind}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
-  const wdg: Widget = { id, kind, group: kind === "account" || kind === "hotkeys" ? null : "red", ...at, ...size, ...(kind === "chart" ? { symbol, interval: "1m" } : {}) };
+  const wdg: Widget = { id, kind, group: kind === "account" || kind === "hotkeys" || kind === "calc" ? null : "red", ...at, ...size, ...(kind === "chart" ? { symbol, interval: "1m" } : {}) };
   return { ...layout, widgets: [...layout.widgets, wdg] };
 }
 

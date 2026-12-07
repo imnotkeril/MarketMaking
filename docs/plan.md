@@ -851,7 +851,7 @@ Decisions (F2-00, recorded in BLUEPRINT ADR-P7 addendum):
   owner: frontend-dev · model: sonnet · tier B · depends: F2-05, F2-09
   owns: dashboard/components/terminal/Workspace*.tsx, crates/dashboard_api/src/terminal.rs (layout routes), migration 022 tables
   check: tsc/lint/build; layout survives reload and a second browser; link group retargets 3 widgets
-- [ ] F2-13 · FE · Position calculator + position tool: deposit, risk %, entry, SL, TP -> size (coin / USDT / contracts
+- [x] F2-13 (4 node tests on lib/positionMath.ts, hand-computed incl. fees + lot rounding; browser ETH: 6.038 = 99.99 / 16.558, use size -> strip, SL line drag resizes, pick on chart) · FE · Position calculator + position tool: deposit, risk %, entry, SL, TP -> size (coin / USDT / contracts
   rounded to lot), loss at SL incl. taker fees, gain at TP, RR, leverage needed; "use size" fills the order panel;
   drag tool on the chart draws entry/SL/TP with the same math.
   owner: frontend-dev · model: sonnet · tier B · depends: F2-05

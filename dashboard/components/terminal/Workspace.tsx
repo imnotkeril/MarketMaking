@@ -12,6 +12,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { CandleChart, CHART_INTERVALS, chartInterval } from "@/components/terminal/Chart";
 import { ClusterSearch } from "@/components/terminal/ClusterSearch";
 import { Footprint } from "@/components/terminal/Footprint";
+import { PositionCalc } from "@/components/terminal/PositionCalc";
 import { Ladder } from "@/components/terminal/Ladder";
 import { LadderSettings } from "@/components/terminal/LadderSettings";
 import { Tape } from "@/components/terminal/Tape";
@@ -51,6 +52,7 @@ const TITLE: Record<WidgetKind, string> = {
   clusters: "Clusters",
   account: "Account · orders",
   hotkeys: "Hotkeys",
+  calc: "Position calc",
 };
 
 function readActive(): string | null {
@@ -163,6 +165,8 @@ function body(w: Widget, setLayout: (f: (l: Layout) => Layout) => void): ReactNo
       );
     case "hotkeys":
       return <HotkeyHelp />;
+    case "calc":
+      return <PositionCalc />;
   }
 }
 
@@ -341,15 +345,15 @@ export function Workspace() {
         className="grid min-h-0 flex-1 gap-px bg-bg-border"
         style={{ gridTemplateColumns: `repeat(${GRID}, minmax(0, 1fr))`, gridTemplateRows: `repeat(${GRID}, minmax(0, 1fr))` }}
       >
-        {layout.widgets.map((w) => (
+        {layout.widgets.map((w, i) => (
           <section
             key={w.id}
             data-widget={w.kind}
-            className="flex min-h-0 min-w-0 flex-col bg-bg-primary"
-            style={{ gridColumn: `${w.x + 1} / span ${w.w}`, gridRow: `${w.y + 1} / span ${w.h}` }}
+            className="relative flex min-h-0 min-w-0 flex-col overflow-hidden bg-bg-primary"
+            style={{ gridColumn: `${w.x + 1} / span ${w.w}`, gridRow: `${w.y + 1} / span ${w.h}`, zIndex: i + 1 }}
           >
             <div className="flex items-center gap-1.5 border-b border-bg-border px-2 py-0.5 text-[11px] font-ui">
-              {w.kind !== "account" && w.kind !== "hotkeys" && (
+              {w.kind !== "account" && w.kind !== "hotkeys" && w.kind !== "calc" && (
                 <GroupDot group={w.group} onChange={(g) => setLayout((l) => patchWidget(l, w.id, { group: g }))} />
               )}
               <span className="uppercase tracking-wide text-text-muted">{TITLE[w.kind]}</span>

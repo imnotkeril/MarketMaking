@@ -23,6 +23,7 @@ import {
   type UTCTimestamp,
 } from "lightweight-charts";
 import { CHART_OPTIONS, COLORS } from "@/components/charts/chartTheme";
+import { usePositionTool } from "@/components/terminal/PositionTool";
 import { decimalsOf, loadKlines, onTrades, useTmStore } from "@/lib/tmApi";
 import type { TmKline } from "@/types";
 
@@ -74,6 +75,7 @@ export function CandleChart(props: ChartProps = {}) {
   const lines = useRef<IPriceLine[]>([]);
   /** Last bar (live); null until history is in. */
   const last = useRef<TmKline | null>(null);
+  usePositionTool(symbol, box, candles);
 
   useEffect(() => {
     if (props.interval !== undefined) return;

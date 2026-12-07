@@ -182,6 +182,8 @@ interface TmStore {
   /** Ladder price step as a multiple of the tick. */
   stepMult: number;
   hotkeys: HotkeyMap;
+  /** Exact size from the position calculator (F2-13): used instead of the preset until a preset key is pressed. */
+  sizeOverride: { symbol: string; qty: string } | null;
   /** Symbol whose saved settings are loaded (F2-12); edits save only after the load. */
   settingsFor: string | null;
   message: { text: string; tone: "ok" | "err" } | null;
@@ -217,6 +219,7 @@ export const useTmStore = create<TmStore>((set) => ({
   preset: 0,
   stepMult: 1,
   hotkeys: DEFAULT_HOTKEYS,
+  sizeOverride: null,
   settingsFor: null,
   message: null,
   pending: null,
@@ -226,9 +229,9 @@ export const useTmStore = create<TmStore>((set) => ({
     } catch {
       /* ignore */
     }
-    set({ symbol: s, book: null, depth: null, tape: [], market: null, stepMult: 1, density: null, icebergs: [], vap: null, clusters: null, densCfg: readDens(s), settingsFor: null });
+    set({ symbol: s, book: null, depth: null, tape: [], market: null, stepMult: 1, density: null, icebergs: [], vap: null, clusters: null, densCfg: readDens(s), settingsFor: null, sizeOverride: null });
   },
-  setPreset: (i) => set({ preset: i }),
+  setPreset: (i) => set({ preset: i, sizeOverride: null }),
   setPresets: (p) => {
     try {
       window.localStorage.setItem(PRESETS_KEY, JSON.stringify(p));
@@ -352,7 +355,8 @@ export function currentInstrument(): TmInstrument | undefined {
 /** Quantity (decimal string) of the active preset at `price`. */
 export function presetQty(price: number): string | null {
   const inst = currentInstrument();
-  const { presets, preset } = useTmStore.getState();
+  const { presets, preset, sizeOverride, symbol } = useTmStore.getState();
+  if (sizeOverride && sizeOverride.symbol === symbol && Number(sizeOverride.qty) > 0) return sizeOverride.qty;
   if (!inst || !(price > 0)) return null;
   const q = onGrid(presets[preset] / (price * inst.contract_size), inst.lot);
   return Number(q) > 0 ? q : null;
