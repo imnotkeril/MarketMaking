@@ -728,3 +728,152 @@ Schema = migration 021, applied idempotently by the binary (pattern of 018-020).
   findings -> STATE.
   owner: qa-tester · model: sonnet · depends: F1-07
   check: SQL counts per stream per venue; screenshot of /data
+
+## Phase F2 (2026-12-07) - manual trading terminal v1, paper only (BLUEPRINT ADR-P1 Execution, ADR-P2 ManualTrader, ADR-P5, ADR-P7)
+
+Why: the manual order-flow terminal is the owner's original goal (docs/platform/inventory/archive.md B, C1-C8, top ten).
+Exit (ROADMAP): the owner trades paper by hand in it for a session; every fill is in the journal and in P&L with fees.
+Scope status: scope and build run in parallel (owner, 2026-12-07); the owner approves or cuts items along the way.
+
+Decisions (F2-00, recorded in BLUEPRINT ADR-P7 addendum):
+- **Own binary + service `terminal` on 127.0.0.1:8086**, not inside `platform`. Reason: the recorder is the long-running
+  data asset (24 h acceptance run now, and later runs); terminal iterations must redeploy without restarting it. The
+  terminal opens its own public WS for the symbols on screen through the F1 connectors (`MarketData` trait) and reads
+  history from `pf_trades` / `pf_book` (recorded instruments) and public REST klines. ADR-P9 "one binary" is relaxed
+  here; the StrategyHost of F3 will host `ManualTrader` in the same process as other plugins.
+- **One paper engine**: `trait Execution` + `PaperExecution` (ADR-P1) in `bot_core::platform::exec`, generic over
+  `MdEvent`s, used by the terminal now and by the F3 host later. No live `Execution` impl exists; no keys anywhere.
+- **Order path = tier A**: risk gate before order entry; idempotent client ids persisted before the ack; every intent
+  passes the RiskGate (daily loss lock incl. fees, max position, leverage cap, price collar, order rate).
+- **Session unlock**: dashboard JWT + PIN once per terminal session -> short-lived terminal token (scope `trade`,
+  4 h); every order command carries it plus an idempotency key. All other pages stay read-only (ADR-008).
+- Venue order for the terminal: Binance USD-M perps first (owner's market), Bybit / OKX selectable once the ladder works
+  (same connectors; deep book is Binance-only in v1).
+- Hotkeys default = CScalp map (BLUEPRINT open question 3): A/S limit at best bid/ask, T/Y market buy/sell, R reverse,
+  D close, Space cancel all, V stop at cursor, 1-5 size presets, +/- ladder step; remappable later (F2-12).
+
+- [x] F2-00 · PLAN · Scope, decisions above, BLUEPRINT ADR-P7 addendum.
+  owner: architect · model: opus · check: plan committed, owner approves or cuts along the way
+
+### Slice A - MVP: trade BTC by hand on paper (ladder + tape + chart + orders + loss lock)
+- [ ] F2-01 · BE · `Execution` trait + `PaperExecution`: `OrderRequest { client_id, instrument, side, qty, kind: Limit{px}
+  | Market | StopMarket{trigger}, tif: Gtc | Ioc | PostOnly, reduce_only }`, `ExecEvent` (Ack, Reject{reason},
+  PartialFill, Fill, Cancelled, Triggered); fill model: limit rests at the back of the displayed queue, prints at our
+  price eat the queue ahead first, trade-through fills, post-only rejects when crossing; market walks the current book
+  (top-N, partial when the book is thinner), stops trigger on last trade and become market; reduce-only clamps to the
+  position; fees from `config/fees` (tier per account, retail default) maker/taker per fill; latency config; positions
+  (avg entry, realized/unrealized vs mark, fees, funding accrual hook) per instrument.
+  owner: backend-dev · model: opus · tier A (order path)
+  owns: crates/shared_core/src/market/exec.rs, crates/bot_core/src/platform/exec/*
+  check: unit tests per fill rule (queue ahead, trade-through, post-only reject, market walk + partial, stop trigger,
+  reduce-only clamp, fee sign maker/taker, avg price on add/reduce/flip); clippy -D clean
+- [ ] F2-02 · BE · `ManualTrader` account + `RiskGate` + persistence: account (deposit, default 10 000 USDT paper, fee
+  tier), RiskGate (daily loss lock default 5 % of day-start equity incl. fees and funding -> lock until next UTC day,
+  optional profit lock, max position notional, leverage caps 5x alts / 20x BTC-ETH, price collar vs mid, order rate,
+  kill), migration 022 (`tm_accounts`, `tm_orders`, `tm_fills`, `tm_risk_days`, `tm_events`), client ids persisted before
+  the ack, restore open orders/positions on restart without duplicates.
+  owner: backend-dev · model: opus · tier A · depends: F2-01
+  owns: crates/bot_core/src/platform/terminal/{account,risk,store}.rs, migrations/20260101000022_terminal.*
+  check: tests: lock triggers at the limit incl. fees and blocks new intents (reduce-only/close still allowed), resets at
+  UTC day, leverage cap, collar, restore idempotency; schema idempotency test
+- [ ] F2-03 · BE · Binary `terminal` + API + WS + compose service (127.0.0.1:8086): subscribe on demand (symbol picked
+  in the UI -> Book + Trades + Mark + Funding + OI streams via the F1 connector; idle symbols dropped after 5 min),
+  REST `/api/health`, `/api/tm/{instruments,account,orders,fills,positions,klines}`, `POST /api/tm/unlock` (JWT + PIN ->
+  trade token), `POST /api/tm/order`, `/cancel`, `/cancel_all`, `/close`, `/reverse` (trade token + idempotency key);
+  WS msgpack topics per symbol: `tm_book` (<= 20 Hz), `tm_trades` (50 ms batches), `tm_account` (on change + 1 Hz),
+  `tm_exec` events. DTOs `Tm*` synced serializers.rs <-> types/index.ts.
+  owner: backend-dev · model: sonnet · tier A (order entry) · depends: F2-02
+  owns: crates/bot_core/src/bin/terminal.rs, crates/bot_core/src/platform/terminal/{feed,mod}.rs,
+  crates/dashboard_api/src/terminal.rs, serializers.rs (Tm*), docker-compose.yml (terminal service)
+  check: router tests (401 without JWT, 403 order without trade token, idempotent replay returns the same order);
+  `cargo test --workspace`; clippy -D clean; container healthy; `platform` container NOT restarted
+- [ ] F2-04 · FE · `/terminal` page v1: canvas DOM ladder (price rows at tick step, bid/ask sizes, best bid/ask, spread,
+  own orders and stops on rows, position entry line + live PnL), click-to-trade (left = buy limit, right = sell limit,
+  shift = stop), hotkeys (CScalp map, focus-safe), size presets 1-5 (coin or USDT), order panel, position/PnL bar with
+  fees, open orders list, tape panel (buy/sell colors, size column), unlock dialog (PIN), lock banner when the daily loss
+  lock is on, symbol picker (catalog perps). Read-only rule of ADR-008 kept for every other page.
+  owner: frontend-dev · model: sonnet · tier A (order entry UI) · depends: F2-03
+  owns: dashboard/app/terminal/*, dashboard/components/terminal/*, dashboard/lib/tmApi.ts, dashboard/stores/terminalStore.ts, NavBar
+  check: tsc/lint/build; browser: unlock, buy limit by click, market by hotkey, cancel all, fill shows in position and
+  fills list with fee; lock banner after a forced loss in a test account
+- [ ] F2-05 · FE+BE · Linked candle chart v1 next to the ladder: lightweight-charts, M1 default, history from public REST
+  klines through the terminal API, live bar from trades, own fills + entry/SL/TP lines overlay, symbol linked to the ladder.
+  owner: frontend-dev · model: sonnet · tier B · depends: F2-04
+  owns: dashboard/components/terminal/Chart*.tsx, crates/bot_core/src/platform/terminal/klines.rs
+  check: tsc/lint/build; chart shows history + live bar; a paper fill appears as a marker
+- [ ] F2-V01 · QA · Slice A acceptance: owner (or QA on the owner's behalf) runs a 30-min paper session on BTCUSDT:
+  limit/market/stop/cancel/reverse/close by hotkeys, fills vs tape plausibility (no fill without a print at or through
+  the price), fees match the retail tier, loss lock fires on a test account, restart restores orders without duplicates.
+  owner: qa-tester · model: sonnet · depends: F2-05
+  check: QA note in docs/QA.md (F2 section) with screenshots; findings -> STATE
+
+### Slice B - order flow (the reason the owner uses ATAS/CScalp)
+- [ ] F2-06 · BE · Deep local book for Binance USD-M: REST snapshot (`/fapi/v1/depth?limit=1000`) + `@depth@100ms` diffs
+  with `U/u/pu` continuity, resync + `Gap` on break; ladder aggregation steps (1x/5x/10x/50x tick) server-side;
+  per-row resting-order age; book frames delta-encoded to the UI (<= 20 Hz).
+  owner: backend-dev · model: opus · tier B · depends: F2-03
+  owns: crates/bot_core/src/platform/connectors/binance_depth.rs, crates/bot_core/src/platform/terminal/book.rs
+  check: parser + continuity tests on recorded fixtures (gap -> resync); live smoke: local book == REST snapshot within 1 s
+- [ ] F2-07 · BE+FE · Densities and icebergs on the ladder: big/huge thresholds per symbol (auto = k x median level size or
+  x avg 5-min traded volume, manual override), colors + optional sound, density age and touch count; iceberg suspect =
+  prints at a price exceed the displayed size there and the level refills (min size, multiplier); horizontal
+  volume-at-price histogram on the ladder (session).
+  owner: backend-dev + frontend-dev · model: opus · tier B · depends: F2-06
+  owns: crates/bot_core/src/platform/indicators/{density,iceberg}.rs, dashboard/components/terminal/Ladder*.tsx
+  check: unit tests on synthetic books/prints (refill = iceberg, plain fill != iceberg); browser shows markers on BTC/ETH
+- [ ] F2-08 · BE · Shared indicators (ADR-P2 `Indicator`, deterministic): footprint bars (time/tick/range bars; bid x ask
+  per price at a price step, delta, volume, POC, value area 70 %, imbalances ratio 150 % + min diff + stacked >= 3),
+  CVD (per bar + cumulative, session reset option), volume profile (session / custom range, POC, VA); backfill from
+  `pf_trades` for recorded instruments, live from the trades stream.
+  owner: backend-dev · model: opus · tier B · depends: F2-03
+  owns: crates/bot_core/src/platform/indicators/{footprint,cvd,profile,mod}.rs, terminal API `/api/tm/footprint`, `/profile`
+  check: known-answer tests on hand-built prints (POC, VA bounds, imbalance and stacked flags, CVD sign by aggressor)
+- [ ] F2-09 · FE · Footprint chart (canvas): cells bid x ask / delta / volume modes, POC + VA marks, imbalance highlight,
+  per-bar delta and volume rows, CVD pane + OI pane under it, volume profile on the right; linked to the ladder symbol.
+  owner: frontend-dev · model: sonnet · tier B · depends: F2-08
+  owns: dashboard/components/terminal/{Footprint,Cvd,Oi,Profile}*.tsx
+  check: tsc/lint/build; browser on BTCUSDT M1: cells sum to bar volume (spot-check vs API), CVD moves with the tape
+- [ ] F2-10 · BE+FE · Tape filters: min size (coin / USDT), aggregation of same-ms same-side prints, big-print highlight,
+  tape speed (prints/s and USDT/s with a short sparkline), liquidation prints in the tape (perps).
+  owner: frontend-dev · model: sonnet · tier B · depends: F2-04
+  owns: dashboard/components/terminal/Tape*.tsx, crates/bot_core/src/platform/terminal/tape.rs
+  check: tsc/lint/build; unit test on aggregation; browser filter hides prints under the threshold
+- [ ] F2-11 · BE+FE · Cluster search: bars whose volume / delta is in the top X % (1/5/10/20) of the last N days for the
+  symbol (from `pf_trades`, recorded instruments), by candle direction and time of day; marks on the footprint and a list.
+  owner: backend-dev + frontend-dev · model: sonnet · tier B · depends: F2-08, F2-09
+  owns: crates/bot_core/src/platform/indicators/cluster_search.rs, terminal API `/api/tm/clusters`, dashboard/components/terminal/ClusterSearch*.tsx
+  check: known-answer percentile test; browser marks match the list
+
+### Slice C - workspace and discipline
+- [ ] F2-12 · FE+BE · Linked M1/M5/H1 charts + saved layouts: grid workspace (ladder, tape, footprint, 1-6 charts),
+  color link groups (changing the symbol in one widget retargets its group), named layouts and per-symbol settings
+  (ladder step, thresholds, size presets, hotkey map) stored server-side (`tm_layouts`, `tm_symbol_settings`).
+  owner: frontend-dev · model: sonnet · tier B · depends: F2-05, F2-09
+  owns: dashboard/components/terminal/Workspace*.tsx, crates/dashboard_api/src/terminal.rs (layout routes), migration 022 tables
+  check: tsc/lint/build; layout survives reload and a second browser; link group retargets 3 widgets
+- [ ] F2-13 · FE · Position calculator + position tool: deposit, risk %, entry, SL, TP -> size (coin / USDT / contracts
+  rounded to lot), loss at SL incl. taker fees, gain at TP, RR, leverage needed; "use size" fills the order panel;
+  drag tool on the chart draws entry/SL/TP with the same math.
+  owner: frontend-dev · model: sonnet · tier B · depends: F2-05
+  owns: dashboard/components/terminal/{PositionCalc,PositionTool}*.tsx, dashboard/lib/positionMath.ts
+  check: unit tests on positionMath (hand-computed cases incl. fees and lot rounding); tsc/lint/build
+- [ ] F2-14 · FE+BE · Daily discipline UI: lock screen when the loss lock fires (reason, time to unlock, no override from
+  the UI), optional profit lock, daily stats strip (P&L incl. fees, trades, win rate, max DD, % of the limit used).
+  owner: frontend-dev · model: sonnet · tier A (risk display) · depends: F2-04
+  owns: dashboard/components/terminal/{LockScreen,DayStats}*.tsx
+  check: tsc/lint/build; browser on a test account: lock screen appears at the limit and order buttons are disabled
+- [ ] F2-15 · FE+BE · Trade journal: round trips built from fills (entry/exit, size, P&L gross / fees / net, R multiple,
+  duration, MAE/MFE from trades), tags by setup (density bounce, breakout, false breakout, CVD divergence, other), notes
+  + emotion log (IF/THEN, "what could I do better"), chart snapshot link, weekly review (stats by setup / hour / weekday),
+  CSV export; page `/terminal/journal`.
+  owner: backend-dev + frontend-dev · model: sonnet · tier B · depends: F2-02, F2-04
+  owns: crates/bot_core/src/platform/terminal/journal.rs, migration 022 `tm_journal`, dashboard/app/terminal/journal/*
+  check: unit test round-trip building (partial exits, flip); tsc/lint/build; browser shows the session's trades
+- [ ] F2-V02 · QA · Phase exit: owner trades a paper session using ladder + footprint + linked charts; every fill in the
+  journal and in P&L; review (reviewer + security-reviewer on the order path and trade token).
+  owner: qa-tester + reviewer · model: opus · depends: all F2
+  check: QA note + review findings closed; screenshots in docs/screenshots/terminal/
+
+Later (not F2): liquidity heatmap and resting-order history (C5), density/activity screeners (C7), price/level/density
+alerts (C9), drawing objects per symbol, tick/range/seconds bars beyond the footprint, cross-venue book aggregation,
+Bybit/OKX deep books.

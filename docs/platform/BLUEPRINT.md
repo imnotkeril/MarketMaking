@@ -178,6 +178,13 @@ for every other page. Layouts, per-symbol DOM settings, drawings and the journal
 (`terminal_layouts`, `terminal_symbol_settings`, `journal_entries`). Feature list and priorities = archive.md C1-C8,
 "top ten".
 
+**Addendum (F2-00, 2026-12-07).** The terminal runs as its own binary/service `terminal` (127.0.0.1:8086) instead of
+inside `platform`, so terminal deploys never restart the recorder (the data asset). It reuses the F1 connectors for the
+symbols on screen, reads history from `pf_*` and public klines, and owns `PaperExecution` + `ManualTrader` + RiskGate.
+Order commands need the dashboard JWT plus a short-lived trade token obtained once with the PIN (`POST /api/tm/unlock`,
+4 h) and an idempotency key. In F3 the StrategyHost hosts `ManualTrader` next to the other plugins. Plan: docs/plan.md
+Phase F2.
+
 ### ADR-P8: lab and validation
 
 **Decision.**
