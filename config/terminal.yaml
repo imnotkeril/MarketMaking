@@ -1,0 +1,36 @@
+# `terminal` binary (docs/plan.md Phase F2, BLUEPRINT ADR-P7 addendum): manual PAPER trading terminal.
+# Public market data of the venue + an in-process paper engine. No keys, no venue order calls, ever.
+# Loaded from $TM_CONFIG_PATH (default config/terminal.yaml).
+
+api:
+  host: 0.0.0.0
+  port: 8086
+  allowed_origins: ["http://localhost:3300", "http://127.0.0.1:3300", "http://localhost:3310", "http://127.0.0.1:3310"]
+  allowed_hosts: ["localhost:8086", "127.0.0.1:8086", "[::1]:8086", "terminal:8086"]
+  # Trade token lifetime after the PIN unlock.
+  trade_token_hours: 4
+
+# Venue of the terminal (v1: Binance USD-M perps, the owner's market).
+venue: binance_usdm
+
+account:
+  id: owner
+  deposit_usdt: "10000"
+  # Fee tier from config/fees/<venue>.yaml (retail = VIP0, no token discount).
+  fee_tier: retail
+
+# Paper engine latency (decision -> resting at the venue; cancel request -> gone).
+latency_ms: 50
+
+# Pre-trade risk gate (docs/platform/BLUEPRINT.md ADR-P5; owner rules, archive.md C8).
+risk:
+  daily_loss_pct: "0.05"
+  # profit_lock_pct: "0.15"
+  leverage_major: "20"
+  leverage_alt: "5"
+  majors: [BTCUSDT, ETHUSDT]
+  max_position_usd: "200000"
+  collar_bps: "100"
+  max_orders_per_sec: 10
+
+fees_dir: config/fees

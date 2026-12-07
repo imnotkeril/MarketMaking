@@ -1,0 +1,549 @@
+//! API + WS of the `terminal` binary (F2-03, :8086, BLUEPRINT ADR-P7).
+//! PAPER ONLY: commands go to the in-process paper engine, never to a venue.
+//!
+//! Same Host / Origin guard, CORS policy and JWT as the main API. Trading
+//! needs a second, short-lived token: `POST /api/tm/unlock {pin}` with the
+//! dashboard JWT returns a trade token (subject `trade`, default 4 h). Orders
+//! and reversals carry it in the body; cancels and close-position need only
+//! the JWT, so an expired trade token never traps the owner in a position.
+//!
+//! - `GET /api/health` (open)
+//! - `GET /api/tm/{instruments,account,orders?limit=,fills?hours=}`
+//! - `POST /api/tm/watch {symbol}`: stream this symbol (idle ones drop after 5 min)
+//! - `POST /api/tm/unlock {pin}`
+//! - `POST /api/tm/order {trade_token, client_id, symbol, side, qty, kind, price?, trigger?, tif?, reduce_only?}`
+//! - `POST /api/tm/reverse {trade_token, symbol, client_id}`
+//! - `POST /api/tm/{cancel {client_id}, cancel_all {symbol?}, close {symbol, client_id}}`
+//! - `GET /ws?token=`: msgpack `tm_book`, `tm_trades`, `tm_market`, `tm_account`, `tm_exec`
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::{Query, Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use shared_core::market::{InstrumentId, Kind, OrderKind, OrderRequest, Tif, VenueId};
+use shared_core::types::Side;
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tracing::{info, warn};
+
+use crate::auth::{self, Claims};
+use crate::serializers::{TmAccountDto, TmFillDto, TmInstrumentDto, TmOrderDto, TmOrderResultDto, TmUnlockDto, TmWsOut};
+use crate::{check_host_origin, cors_layer, rest_handlers, ws_handler, ApiConfig};
+
+const TRADE_SUBJECT: &str = "trade";
+const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Wrong PINs tolerated per minute before `429`.
+const MAX_PIN_FAILURES: usize = 5;
+
+/// Reply channel of a command.
+pub type Reply<T> = oneshot::Sender<T>;
+
+/// A command for the engine task (`bot_core` binary `terminal`).
+#[derive(Debug)]
+pub enum TmCommand {
+    Submit { req: OrderRequest, reply: Reply<TmOrderResultDto> },
+    Cancel { client_id: String, reply: Reply<TmOrderResultDto> },
+    CancelAll { symbol: Option<String>, reply: Reply<TmOrderResultDto> },
+    Close { symbol: String, client_id: String, reply: Reply<TmOrderResultDto> },
+    Reverse { symbol: String, client_id: String, reply: Reply<TmOrderResultDto> },
+    Watch { symbol: String, reply: Reply<Result<(), String>> },
+    Orders { limit: i64, reply: Reply<Vec<TmOrderDto>> },
+    Fills { hours: i64, reply: Reply<Vec<TmFillDto>> },
+}
+
+pub struct TmApiDeps {
+    pub cfg: ApiConfig,
+    pub venue: VenueId,
+    pub instruments: Arc<Vec<TmInstrumentDto>>,
+    pub account: watch::Receiver<Arc<TmAccountDto>>,
+    pub cmd_tx: mpsc::Sender<TmCommand>,
+    /// Encoded msgpack frames for WS clients.
+    pub out_tx: broadcast::Sender<Arc<Vec<u8>>>,
+    pub trade_token_secs: u64,
+    pub pin_failures: Mutex<VecDeque<chrono::DateTime<Utc>>>,
+}
+
+/// Encodes a WS message as the dashboard decodes it (named msgpack map).
+#[must_use]
+pub fn encode_ws(msg: &TmWsOut) -> Option<Arc<Vec<u8>>> {
+    rmp_serde::to_vec_named(msg).ok().map(Arc::new)
+}
+
+/// Issues a trade token.
+///
+/// # Errors
+/// When JWT encoding fails.
+pub fn issue_trade_token(secret: &str, secs: u64) -> Result<TmUnlockDto, String> {
+    let now = Utc::now();
+    let exp = now + chrono::Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX / 2));
+    let claims = Claims { sub: TRADE_SUBJECT.into(), exp: exp.timestamp(), iat: now.timestamp() };
+    let token = encode(&Header::default(), &claims, &EncodingKey::from_secret(secret.as_bytes())).map_err(|e| e.to_string())?;
+    Ok(TmUnlockDto { trade_token: token, expires_at: exp.timestamp_millis() })
+}
+
+/// `true` for a valid, unexpired token with the trade subject.
+#[must_use]
+pub fn valid_trade_token(token: &str, secret: &str) -> bool {
+    decode::<Claims>(token, &DecodingKey::from_secret(secret.as_bytes()), &Validation::default())
+        .is_ok_and(|d| d.claims.sub == TRADE_SUBJECT)
+}
+
+async fn guard(State(deps): State<Arc<TmApiDeps>>, req: Request, next: Next) -> Response {
+    if let Err(status) = check_host_origin(&deps.cfg, &req) {
+        return status.into_response();
+    }
+    next.run(req).await
+}
+
+fn require_jwt(deps: &TmApiDeps, headers: &HeaderMap) -> Result<(), StatusCode> {
+    let token = rest_handlers::bearer_token(headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    auth::validate_token(token, &deps.cfg.jwt_secret).map(|_| ()).map_err(|_| StatusCode::UNAUTHORIZED)
+}
+
+fn refused(reason: impl Into<String>) -> Json<TmOrderResultDto> {
+    Json(TmOrderResultDto { ok: false, reason: Some(reason.into()), ..TmOrderResultDto::default() })
+}
+
+async fn ask<T>(deps: &TmApiDeps, make: impl FnOnce(Reply<T>) -> TmCommand) -> Result<T, StatusCode> {
+    let (tx, rx) = oneshot::channel();
+    deps.cmd_tx.send(make(tx)).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    tokio::time::timeout(REPLY_TIMEOUT, rx)
+        .await
+        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+async fn health(State(deps): State<Arc<TmApiDeps>>) -> Json<serde_json::Value> {
+    let a = deps.account.borrow().clone();
+    Json(serde_json::json!({
+        "status": "ok", "service": "terminal", "paper_only": true, "account": a.account,
+        "instruments": deps.instruments.len(), "watched": a.watched,
+    }))
+}
+
+async fn instruments(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap) -> Result<Json<Vec<TmInstrumentDto>>, StatusCode> {
+    require_jwt(&deps, &headers)?;
+    Ok(Json(deps.instruments.as_ref().clone()))
+}
+
+async fn account(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap) -> Result<Json<TmAccountDto>, StatusCode> {
+    require_jwt(&deps, &headers)?;
+    let a = deps.account.borrow().clone();
+    Ok(Json((*a).clone()))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListQuery {
+    pub limit: Option<i64>,
+    pub hours: Option<i64>,
+}
+
+async fn orders(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Query(q): Query<ListQuery>) -> Result<Json<Vec<TmOrderDto>>, StatusCode> {
+    require_jwt(&deps, &headers)?;
+    let limit = q.limit.unwrap_or(100).clamp(1, 1000);
+    Ok(Json(ask(&deps, |reply| TmCommand::Orders { limit, reply }).await?))
+}
+
+async fn fills(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Query(q): Query<ListQuery>) -> Result<Json<Vec<TmFillDto>>, StatusCode> {
+    require_jwt(&deps, &headers)?;
+    let hours = q.hours.unwrap_or(24).clamp(1, 24 * 90);
+    Ok(Json(ask(&deps, |reply| TmCommand::Fills { hours, reply }).await?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WatchBody {
+    pub symbol: String,
+}
+
+async fn watch_symbol(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b): Json<WatchBody>) -> Response {
+    if let Err(s) = require_jwt(&deps, &headers) {
+        return s.into_response();
+    }
+    match ask(&deps, |reply| TmCommand::Watch { symbol: b.symbol.to_ascii_uppercase(), reply }).await {
+        Ok(Ok(())) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "reason": e }))).into_response(),
+        Err(s) => s.into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UnlockBody {
+    pub pin: String,
+}
+
+async fn unlock(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b): Json<UnlockBody>) -> Response {
+    if let Err(s) = require_jwt(&deps, &headers) {
+        return s.into_response();
+    }
+    let now = Utc::now();
+    {
+        let mut f = deps.pin_failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while f.front().is_some_and(|t| *t < now - chrono::Duration::minutes(1)) {
+            f.pop_front();
+        }
+        if f.len() >= MAX_PIN_FAILURES {
+            return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({ "error": "too many wrong PINs, wait a minute" }))).into_response();
+        }
+        if !auth::pin_matches(&b.pin, &deps.cfg.control_pin) {
+            f.push_back(now);
+            warn!("terminal unlock: wrong PIN");
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "Incorrect PIN" }))).into_response();
+        }
+    }
+    match issue_trade_token(&deps.cfg.jwt_secret, deps.trade_token_secs) {
+        Ok(t) => {
+            info!("terminal unlocked for paper trading");
+            Json(t).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+/// Order command body; numbers are decimal strings.
+#[derive(Debug, Deserialize)]
+pub struct OrderBody {
+    pub trade_token: String,
+    pub client_id: String,
+    pub symbol: String,
+    pub side: String,
+    pub qty: String,
+    /// `limit` | `market` | `stop_market`
+    pub kind: String,
+    pub price: Option<String>,
+    pub trigger: Option<String>,
+    /// `gtc` (default) | `ioc` | `post_only`
+    pub tif: Option<String>,
+    #[serde(default)]
+    pub reduce_only: bool,
+}
+
+fn valid_client_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn dec(field: &str, v: Option<&str>) -> Result<Decimal, String> {
+    let s = v.ok_or_else(|| format!("{field} is required"))?;
+    Decimal::from_str(s.trim()).map_err(|_| format!("{field} is not a number: {s:?}"))
+}
+
+/// Parses an order body into an engine request.
+///
+/// # Errors
+/// The first invalid field.
+pub fn parse_order(venue: &VenueId, b: &OrderBody) -> Result<OrderRequest, String> {
+    if !valid_client_id(&b.client_id) {
+        return Err("client_id must be 1-64 chars of [A-Za-z0-9_-]".into());
+    }
+    let instrument = InstrumentId::new(venue.clone(), b.symbol.to_ascii_uppercase(), Kind::Perp).map_err(|e| e.to_string())?;
+    let side = match b.side.to_ascii_uppercase().as_str() {
+        "BUY" => Side::Buy,
+        "SELL" => Side::Sell,
+        other => return Err(format!("side must be BUY or SELL, got {other:?}")),
+    };
+    let kind = match b.kind.as_str() {
+        "limit" => OrderKind::Limit { price: dec("price", b.price.as_deref())? },
+        "market" => OrderKind::Market,
+        "stop_market" => OrderKind::StopMarket { trigger: dec("trigger", b.trigger.as_deref())? },
+        other => return Err(format!("kind must be limit, market or stop_market, got {other:?}")),
+    };
+    let tif = match b.tif.as_deref().unwrap_or("gtc") {
+        "gtc" => Tif::Gtc,
+        "ioc" => Tif::Ioc,
+        "post_only" => Tif::PostOnly,
+        other => return Err(format!("tif must be gtc, ioc or post_only, got {other:?}")),
+    };
+    Ok(OrderRequest { client_id: b.client_id.clone(), instrument, side, qty: dec("qty", Some(&b.qty))?, kind, tif, reduce_only: b.reduce_only })
+}
+
+async fn order(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b): Json<OrderBody>) -> Result<Json<TmOrderResultDto>, StatusCode> {
+    require_jwt(&deps, &headers)?;
+    if !valid_trade_token(&b.trade_token, &deps.cfg.jwt_secret) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let req = match parse_order(&deps.venue, &b) {
+        Ok(r) => r,
+        Err(e) => return Ok(refused(e)),
+    };
+    Ok(Json(ask(&deps, |reply| TmCommand::Submit { req, reply }).await?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PositionBody {
+    #[serde(default)]
+    pub trade_token: Option<String>,
+    pub symbol: String,
+    pub client_id: String,
+}
+
+async fn reverse(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b): Json<PositionBody>) -> Result<Json<TmOrderResultDto>, StatusCode> {
+    require_jwt(&deps, &headers)?;
+    if !b.trade_token.as_deref().is_some_and(|t| valid_trade_token(t, &deps.cfg.jwt_secret)) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if !valid_client_id(&b.client_id) {
+        return Ok(refused("invalid client_id"));
+    }
+    let symbol = b.symbol.to_ascii_uppercase();
+    Ok(Json(ask(&deps, |reply| TmCommand::Reverse { symbol, client_id: b.client_id, reply }).await?))
+}
+
+async fn close(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b): Json<PositionBody>) -> Result<Json<TmOrderResultDto>, StatusCode> {
+    require_jwt(&deps, &headers)?;
+    if !valid_client_id(&b.client_id) {
+        return Ok(refused("invalid client_id"));
+    }
+    let symbol = b.symbol.to_ascii_uppercase();
+    Ok(Json(ask(&deps, |reply| TmCommand::Close { symbol, client_id: b.client_id, reply }).await?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CancelBody {
+    pub client_id: String,
+}
+
+async fn cancel(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b): Json<CancelBody>) -> Result<Json<TmOrderResultDto>, StatusCode> {
+    require_jwt(&deps, &headers)?;
+    Ok(Json(ask(&deps, |reply| TmCommand::Cancel { client_id: b.client_id, reply }).await?))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CancelAllBody {
+    pub symbol: Option<String>,
+}
+
+async fn cancel_all(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b): Json<CancelAllBody>) -> Result<Json<TmOrderResultDto>, StatusCode> {
+    require_jwt(&deps, &headers)?;
+    let symbol = b.symbol.map(|s| s.to_ascii_uppercase());
+    Ok(Json(ask(&deps, |reply| TmCommand::CancelAll { symbol, reply }).await?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WsQuery {
+    pub token: Option<String>,
+}
+
+async fn ws(State(deps): State<Arc<TmApiDeps>>, Query(q): Query<WsQuery>, upgrade: WebSocketUpgrade) -> Response {
+    let Some(token) = q.token else { return StatusCode::UNAUTHORIZED.into_response() };
+    if auth::validate_token(&token, &deps.cfg.jwt_secret).is_err() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let rx = deps.out_tx.subscribe();
+    let first = encode_ws(&TmWsOut::TmAccount((**deps.account.borrow()).clone()));
+    upgrade.on_upgrade(move |mut socket| async move {
+        if let Some(bytes) = first {
+            use axum::extract::ws::Message;
+            if socket.send(Message::Binary(bytes.as_ref().clone().into())).await.is_err() {
+                return;
+            }
+        }
+        ws_handler::client_task(socket, rx).await;
+    })
+}
+
+pub fn router(deps: Arc<TmApiDeps>) -> Router {
+    let cors = cors_layer(&deps.cfg);
+    Router::new()
+        .route("/api/health", get(health))
+        .route("/api/tm/instruments", get(instruments))
+        .route("/api/tm/account", get(account))
+        .route("/api/tm/orders", get(orders))
+        .route("/api/tm/fills", get(fills))
+        .route("/api/tm/watch", post(watch_symbol))
+        .route("/api/tm/unlock", post(unlock))
+        .route("/api/tm/order", post(order))
+        .route("/api/tm/reverse", post(reverse))
+        .route("/api/tm/close", post(close))
+        .route("/api/tm/cancel", post(cancel))
+        .route("/api/tm/cancel_all", post(cancel_all))
+        .route("/ws", get(ws))
+        .layer(cors)
+        .layer(middleware::from_fn_with_state(Arc::clone(&deps), guard))
+        .with_state(deps)
+}
+
+/// Runs the terminal API until the process exits.
+///
+/// # Errors
+/// If the listen address is invalid or cannot be bound.
+pub async fn serve(deps: Arc<TmApiDeps>) -> std::io::Result<()> {
+    let addr: SocketAddr = format!("{}:{}", deps.cfg.host, deps.cfg.port)
+        .parse()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    info!(%addr, "terminal api listening (paper only)");
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, router(deps)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::{header, Method, Request, StatusCode};
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::test_support::{cfg, PIN, SECRET};
+
+    /// Deps with a fake engine that accepts every submit and echoes the client id.
+    fn deps() -> Arc<TmApiDeps> {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<TmCommand>(8);
+        tokio::spawn(async move {
+            while let Some(c) = cmd_rx.recv().await {
+                match c {
+                    TmCommand::Submit { req, reply } => {
+                        let _ = reply.send(TmOrderResultDto {
+                            ok: true,
+                            order: Some(TmOrderDto { client_id: req.client_id, symbol: req.instrument.symbol, ..TmOrderDto::default() }),
+                            ..TmOrderResultDto::default()
+                        });
+                    }
+                    TmCommand::Cancel { reply, .. } | TmCommand::CancelAll { reply, .. } | TmCommand::Close { reply, .. } | TmCommand::Reverse { reply, .. } => {
+                        let _ = reply.send(TmOrderResultDto { ok: true, ..TmOrderResultDto::default() });
+                    }
+                    TmCommand::Watch { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    TmCommand::Orders { reply, .. } => {
+                        let _ = reply.send(Vec::new());
+                    }
+                    TmCommand::Fills { reply, .. } => {
+                        let _ = reply.send(Vec::new());
+                    }
+                }
+            }
+        });
+        let (_, account) = watch::channel(Arc::new(TmAccountDto { account: "owner".into(), ..TmAccountDto::default() }));
+        let mut c = cfg();
+        c.allowed_hosts.push("localhost:8086".into());
+        Arc::new(TmApiDeps {
+            cfg: c,
+            venue: VenueId::new("binance_usdm").expect("venue"),
+            instruments: Arc::new(vec![TmInstrumentDto { symbol: "BTCUSDT".into(), ..TmInstrumentDto::default() }]),
+            account,
+            cmd_tx,
+            out_tx: broadcast::channel(4).0,
+            trade_token_secs: 3600,
+            pin_failures: Mutex::new(VecDeque::new()),
+        })
+    }
+
+    fn jwt() -> String {
+        auth::issue_token(SECRET, 60).expect("token").0
+    }
+
+    fn req(method: Method, uri: &str, token: Option<&str>, body: Option<serde_json::Value>) -> Request<Body> {
+        let mut b = Request::builder().method(method).uri(uri).header(header::HOST, "localhost:8086");
+        if let Some(t) = token {
+            b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        match body {
+            Some(v) => b.header(header::CONTENT_TYPE, "application/json").body(Body::from(v.to_string())).expect("req"),
+            None => b.body(Body::empty()).expect("req"),
+        }
+    }
+
+    async fn call(d: &Arc<TmApiDeps>, r: Request<Body>) -> (StatusCode, serde_json::Value) {
+        let resp = router(Arc::clone(d)).oneshot(r).await.expect("infallible");
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("body");
+        (status, serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null))
+    }
+
+    fn order_body(trade_token: &str) -> serde_json::Value {
+        serde_json::json!({
+            "trade_token": trade_token, "client_id": "k-1", "symbol": "btcusdt", "side": "BUY",
+            "qty": "0.010", "kind": "limit", "price": "100000.1",
+        })
+    }
+
+    #[tokio::test]
+    async fn reads_need_a_jwt() {
+        let d = deps();
+        for uri in ["/api/tm/instruments", "/api/tm/account", "/api/tm/orders", "/api/tm/fills"] {
+            assert_eq!(call(&d, req(Method::GET, uri, None, None)).await.0, StatusCode::UNAUTHORIZED, "{uri}");
+            assert_eq!(call(&d, req(Method::GET, uri, Some(&jwt()), None)).await.0, StatusCode::OK, "{uri}");
+        }
+        let (s, v) = call(&d, req(Method::GET, "/api/health", None, None)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["paper_only"], true);
+    }
+
+    #[tokio::test]
+    async fn orders_need_a_trade_token_from_the_pin() {
+        let d = deps();
+        let j = jwt();
+        // no JWT
+        assert_eq!(call(&d, req(Method::POST, "/api/tm/order", None, Some(order_body("x")))).await.0, StatusCode::UNAUTHORIZED);
+        // the dashboard token is not a trade token
+        assert_eq!(call(&d, req(Method::POST, "/api/tm/order", Some(&j), Some(order_body(&j)))).await.0, StatusCode::FORBIDDEN);
+        // wrong PIN
+        let (s, _) = call(&d, req(Method::POST, "/api/tm/unlock", Some(&j), Some(serde_json::json!({ "pin": "000001" })))).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let (s, v) = call(&d, req(Method::POST, "/api/tm/unlock", Some(&j), Some(serde_json::json!({ "pin": PIN })))).await;
+        assert_eq!(s, StatusCode::OK);
+        let tt = v["trade_token"].as_str().expect("token").to_string();
+        let (s, v) = call(&d, req(Method::POST, "/api/tm/order", Some(&j), Some(order_body(&tt)))).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["order"]["client_id"], "k-1");
+        assert_eq!(v["order"]["symbol"], "BTCUSDT");
+        // reverse needs the trade token, close and cancels do not
+        let pos = serde_json::json!({ "symbol": "BTCUSDT", "client_id": "c-2" });
+        assert_eq!(call(&d, req(Method::POST, "/api/tm/reverse", Some(&j), Some(pos.clone()))).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&d, req(Method::POST, "/api/tm/close", Some(&j), Some(pos))).await.0, StatusCode::OK);
+        let (s, _) = call(&d, req(Method::POST, "/api/tm/cancel_all", Some(&j), Some(serde_json::json!({})))).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn pin_guessing_is_throttled() {
+        let d = deps();
+        let j = jwt();
+        for _ in 0..MAX_PIN_FAILURES {
+            let r = req(Method::POST, "/api/tm/unlock", Some(&j), Some(serde_json::json!({ "pin": "111111" })));
+            assert_eq!(call(&d, r).await.0, StatusCode::FORBIDDEN);
+        }
+        let r = req(Method::POST, "/api/tm/unlock", Some(&j), Some(serde_json::json!({ "pin": PIN })));
+        assert_eq!(call(&d, r).await.0, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[test]
+    fn parses_orders_and_rejects_bad_fields() {
+        let v = VenueId::new("binance_usdm").expect("venue");
+        let body = |kind: &str, extra: serde_json::Value| -> OrderBody {
+            let mut b = serde_json::json!({ "trade_token": "t", "client_id": "a_1", "symbol": "ethusdt", "side": "sell", "qty": "1.5", "kind": kind });
+            if let (Some(o), Some(e)) = (b.as_object_mut(), extra.as_object()) {
+                o.extend(e.clone());
+            }
+            serde_json::from_value(b).expect("body")
+        };
+        let r = parse_order(&v, &body("stop_market", serde_json::json!({ "trigger": "2500.5", "reduce_only": true }))).expect("ok");
+        assert_eq!(r.instrument.to_string(), "binance_usdm:ETHUSDT:perp");
+        assert_eq!(r.side, Side::Sell);
+        assert!(r.reduce_only);
+        assert!(matches!(r.kind, OrderKind::StopMarket { .. }));
+        assert!(parse_order(&v, &body("limit", serde_json::json!({}))).unwrap_err().contains("price"));
+        assert!(parse_order(&v, &body("market", serde_json::json!({ "tif": "fok" }))).is_err());
+        assert!(parse_order(&v, &body("market", serde_json::json!({ "client_id": "bad id" }))).is_err());
+        assert!(parse_order(&v, &body("market", serde_json::json!({ "qty": "1e" }))).is_err());
+    }
+
+    #[test]
+    fn trade_tokens_are_scoped() {
+        let t = issue_trade_token(SECRET, 60).expect("issue");
+        assert!(valid_trade_token(&t.trade_token, SECRET));
+        assert!(!valid_trade_token(&t.trade_token, "another-secret-0123456789-abcdefghijkl"));
+        assert!(!valid_trade_token(&jwt(), SECRET));
+    }
+}

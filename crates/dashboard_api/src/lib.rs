@@ -9,6 +9,7 @@ pub mod history;
 pub mod markouts;
 pub mod arbitrage;
 pub mod platform;
+pub mod terminal;
 pub mod polymarket;
 pub mod research;
 pub mod screener;

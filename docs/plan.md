@@ -776,7 +776,7 @@ Decisions (F2-00, recorded in BLUEPRINT ADR-P7 addendum):
   owns: crates/bot_core/src/platform/terminal/{account,risk,store}.rs, migrations/20260101000022_terminal.*
   check: tests: lock triggers at the limit incl. fees and blocks new intents (reduce-only/close still allowed), resets at
   UTC day, leverage cap, collar, restore idempotency; schema idempotency test
-- [ ] F2-03 · BE · Binary `terminal` + API + WS + compose service (127.0.0.1:8086): subscribe on demand (symbol picked
+- [x] F2-03 (5 router + 2 engine tests; workspace tests green; container healthy; live smoke: market fill 5 bps taker, replay idempotent, close reduce-only, rows in tm_*; platform untouched) · BE · Binary `terminal` + API + WS + compose service (127.0.0.1:8086): subscribe on demand (symbol picked
   in the UI -> Book + Trades + Mark + Funding + OI streams via the F1 connector; idle symbols dropped after 5 min),
   REST `/api/health`, `/api/tm/{instruments,account,orders,fills,positions,klines}`, `POST /api/tm/unlock` (JWT + PIN ->
   trade token), `POST /api/tm/order`, `/cancel`, `/cancel_all`, `/close`, `/reverse` (trade token + idempotency key);

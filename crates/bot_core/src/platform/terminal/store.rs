@@ -5,16 +5,13 @@
 //! is a no-op and the caller returns the stored order (idempotent replay).
 //! JSON goes through text casts (the workspace sqlx has no `json` feature).
 
-use std::collections::BTreeSet;
-
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use shared_core::market::{ExecEvent, ExecKind, Execution, InstrumentId, OrderRequest, OrderStatus, OrderView, Position};
+use shared_core::market::{ExecEvent, ExecKind, InstrumentId, OrderRequest, OrderStatus, OrderView, Position};
 use sqlx::{PgPool, Row};
 
 use super::account::{LockInfo, RiskDay};
-use crate::platform::exec::PaperExecution;
 
 /// Same file the sqlx migrator embeds for `mm_bot` (idempotent, see its header).
 const SCHEMA: &str = include_str!("../../../../../migrations/20260101000022_terminal.up.sql");
@@ -155,18 +152,22 @@ pub async fn log_event(
         .map(|_| ())
 }
 
-/// Persists engine events: event log, fills, order rows and touched positions,
-/// in one transaction.
+/// Persists engine events (event log, fills, reasons) plus the current views of
+/// the touched orders and positions, in one transaction.
 ///
 /// # Errors
 /// On any SQL error.
-pub async fn record(pool: &PgPool, account: &str, events: &[ExecEvent], exec: &PaperExecution) -> Result<(), sqlx::Error> {
+pub async fn record(
+    pool: &PgPool,
+    account: &str,
+    events: &[ExecEvent],
+    orders: &[OrderView],
+    positions: &[Position],
+) -> Result<(), sqlx::Error> {
     if events.is_empty() {
         return Ok(());
     }
     let mut tx = pool.begin().await?;
-    let mut orders = BTreeSet::new();
-    let mut instruments: BTreeSet<InstrumentId> = BTreeSet::new();
     for ev in events {
         let kind = match &ev.kind {
             ExecKind::Ack => "ack",
@@ -199,7 +200,6 @@ pub async fn record(pool: &PgPool, account: &str, events: &[ExecEvent], exec: &P
             .bind(ev.ts)
             .execute(&mut *tx)
             .await?;
-            instruments.insert(ev.instrument.clone());
         }
         let reason = match &ev.kind {
             ExecKind::Reject { reason } | ExecKind::Cancelled { reason } => Some(reason.as_str()),
@@ -213,15 +213,13 @@ pub async fn record(pool: &PgPool, account: &str, events: &[ExecEvent], exec: &P
                 .execute(&mut *tx)
                 .await?;
         }
-        orders.insert(ev.client_id.clone());
     }
-    for id in &orders {
-        let Some(v) = exec.order(id) else { continue };
+    for v in orders {
         sqlx::query(
             "UPDATE tm_orders SET status = $3, filled_qty = $4, avg_price = $5, updated_at = $6 WHERE account = $1 AND client_id = $2",
         )
         .bind(account)
-        .bind(id)
+        .bind(&v.req.client_id)
         .bind(enum_text(&v.status))
         .bind(v.filled_qty)
         .bind(v.avg_price)
@@ -229,8 +227,9 @@ pub async fn record(pool: &PgPool, account: &str, events: &[ExecEvent], exec: &P
         .execute(&mut *tx)
         .await?;
     }
-    for inst in &instruments {
-        upsert_position(&mut tx, account, &exec.position(inst), events.last().map_or_else(Utc::now, |e| e.ts)).await?;
+    let ts = events.last().map_or_else(Utc::now, |e| e.ts);
+    for p in positions {
+        upsert_position(&mut tx, account, p, ts).await?;
     }
     tx.commit().await
 }
@@ -395,7 +394,8 @@ pub async fn fills(pool: &PgPool, account: &str, from: DateTime<Utc>, limit: i64
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::exec::{FeeBook, PaperConfig};
+    use crate::platform::exec::{FeeBook, PaperConfig, PaperExecution};
+    use shared_core::market::Execution;
     use rust_decimal_macros::dec;
     use shared_core::market::{BookSnapshot, Instrument, InstrumentStatus, Kind, MdEvent, MdPayload, OrderKind, Tif, VenueId};
     use shared_core::types::{Level, Side};
@@ -455,7 +455,8 @@ mod tests {
         for r in [&mkt, &lim] {
             assert!(insert_order(&pool, &acct, r, now).await.unwrap());
             let evs = e.submit(r.clone(), now);
-            record(&pool, &acct, &evs, &e).await.unwrap();
+            let views: Vec<OrderView> = e.order(&r.client_id).into_iter().collect();
+            record(&pool, &acct, &evs, &views, &e.positions()).await.unwrap();
         }
         assert!(!insert_order(&pool, &acct, &mkt, now).await.unwrap(), "replay is a no-op");
         assert_eq!(get_order(&pool, &acct, "m1").await.unwrap().unwrap().view.status, OrderStatus::Filled);

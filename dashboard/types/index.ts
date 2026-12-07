@@ -996,3 +996,159 @@ export interface PfFee {
 }
 
 export type PfWsMessage = { type: "pf_state"; data: PfState }; // 1 s
+
+// ---------------------------------------------------------------- terminal (F2, :8086)
+// Manual PAPER trading terminal. Mirrors `Tm*` in crates/dashboard_api/src/serializers.rs.
+
+export type TmSide = "BUY" | "SELL";
+export type TmOrderKind = "limit" | "market" | "stop_market";
+export type TmTif = "gtc" | "ioc" | "post_only";
+export type TmOrderStatus = "pending" | "open" | "partially_filled" | "filled" | "cancelled" | "rejected";
+
+export interface TmInstrument {
+  symbol: string;
+  venue: string;
+  base: string;
+  quote: string;
+  /** Exact grid as decimal strings. */
+  tick: string;
+  lot: string;
+  min_notional: number | null;
+  contract_size: number;
+  max_leverage: number;
+}
+
+export interface TmBook {
+  symbol: string;
+  ts: number;
+  /** [price, size], bids descending. */
+  bids: [number, number][];
+  /** [price, size], asks ascending. */
+  asks: [number, number][];
+}
+
+export interface TmTrade {
+  ts: number;
+  price: number;
+  qty: number;
+  /** Aggressor side. */
+  side: TmSide;
+  liq: boolean;
+}
+
+export interface TmTrades {
+  symbol: string;
+  trades: TmTrade[];
+}
+
+export interface TmMarket {
+  symbol: string;
+  ts: number;
+  mark: number | null;
+  index: number | null;
+  funding_rate: number | null;
+  next_funding: number | null;
+  oi: number | null;
+  last: number | null;
+}
+
+export interface TmOrder {
+  client_id: string;
+  symbol: string;
+  side: TmSide;
+  kind: TmOrderKind;
+  price: number | null;
+  trigger: number | null;
+  qty: number;
+  filled: number;
+  avg_price: number | null;
+  status: TmOrderStatus;
+  tif: TmTif;
+  reduce_only: boolean;
+  queue_ahead: number | null;
+  reason: string | null;
+  created: number;
+  updated: number;
+}
+
+export interface TmPosition {
+  symbol: string;
+  /** Signed: > 0 long. */
+  qty: number;
+  avg_entry: number;
+  mark: number | null;
+  unrealized: number;
+  realized: number;
+  fees: number;
+  funding: number;
+  notional: number;
+}
+
+export interface TmLock {
+  at: number;
+  reason: string;
+  until: number;
+}
+
+export interface TmAccount {
+  account: string;
+  deposit: number;
+  fee_tier: string;
+  balance: number;
+  unrealized: number;
+  equity: number;
+  day: string;
+  day_start_equity: number;
+  daily_pnl: number;
+  daily_loss_limit: number;
+  lock: TmLock | null;
+  killed: boolean;
+  positions: TmPosition[];
+  open_orders: TmOrder[];
+  watched: string[];
+}
+
+export interface TmExec {
+  ts: number;
+  client_id: string;
+  symbol: string;
+  side: TmSide;
+  kind: "ack" | "reject" | "fill" | "cancelled" | "triggered";
+  price: number | null;
+  qty: number | null;
+  role: "maker" | "taker" | null;
+  fee: number | null;
+  remaining: number | null;
+  reason: string | null;
+}
+
+export interface TmFill {
+  ts: number;
+  client_id: string;
+  symbol: string;
+  side: TmSide;
+  price: number;
+  qty: number;
+  role: "maker" | "taker";
+  fee: number;
+}
+
+export interface TmOrderResult {
+  ok: boolean;
+  reason: string | null;
+  replayed: boolean;
+  order: TmOrder | null;
+  events: TmExec[];
+}
+
+export interface TmUnlock {
+  trade_token: string;
+  expires_at: number;
+}
+
+export type TmWsMessage =
+  | { type: "tm_book"; data: TmBook } // per book update (~10 Hz)
+  | { type: "tm_trades"; data: TmTrades } // 50 ms batches
+  | { type: "tm_market"; data: TmMarket } // 1 s
+  | { type: "tm_account"; data: TmAccount } // on change + 1 s
+  | { type: "tm_exec"; data: TmExec }; // per execution event

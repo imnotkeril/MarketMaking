@@ -1249,3 +1249,265 @@ pub struct PfFeeDto {
     pub checked: String,
     pub source: String,
 }
+
+// ------------------------------------------------------------------ terminal (F2, :8086)
+// Manual paper trading terminal (BLUEPRINT ADR-P7). Mirrors `Tm*` in dashboard/types/index.ts.
+// Prices / sizes are f64 for display; order commands carry decimal strings (parsed exactly server-side).
+
+/// A tradable instrument of the terminal.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmInstrumentDto {
+    pub symbol: String,
+    pub venue: String,
+    pub base: String,
+    pub quote: String,
+    /// Exact grid as decimal strings (the UI rounds with them).
+    pub tick: String,
+    pub lot: String,
+    pub min_notional: Option<f64>,
+    pub contract_size: f64,
+    pub max_leverage: f64,
+}
+
+/// Top-N book frame (bids descending, asks ascending), `[price, size]` pairs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmBookDto {
+    pub symbol: String,
+    pub ts: i64,
+    pub bids: Vec<(f64, f64)>,
+    pub asks: Vec<(f64, f64)>,
+}
+
+/// One print.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmTradeDto {
+    pub ts: i64,
+    pub price: f64,
+    pub qty: f64,
+    /// Aggressor side, "BUY" | "SELL".
+    pub side: String,
+    /// `true` for a forced liquidation order (not a regular print).
+    pub liq: bool,
+}
+
+/// Prints batched per 50 ms.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmTradesDto {
+    pub symbol: String,
+    pub trades: Vec<TmTradeDto>,
+}
+
+/// Perp context of one symbol (1 Hz).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmMarketDto {
+    pub symbol: String,
+    pub ts: i64,
+    pub mark: Option<f64>,
+    pub index: Option<f64>,
+    /// Predicted funding rate per interval (fraction).
+    pub funding_rate: Option<f64>,
+    pub next_funding: Option<i64>,
+    /// Open interest in venue units.
+    pub oi: Option<f64>,
+    pub last: Option<f64>,
+}
+
+/// An order as the terminal shows it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmOrderDto {
+    pub client_id: String,
+    pub symbol: String,
+    pub side: String,
+    /// `limit` | `market` | `stop_market`
+    pub kind: String,
+    pub price: Option<f64>,
+    pub trigger: Option<f64>,
+    pub qty: f64,
+    pub filled: f64,
+    pub avg_price: Option<f64>,
+    /// `pending` | `open` | `partially_filled` | `filled` | `cancelled` | `rejected`
+    pub status: String,
+    /// `gtc` | `ioc` | `post_only`
+    pub tif: String,
+    pub reduce_only: bool,
+    pub queue_ahead: Option<f64>,
+    pub reason: Option<String>,
+    pub created: i64,
+    pub updated: i64,
+}
+
+/// A position with its valuation.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmPositionDto {
+    pub symbol: String,
+    /// Signed: > 0 long.
+    pub qty: f64,
+    pub avg_entry: f64,
+    pub mark: Option<f64>,
+    pub unrealized: f64,
+    pub realized: f64,
+    pub fees: f64,
+    pub funding: f64,
+    pub notional: f64,
+}
+
+/// Daily lock.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmLockDto {
+    pub at: i64,
+    pub reason: String,
+    pub until: i64,
+}
+
+/// Paper account (on change + 1 Hz).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmAccountDto {
+    pub account: String,
+    pub deposit: f64,
+    pub fee_tier: String,
+    pub balance: f64,
+    pub unrealized: f64,
+    pub equity: f64,
+    /// UTC day `YYYY-MM-DD`.
+    pub day: String,
+    pub day_start_equity: f64,
+    pub daily_pnl: f64,
+    /// Positive quote amount whose loss locks trading.
+    pub daily_loss_limit: f64,
+    pub lock: Option<TmLockDto>,
+    pub killed: bool,
+    pub positions: Vec<TmPositionDto>,
+    pub open_orders: Vec<TmOrderDto>,
+    /// Symbols the terminal streams now.
+    pub watched: Vec<String>,
+}
+
+/// An execution event.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmExecDto {
+    pub ts: i64,
+    pub client_id: String,
+    pub symbol: String,
+    pub side: String,
+    /// "ack" | "reject" | "fill" | "cancelled" | "triggered"
+    pub kind: String,
+    pub price: Option<f64>,
+    pub qty: Option<f64>,
+    /// "maker" | "taker" for fills.
+    pub role: Option<String>,
+    pub fee: Option<f64>,
+    pub remaining: Option<f64>,
+    pub reason: Option<String>,
+}
+
+/// A stored fill.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmFillDto {
+    pub ts: i64,
+    pub client_id: String,
+    pub symbol: String,
+    pub side: String,
+    pub price: f64,
+    pub qty: f64,
+    pub role: String,
+    pub fee: f64,
+}
+
+/// Reply to an order command. `ok = false` with `reason` when refused
+/// (validation or risk gate); `replayed = true` when the client id was seen.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmOrderResultDto {
+    pub ok: bool,
+    pub reason: Option<String>,
+    pub replayed: bool,
+    pub order: Option<TmOrderDto>,
+    pub events: Vec<TmExecDto>,
+}
+
+/// Reply to `POST /api/tm/unlock`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmUnlockDto {
+    pub trade_token: String,
+    pub expires_at: i64,
+}
+
+/// `terminal` WS message union, `{ "type": "tm_book", "data": ... }`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum TmWsOut {
+    TmBook(TmBookDto),
+    TmTrades(TmTradesDto),
+    TmMarket(TmMarketDto),
+    TmAccount(TmAccountDto),
+    TmExec(TmExecDto),
+}
+
+fn enum_name<T: Serialize>(v: &T) -> String {
+    serde_json::to_value(v).ok().and_then(|j| j.as_str().map(str::to_owned)).unwrap_or_default()
+}
+
+impl From<&shared_core::market::OrderView> for TmOrderDto {
+    fn from(v: &shared_core::market::OrderView) -> Self {
+        use shared_core::market::OrderKind;
+        let (kind, price, trigger) = match v.req.kind {
+            OrderKind::Limit { price } => ("limit", Some(to_f64(price)), None),
+            OrderKind::Market => ("market", None, None),
+            OrderKind::StopMarket { trigger } => ("stop_market", None, Some(to_f64(trigger))),
+        };
+        Self {
+            client_id: v.req.client_id.clone(),
+            symbol: v.req.instrument.symbol.clone(),
+            side: enum_name(&v.req.side),
+            kind: kind.into(),
+            price,
+            trigger,
+            qty: to_f64(v.req.qty),
+            filled: to_f64(v.filled_qty),
+            avg_price: v.avg_price.map(to_f64),
+            status: enum_name(&v.status),
+            tif: enum_name(&v.req.tif),
+            reduce_only: v.req.reduce_only,
+            queue_ahead: v.queue_ahead.map(to_f64),
+            reason: None,
+            created: v.created_at.timestamp_millis(),
+            updated: v.updated_at.timestamp_millis(),
+        }
+    }
+}
+
+impl From<&shared_core::market::ExecEvent> for TmExecDto {
+    fn from(e: &shared_core::market::ExecEvent) -> Self {
+        use shared_core::market::ExecKind;
+        let mut d = Self {
+            ts: e.ts.timestamp_millis(),
+            client_id: e.client_id.clone(),
+            symbol: e.instrument.symbol.clone(),
+            side: enum_name(&e.side),
+            ..Self::default()
+        };
+        match &e.kind {
+            ExecKind::Ack => d.kind = "ack".into(),
+            ExecKind::Reject { reason } => {
+                d.kind = "reject".into();
+                d.reason = Some(reason.clone());
+            }
+            ExecKind::Cancelled { reason } => {
+                d.kind = "cancelled".into();
+                d.reason = Some(reason.clone());
+            }
+            ExecKind::Triggered { price } => {
+                d.kind = "triggered".into();
+                d.price = Some(to_f64(*price));
+            }
+            ExecKind::Fill(f) => {
+                d.kind = "fill".into();
+                d.price = Some(to_f64(f.price));
+                d.qty = Some(to_f64(f.qty));
+                d.role = Some(enum_name(&f.role));
+                d.fee = Some(to_f64(f.fee));
+                d.remaining = Some(to_f64(f.remaining));
+            }
+        }
+        d
+    }
+}
