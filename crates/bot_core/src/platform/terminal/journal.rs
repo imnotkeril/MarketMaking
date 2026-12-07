@@ -11,7 +11,8 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, NaiveDate, Utc};
-use dashboard_api::serializers::{TmDayStatsDto, TmRoundTripDto};
+use dashboard_api::serializers::{TmDayStatsDto, TmJournalNoteDto, TmJournalRowDto, TmRoundTripDto};
+use dashboard_api::terminal::{JournalFn, JournalOp};
 use rust_decimal::Decimal;
 use shared_core::math::decimal::to_f64;
 use sqlx::PgPool;
@@ -220,7 +221,8 @@ pub async fn load_fills(pool: &PgPool, account: &str, from: DateTime<Utc>) -> Re
         .rev()
         .map(|f| JFill {
             client_id: f.client_id,
-            symbol: f.instrument.rsplit(':').next().unwrap_or_default().to_string(),
+            // `venue:SYMBOL:kind`, as the engine's fills list reads it
+            symbol: f.instrument.split(':').nth(1).unwrap_or_default().to_string(),
             buy: f.side.eq_ignore_ascii_case("buy"),
             price: f.price,
             qty: f.qty,
@@ -287,6 +289,129 @@ pub fn trip_dto(t: &RoundTrip) -> TmRoundTripDto {
     }
 }
 
+/// Most trips one journal list returns (newest first).
+pub const MAX_ROWS: usize = 500;
+
+/// Recorded low / high price of `symbol` in `[from, to]` (`pf_trades`).
+async fn range(pool: &PgPool, venue: &str, symbol: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Option<(f64, f64)>, sqlx::Error> {
+    let r: (Option<f64>, Option<f64>) = sqlx::query_as("SELECT min(px), max(px) FROM pf_trades WHERE venue = $1 AND symbol = $2 AND ts >= $3 AND ts <= $4")
+        .bind(venue)
+        .bind(symbol)
+        .bind(from)
+        .bind(to)
+        .fetch_one(pool)
+        .await?;
+    Ok(r.0.zip(r.1))
+}
+
+/// Worst and best open P&L of a trip at its largest size, from the recorded price range.
+#[must_use]
+pub fn excursions(t: &RoundTrip, low: f64, high: f64) -> (f64, f64) {
+    let size = to_f64(t.max_qty) * to_f64(t.contract_size);
+    let e = to_f64(t.entry_avg);
+    if t.long {
+        ((low - e) * size, (high - e) * size)
+    } else {
+        ((e - high) * size, (e - low) * size)
+    }
+}
+
+fn note_row(r: &sqlx::postgres::PgRow) -> Result<TmJournalNoteDto, sqlx::Error> {
+    use sqlx::Row;
+    let risk: Option<Decimal> = r.try_get("risk")?;
+    let at: DateTime<Utc> = r.try_get("updated_at")?;
+    Ok(TmJournalNoteDto {
+        trip_id: r.try_get("trip_id")?,
+        tag: r.try_get("tag")?,
+        notes: r.try_get("notes")?,
+        if_then: r.try_get("if_then")?,
+        better: r.try_get("better")?,
+        emotion: r.try_get("emotion")?,
+        risk: risk.map(to_f64),
+        snapshot_url: r.try_get("snapshot_url")?,
+        updated_at: at.timestamp_millis(),
+    })
+}
+
+/// Runs a journal operation for `account` (F2-15).
+///
+/// # Errors
+/// On any SQL error.
+pub async fn journal_op<S: std::hash::BuildHasher + Sync>(
+    pool: &PgPool,
+    account: &str,
+    venue: &str,
+    cs: &HashMap<String, Decimal, S>,
+    op: JournalOp,
+    now: DateTime<Utc>,
+) -> Result<Vec<TmJournalRowDto>, String> {
+    let e = |e: sqlx::Error| e.to_string();
+    match op {
+        JournalOp::Put(n) => {
+            sqlx::query(
+                "INSERT INTO tm_journal (account, trip_id, tag, notes, if_then, better, emotion, risk, snapshot_url, updated_at)                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now()) ON CONFLICT (account, trip_id) DO UPDATE SET                  tag = EXCLUDED.tag, notes = EXCLUDED.notes, if_then = EXCLUDED.if_then, better = EXCLUDED.better,                  emotion = EXCLUDED.emotion, risk = EXCLUDED.risk, snapshot_url = EXCLUDED.snapshot_url, updated_at = now()",
+            )
+            .bind(account)
+            .bind(&n.trip_id)
+            .bind(&n.tag)
+            .bind(&n.notes)
+            .bind(&n.if_then)
+            .bind(&n.better)
+            .bind(&n.emotion)
+            .bind(n.risk.and_then(|r| Decimal::try_from(r).ok()))
+            .bind(&n.snapshot_url)
+            .execute(pool)
+            .await
+            .map_err(e)?;
+            Ok(Vec::new())
+        }
+        JournalOp::List { days } => {
+            let since = now - chrono::Duration::days(i64::from(days));
+            let mut list: Vec<RoundTrip> = trips(pool, account, now, i64::from(days) + LOOKBACK_DAYS, cs)
+                .await?
+                .into_iter()
+                .filter(|t| t.open_ts >= since || t.close_ts.is_none_or(|c| c >= since))
+                .collect();
+            list.sort_by_key(|t| std::cmp::Reverse(t.open_ts));
+            list.truncate(MAX_ROWS);
+            let ids: Vec<String> = list.iter().map(|t| t.id.clone()).collect();
+            let notes: HashMap<String, TmJournalNoteDto> = sqlx::query(
+                "SELECT trip_id, tag, notes, if_then, better, emotion, risk, snapshot_url, updated_at FROM tm_journal WHERE account = $1 AND trip_id = ANY($2)",
+            )
+            .bind(account)
+            .bind(&ids)
+            .fetch_all(pool)
+            .await
+            .map_err(e)?
+            .iter()
+            .map(note_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(e)?
+            .into_iter()
+            .map(|n| (n.trip_id.clone(), n))
+            .collect();
+            let mut rows = Vec::with_capacity(list.len());
+            for t in &list {
+                let ex = range(pool, venue, &t.symbol, t.open_ts, t.close_ts.unwrap_or(now)).await.map_err(e)?.map(|(lo, hi)| excursions(t, lo, hi));
+                let note = notes.get(&t.id).cloned();
+                let r = note.as_ref().and_then(|n| n.risk).filter(|r| *r > 0.0).map(|risk| to_f64(t.net) / risk);
+                rows.push(TmJournalRowDto { trip: trip_dto(t), mae: ex.map(|x| x.0), mfe: ex.map(|x| x.1), r, note });
+            }
+            Ok(rows)
+        }
+    }
+}
+
+/// The API's journal function over `pool` for `account`.
+#[must_use]
+pub fn journal_handler<S: std::hash::BuildHasher + Send + Sync + 'static>(pool: PgPool, account: String, venue: String, cs: HashMap<String, Decimal, S>) -> JournalFn {
+    let cs = std::sync::Arc::new(cs);
+    std::sync::Arc::new(move |op| {
+        let (pool, account, venue, cs) = (pool.clone(), account.clone(), venue.clone(), std::sync::Arc::clone(&cs));
+        Box::pin(async move { journal_op(&pool, &account, &venue, &cs, op, Utc::now()).await })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,6 +463,16 @@ mod tests {
         assert_eq!(t[1].entry_qty, dec!(2));
         assert_eq!(t[1].entry_avg, dec!(40));
         assert_eq!(t[1].fees, dec!(2));
+    }
+
+    #[test]
+    fn excursions_follow_the_side() {
+        let fills = [f("a", "X", true, dec!(100), dec!(2), dec!(0), 0)];
+        let long = &build(&fills, |_| dec!(10))[0];
+        assert_eq!(excursions(long, 95.0, 103.0), (-100.0, 60.0)); // (95-100) x 2 x 10, (103-100) x 2 x 10
+        let fills = [f("b", "X", false, dec!(100), dec!(1), dec!(0), 0)];
+        let short = &build(&fills, |_| Decimal::ONE)[0];
+        assert_eq!(excursions(short, 95.0, 103.0), (-3.0, 5.0));
     }
 
     #[test]

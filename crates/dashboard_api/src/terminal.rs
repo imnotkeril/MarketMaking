@@ -9,6 +9,7 @@
 //!
 //! - `GET /api/health` (open)
 //! - `GET /api/tm/{instruments,account,orders?limit=,fills?hours=}`
+//! - `GET /api/tm/journal?days=1..90`, `POST /api/tm/journal {trip_id, tag, notes, if_then, better, emotion, risk, snapshot_url}` (F2-15)
 //! - `GET /api/tm/day_stats`: closed round trips of the UTC day (F2-14)
 //! - `GET /api/tm/klines?symbol=&interval=1m&limit=500`: venue public klines (F2-05)
 //! - `GET /api/tm/footprint?symbol=&bar=1m|t500|r20&step=0&minutes=60&reset=day`: footprint bars + CVD (F2-08)
@@ -48,7 +49,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use crate::auth::{self, Claims};
-use crate::serializers::{TmAccountDto, TmDayStatsDto, TmSettingDto, TmFillDto, TmClustersDto, TmFootprintDto, TmInstrumentDto, TmKlineDto, TmOrderDto, TmOrderResultDto, TmProfileDto, TmUnlockDto, TmWsOut};
+use crate::serializers::{TmAccountDto, TmDayStatsDto, TmJournalNoteDto, TmJournalRowDto, TmSettingDto, TmFillDto, TmClustersDto, TmFootprintDto, TmInstrumentDto, TmKlineDto, TmOrderDto, TmOrderResultDto, TmProfileDto, TmUnlockDto, TmWsOut};
 use crate::{check_host_origin, cors_layer, rest_handlers, ws_handler, ApiConfig};
 
 const TRADE_SUBJECT: &str = "trade";
@@ -136,6 +137,45 @@ pub enum SettingsOp {
 /// Runs a settings operation; returns the rows it read (empty for writes).
 pub type SettingsFn = Arc<dyn Fn(SettingsOp) -> BoxFut<Vec<TmSettingDto>> + Send + Sync>;
 
+/// Journal operation (F2-15); runs in `bot_core` (`tm_fills` -> trips, `pf_trades` -> MAE/MFE, `tm_journal`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum JournalOp {
+    /// Trips with an open or close time in the last `days` days.
+    List { days: u32 },
+    Put(TmJournalNoteDto),
+}
+
+/// Runs a journal operation; `Put` returns an empty list.
+pub type JournalFn = Arc<dyn Fn(JournalOp) -> BoxFut<Vec<TmJournalRowDto>> + Send + Sync>;
+
+/// Setup tags of the journal (empty = untagged).
+pub const SETUP_TAGS: [&str; 6] = ["", "density_bounce", "breakout", "false_breakout", "cvd_divergence", "other"];
+
+/// Checks a journal note from the UI.
+///
+/// # Errors
+/// The first field that is out of bounds.
+pub fn check_note(n: &TmJournalNoteDto) -> Result<(), &'static str> {
+    let long = |s: &str, max: usize| s.chars().count() > max;
+    if n.trip_id.is_empty() || long(&n.trip_id, 200) {
+        return Err("trip_id");
+    }
+    if !SETUP_TAGS.contains(&n.tag.as_str()) {
+        return Err("tag");
+    }
+    if long(&n.notes, 4000) || long(&n.if_then, 1000) || long(&n.better, 1000) || long(&n.emotion, 40) {
+        return Err("text too long");
+    }
+    if n.risk.is_some_and(|r| !r.is_finite() || r < 0.0) {
+        return Err("risk");
+    }
+    let u = n.snapshot_url.as_str();
+    if long(u, 500) || !(u.is_empty() || u.starts_with("https://") || u.starts_with("http://localhost") || u.starts_with("http://127.0.0.1")) {
+        return Err("snapshot_url: https:// or localhost");
+    }
+    Ok(())
+}
+
 /// Largest settings body (serialized JSON bytes).
 pub const SETTINGS_MAX_BYTES: usize = 64 * 1024;
 
@@ -176,6 +216,8 @@ pub struct TmApiDeps {
     pub clusters: Option<ClustersFn>,
     /// `None`: layout / symbol-settings endpoints answer 503.
     pub settings: Option<SettingsFn>,
+    /// `None`: journal endpoints answer 503.
+    pub journal: Option<JournalFn>,
 }
 
 /// Encodes a WS message as the dashboard decodes it (named msgpack map).
@@ -436,6 +478,43 @@ async fn run_settings(deps: &TmApiDeps, op: SettingsOp) -> Response {
 
 fn body_ok(body: &serde_json::Value) -> bool {
     body.is_object() && serde_json::to_vec(body).is_ok_and(|b| b.len() <= SETTINGS_MAX_BYTES)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct JournalQuery {
+    pub days: Option<u32>,
+}
+
+async fn run_journal(deps: &TmApiDeps, op: JournalOp) -> Response {
+    let Some(f) = deps.journal.clone() else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+    match f(op).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => {
+            warn!(error = %e, "terminal journal failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": "journal failed" }))).into_response()
+        }
+    }
+}
+
+async fn journal(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Query(q): Query<JournalQuery>) -> Response {
+    if let Err(s) = require_jwt(&deps, &headers) {
+        return s.into_response();
+    }
+    let days = q.days.unwrap_or(7);
+    if !(1..=90).contains(&days) {
+        return bad("days: 1..90");
+    }
+    run_journal(&deps, JournalOp::List { days }).await
+}
+
+async fn put_journal(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(n): Json<TmJournalNoteDto>) -> Response {
+    if let Err(s) = require_jwt(&deps, &headers) {
+        return s.into_response();
+    }
+    if let Err(e) = check_note(&n) {
+        return bad(e);
+    }
+    run_journal(&deps, JournalOp::Put(n)).await
 }
 
 async fn layouts(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap) -> Response {
@@ -730,6 +809,7 @@ pub fn router(deps: Arc<TmApiDeps>) -> Router {
         .route("/api/tm/orders", get(orders))
         .route("/api/tm/fills", get(fills))
         .route("/api/tm/day_stats", get(day_stats))
+        .route("/api/tm/journal", get(journal).post(put_journal))
         .route("/api/tm/klines", get(klines))
         .route("/api/tm/footprint", get(footprint))
         .route("/api/tm/profile", get(profile))
@@ -826,6 +906,14 @@ mod tests {
                 Box::pin(async move { Ok(TmClustersDto { symbol: q.symbol, bar: q.bar, days: q.days, top: q.top, ..TmClustersDto::default() }) })
             })),
             settings: Some(fake_settings()),
+            journal: Some(Arc::new(|op: JournalOp| {
+                Box::pin(async move {
+                    Ok(match op {
+                        JournalOp::List { days } => vec![TmJournalRowDto { r: Some(f64::from(days)), ..TmJournalRowDto::default() }],
+                        JournalOp::Put(_) => Vec::new(),
+                    })
+                })
+            })),
         })
     }
 
@@ -1005,6 +1093,32 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         let (_, v) = call(&d, req(Method::GET, "/api/tm/symbol_settings?symbol=BTCUSDT", Some(&t), None)).await;
         assert_eq!(v[0]["body"], sb);
+    }
+
+    #[tokio::test]
+    async fn journal_validates_days_and_notes() {
+        let d = deps();
+        let t = jwt();
+        let (s, _) = call(&d, req(Method::GET, "/api/tm/journal", None, None)).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let (s, v) = call(&d, req(Method::GET, "/api/tm/journal?days=30", Some(&t), None)).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v[0]["r"], 30.0);
+        let (s, _) = call(&d, req(Method::GET, "/api/tm/journal?days=91", Some(&t), None)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let ok = serde_json::json!({ "trip_id": "BTCUSDT:1:a", "tag": "breakout", "risk": 50.0, "snapshot_url": "https://x.y/z" });
+        let (s, _) = call(&d, req(Method::POST, "/api/tm/journal", Some(&t), Some(ok))).await;
+        assert_eq!(s, StatusCode::OK);
+        for bad in [
+            serde_json::json!({ "trip_id": "", "tag": "breakout" }),
+            serde_json::json!({ "trip_id": "a", "tag": "yolo" }),
+            serde_json::json!({ "trip_id": "a", "risk": -1.0 }),
+            serde_json::json!({ "trip_id": "a", "snapshot_url": "javascript:alert(1)" }),
+            serde_json::json!({ "trip_id": "a", "emotion": "x".repeat(41) }),
+        ] {
+            let (s, _) = call(&d, req(Method::POST, "/api/tm/journal", Some(&t), Some(bad))).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST);
+        }
     }
 
     #[tokio::test]

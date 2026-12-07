@@ -272,6 +272,9 @@ fn api_deps(
         allowed_hosts: cfg.api.allowed_hosts.clone(),
     };
     let settings = flow.pool.clone().map(|p| store::settings_handler(p, cfg.account.id.clone()));
+    let cs: std::collections::HashMap<String, rust_decimal::Decimal> =
+        inst_dtos.iter().map(|i| (i.symbol.clone(), rust_decimal::Decimal::try_from(i.contract_size).unwrap_or(rust_decimal::Decimal::ONE))).collect();
+    let journal = flow.pool.clone().map(|p| bot_core::platform::terminal::journal::journal_handler(p, cfg.account.id.clone(), flow.venue.clone(), cs));
     let clusters = flow::clusters_handler(flow.clone());
     let (footprint, profile) = flow::handlers(flow);
     Ok(Arc::new(TmApiDeps {
@@ -288,5 +291,6 @@ fn api_deps(
         profile: Some(profile),
         clusters: Some(clusters),
         settings,
+        journal,
     }))
 }

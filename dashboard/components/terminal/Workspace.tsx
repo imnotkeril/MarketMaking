@@ -312,6 +312,9 @@ export function Workspace() {
         <button type="button" className={btn} onClick={() => void remove()}>
           Delete
         </button>
+        <a href="/terminal/journal" className={btn}>
+          Journal
+        </a>
         <button type="button" className={cn(btn, edit && "bg-bg-elevated text-text-primary")} onClick={() => setEdit(!edit)}>
           {edit ? "Done" : "Edit"}
         </button>

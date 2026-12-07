@@ -92,3 +92,19 @@ CREATE TABLE IF NOT EXISTS tm_symbol_settings (
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (account, symbol)
 );
+
+-- F2-15 trade journal: the owner's notes per round trip (trips themselves are rebuilt from tm_fills).
+-- trip_id = `<symbol>:<open ms>:<first client id>` (bot_core terminal/journal.rs).
+CREATE TABLE IF NOT EXISTS tm_journal (
+    account      TEXT        NOT NULL,
+    trip_id      TEXT        NOT NULL,
+    tag          TEXT        NOT NULL DEFAULT '',
+    notes        TEXT        NOT NULL DEFAULT '',
+    if_then      TEXT        NOT NULL DEFAULT '',
+    better       TEXT        NOT NULL DEFAULT '',
+    emotion      TEXT        NOT NULL DEFAULT '',
+    risk         NUMERIC,
+    snapshot_url TEXT        NOT NULL DEFAULT '',
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (account, trip_id)
+);

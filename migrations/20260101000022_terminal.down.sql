@@ -1,3 +1,4 @@
+DROP TABLE IF EXISTS tm_journal;
 DROP TABLE IF EXISTS tm_symbol_settings;
 DROP TABLE IF EXISTS tm_layouts;
 DROP TABLE IF EXISTS tm_events;

@@ -1618,6 +1618,38 @@ pub struct TmRoundTripDto {
     pub contract_size: f64,
 }
 
+/// The owner's journal note on a round trip (F2-15, `tm_journal`); also the body of `POST /api/tm/journal`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TmJournalNoteDto {
+    pub trip_id: String,
+    /// `density_bounce` | `breakout` | `false_breakout` | `cvd_divergence` | `other` | empty.
+    pub tag: String,
+    pub notes: String,
+    /// "IF ... THEN ..." rule taken from the trade.
+    pub if_then: String,
+    /// What could I do better.
+    pub better: String,
+    pub emotion: String,
+    /// Planned risk in quote (loss at the stop) for the R multiple.
+    pub risk: Option<f64>,
+    pub snapshot_url: String,
+    /// ms; ignored on input.
+    pub updated_at: i64,
+}
+
+/// A journal row: trip + excursions from recorded trades + R + note (F2-15).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TmJournalRowDto {
+    pub trip: TmRoundTripDto,
+    /// Worst / best open P&L in quote over the trip (largest position), from `pf_trades`; `None` when not recorded.
+    pub mae: Option<f64>,
+    pub mfe: Option<f64>,
+    /// `net / note.risk` when a risk is set.
+    pub r: Option<f64>,
+    pub note: Option<TmJournalNoteDto>,
+}
+
 /// Closed-trip statistics of the UTC day (F2-14), `GET /api/tm/day_stats`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct TmDayStatsDto {

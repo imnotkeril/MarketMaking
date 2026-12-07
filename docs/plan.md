@@ -862,7 +862,7 @@ Decisions (F2-00, recorded in BLUEPRINT ADR-P7 addendum):
   owner: frontend-dev · model: sonnet · tier A (risk display) · depends: F2-04
   owns: dashboard/components/terminal/{LockScreen,DayStats}*.tsx
   check: tsc/lint/build; browser on a test account: lock screen appears at the limit and order buttons are disabled
-- [ ] F2-15 · FE+BE · Trade journal: round trips built from fills (entry/exit, size, P&L gross / fees / net, R multiple,
+- [x] F2-15 (journal.rs round-trip tests incl. partial exits + flip, excursions test, router test; 3 node tests lib/journal.ts; browser: 9 owner trips, MAE/MFE from pf_trades, note saved -> R -0.19 + setup review) · FE+BE · Trade journal: round trips built from fills (entry/exit, size, P&L gross / fees / net, R multiple,
   duration, MAE/MFE from trades), tags by setup (density bounce, breakout, false breakout, CVD divergence, other), notes
   + emotion log (IF/THEN, "what could I do better"), chart snapshot link, weekly review (stats by setup / hour / weekday),
   CSV export; page `/terminal/journal`.

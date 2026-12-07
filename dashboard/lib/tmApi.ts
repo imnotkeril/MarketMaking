@@ -19,6 +19,8 @@ import type {
   TmBook,
   TmClusters,
   TmDayStats,
+  TmJournalNote,
+  TmJournalRow,
   TmDensity,
   TmDepth,
   TmExec,
@@ -298,6 +300,18 @@ function scheduleSettingsSave(): void {
 export async function loadDayStats(): Promise<TmDayStats | null> {
   const r = await call<TmDayStats>("GET", "/api/tm/day_stats");
   return r.status === 200 ? r.data : null;
+}
+
+/** Journal rows of the last `days` days, newest first (F2-15); null when unreachable. */
+export async function loadJournal(days: number): Promise<TmJournalRow[] | null> {
+  const r = await call<TmJournalRow[]>("GET", `/api/tm/journal?days=${days}`);
+  return r.status === 200 ? r.data : null;
+}
+
+/** Saves a journal note; the error text on refusal. */
+export async function saveJournalNote(n: Omit<TmJournalNote, "updated_at">): Promise<string | null> {
+  const r = await call<{ error?: string }>("POST", "/api/tm/journal", n);
+  return r.status === 200 ? null : (r.data?.error ?? `HTTP ${r.status}`);
 }
 
 /** Saved layouts, most recently changed first. `null` when the terminal is unreachable. */

@@ -1298,6 +1298,30 @@ export interface TmRoundTrip {
   contract_size: number;
 }
 
+export type TmSetupTag = "density_bounce" | "breakout" | "false_breakout" | "cvd_divergence" | "other" | "";
+
+/** Journal note on a round trip (F2-15). */
+export interface TmJournalNote {
+  trip_id: string;
+  tag: TmSetupTag;
+  notes: string;
+  if_then: string;
+  better: string;
+  emotion: string;
+  risk: number | null;
+  snapshot_url: string;
+  updated_at: number;
+}
+
+/** Journal row: trip, excursions from recorded trades, R multiple, note (F2-15). */
+export interface TmJournalRow {
+  trip: TmRoundTrip;
+  mae: number | null;
+  mfe: number | null;
+  r: number | null;
+  note: TmJournalNote | null;
+}
+
 /** Closed-trip stats of the UTC day (F2-14). */
 export interface TmDayStats {
   day: string;
