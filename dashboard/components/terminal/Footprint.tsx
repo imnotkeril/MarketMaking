@@ -23,6 +23,10 @@ type Mode = "bidask" | "delta" | "volume";
 
 const BARS = ["1m", "5m", "15m", "t500", "t2000", "r50", "r200"];
 const WINDOWS = [30, 60, 120, 240];
+/** Column width: `fit` shows every bar of the window (a heat map when narrow), else px per bar (bid x ask; other modes 0.6x). */
+const COLS = { fit: 0, s: 48, m: 96, l: 140 } as const;
+type Cols = keyof typeof COLS;
+const FIT_MIN_COL = 2;
 /** Price row height: auto-fit picks one in [ROW_MIN, ROW_MAX]; ctrl + wheel zooms. */
 const ROW_DEF = 14;
 const ROW_MIN = 4;
@@ -99,6 +103,9 @@ export function Footprint() {
   const inst = useTmStore((s) => s.instruments.find((i) => i.symbol === s.symbol));
   const [bar, setBar] = useState("1m");
   const [mode, setMode] = useState<Mode>("bidask");
+  const [cols, setCols] = useState<Cols>("fit");
+  const colsRef = useRef(cols);
+  colsRef.current = cols;
   const [minutes, setMinutes] = useState(60);
   const [stepTicks, setStepTicks] = useState(0);
   const [info, setInfo] = useState("");
@@ -219,13 +226,18 @@ export function Footprint() {
       const mainW = Math.max(40, w - AXIS_W - PROF_W);
       const mainH = Math.max(ROW_MIN * 4, h - ROWS_H - cvdH - oiH - TIME_H);
       const baseW = m === "bidask" ? 96 : 56;
-      const nBars = Math.max(1, Math.floor(mainW / baseW));
+      const fit = colsRef.current === "fit";
+      const want = Math.round(COLS[colsRef.current] * (m === "bidask" ? 1 : 0.6));
+      const nBars = fit ? Math.max(1, Math.min(bars.length, Math.floor(mainW / FIT_MIN_COL))) : Math.max(1, Math.floor(mainW / want));
       const v = view.current;
       v.off = Math.max(0, Math.min(v.off, bars.length - 1));
       const end = bars.length - v.off;
       const vis = bars.slice(Math.max(0, end - nBars), end);
-      // Few bars: wider columns (up to 1.6x) instead of a half-empty pane.
-      const colW = Math.min(Math.floor(baseW * 1.6), Math.max(baseW, Math.floor(mainW / vis.length)));
+      // Fit: the window's bars share the pane; fixed: few bars get wider columns (up to 1.6x).
+      const colW = fit ? Math.max(1, Math.min(Math.floor(baseW * 1.6), Math.floor(mainW / vis.length))) : Math.min(Math.floor(want * 1.6), Math.max(want, Math.floor(mainW / vis.length)));
+      const wide = colW >= 24;
+      const pad = wide ? 4 : 0;
+      const cellW = wide ? colW - 10 : Math.max(1, colW - 1);
       const lastClose = vis[vis.length - 1].c;
       // Auto fit: every visible bar's range in the pane (cells merged into k-step buckets
       // when the server step is too fine to read, auto step only); manual (wheel) keeps
@@ -256,7 +268,7 @@ export function Footprint() {
       const x0 = (i: number) => mainW - (vis.length - i) * colW;
       const fs = Math.max(8, Math.min(11, rowH - 3));
       const font = (bold: boolean) => `${bold ? "bold " : ""}${fs}px JetBrains Mono, monospace`;
-      const showText = rowH >= 10;
+      const showText = rowH >= 10 && colW >= (m === "bidask" ? 64 : 34);
 
       const cl = useTmStore.getState().clusters;
       const marks = new Set(cl && cl.symbol === useTmStore.getState().symbol && cl.bar === barRef.current ? cl.hits.map((x) => x.t) : []);
@@ -278,8 +290,8 @@ export function Footprint() {
           const d = c.a - c.b;
           const rgb = m === "bidask" ? C.neutralBg : d >= 0 ? C.buyBg : C.sellBg;
           g.fillStyle = `rgba(${rgb},${0.06 + 0.5 * (vol / maxCell)})`;
-          g.fillRect(x + 4, yy, colW - 10, rowH - 1);
-          if (Math.abs(c.imb) === 2) {
+          g.fillRect(x + pad, yy, cellW, rowH - 1);
+          if (wide && Math.abs(c.imb) === 2) {
             g.fillStyle = c.imb > 0 ? C.buy : C.sell;
             g.fillRect(c.imb > 0 ? x + colW - 8 : x + 4, yy, 2, rowH - 1);
           }
@@ -306,12 +318,12 @@ export function Footprint() {
             g.fillText(fmtV(m === "delta" ? d : vol), x + colW / 2, yy + rowH / 2);
           }
         }
-        // Value area + POC.
-        if (b.va_hi > 0) {
+        // Value area + POC (wide columns only: on a heat map they read as candles).
+        if (wide && b.va_hi > 0) {
           g.fillStyle = C.va;
           g.fillRect(x + 1, y(at(b.va_hi) + step), 2, y(at(b.va_lo)) - y(at(b.va_hi) + step));
           g.strokeStyle = C.poc;
-          g.strokeRect(x + 4.5, y(at(b.poc) + step) + 0.5, colW - 11, rowH - 2);
+          g.strokeRect(x + pad + 0.5, y(at(b.poc) + step) + 0.5, Math.max(1, cellW - 1), rowH - 2);
         }
         // Cluster-search hit.
         if (marks.has(b.t)) {
@@ -327,8 +339,9 @@ export function Footprint() {
         // Candle (wick + body) on the right edge.
         const up = b.c >= b.o;
         g.fillStyle = up ? C.buy : C.sell;
-        g.fillRect(x + colW - 4, y(b.h), 1, Math.max(1, y(b.l) - y(b.h)));
-        g.fillRect(x + colW - 5, Math.min(y(b.o), y(b.c)), 3, Math.max(1, Math.abs(y(b.o) - y(b.c))));
+        const cx = wide ? x + colW - 4 : x + Math.floor(colW / 2);
+        g.fillRect(cx, y(b.h), 1, Math.max(1, y(b.l) - y(b.h)));
+        if (wide || colW >= 3) g.fillRect(cx - 1, Math.min(y(b.o), y(b.c)), 3, Math.max(1, Math.abs(y(b.o) - y(b.c))));
       });
       g.restore();
       g.font = "10px JetBrains Mono, monospace";
@@ -387,13 +400,32 @@ export function Footprint() {
       g.fillStyle = C.grid;
       g.fillRect(0, yb, w, 1);
       g.textAlign = "center";
-      vis.forEach((b, i) => {
-        const x = x0(i) + colW / 2;
-        g.fillStyle = b.d >= 0 ? C.buy : C.sell;
-        g.fillText(fmtV(b.d), x, yb + 7);
-        g.fillStyle = C.text;
-        g.fillText(fmtV(b.v), x, yb + 21);
-      });
+      if (colW >= 34) {
+        vis.forEach((b, i) => {
+          const x = x0(i) + colW / 2;
+          g.fillStyle = b.d >= 0 ? C.buy : C.sell;
+          g.fillText(fmtV(b.d), x, yb + 7);
+          g.fillStyle = C.text;
+          g.fillText(fmtV(b.v), x, yb + 21);
+        });
+      } else {
+        // narrow columns: delta as up / down ticks, volume as bars
+        let maxD = 1e-12;
+        let maxV = 1e-12;
+        for (const b of vis) {
+          maxD = Math.max(maxD, Math.abs(b.d));
+          maxV = Math.max(maxV, b.v);
+        }
+        vis.forEach((b, i) => {
+          const x = x0(i);
+          const hd = Math.max(1, (Math.abs(b.d) / maxD) * 6);
+          g.fillStyle = b.d >= 0 ? C.buy : C.sell;
+          g.fillRect(x, b.d >= 0 ? yb + 7 - hd : yb + 7, Math.max(1, colW - 1), hd);
+          const hv = Math.max(1, (b.v / maxV) * 12);
+          g.fillStyle = C.muted;
+          g.fillRect(x, yb + 27 - hv, Math.max(1, colW - 1), hv);
+        });
+      }
       g.textAlign = "left";
       g.fillStyle = C.muted;
       g.fillText("delta", mainW + 4, yb + 7);
@@ -492,7 +524,7 @@ export function Footprint() {
     };
   }, [inst]);
 
-  useEffect(() => redraw.current(), [mode, clusters]);
+  useEffect(() => redraw.current(), [mode, cols, clusters]);
 
   const sel = "bg-bg-elevated border border-bg-border px-1 text-[11px] font-mono";
   return (
@@ -523,6 +555,12 @@ export function Footprint() {
               {m < 60 ? `${m}m` : `${m / 60}h`}
             </option>
           ))}
+        </select>
+        <select aria-label="Column width" title="Column width: fit = every bar of the window" className={sel} value={cols} onChange={(e) => setCols(e.target.value as Cols)}>
+          <option value="fit">fit</option>
+          <option value="s">narrow</option>
+          <option value="m">medium</option>
+          <option value="l">wide</option>
         </select>
         <span className="ml-auto min-w-0 truncate" title={`${info} · wheel: pan, shift+wheel: bars, ctrl+wheel: zoom, double click: fit`}>
           {info}
