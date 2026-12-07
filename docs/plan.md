@@ -767,7 +767,7 @@ Decisions (F2-00, recorded in BLUEPRINT ADR-P7 addendum):
   owns: crates/shared_core/src/market/exec.rs, crates/bot_core/src/platform/exec/*
   check: unit tests per fill rule (queue ahead, trade-through, post-only reject, market walk + partial, stop trigger,
   reduce-only clamp, fee sign maker/taker, avg price on add/reduce/flip); clippy -D clean
-- [ ] F2-02 · BE · `ManualTrader` account + `RiskGate` + persistence: account (deposit, default 10 000 USDT paper, fee
+- [x] F2-02 (9 tests + DB test on scratch Postgres; clippy -D clean) · BE · `ManualTrader` account + `RiskGate` + persistence: account (deposit, default 10 000 USDT paper, fee
   tier), RiskGate (daily loss lock default 5 % of day-start equity incl. fees and funding -> lock until next UTC day,
   optional profit lock, max position notional, leverage caps 5x alts / 20x BTC-ETH, price collar vs mid, order rate,
   kill), migration 022 (`tm_accounts`, `tm_orders`, `tm_fills`, `tm_risk_days`, `tm_events`), client ids persisted before

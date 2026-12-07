@@ -1,0 +1,479 @@
+//! The `ManualTrader` paper account (BLUEPRINT ADR-P2, F2-02): the paper
+//! engine behind the risk gate, equity, the UTC daily window with its loss /
+//! profit lock, and funding settlement. Synchronous and clock-explicit, like
+//! the engine; the terminal binary owns persistence and I/O.
+
+use std::collections::HashMap;
+
+use chrono::{DateTime, NaiveDate, Utc};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use shared_core::market::{
+    ExecEvent, Execution, InstrumentId, MdEvent, MdPayload, OrderKind, OrderRequest, OrderView, Position, Tif,
+};
+use shared_core::types::Side;
+
+use super::risk::{RiskCfg, RiskGate, RiskView};
+use crate::platform::exec::PaperExecution;
+
+/// Why trading is locked for the rest of the UTC day.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockInfo {
+    pub at: DateTime<Utc>,
+    pub reason: String,
+    /// Next UTC midnight.
+    pub until: DateTime<Utc>,
+}
+
+/// The daily window as persisted (`tm_risk_days`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RiskDay {
+    pub day: NaiveDate,
+    pub start_equity: Decimal,
+    pub lock: Option<LockInfo>,
+}
+
+/// A position with its live valuation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PositionSnap {
+    #[serde(flatten)]
+    pub position: Position,
+    pub mark: Option<Decimal>,
+    pub unrealized: Decimal,
+    pub notional: Decimal,
+}
+
+/// Account state for the API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountSnapshot {
+    pub account: String,
+    pub deposit: Decimal,
+    pub fee_tier: String,
+    /// Deposit + realized - fees + funding.
+    pub balance: Decimal,
+    pub unrealized: Decimal,
+    pub equity: Decimal,
+    pub day: NaiveDate,
+    pub day_start_equity: Decimal,
+    /// Equity minus day-start equity (fees and funding included).
+    pub daily_pnl: Decimal,
+    /// Loss that triggers the lock, in quote units (positive).
+    pub daily_loss_limit: Decimal,
+    pub lock: Option<LockInfo>,
+    pub killed: bool,
+    pub positions: Vec<PositionSnap>,
+    pub open_orders: Vec<OrderView>,
+}
+
+/// Outcome of a risk-checked request: engine events, or the refusal.
+pub type Submitted = Result<Vec<ExecEvent>, String>;
+
+fn next_midnight(now: DateTime<Utc>) -> DateTime<Utc> {
+    (now.date_naive() + chrono::Days::new(1)).and_hms_opt(0, 0, 0).map_or(now, |d| d.and_utc())
+}
+
+/// Paper account of the manual trader.
+#[derive(Debug)]
+pub struct Account {
+    id: String,
+    deposit: Decimal,
+    exec: PaperExecution,
+    gate: RiskGate,
+    day: RiskDay,
+    killed: bool,
+    /// Last predicted funding (rate, settlement time) per instrument.
+    funding: HashMap<InstrumentId, (Decimal, DateTime<Utc>)>,
+    /// The daily window changed (roll or lock): persist it.
+    day_dirty: bool,
+}
+
+impl Account {
+    /// New account; the daily window starts at `now` with the current equity.
+    #[must_use]
+    pub fn new(id: String, deposit: Decimal, exec: PaperExecution, risk: RiskCfg, now: DateTime<Utc>) -> Self {
+        let mut a = Self {
+            id,
+            deposit,
+            exec,
+            gate: RiskGate::new(risk),
+            day: RiskDay { day: now.date_naive(), start_equity: deposit, lock: None },
+            killed: false,
+            funding: HashMap::new(),
+            day_dirty: true,
+        };
+        a.day.start_equity = a.equity();
+        a
+    }
+
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    #[must_use]
+    pub const fn exec(&self) -> &PaperExecution {
+        &self.exec
+    }
+
+    /// Mutable engine access for setup (instrument registration, restore).
+    pub const fn exec_mut(&mut self) -> &mut PaperExecution {
+        &mut self.exec
+    }
+
+    #[must_use]
+    pub const fn risk_day(&self) -> &RiskDay {
+        &self.day
+    }
+
+    /// Returns `true` once after the daily window changed.
+    pub const fn take_day_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.day_dirty, false)
+    }
+
+    /// Restores the persisted daily window if it is today's.
+    pub fn restore_day(&mut self, day: RiskDay) {
+        if day.day == self.day.day {
+            self.day = day;
+            self.day_dirty = false;
+        }
+    }
+
+    /// Kill switch: only reducing orders pass while on; turning it on cancels
+    /// every opening order.
+    pub fn set_killed(&mut self, on: bool, now: DateTime<Utc>) -> Vec<ExecEvent> {
+        self.killed = on;
+        if on { self.cancel_opening(now) } else { Vec::new() }
+    }
+
+    #[must_use]
+    pub const fn locked(&self) -> bool {
+        self.killed || self.day.lock.is_some()
+    }
+
+    fn mark_of(&self, id: &InstrumentId, fallback: Decimal) -> Decimal {
+        self.exec.reference_price(id).unwrap_or(fallback)
+    }
+
+    /// Sum of unrealized P&L at reference prices.
+    #[must_use]
+    pub fn unrealized(&self) -> Decimal {
+        self.exec.positions().iter().map(|p| p.unrealized(self.mark_of(&p.instrument, p.avg_entry))).sum()
+    }
+
+    /// Deposit + realized - fees + funding.
+    #[must_use]
+    pub fn balance(&self) -> Decimal {
+        self.deposit + self.exec.positions().iter().map(|p| p.realized - p.fees + p.funding).sum::<Decimal>()
+    }
+
+    #[must_use]
+    pub fn equity(&self) -> Decimal {
+        self.balance() + self.unrealized()
+    }
+
+    fn risk_view(&self, req: &OrderRequest) -> RiskView {
+        let pos = self.exec.position(&req.instrument);
+        let open_same_side = self
+            .exec
+            .open_orders()
+            .iter()
+            .filter(|o| o.req.instrument == req.instrument && o.req.side == req.side && !o.req.reduce_only)
+            .map(OrderView::remaining)
+            .sum();
+        RiskView {
+            equity: self.equity(),
+            reference: self.exec.reference_price(&req.instrument),
+            position: pos.qty,
+            open_same_side,
+            contract_size: pos.contract_size,
+            locked: self.locked(),
+        }
+    }
+
+    /// Risk check, then the engine.
+    ///
+    /// # Errors
+    /// The risk gate's reason; nothing reached the engine.
+    pub fn submit(&mut self, req: OrderRequest, now: DateTime<Utc>) -> Submitted {
+        self.roll_day(now);
+        let view = self.risk_view(&req);
+        self.gate.check(&req, &view, now)?;
+        let mut out = self.exec.submit(req, now);
+        out.extend(self.check_lock(now));
+        Ok(out)
+    }
+
+    pub fn cancel(&mut self, client_id: &str, now: DateTime<Utc>) -> Vec<ExecEvent> {
+        self.exec.cancel(client_id, now)
+    }
+
+    pub fn cancel_all(&mut self, instrument: Option<&InstrumentId>, now: DateTime<Utc>) -> Vec<ExecEvent> {
+        self.exec.cancel_all(instrument, now)
+    }
+
+    /// Closes the position by a reduce-only market order.
+    ///
+    /// # Errors
+    /// Flat position, or the risk gate's reason.
+    pub fn close(&mut self, instrument: &InstrumentId, client_id: String, now: DateTime<Utc>) -> Submitted {
+        let q = self.exec.position(instrument).qty;
+        if q.is_zero() {
+            return Err("no position to close".into());
+        }
+        let side = if q > Decimal::ZERO { Side::Sell } else { Side::Buy };
+        self.submit(
+            OrderRequest { client_id, instrument: instrument.clone(), side, qty: q.abs(), kind: OrderKind::Market, tif: Tif::Ioc, reduce_only: true },
+            now,
+        )
+    }
+
+    /// Reverses the position by one market order of twice its size.
+    ///
+    /// # Errors
+    /// Flat position, lock, or the risk gate's reason.
+    pub fn reverse(&mut self, instrument: &InstrumentId, client_id: String, now: DateTime<Utc>) -> Submitted {
+        let q = self.exec.position(instrument).qty;
+        if q.is_zero() {
+            return Err("no position to reverse".into());
+        }
+        let side = if q > Decimal::ZERO { Side::Sell } else { Side::Buy };
+        self.submit(
+            OrderRequest {
+                client_id,
+                instrument: instrument.clone(),
+                side,
+                qty: q.abs() * Decimal::TWO,
+                kind: OrderKind::Market,
+                tif: Tif::Ioc,
+                reduce_only: false,
+            },
+            now,
+        )
+    }
+
+    /// Market data in order: engine fills, funding settlement, lock check.
+    pub fn on_market(&mut self, ev: &MdEvent) -> Vec<ExecEvent> {
+        self.roll_day(ev.ts_local);
+        if let MdPayload::Funding(f) = &ev.payload {
+            if let Some((rate, at)) = self.funding.get(&ev.instrument).copied() {
+                if ev.ts_exchange >= at {
+                    let mark = self.mark_of(&ev.instrument, Decimal::ZERO);
+                    if !mark.is_zero() {
+                        self.exec.accrue_funding(&ev.instrument, rate, mark);
+                    }
+                    self.funding.remove(&ev.instrument);
+                }
+            }
+            if let (true, Some(at)) = (f.predicted, f.funding_time) {
+                self.funding.insert(ev.instrument.clone(), (f.rate, at));
+            }
+        }
+        let mut out = self.exec.on_market(ev);
+        out.extend(self.check_lock(ev.ts_local));
+        out
+    }
+
+    /// Clock without market data: latency timers, day roll, lock.
+    pub fn tick(&mut self, now: DateTime<Utc>) -> Vec<ExecEvent> {
+        self.roll_day(now);
+        let mut out = self.exec.advance(now);
+        out.extend(self.check_lock(now));
+        out
+    }
+
+    fn roll_day(&mut self, now: DateTime<Utc>) {
+        if now.date_naive() != self.day.day {
+            self.day = RiskDay { day: now.date_naive(), start_equity: self.equity(), lock: None };
+            self.day_dirty = true;
+        }
+    }
+
+    fn cancel_opening(&mut self, now: DateTime<Utc>) -> Vec<ExecEvent> {
+        let ids: Vec<String> = self.exec.open_orders().into_iter().filter(|o| !o.req.reduce_only).map(|o| o.req.client_id).collect();
+        ids.iter().flat_map(|id| self.exec.cancel(id, now)).collect()
+    }
+
+    /// Daily P&L vs the limits; locks and cancels opening orders on breach.
+    fn check_lock(&mut self, now: DateTime<Utc>) -> Vec<ExecEvent> {
+        if self.day.lock.is_some() {
+            return Vec::new();
+        }
+        let cfg = self.gate.cfg();
+        let pnl = self.equity() - self.day.start_equity;
+        let loss_limit = self.day.start_equity * cfg.daily_loss_pct;
+        let reason = if pnl <= -loss_limit {
+            Some(format!("daily loss {pnl:.2} reached the limit -{loss_limit:.2} ({}%)", cfg.daily_loss_pct * Decimal::ONE_HUNDRED))
+        } else {
+            cfg.profit_lock_pct
+                .map(|p| self.day.start_equity * p)
+                .filter(|target| pnl >= *target)
+                .map(|target| format!("daily profit {pnl:.2} reached the lock +{target:.2}"))
+        };
+        let Some(reason) = reason else { return Vec::new() };
+        self.day.lock = Some(LockInfo { at: now, reason, until: next_midnight(now) });
+        self.day_dirty = true;
+        self.cancel_opening(now)
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> AccountSnapshot {
+        let positions = self
+            .exec
+            .positions()
+            .into_iter()
+            .map(|p| {
+                let mark = self.exec.reference_price(&p.instrument);
+                let m = mark.unwrap_or(p.avg_entry);
+                PositionSnap { unrealized: p.unrealized(m), notional: p.qty.abs() * p.contract_size * m, mark, position: p }
+            })
+            .collect();
+        let equity = self.equity();
+        AccountSnapshot {
+            account: self.id.clone(),
+            deposit: self.deposit,
+            fee_tier: self.exec.fees().tier().to_string(),
+            balance: self.balance(),
+            unrealized: self.unrealized(),
+            equity,
+            day: self.day.day,
+            day_start_equity: self.day.start_equity,
+            daily_pnl: equity - self.day.start_equity,
+            daily_loss_limit: self.day.start_equity * self.gate.cfg().daily_loss_pct,
+            lock: self.day.lock.clone(),
+            killed: self.killed,
+            positions,
+            open_orders: self.exec.open_orders(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::exec::{FeeBook, PaperConfig};
+    use rust_decimal_macros::dec;
+    use shared_core::market::{BookSnapshot, ExecKind, Funding, Instrument, InstrumentStatus, Kind, VenueId};
+    use shared_core::types::Level;
+
+    fn t(ms: i64) -> DateTime<Utc> {
+        // 2027-01-15T08:00:00Z
+        DateTime::from_timestamp_millis(1_800_000_000_000 + ms).unwrap()
+    }
+
+    fn btc() -> InstrumentId {
+        InstrumentId::new(VenueId::new("binance_usdm").unwrap(), "BTCUSDT", Kind::Perp).unwrap()
+    }
+
+    fn account(risk: RiskCfg) -> Account {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/fees");
+        let fees = FeeBook::new(crate::platform::fees::load_dir(&dir).unwrap(), "retail".into());
+        let cfg = PaperConfig { order_latency: chrono::Duration::zero(), cancel_latency: chrono::Duration::zero(), retain_terminal: 100 };
+        let mut exec = PaperExecution::new(cfg, fees);
+        exec.register(Instrument {
+            id: btc(),
+            base: "BTC".into(),
+            quote: "USDT".into(),
+            settle: "USDT".into(),
+            tick_size: dec!(0.1),
+            lot_size: dec!(0.001),
+            min_notional: Some(dec!(5)),
+            contract_size: dec!(1),
+            funding_interval_h: Some(8),
+            status: InstrumentStatus::Trading,
+            listed_at: None,
+        });
+        Account::new("test".into(), dec!(10000), exec, risk, t(0))
+    }
+
+    fn book(ms: i64, bid: Decimal, ask: Decimal) -> MdEvent {
+        MdEvent {
+            instrument: btc(),
+            ts_exchange: t(ms),
+            ts_local: t(ms),
+            payload: MdPayload::Book(BookSnapshot { bids: vec![Level::new(bid, dec!(50))], asks: vec![Level::new(ask, dec!(50))], sequence: None }),
+        }
+    }
+
+    fn mkt(id: &str, side: Side, qty: Decimal) -> OrderRequest {
+        OrderRequest { client_id: id.into(), instrument: btc(), side, qty, kind: OrderKind::Market, tif: Tif::Gtc, reduce_only: false }
+    }
+
+    #[test]
+    fn should_lock_at_the_daily_loss_incl_fees_and_allow_only_reductions() {
+        let mut a = account(RiskCfg::default());
+        a.on_market(&book(0, dec!(1000), dec!(1000.1)));
+        a.submit(mkt("open", Side::Buy, dec!(10)), t(1)).unwrap();
+        a.submit(OrderRequest { kind: OrderKind::Limit { price: dec!(900) }, ..mkt("bid", Side::Buy, dec!(1)) }, t(2)).unwrap();
+        // fee 10 * 1000.1 * 5 bps = 5.0005; mark 950.1 -> unrealized -500 -> pnl -505 <= -500
+        let evs = a.on_market(&book(3, dec!(950), dec!(950.2)));
+        let lock = a.risk_day().lock.clone().expect("locked");
+        assert!(lock.reason.contains("daily loss"));
+        assert_eq!(lock.until, DateTime::parse_from_rfc3339("2027-01-16T00:00:00Z").unwrap());
+        assert!(evs.iter().any(|e| e.client_id == "bid" && matches!(e.kind, ExecKind::Cancelled { .. })));
+        assert!(a.submit(mkt("more", Side::Buy, dec!(1)), t(4)).is_err());
+        assert!(a.reverse(&btc(), "rev".into(), t(5)).is_err());
+        assert!(a.close(&btc(), "close".into(), t(6)).is_ok());
+        assert!(a.exec().position(&btc()).qty.is_zero());
+        assert!(a.take_day_dirty());
+    }
+
+    #[test]
+    fn should_reset_the_lock_at_the_next_utc_day() {
+        let mut a = account(RiskCfg { daily_loss_pct: dec!(0.00005), ..RiskCfg::default() });
+        a.on_market(&book(0, dec!(1000), dec!(1000.1)));
+        a.submit(mkt("open", Side::Buy, dec!(1)), t(1)).unwrap();
+        a.tick(t(2));
+        assert!(a.locked());
+        let tomorrow = 16 * 3_600_000 + 1;
+        a.tick(t(tomorrow));
+        assert!(!a.locked());
+        assert_eq!(a.risk_day().day, NaiveDate::from_ymd_opt(2027, 1, 16).unwrap());
+        assert!(a.submit(mkt("again", Side::Buy, dec!(0.01)), t(tomorrow + 1)).is_ok());
+    }
+
+    #[test]
+    fn should_lock_on_profit_when_configured_and_on_kill() {
+        let mut a = account(RiskCfg { profit_lock_pct: Some(dec!(0.01)), ..RiskCfg::default() });
+        a.on_market(&book(0, dec!(1000), dec!(1000.1)));
+        a.submit(mkt("open", Side::Buy, dec!(2)), t(1)).unwrap();
+        a.on_market(&book(2, dec!(1060), dec!(1060.1)));
+        assert!(a.risk_day().lock.as_ref().unwrap().reason.contains("profit"));
+        let mut b = account(RiskCfg::default());
+        b.on_market(&book(0, dec!(1000), dec!(1000.1)));
+        b.set_killed(true, t(1));
+        assert!(b.submit(mkt("x", Side::Buy, dec!(1)), t(2)).is_err());
+    }
+
+    #[test]
+    fn should_reverse_and_report_equity_with_fees() {
+        let mut a = account(RiskCfg::default());
+        a.on_market(&book(0, dec!(1000), dec!(1000.1)));
+        a.submit(mkt("open", Side::Buy, dec!(1)), t(1)).unwrap();
+        a.reverse(&btc(), "rev".into(), t(2)).unwrap();
+        assert_eq!(a.exec().position(&btc()).qty, dec!(-1));
+        let s = a.snapshot();
+        // buy 1 @1000.1, sell 2 @1000: realized -0.1, fees 0.50005 + 1.0
+        assert_eq!(s.balance, dec!(10000) - dec!(0.1) - dec!(0.50005) - dec!(1.0));
+        assert_eq!(s.daily_pnl, s.equity - dec!(10000));
+        assert_eq!(s.daily_loss_limit, dec!(500));
+    }
+
+    #[test]
+    fn should_settle_funding_when_the_settlement_time_passes() {
+        let mut a = account(RiskCfg::default());
+        a.on_market(&book(0, dec!(1000), dec!(1000.1)));
+        a.submit(mkt("open", Side::Buy, dec!(1)), t(1)).unwrap();
+        let f = |ms: i64, rate: Decimal, at: i64| MdEvent {
+            instrument: btc(),
+            ts_exchange: t(ms),
+            ts_local: t(ms),
+            payload: MdPayload::Funding(Funding { rate, funding_time: Some(t(at)), predicted: true }),
+        };
+        a.on_market(&f(10, dec!(0.0001), 1000));
+        a.on_market(&f(500, dec!(0.0002), 1000));
+        assert!(a.exec().position(&btc()).funding.is_zero());
+        a.on_market(&f(1001, dec!(0.0003), 2000));
+        // mid 1000.05 x 1 x 0.0002, long pays
+        assert_eq!(a.exec().position(&btc()).funding, dec!(-0.20001));
+    }
+}

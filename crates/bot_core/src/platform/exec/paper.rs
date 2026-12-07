@@ -157,6 +157,11 @@ impl PaperExecution {
         }
     }
 
+    #[must_use]
+    pub const fn fees(&self) -> &FeeBook {
+        &self.fees
+    }
+
     /// Makes an instrument tradable (metadata from the venue catalog).
     pub fn register(&mut self, inst: Instrument) {
         self.instruments.insert(inst.id.clone(), inst);
@@ -190,6 +195,23 @@ impl PaperExecution {
     /// Restores a position after a restart (F2-02 persistence).
     pub fn restore_position(&mut self, p: Position) {
         self.positions.insert(p.instrument.clone(), p);
+    }
+
+    /// Re-arms an open order after a restart: same client id (never
+    /// duplicated), fills kept, back of the queue at the next activation.
+    /// Market orders are not restored (they never outlive their latency).
+    pub fn restore_order(&mut self, view: OrderView, now: DateTime<Utc>) {
+        if view.status.is_terminal() || view.req.kind == OrderKind::Market || !self.seen.insert(view.req.client_id.clone()) {
+            return;
+        }
+        self.seq += 1;
+        let notional = view.avg_price.unwrap_or_default() * view.filled_qty;
+        let status = if view.filled_qty.is_zero() { OrderStatus::Pending } else { OrderStatus::PartiallyFilled };
+        self.by_client.insert(view.req.client_id.clone(), self.seq);
+        self.orders.insert(
+            self.seq,
+            Order { view: OrderView { status, queue_ahead: None, updated_at: now, ..view }, activate_at: Some(now), cancel_at: None, notional },
+        );
     }
 
     fn ev(view: &OrderView, ts: DateTime<Utc>, kind: ExecKind) -> ExecEvent {

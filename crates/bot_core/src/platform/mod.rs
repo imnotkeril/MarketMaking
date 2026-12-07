@@ -8,3 +8,4 @@ pub mod dq;
 pub mod exec;
 pub mod fees;
 pub mod recorder;
+pub mod terminal;
