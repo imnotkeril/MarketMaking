@@ -1,6 +1,8 @@
 //! Order-flow data for the terminal (F2-08): a live ring of prints per
 //! watched symbol (fed by the engine) joined with recorded `pf_trades`
 //! history, run through the shared indicators into footprint / profile DTOs.
+//! Symbols the platform does not record get their history before the ring
+//! from the venue's public `aggTrades` (see [`super::backfill`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -17,6 +19,7 @@ use crate::platform::indicators::cvd;
 use crate::platform::indicators::footprint::{BarSpec, Footprint, FootprintBar, FootprintCfg};
 use crate::platform::indicators::profile::Profile;
 use crate::platform::indicators::{Indicator, Print};
+use crate::platform::terminal::backfill::Backfill;
 
 /// Live prints kept per symbol.
 const RING_KEEP_MS: i64 = 6 * 3_600_000;
@@ -96,7 +99,12 @@ pub struct FlowSource {
     pub ring: Arc<PrintRing>,
     pub pool: Option<PgPool>,
     pub venue: String,
+    /// REST history for symbols with no recorded trades in the window.
+    pub backfill: Option<Arc<Backfill>>,
 }
+
+/// Shortest gap before the ring worth a REST backfill.
+const BACKFILL_MIN_MS: i64 = 60_000;
 
 async fn recorded(pool: &PgPool, venue: &str, symbol: &str, from: i64, to: i64) -> Result<Vec<Print>, String> {
     let rows = sqlx::query(
@@ -165,7 +173,8 @@ impl FlowSource {
         Ok(out)
     }
 
-    /// Recorded prints up to the ring's first live print, then the ring.
+    /// Recorded prints up to the ring's first live print, then the ring. A
+    /// symbol with no recorded trades there gets the venue's REST history.
     ///
     /// # Errors
     /// On a database error.
@@ -176,7 +185,21 @@ impl FlowSource {
             Some(pool) if db_to > from => recorded(pool, &self.venue, symbol, from, db_to).await?,
             _ => Vec::new(),
         };
+        let mut hist = "recorded";
+        if out.is_empty() && db_to - from >= BACKFILL_MIN_MS {
+            if let Some(bf) = &self.backfill {
+                match bf.prints(symbol, from, db_to).await {
+                    Ok(v) => {
+                        out = v;
+                        hist = "rest";
+                    }
+                    Err(e) => tracing::warn!(symbol, error = %e, "footprint backfill failed"),
+                }
+            }
+        }
         let source = match (out.is_empty(), live.is_empty()) {
+            (false, false) if hist == "rest" => "rest+live",
+            (false, true) if hist == "rest" => "rest",
             (false, false) => "recorded+live",
             (false, true) => "recorded",
             (true, false) => "live",

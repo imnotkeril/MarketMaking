@@ -3,6 +3,7 @@
 //! Paper only: orders never leave the process.
 
 pub mod account;
+pub mod backfill;
 pub mod book;
 pub mod engine;
 pub mod flow;

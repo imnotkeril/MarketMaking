@@ -21,7 +21,7 @@ use bot_core::platform::exec::{FeeBook, PaperConfig, PaperExecution};
 use bot_core::platform::fees;
 use bot_core::platform::terminal::engine::{Engine, EngineCfg, EngineIo};
 use bot_core::platform::terminal::flow::{self, FlowSource, PrintRing};
-use bot_core::platform::terminal::{klines, store, Account, RiskCfg};
+use bot_core::platform::terminal::{backfill, klines, store, Account, RiskCfg};
 use chrono::Utc;
 use config::{Config, File};
 use dashboard_api::serializers::{TmAccountDto, TmInstrumentDto};
@@ -230,7 +230,8 @@ async fn run() -> Result<(), String> {
 
     let ring = PrintRing::new();
     engine.set_prints(ring.clone());
-    let flow = FlowSource { ring, pool: pool_ro, venue: venue.as_str().to_string() };
+    let backfill = Some(Arc::new(backfill::Backfill::new()?));
+    let flow = FlowSource { ring, pool: pool_ro, venue: venue.as_str().to_string(), backfill };
     let deps = api_deps(&cfg, jwt_secret, control_pin, venue, inst_dtos, account_rx, cmd_tx, out_tx, flow)?;
     tokio::spawn(async move {
         if let Err(e) = serve(deps).await {
