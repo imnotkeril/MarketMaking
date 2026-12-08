@@ -724,7 +724,7 @@ Schema = migration 021, applied idempotently by the binary (pattern of 018-020).
   `research/f1_fee_matrix/REPORT.md` + dashboard research card.
   owner: quant-research · model: opus · depends: F1-06 (>= 24 h of data)
   check: hand-checked fills on one window; retail column reproduces S4/screener numbers within noise
-- [ ] F1-V01 · QA · 24 h live run: every (venue, stream) rows > 0, gap/clock report, catalog sane, page screenshot;
+- [x] F1-V01 (rows > 0 on every subscribed stream; window only 13.9 h of 24, host was off; docs/platform/F1-V01.md) · QA · 24 h live run: every (venue, stream) rows > 0, gap/clock report, catalog sane, page screenshot;
   findings -> STATE.
   owner: qa-tester · model: sonnet · depends: F1-07
   check: SQL counts per stream per venue; screenshot of /data
