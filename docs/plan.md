@@ -718,7 +718,7 @@ Schema = migration 021, applied idempotently by the binary (pattern of 018-020).
   owns: crates/bot_core/src/bin/platform.rs, crates/dashboard_api/src/platform.rs, Dockerfile.bot, docker-compose.yml,
   dashboard/app/data/*, dashboard/components/data/*, dashboard/lib/pfApi.ts, NavBar
   check: router tests; tsc/lint/build; page verified in the browser with live data
-- [ ] F1-08 · QUANT · MM fee-tier matrix: replay the S4-L01/screener queue model (touch quoting, back of queue,
+- [x] F1-08 (no venue/class/tier net positive; research/f1_fee_matrix/REPORT.md) · QUANT · MM fee-tier matrix: replay the S4-L01/screener queue model (touch quoting, back of queue,
   markout 5 s / 30 s) over recorded `pf_book` + `pf_trades` (and existing screener samples for T3) per venue x
   liquidity class x fee tier (retail, VIP-a, VIP-b, MM program) -> net bps per fill, fills/h, $/day at $q; report
   `research/f1_fee_matrix/REPORT.md` + dashboard research card.

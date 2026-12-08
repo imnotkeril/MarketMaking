@@ -42,6 +42,12 @@ const WIDGETS: WidgetDef[] = [
     node: <GenericResearchPanel kind="dex" hint="No DEX result yet (S4-D01)" />,
     default: { i: "dex", x: 6, y: 22, w: 6, h: 10, minW: 3, minH: 5 },
   },
+  {
+    key: "fee-matrix",
+    title: "MM fee-tier matrix",
+    node: <GenericResearchPanel kind="fee_matrix" hint="Run research/f1_fee_matrix/report.py --publish" />,
+    default: { i: "fee-matrix", x: 0, y: 32, w: 12, h: 14, minW: 4, minH: 6 },
+  },
 ];
 
 type View = "report" | "panels";
