@@ -34,9 +34,13 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::bus::{Bus, PlaceReject};
-use crate::config::{usd_to_base, QuotingConfig};
+use crate::clock::SharedClock;
+use crate::config::{usd_to_base, QuotingConfig, VenueSpreadOffsets};
 
+use super::event_requote::{EventRequoteSettings, OrderBudget, RequoteTrigger, EVENT_RESERVE_ORDERS};
 use super::fair_value::{FairValue, FairValueSettings};
+use super::inventory_age::InventoryAge;
+use super::lead::{caught_up, mask_pulled, LeadSettings, LeadState};
 use super::sizer::quote_size;
 use super::skew::{inventory_skew_bps, skewed_quotes};
 use super::spread::effective_spread;
@@ -197,6 +201,49 @@ pub fn clamp_to_touch_margin(
     (bid, ask)
 }
 
+/// Puts a quote on the price grid: the bid rounds down and the ask up, so
+/// rounding only ever moves a side away from the touch. `tick <= 0` is a no-op.
+#[must_use]
+pub fn round_to_tick(bid: Decimal, ask: Decimal, tick: Decimal) -> (Decimal, Decimal) {
+    if tick <= Decimal::ZERO {
+        return (bid, ask);
+    }
+    ((bid / tick).floor() * tick, (ask / tick).ceil() * tick)
+}
+
+/// Smallest size step visible in the top of `book` (same rule as
+/// [`touch_tick`], on level sizes): venue sizes sit on the lot grid, so this is
+/// always a whole multiple of the venue lot step.
+#[must_use]
+pub fn book_lot_step(book: &Orderbook) -> Decimal {
+    let scale = book
+        .bids
+        .iter()
+        .take(5)
+        .chain(book.asks.iter().take(5))
+        .map(|l| l.size.normalize().scale())
+        .max()
+        .unwrap_or(0);
+    Decimal::new(1, scale)
+}
+
+/// Rounds a quote size down to `step`. The step is estimated from the book and
+/// can be coarser than the venue lot (a book showing only whole sizes says 1),
+/// so a rounding that would cut more than 1% of the size is not trusted and the
+/// size is returned unchanged: rounding never grows a quote or shrinks it much.
+#[must_use]
+pub fn round_size_to_step(size: Decimal, step: Decimal) -> Decimal {
+    if step <= Decimal::ZERO || size <= Decimal::ZERO {
+        return size;
+    }
+    let rounded = (size / step).floor() * step;
+    if rounded < size * Decimal::new(99, 2) {
+        size
+    } else {
+        rounded
+    }
+}
+
 /// Smallest price step visible in the top of `book`: `10^-s` for the finest
 /// scale `s` among the best five levels per side (trailing zeros ignored).
 #[must_use]
@@ -251,6 +298,94 @@ pub struct QuotingEngine {
     max_venue_divergence_bps: Decimal,
     /// Venues paused for divergence (alert sent once per episode).
     divergent: HashSet<Venue>,
+    /// Inventory age limit (T-09); inert unless configured.
+    inventory_age: InventoryAge,
+    /// The aged-inventory mode is on (logged once per episode).
+    inventory_aged: bool,
+    /// Per-venue extra distance per side in bps (T-06); zero = none.
+    venue_spread_offsets: VenueSpreadOffsets,
+    /// Event-driven requote (S3-E01); off by default.
+    event: EventRequoteSettings,
+    /// Places sent per venue in the risk order-rate window (unlimited while
+    /// the event path is off).
+    budget: OrderBudget,
+    /// Last time a requote was sent per venue (any trigger).
+    last_requote: HashMap<Venue, DateTime<Utc>>,
+    /// Requotes skipped because the order budget was spent.
+    budget_skips: u64,
+    /// Time source (S3-B01): the wall clock live, simulated time in the backtest.
+    clock: SharedClock,
+    /// Lead-venue fair value and side pull (S3-E03 / S3-E02); inert unless enabled.
+    lead: LeadState,
+}
+
+/// Inventory age limit (T-09): an aged position's reducing side joins its
+/// own touch; the increasing side is left alone.
+#[must_use]
+pub fn aged_quotes(
+    aged: Option<Side>,
+    (bid, ask): (Decimal, Decimal),
+    (best_bid, best_ask): (Decimal, Decimal),
+) -> (Decimal, Decimal) {
+    match aged {
+        Some(Side::Sell) => (bid, ask.min(best_ask)),
+        Some(Side::Buy) => (bid.max(best_bid), ask),
+        None => (bid, ask),
+    }
+}
+
+/// Logs entering / leaving the aged-inventory mode once per episode.
+fn note_inventory_age(flag: &mut bool, aged: Option<Side>, net: Decimal) {
+    if aged.is_some() == *flag {
+        return;
+    }
+    *flag = aged.is_some();
+    if *flag {
+        warn!(net = %net, "inventory held past the age limit, reducing side joins the touch");
+    } else {
+        info!(net = %net, "inventory age limit cleared");
+    }
+}
+
+/// Corrections on top of [`plan_requote`]:
+/// - a held side keeps its old price; after a gap that price can sit at or
+///   through the new touch while `plan_requote` still says "keep": re-post;
+/// - `plan_requote` leaves a passive side where it rests, but a side widened
+///   by toxicity must move out at once (restoring is the "fell behind" rule).
+///
+/// `touch` is `(best bid, best ask, margin)`, `mults` the toxicity multipliers,
+/// `pulled` the side the lead-move pull takes off the book (S3-E02).
+fn adjust_plan(
+    mut plan: Option<(Decimal, Decimal)>,
+    resting: Option<&RestingQuote>,
+    input: &RequoteInput,
+    (best_bid, best_ask, margin): (Decimal, Decimal, Decimal),
+    (bid_mult, ask_mult): (Decimal, Decimal),
+    pulled: Option<Side>,
+) -> Option<(Decimal, Decimal)> {
+    let Some(r) = resting else {
+        return plan;
+    };
+    let (desired_bid, desired_ask) = (input.desired_bid, input.desired_ask);
+    if plan.is_none() {
+        let crossing = r.bid.is_some_and(|b| b + margin >= best_ask) || r.ask.is_some_and(|a| a - margin <= best_bid);
+        // A pulled side that still rests has to go even if nothing moved.
+        let pull_rests = match pulled {
+            Some(Side::Sell) => r.ask.is_some(),
+            Some(Side::Buy) => r.bid.is_some(),
+            None => false,
+        };
+        if crossing || pull_rests {
+            plan = Some((r.bid.unwrap_or(desired_bid), r.ask.unwrap_or(desired_ask)));
+        }
+    }
+    let force_bid = bid_mult > Decimal::ONE && r.bid.is_some_and(|b| b > desired_bid + input.threshold);
+    let force_ask = ask_mult > Decimal::ONE && r.ask.is_some_and(|a| a < desired_ask - input.threshold);
+    if force_bid || force_ask {
+        let (kb, ka) = plan.unwrap_or((r.bid.unwrap_or(desired_bid), r.ask.unwrap_or(desired_ask)));
+        plan = Some((if force_bid { desired_bid } else { kb }, if force_ask { desired_ask } else { ka }));
+    }
+    plan
 }
 
 /// Consecutive-reject state of one (venue, side).
@@ -272,6 +407,7 @@ pub const COLLAR_USE_FRACTION: Decimal = Decimal::from_parts(9, 0, 0, false, 1);
 impl QuotingEngine {
     #[must_use]
     pub fn new(bus: Bus, cfg: QuotingEngineConfig) -> Self {
+        let clock = crate::clock::system();
         Self {
             bus,
             cfg,
@@ -281,7 +417,7 @@ impl QuotingEngine {
                 confidence: 1.0,
                 spread_mult: 1.0,
                 size_mult: 1.0,
-                timestamp: Utc::now(),
+                timestamp: clock.now(),
             },
             net_base: Decimal::ZERO,
             stale_alerted: HashSet::new(),
@@ -296,8 +432,88 @@ impl QuotingEngine {
             collar_clamp_logged: std::sync::atomic::AtomicBool::new(false),
             max_venue_divergence_bps: Decimal::ZERO,
             divergent: HashSet::new(),
+            inventory_age: InventoryAge::new(0, Decimal::ONE),
+            inventory_aged: false,
+            venue_spread_offsets: VenueSpreadOffsets::default(),
+            event: EventRequoteSettings::default(),
+            budget: OrderBudget::new(usize::MAX, 10_000),
+            last_requote: HashMap::new(),
+            budget_skips: 0,
+            clock,
+            lead: LeadState::new(LeadSettings::default()),
         }
     }
+
+    /// Replaces the time source (backtest: simulated time). Live keeps the
+    /// default wall clock.
+    #[must_use]
+    pub fn with_clock(mut self, clock: SharedClock) -> Self {
+        self.regime.timestamp = clock.now();
+        self.clock = clock;
+        self
+    }
+
+    /// Sets `quoting.event_driven` / `min_requote_ms` and the order budget
+    /// (S3-E01). Disabled settings leave the engine as before.
+    #[must_use]
+    pub fn with_event_requote(mut self, settings: EventRequoteSettings) -> Self {
+        if settings.enabled {
+            info!(
+                min_requote_ms = settings.min_requote_ms,
+                max_orders_per_window = settings.max_orders_per_window,
+                window_ms = settings.window_ms,
+                "event-driven requote active"
+            );
+            self.budget = OrderBudget::new(settings.max_orders_per_window, settings.window_ms);
+        }
+        self.event = settings;
+        self
+    }
+
+    /// Sets `quoting.lead_fair_value` / `basis_halflife_s` / `lead_pull` (S3-E03 / S3-E02).
+    #[must_use]
+    pub fn with_lead(mut self, settings: LeadSettings) -> Self {
+        if settings.active() {
+            info!(
+                lead_fair_value = settings.fair_value,
+                basis_halflife_s = settings.basis_halflife_s,
+                lead_pull = settings.pull.enabled,
+                pull_move_bps = %settings.pull.move_bps,
+                pull_window_ms = settings.pull.window_ms,
+                pull_catchup_bps = %settings.pull.catchup_bps,
+                pull_max_ms = settings.pull.max_ms,
+                "lead-venue quoting active"
+            );
+        }
+        self.lead = LeadState::new(settings);
+        self
+    }
+
+    /// Sets `quoting.venue_spread_offset_bps` (T-06).
+    #[must_use]
+    pub fn with_venue_spread_offsets(mut self, offsets: VenueSpreadOffsets) -> Self {
+        self.venue_spread_offsets = offsets;
+        self
+    }
+
+    /// Half-spread of one venue: regime-scaled base spread plus the venue's
+    /// fixed offset (T-06).
+    fn venue_half_spread(&self, venue: Venue, mid: Decimal) -> Decimal {
+        let (half, _full_bps) = effective_spread(mid, self.cfg.quoting.base_spread_bps, self.regime.spread_mult);
+        half + mid * shared_core::math::bps_to_fraction(self.venue_spread_offsets.get(venue))
+    }
+
+    /// Sets `quoting.inventory_age_secs` / `inventory_age_min_frac` (0 s = off).
+    #[must_use]
+    pub fn with_inventory_age(mut self, secs: u64, min_frac: Decimal) -> Self {
+        self.inventory_age = InventoryAge::new(secs, min_frac);
+        if secs > 0 {
+            info!(secs, min_frac = %min_frac, "inventory age limit active");
+        }
+        self
+    }
+
+
 
     /// Sets `market_data.max_venue_divergence_bps` (0 = off).
     #[must_use]
@@ -339,7 +555,7 @@ impl QuotingEngine {
                     "{venue:?} mid {bps} bps from the nearest venue (limit {} bps), quoting paused",
                     self.max_venue_divergence_bps
                 ),
-                timestamp: Utc::now(),
+                timestamp: self.clock.now(),
             };
             let _ = self.bus.alert_tx.send(alert);
         }
@@ -389,7 +605,117 @@ impl QuotingEngine {
         if ob.venue == LEAD_VENUE {
             self.fair_value.on_lead_book(&ob);
         }
-        self.orderbooks.insert(ob.venue, ob);
+        let venue = ob.venue;
+        self.orderbooks.insert(venue, ob);
+        if self.lead.settings.active() {
+            self.track_lead(venue);
+        }
+    }
+
+    /// Lead-venue bookkeeping on a book update of `venue`: basis samples of the
+    /// lagging venues (both books within the stale threshold of each other) and,
+    /// on a lead update, the side-pull trigger. Venues pulled now are queued in
+    /// `lead.new_pulls` for [`Self::flush_pulls`].
+    fn track_lead(&mut self, venue: Venue) {
+        let stale = i64::try_from(self.cfg.stale_threshold_ms).unwrap_or(i64::MAX);
+        let Some(lead) = self.orderbooks.get(&LEAD_VENUE) else {
+            return;
+        };
+        let Some(lead_mid) = lead.mid_price().filter(|m| *m > Decimal::ZERO) else {
+            return;
+        };
+        let lead_ts = lead.timestamp;
+        for v in Venue::ALL.into_iter().filter(|v| *v != LEAD_VENUE && (venue == LEAD_VENUE || *v == venue)) {
+            // A venue that is behind a lead move would drag its own basis along.
+            if self.lead.pull.get(v).is_some() {
+                continue;
+            }
+            let Some(b) = self.orderbooks.get(&v) else { continue };
+            let Some(vm) = b.mid_price() else { continue };
+            if (lead_ts - b.timestamp).num_milliseconds().abs() > stale {
+                continue;
+            }
+            let bps = shared_core::math::to_f64((vm - lead_mid) / lead_mid * Decimal::from(10_000));
+            self.lead.basis.sample(v, bps, lead_ts.max(b.timestamp));
+        }
+        if venue != LEAD_VENUE {
+            return;
+        }
+        if let Some(side) = self.lead.pull.on_lead_mid(lead_ts, lead_mid) {
+            for v in Venue::ALL.into_iter().filter(|v| *v != LEAD_VENUE) {
+                if self.lead.pull.start(v, side, lead_ts) {
+                    self.lead.new_pulls.push(v);
+                }
+            }
+        }
+    }
+
+    /// Acts at once on the side pulls the last lead update started (S3-E02):
+    /// the venue is requoted now, which cancels the pulled side.
+    async fn flush_pulls(&mut self) {
+        let venues = std::mem::take(&mut self.lead.new_pulls);
+        if venues.is_empty() || self.bus.run_mode().await != RunMode::Running {
+            return;
+        }
+        let now = self.clock.now();
+        for v in venues {
+            if self.divergent.contains(&v) || self.stale_alerted.contains(&v) || !self.resting.contains_key(&v) {
+                continue;
+            }
+            self.quote_venue_as(v, now, RequoteTrigger::BookEvent).await;
+        }
+    }
+
+    /// Fair value of `venue` and its pulled side (S3-E03 / S3-E02). With
+    /// `lead_fair_value` a lagging venue is centred on `binance_mid + basis`
+    /// while the Binance book is fresh; otherwise on its own `mid`.
+    fn lead_inputs(&self, venue: Venue, mid: Decimal, now: DateTime<Utc>) -> (Decimal, Option<Side>) {
+        let lead_book = self.fresh_lead_book(now);
+        let centre = if venue != LEAD_VENUE && self.lead.settings.fair_value {
+            lead_book
+                .and_then(Orderbook::mid_price)
+                .and_then(|l| self.lead.basis.centre(venue, l))
+                .unwrap_or(mid)
+        } else {
+            mid
+        };
+        let fair = self.fair_value.fair(centre, lead_book, now);
+        (fair, self.active_pull(venue, mid, now))
+    }
+
+    /// The side currently pulled on `venue`; `None` once the venue caught up,
+    /// `pull_max_ms` passed or the lead book went stale (the caller then clears it).
+    fn active_pull(&self, venue: Venue, mid: Decimal, now: DateTime<Utc>) -> Option<Side> {
+        let (side, _) = self.lead.pull.get(venue)?;
+        let basis = self.lead.basis.bps(venue).unwrap_or(0.0);
+        let catchup = self.lead.pull.catchup_bps();
+        let caught = self
+            .fresh_lead_book(now)
+            .and_then(Orderbook::mid_price)
+            .is_none_or(|l| caught_up(side, mid, l, basis, catchup));
+        (!self.lead.pull.expired(venue, now, caught)).then_some(side)
+    }
+
+    /// [`mask_pulled`] with the engine state: the requote action without the pulled side.
+    fn pulled_action(
+        &self,
+        venue: Venue,
+        action: Option<(bool, bool, bool)>,
+        pulled: Option<Side>,
+        resting: Option<&RestingQuote>,
+        (bid, ask): (Decimal, Decimal),
+        now: DateTime<Utc>,
+    ) -> Option<(bool, bool, bool)> {
+        let Some(side) = pulled else {
+            return action;
+        };
+        let rests = (resting.is_some_and(|r| r.bid.is_some()), resting.is_some_and(|r| r.ask.is_some()));
+        let (kept, kept_held) = if side == Side::Sell {
+            (Side::Buy, resting.is_some_and(|r| r.bid == Some(bid)))
+        } else {
+            (Side::Sell, resting.is_some_and(|r| r.ask == Some(ask)))
+        };
+        mask_pulled(action, side, rests, kept_held, !self.backed_off(venue, kept, now))
     }
 
     /// Sets `quoting.touch_margin_ticks`.
@@ -403,7 +729,7 @@ impl QuotingEngine {
     /// resting, so the next cycle re-posts it (R-09). Rejects of orders that
     /// were already replaced are ignored.
     fn on_place_reject(&mut self, reject: &PlaceReject) {
-        self.on_place_reject_at(reject, Utc::now());
+        self.on_place_reject_at(reject, self.clock.now());
     }
 
     fn on_place_reject_at(&mut self, reject: &PlaceReject, now: DateTime<Utc>) {
@@ -508,7 +834,12 @@ impl QuotingEngine {
                     self.run_cycle().await;
                 }
                 Ok(ob) = orderbook_rx.recv() => {
+                    let venue = ob.venue;
                     self.on_orderbook(ob);
+                    self.flush_pulls().await;
+                    if self.event.enabled {
+                        self.on_book_event(venue, self.clock.now()).await;
+                    }
                 }
                 Ok(regime) = regime_rx.recv() => {
                     self.regime = regime;
@@ -524,7 +855,7 @@ impl QuotingEngine {
                 }
                 Ok(trade) = trade_rx.recv(), if tox_on => {
                     if trade.venue == LEAD_VENUE {
-                        self.toxicity.on_trade(&trade, Utc::now());
+                        self.toxicity.on_trade(&trade, self.clock.now());
                     }
                 }
             }
@@ -553,7 +884,7 @@ impl QuotingEngine {
 
     /// A filled side is no longer resting; the next cycle re-places it.
     fn on_fill(&mut self, fill: &Fill) {
-        self.toxicity.on_fill(fill.side, fill.price, Utc::now());
+        self.toxicity.on_fill(fill.side, fill.price, self.clock.now());
         // A fill proves the side's quotes are accepted.
         self.reject_backoff.remove(&(fill.venue, fill.side));
         if let Some(r) = self.resting.get_mut(&fill.venue) {
@@ -574,11 +905,29 @@ impl QuotingEngine {
             return;
         }
 
-        let now = Utc::now();
+        let now = self.clock.now();
         self.refresh_toxicity(now);
         for venue in Venue::ALL {
             self.quote_venue(venue, now).await;
         }
+    }
+
+    /// Event path (S3-E01): re-runs the requote decision of the venue whose
+    /// book just changed. Paced by `min_requote_ms`; stale, divergent,
+    /// not-yet-quoted and non-running venues are left to the cycle, which
+    /// cancels and alerts.
+    async fn on_book_event(&mut self, venue: Venue, now: DateTime<Utc>) {
+        let min_ms = i64::try_from(self.event.min_requote_ms).unwrap_or(i64::MAX);
+        if self.last_requote.get(&venue).is_some_and(|t| (now - *t).num_milliseconds() < min_ms) {
+            return;
+        }
+        if self.divergent.contains(&venue) || self.stale_alerted.contains(&venue) || !self.resting.contains_key(&venue) {
+            return;
+        }
+        if self.bus.run_mode().await != RunMode::Running {
+            return;
+        }
+        self.quote_venue_as(venue, now, RequoteTrigger::BookEvent).await;
     }
 
     /// Recomputes the toxicity multipliers once per cycle (S2-T02): takes the
@@ -620,7 +969,18 @@ impl QuotingEngine {
     }
 
     /// Quotes a single venue, or cancels it if data is missing/stale.
+    /// Quote size in base units before lot rounding (notional x regime mult).
+    fn raw_quote_size(&self, mid: Decimal) -> Decimal {
+        quote_size(self.cfg.quote_notional_usd(), mid, self.regime.size_mult)
+    }
+
     async fn quote_venue(&mut self, venue: Venue, now: chrono::DateTime<Utc>) {
+        self.quote_venue_as(venue, now, RequoteTrigger::Cycle).await;
+    }
+
+    /// One requote decision of `venue`. The event path publishes a [`Quote`]
+    /// only when it sent something.
+    async fn quote_venue_as(&mut self, venue: Venue, now: chrono::DateTime<Utc>, trigger: RequoteTrigger) {
         let Some(orderbook) = self.orderbooks.get(&venue) else {
             self.handle_stale(venue, u64::MAX).await;
             return;
@@ -655,13 +1015,16 @@ impl QuotingEngine {
         // Fresh data: clear any prior stale-alert flag for this venue.
         self.stale_alerted.remove(&venue);
 
-        let (half_spread, _full_spread_bps) =
-            effective_spread(mid, self.cfg.quoting.base_spread_bps, self.regime.spread_mult);
+        let half_spread = self.venue_half_spread(venue, mid);
         let max_position = self.cfg.max_position_base(mid);
         let skew_bps = inventory_skew_bps(self.net_base, max_position, self.cfg.quoting.max_skew_bps);
         // Only the centre moves (S2-T03): spread, skew and size stay on `mid`,
         // and the touch clamps below bound the result as before.
-        let fair = self.fair_value.fair(mid, self.fresh_lead_book(now), now);
+        let (fair, pulled) = self.lead_inputs(venue, mid, now);
+        if pulled.is_none() && self.lead.pull.get(venue).is_some() {
+            self.lead.pull.clear(venue);
+            debug!(venue = ?venue, "lead pull ended");
+        }
         let (mut desired_bid, mut desired_ask) = skewed_quotes(fair, half_spread, skew_bps);
         // Toxicity widening (S2-T02): sides only move away from the fair value.
         let (bid_mult, ask_mult) = self.tox_mults;
@@ -674,9 +1037,11 @@ impl QuotingEngine {
         let (desired_bid, desired_ask) = self.clamp_to_collar(venue, fair, desired_bid, desired_ask);
         // Post-only never crosses the touch: when |skew| exceeds the half
         // spread, join the best bid/ask instead of resting through it.
-        let desired_bid = desired_bid.min(best_bid.price);
-        let desired_ask = desired_ask.max(best_ask.price);
-        let size = quote_size(self.cfg.quote_notional_usd(), mid, self.regime.size_mult);
+        let clamped = (desired_bid.min(best_bid.price), desired_ask.max(best_ask.price));
+        let aged = self.inventory_age.update(self.net_base, max_position, now);
+        note_inventory_age(&mut self.inventory_aged, aged, self.net_base);
+        let (desired_bid, desired_ask) = aged_quotes(aged, clamped, (best_bid.price, best_ask.price));
+        let size = round_size_to_step(self.raw_quote_size(mid), book_lot_step(orderbook));
         let input = RequoteInput {
             desired_bid,
             desired_ask,
@@ -689,39 +1054,35 @@ impl QuotingEngine {
         // Publish what actually rests in the (paper) book, not the target.
         let resting = self.resting.get(&venue).copied();
         let margin = touch_tick(orderbook) * Decimal::from(self.touch_margin_ticks);
-        let mut plan = plan_requote(&input, resting.as_ref());
-        // A held side keeps its old price; after a gap that price can sit at or
-        // through the new touch and `plan_requote` still says "keep". Re-post.
-        if let (None, Some(r)) = (plan, resting.as_ref()) {
-            let crossing = r.bid.is_some_and(|b| b + margin >= best_ask.price)
-                || r.ask.is_some_and(|a| a - margin <= best_bid.price);
-            if crossing {
-                plan = Some((r.bid.unwrap_or(desired_bid), r.ask.unwrap_or(desired_ask)));
-            }
-        }
-        // `plan_requote` leaves a passive side where it rests; a widened side
-        // must move out at once (restoring is the normal "fell behind" rule).
-        if let Some(r) = resting.as_ref() {
-            let force_bid = bid_mult > Decimal::ONE && r.bid.is_some_and(|b| b > desired_bid + input.threshold);
-            let force_ask = ask_mult > Decimal::ONE && r.ask.is_some_and(|a| a < desired_ask - input.threshold);
-            if force_bid || force_ask {
-                let (kb, ka) = plan.unwrap_or((r.bid.unwrap_or(desired_bid), r.ask.unwrap_or(desired_ask)));
-                plan = Some((if force_bid { desired_bid } else { kb }, if force_ask { desired_ask } else { ka }));
-            }
-        }
+        let plan = adjust_plan(
+            plan_requote(&input, resting.as_ref()),
+            resting.as_ref(),
+            &input,
+            (best_bid.price, best_ask.price, margin),
+            (bid_mult, ask_mult),
+            pulled,
+        );
+        let mut sent = false;
         let (bid, ask) = if let Some((bid, ask)) = plan {
             // Final clamp on what is actually sent (held sides included).
             let (bid, ask) = clamp_to_touch_margin(bid, ask, best_bid.price, best_ask.price, margin);
+            // Venues reject off-grid prices; the book's finest visible step is
+            // always a multiple of the venue tick, so this stays valid.
+            let (bid, ask) = round_to_tick(bid, ask, touch_tick(orderbook));
             let mid_at_quote = self.aggregated_mid(now).unwrap_or(mid);
             let action = self.repost_action(venue, resting.as_ref(), (bid, ask), now);
+            let action = self.pulled_action(venue, action, pulled, resting.as_ref(), (bid, ask), now);
             if let Some(sides) = action {
-                self.place_quote(venue, (bid, ask), sides, size, now, mid_at_quote).await;
+                sent = self.send_within_budget(venue, (bid, ask), sides, (size, mid_at_quote), now, trigger).await;
             }
             (bid, ask)
         } else {
             let r = self.resting[&venue];
             (r.bid.unwrap_or(desired_bid), r.ask.unwrap_or(desired_ask))
         };
+        if trigger == RequoteTrigger::BookEvent && !sent {
+            return;
+        }
 
         let quote = Quote {
             venue,
@@ -736,6 +1097,33 @@ impl QuotingEngine {
         if self.bus.quote_tx.send(quote).is_err() {
             debug!(venue = ?venue, "no subscribers for quote_tx");
         }
+    }
+
+    /// Sends the requote when the venue's order budget has room for its
+    /// Places (the event path also leaves [`EVENT_RESERVE_ORDERS`] to the
+    /// cycle); otherwise logs and skips. Returns whether it was sent.
+    async fn send_within_budget(
+        &mut self,
+        venue: Venue,
+        prices: (Decimal, Decimal),
+        sides: (bool, bool, bool),
+        (size, mid_at_quote): (Decimal, Decimal),
+        now: DateTime<Utc>,
+        trigger: RequoteTrigger,
+    ) -> bool {
+        let n = usize::from(sides.0) + usize::from(sides.1);
+        let reserve = if trigger == RequoteTrigger::BookEvent { EVENT_RESERVE_ORDERS } else { 0 };
+        if !self.budget.allows(venue, n, reserve, now) {
+            self.budget_skips += 1;
+            if self.budget_skips.is_power_of_two() {
+                warn!(venue = ?venue, trigger = ?trigger, skips = self.budget_skips, "order budget spent, requote skipped");
+            }
+            return false;
+        }
+        self.budget.record(venue, n, now);
+        self.last_requote.insert(venue, now);
+        self.place_quote(venue, prices, sides, size, now, mid_at_quote).await;
+        true
     }
 
     /// Replaces this venue's orders: cancel everything resting, then post a
@@ -811,7 +1199,7 @@ impl QuotingEngine {
                 kind: AlertKind::StaleData,
                 venue: Some(venue),
                 message: format!("orderbook data stale ({age_ms}ms), quoting paused for {venue:?}"),
-                timestamp: Utc::now(),
+                timestamp: self.clock.now(),
             };
             let _ = self.bus.alert_tx.send(alert);
         }
@@ -1022,6 +1410,47 @@ mod tests {
         assert!(quote.ask > dec!(2001));
         // ...but the bid never crosses the touch (book 1999.5 / 2000.5)
         assert!(quote.bid <= dec!(1999.5));
+    }
+
+    #[tokio::test]
+    async fn should_move_the_reducing_side_to_the_touch_after_the_age_limit() {
+        let (bus, _order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_inventory_age(60, dec!(0.05));
+        let mut quote_rx = bus.subscribe_quotes();
+        engine.net_base = dec!(0.1); // 5% of max 2.0, skew 1.25 bps
+
+        let t0 = Utc::now();
+        engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(2000), t0));
+        engine.quote_venue(Venue::Binance, t0).await;
+        let q = quote_rx.try_recv().expect("quote sent");
+        assert!(q.ask > dec!(2000.5), "ask {} already at the touch", q.ask);
+        let young_bid = q.bid;
+
+        let t1 = t0 + chrono::Duration::seconds(61);
+        engine.resting.clear();
+        engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(2000), t1));
+        engine.quote_venue(Venue::Binance, t1).await;
+        let q = quote_rx.try_recv().expect("quote sent");
+        assert_eq!(q.ask, dec!(2000.5), "aged long: ask joins the best ask");
+        assert_eq!(q.bid, young_bid, "the increasing side is unchanged");
+    }
+
+    #[tokio::test]
+    async fn should_widen_only_the_venue_with_a_spread_offset() {
+        let (bus, _order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let offsets = VenueSpreadOffsets { kraken: dec!(2), ..VenueSpreadOffsets::default() };
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_venue_spread_offsets(offsets);
+        let mut quote_rx = bus.subscribe_quotes();
+        let now = Utc::now();
+        engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(2000), now));
+        engine.orderbooks.insert(Venue::Kraken, orderbook(Venue::Kraken, dec!(2000), now));
+        engine.quote_venue(Venue::Binance, now).await;
+        let plain = quote_rx.try_recv().expect("binance quote");
+        engine.quote_venue(Venue::Kraken, now).await;
+        let wide = quote_rx.try_recv().expect("kraken quote");
+        // 2 bps of 2000 = 0.4 per side
+        assert_eq!(plain.bid - wide.bid, dec!(0.4));
+        assert_eq!(wide.ask - plain.ask, dec!(0.4));
     }
 
     #[tokio::test]
@@ -1399,6 +1828,51 @@ mod tests {
     }
 
     #[test]
+    fn should_round_the_bid_down_and_the_ask_up_to_the_tick() {
+        let (bid, ask) = round_to_tick(dec!(61535.428336123456789), dec!(61560.000000000000001), dec!(0.01));
+        assert_eq!((bid, ask), (dec!(61535.42), dec!(61560.01)));
+        // already on the grid: unchanged
+        assert_eq!(round_to_tick(dec!(2000.10), dec!(2000.30), dec!(0.1)), (dec!(2000.1), dec!(2000.3)));
+        // whole-dollar tick
+        assert_eq!(round_to_tick(dec!(60000.9), dec!(60001.1), dec!(1)), (dec!(60000), dec!(60002)));
+        // a non-positive tick is a no-op
+        assert_eq!(round_to_tick(dec!(1.2345), dec!(1.2355), Decimal::ZERO), (dec!(1.2345), dec!(1.2355)));
+    }
+
+    #[test]
+    fn should_round_the_size_down_to_the_book_lot_step() {
+        let now = Utc::now();
+        let mut b = book(dec!(1999.5), dec!(2000.5), now);
+        b.bids[0].size = dec!(1.2345);
+        assert_eq!(book_lot_step(&b), dec!(0.0001));
+        assert_eq!(round_size_to_step(dec!(0.24999918273645), dec!(0.0001)), dec!(0.2499));
+        // a coarse estimated step would cut >1% (0.25 -> 0 at step 1): left as is
+        assert_eq!(round_size_to_step(dec!(0.25), dec!(1)), dec!(0.25));
+        assert_eq!(round_size_to_step(dec!(0.25), dec!(0.1)), dec!(0.25));
+        assert_eq!(round_size_to_step(dec!(0.5), Decimal::ZERO), dec!(0.5));
+    }
+
+    #[tokio::test]
+    async fn should_send_quote_prices_on_the_book_tick_grid() {
+        let (bus, mut order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg());
+        let now = Utc::now();
+        engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(1800.5), now));
+        let tick = touch_tick(&engine.orderbooks[&Venue::Binance]);
+        let lot = book_lot_step(&engine.orderbooks[&Venue::Binance]);
+        engine.quote_venue(Venue::Binance, now).await;
+        let mut placed = 0;
+        while let Ok(cmd) = order_cmd_rx.try_recv() {
+            if let OrderCmd::Place(p) = cmd {
+                assert_eq!(p.price % tick, Decimal::ZERO, "{} not on the {tick} grid", p.price);
+                assert!(p.size > Decimal::ZERO && p.size <= dec!(1), "size {} vs lot {lot}", p.size);
+                placed += 1;
+            }
+        }
+        assert_eq!(placed, 2);
+    }
+
+    #[test]
     fn clamp_with_margin_keeps_both_sides_a_margin_off_the_opposite_touch() {
         let (bb, ba, tick) = (dec!(1999.5), dec!(2000.5), dec!(0.1));
         // A bid one tick under the ask is within the margin: join the bid instead.
@@ -1651,8 +2125,10 @@ mod tests {
         let mut engine = QuotingEngine::new(bus, cfg()).with_fair_value(settings);
         engine.on_orderbook(book.clone());
         let (bid, ask) = quote_bid_ask(&mut engine, now).await;
-        assert_eq!((bid, ask), (dec!(1998.75), dec!(2000.75)));
-        assert_eq!(ask - bid, dec!(2), "spread unchanged");
+        // raw 1998.75 / 2000.75 on the book's 0.1 grid: bid down, ask up,
+        // centre still the microprice
+        assert_eq!((bid, ask), (dec!(1998.7), dec!(2000.8)));
+        assert_eq!((bid + ask) / dec!(2), dec!(1999.75), "centred on the microprice");
 
         // default (mid) with the same book: centred on 2000
         let (bus, _rx, _p) = Bus::new();
@@ -1847,5 +2323,423 @@ mod tests {
         engine.on_orderbook(touch_book(Venue::Binance, (dec!(1999.5), dec!(5)), (dec!(2000.5), dec!(5)), later));
         engine.refresh_toxicity(later);
         assert_eq!(engine.tox_mults, (Decimal::ONE, Decimal::ONE));
+    }
+
+    // --- S3-E01 event-driven requote ---
+
+    fn event_on(cap: usize) -> EventRequoteSettings {
+        EventRequoteSettings { enabled: true, min_requote_ms: 100, max_orders_per_window: cap, window_ms: 10_000 }
+    }
+
+    fn places(rx: &mut crate::bus::OrderCmdReceiver) -> usize {
+        let mut n = 0;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, OrderCmd::Place(_)) {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    fn ms(t: chrono::DateTime<Utc>, d: i64) -> chrono::DateTime<Utc> {
+        t + chrono::Duration::milliseconds(d)
+    }
+
+    #[tokio::test]
+    async fn e01_book_move_triggers_a_requote_of_that_venue() {
+        let (bus, mut rx, _f) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_event_requote(event_on(45));
+        let t0 = Utc::now();
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), t0));
+        engine.quote_venue(Venue::Binance, t0).await;
+        assert_eq!(places(&mut rx), 2);
+        let mut quote_rx = bus.subscribe_quotes();
+
+        // mid +1: the bid fell 1.0 behind (> 1 bps threshold), so it follows.
+        let t1 = ms(t0, 150);
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2001), t1));
+        engine.on_book_event(Venue::Binance, t1).await;
+        assert!(places(&mut rx) >= 1, "book move must requote at once");
+        assert!(quote_rx.try_recv().expect("quote published").bid > dec!(1999), "bid followed the move");
+    }
+
+    #[tokio::test]
+    async fn e01_no_requote_when_nothing_moved() {
+        let (bus, mut rx, _f) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_event_requote(event_on(45));
+        let t0 = Utc::now();
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), t0));
+        engine.quote_venue(Venue::Binance, t0).await;
+        let _ = places(&mut rx);
+        let mut quote_rx = bus.subscribe_quotes();
+
+        let t1 = ms(t0, 500);
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), t1));
+        engine.on_book_event(Venue::Binance, t1).await;
+        assert_eq!(places(&mut rx), 0);
+        assert!(rx.try_recv().is_err(), "no cancel either");
+        assert!(quote_rx.try_recv().is_err(), "event path publishes only what it sent");
+    }
+
+    #[tokio::test]
+    async fn e01_min_requote_ms_is_respected() {
+        let (bus, mut rx, _f) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_event_requote(event_on(45));
+        let t0 = Utc::now();
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), t0));
+        engine.quote_venue(Venue::Binance, t0).await;
+        let _ = places(&mut rx);
+
+        let t1 = ms(t0, 50); // < 100 ms after the last requote
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2001), t1));
+        engine.on_book_event(Venue::Binance, t1).await;
+        assert_eq!(places(&mut rx), 0, "inside min_requote_ms");
+
+        let t2 = ms(t0, 100);
+        engine.on_book_event(Venue::Binance, t2).await;
+        assert!(places(&mut rx) >= 1, "allowed once min_requote_ms has passed");
+    }
+
+    #[tokio::test]
+    async fn e01_order_budget_is_never_exceeded() {
+        let cap = 12;
+        let (bus, mut rx, _f) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_event_requote(event_on(cap));
+        let t0 = Utc::now();
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), t0));
+        engine.quote_venue(Venue::Binance, t0).await;
+        let mut sent: Vec<i64> = vec![0, 0];
+        let _ = places(&mut rx);
+        // A trending market: +1 every 100 ms for 30 s, a cycle every 500 ms.
+        for step in 1..=300_i64 {
+            let t = ms(t0, step * 100);
+            let mid = dec!(2000) + Decimal::from(step);
+            engine.on_orderbook(orderbook(Venue::Binance, mid, t));
+            engine.on_book_event(Venue::Binance, t).await;
+            if step % 5 == 0 {
+                engine.quote_venue(Venue::Binance, t).await;
+            }
+            for _ in 0..places(&mut rx) {
+                sent.push(step * 100);
+            }
+        }
+        for (i, start) in sent.iter().enumerate() {
+            let in_window = sent[i..].iter().take_while(|t| **t - start < 10_000).count();
+            assert!(in_window <= cap, "{in_window} places in 10 s from {start} ms (cap {cap})");
+        }
+        assert!(engine.budget_skips > 0, "the trend must have hit the budget");
+    }
+
+    #[tokio::test]
+    async fn e01_event_path_leaves_the_reserve_to_the_cycle() {
+        let (bus, mut rx, _f) = Bus::new();
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_event_requote(event_on(6));
+        let t0 = Utc::now();
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), t0));
+        engine.quote_venue(Venue::Binance, t0).await; // 2 of 6 used
+        let _ = places(&mut rx);
+        let t1 = ms(t0, 200);
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2005), t1));
+        engine.on_book_event(Venue::Binance, t1).await;
+        assert_eq!(places(&mut rx), 0, "4 left = the reserve: the event path may not use it");
+        engine.quote_venue(Venue::Binance, t1).await;
+        assert!(places(&mut rx) >= 1, "the cycle may");
+    }
+
+    #[tokio::test]
+    async fn e01_off_by_default_keeps_an_unlimited_budget() {
+        let (bus, _rx, _f) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg());
+        assert!(!engine.event.enabled);
+        assert!(engine.budget.allows(Venue::Binance, 1_000, 0, Utc::now()));
+    }
+
+    /// A clock frozen at a fixed time (S3-B01 tests).
+    struct FixedClock(DateTime<Utc>);
+
+    impl crate::clock::Clock for FixedClock {
+        fn now(&self) -> DateTime<Utc> {
+            self.0
+        }
+    }
+
+    fn sim_t0() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-11-26T10:00:00Z").unwrap().with_timezone(&Utc)
+    }
+
+    #[tokio::test]
+    async fn should_quote_on_injected_time_when_clock_is_simulated() {
+        // A book from a day ago is stale on the wall clock but fresh at the
+        // injected time: the cycle must judge staleness on the injected clock.
+        let (bus, mut rx, _f) = Bus::new();
+        let clock: crate::clock::SharedClock = std::sync::Arc::new(FixedClock(ms(sim_t0(), 100)));
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_clock(clock);
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), sim_t0()));
+        engine.run_cycle().await;
+        assert_eq!(places(&mut rx), 2, "fresh at the injected time: both sides posted");
+        assert_eq!(engine.resting[&Venue::Binance].placed_at, ms(sim_t0(), 100));
+    }
+
+    #[tokio::test]
+    async fn should_cancel_on_injected_time_when_book_is_old_there() {
+        let (bus, mut rx, _f) = Bus::new();
+        let clock: crate::clock::SharedClock = std::sync::Arc::new(FixedClock(ms(sim_t0(), 600)));
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_clock(clock);
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000), sim_t0()));
+        engine.run_cycle().await;
+        assert_eq!(places(&mut rx), 0, "600 ms old at the injected time: stale");
+    }
+
+    #[test]
+    fn should_default_to_the_wall_clock_when_no_clock_injected() {
+        let (bus, _rx, _f) = Bus::new();
+        let engine = QuotingEngine::new(bus, cfg());
+        let drift = (engine.clock.now() - Utc::now()).num_milliseconds().abs();
+        assert!(drift < 1_000, "live default must read Utc::now()");
+    }
+
+    // --- S3-E03 lead fair value / S3-E02 lead-move side pull ---
+
+    fn lead_fv() -> LeadSettings {
+        LeadSettings { fair_value: true, ..LeadSettings::default() }
+    }
+
+    fn lead_pull_on() -> LeadSettings {
+        LeadSettings {
+            pull: super::super::lead::LeadPullSettings { enabled: true, ..Default::default() },
+            ..LeadSettings::default()
+        }
+    }
+
+    /// `(bid, ask)` quoted for `venue` (the quote is published on every cycle path).
+    async fn quote_of(engine: &mut QuotingEngine, venue: Venue, now: DateTime<Utc>) -> (Decimal, Decimal) {
+        let mut rx = engine.bus.subscribe_quotes();
+        engine.quote_venue(venue, now).await;
+        let q = rx.try_recv().expect("quote sent");
+        (q.bid, q.ask)
+    }
+
+    fn cmds(rx: &mut crate::bus::OrderCmdReceiver) -> Vec<OrderCmd> {
+        let mut v = Vec::new();
+        while let Ok(c) = rx.try_recv() {
+            v.push(c);
+        }
+        v
+    }
+
+    fn placed(cmds: &[OrderCmd], venue: Venue, side: Side) -> bool {
+        cmds.iter().any(|c| matches!(c, OrderCmd::Place(p) if p.venue == venue && p.side == side))
+    }
+
+    fn cancelled(cmds: &[OrderCmd], venue: Venue) -> bool {
+        cmds.iter().any(|c| matches!(c, OrderCmd::CancelAllVenue(v) if *v == venue))
+    }
+
+    /// Books: Binance `lead`, Coinbase `cb`, both stamped `ts`.
+    fn feed(engine: &mut QuotingEngine, lead: Decimal, cb: Decimal, ts: DateTime<Utc>) {
+        engine.on_orderbook(orderbook(Venue::Binance, lead, ts));
+        engine.on_orderbook(orderbook(Venue::Coinbase, cb, ts));
+    }
+
+    #[tokio::test]
+    async fn e03_lagging_venue_is_centred_on_binance_plus_basis() {
+        let t0 = Utc::now();
+        let (bus, _rx, _f) = Bus::new();
+        let mut lead = QuotingEngine::new(bus, cfg()).with_lead(lead_fv());
+        let (bus, _rx2, _f2) = Bus::new();
+        let mut own = QuotingEngine::new(bus, cfg());
+        // Coinbase trades 1 (5 bps) under Binance: the basis settles at -5 bps.
+        for e in [&mut lead, &mut own] {
+            feed(e, dec!(2000), dec!(1999), t0);
+        }
+        assert!((lead.lead.basis.bps(Venue::Coinbase).unwrap() + 5.0).abs() < 1e-6);
+        // Binance drops to 1998, Coinbase has not moved yet.
+        let t1 = ms(t0, 100);
+        lead.on_orderbook(orderbook(Venue::Binance, dec!(1998), t1));
+        own.on_orderbook(orderbook(Venue::Binance, dec!(1998), t1));
+        let (lead_bid, _) = quote_of(&mut lead, Venue::Coinbase, t1).await;
+        let (own_bid, _) = quote_of(&mut own, Venue::Coinbase, t1).await;
+        // own mid 1999 -> bid 1998; lead centre ~1997.0 -> bid ~1996
+        assert!(own_bid >= dec!(1997.9), "{own_bid}");
+        assert!(lead_bid <= dec!(1996.1), "{lead_bid}");
+    }
+
+    #[tokio::test]
+    async fn e03_stale_lead_falls_back_to_the_venue_mid() {
+        let t0 = Utc::now();
+        let (bus, _rx, _f) = Bus::new();
+        let mut lead = QuotingEngine::new(bus, cfg()).with_lead(lead_fv());
+        let (bus, _rx2, _f2) = Bus::new();
+        let mut own = QuotingEngine::new(bus, cfg());
+        feed(&mut lead, dec!(2000), dec!(1999), t0);
+        feed(&mut own, dec!(2000), dec!(1999), t0);
+        // Only Coinbase keeps updating; the Binance book is 800 ms old (> 500 ms).
+        let t1 = ms(t0, 800);
+        lead.on_orderbook(orderbook(Venue::Coinbase, dec!(1999), t1));
+        own.on_orderbook(orderbook(Venue::Coinbase, dec!(1999), t1));
+        assert_eq!(quote_of(&mut lead, Venue::Coinbase, t1).await, quote_of(&mut own, Venue::Coinbase, t1).await);
+    }
+
+    #[tokio::test]
+    async fn e03_binance_quotes_are_unchanged() {
+        let t0 = Utc::now();
+        let (bus, _rx, _f) = Bus::new();
+        let mut lead = QuotingEngine::new(bus, cfg()).with_lead(lead_fv());
+        let (bus, _rx2, _f2) = Bus::new();
+        let mut own = QuotingEngine::new(bus, cfg());
+        feed(&mut lead, dec!(2000), dec!(1990), t0);
+        feed(&mut own, dec!(2000), dec!(1990), t0);
+        assert_eq!(quote_of(&mut lead, Venue::Binance, t0).await, quote_of(&mut own, Venue::Binance, t0).await);
+    }
+
+    #[tokio::test]
+    async fn e03_off_leaves_the_lagging_venue_on_its_own_mid() {
+        let t0 = Utc::now();
+        let (bus, _rx, _f) = Bus::new();
+        let mut off = QuotingEngine::new(bus, cfg()).with_lead(LeadSettings::default());
+        let (bus, _rx2, _f2) = Bus::new();
+        let mut own = QuotingEngine::new(bus, cfg());
+        feed(&mut off, dec!(1990), dec!(2000), t0);
+        feed(&mut own, dec!(1990), dec!(2000), t0);
+        assert_eq!(quote_of(&mut off, Venue::Coinbase, t0).await, quote_of(&mut own, Venue::Coinbase, t0).await);
+        assert_eq!(off.lead.basis.bps(Venue::Coinbase), None, "nothing is tracked while off");
+    }
+
+    /// Binance + Coinbase + Kraken quoted at 2000, then Binance +4 bps at t0+100 ms.
+    async fn pull_setup(engine: &mut QuotingEngine, rx: &mut crate::bus::OrderCmdReceiver, t0: DateTime<Utc>) {
+        engine.on_orderbook(orderbook(Venue::Kraken, dec!(2000), t0));
+        feed(engine, dec!(2000), dec!(2000), t0);
+        for v in Venue::ALL {
+            engine.quote_venue(v, t0).await;
+        }
+        let _ = cmds(rx);
+    }
+
+    #[tokio::test]
+    async fn e02_up_move_pulls_the_asks_of_the_lagging_venues_only() {
+        let t0 = Utc::now();
+        let (bus, mut rx, _f) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg()).with_lead(lead_pull_on());
+        pull_setup(&mut engine, &mut rx, t0).await;
+
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000.8), ms(t0, 100)));
+        engine.flush_pulls().await;
+        let c = cmds(&mut rx);
+        for v in [Venue::Coinbase, Venue::Kraken] {
+            assert!(cancelled(&c, v), "{v:?} cancelled at once");
+            assert!(placed(&c, v, Side::Buy), "{v:?} bid kept");
+            assert!(!placed(&c, v, Side::Sell), "{v:?} ask pulled");
+        }
+        assert!(!cancelled(&c, Venue::Binance) && !placed(&c, Venue::Binance, Side::Sell), "Binance unaffected");
+        assert_eq!(engine.resting[&Venue::Coinbase].ask, None);
+        assert!(engine.resting[&Venue::Coinbase].bid.is_some());
+
+        // while the venue lags the cycle keeps the ask off and leaves the bid alone
+        let t1 = ms(t0, 400);
+        feed(&mut engine, dec!(2000.8), dec!(2000), t1);
+        engine.quote_venue(Venue::Coinbase, t1).await;
+        assert!(cmds(&mut rx).is_empty(), "no ask re-posted, bid not touched");
+    }
+
+    #[tokio::test]
+    async fn e02_down_move_pulls_the_bids() {
+        let t0 = Utc::now();
+        let (bus, mut rx, _f) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg()).with_lead(lead_pull_on());
+        pull_setup(&mut engine, &mut rx, t0).await;
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(1999.2), ms(t0, 100)));
+        engine.flush_pulls().await;
+        let c = cmds(&mut rx);
+        assert!(cancelled(&c, Venue::Coinbase) && placed(&c, Venue::Coinbase, Side::Sell));
+        assert!(!placed(&c, Venue::Coinbase, Side::Buy));
+        assert_eq!(engine.resting[&Venue::Coinbase].bid, None);
+    }
+
+    #[tokio::test]
+    async fn e02_side_is_restored_when_the_venue_catches_up() {
+        let t0 = Utc::now();
+        let (bus, mut rx, _f) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg()).with_lead(lead_pull_on());
+        pull_setup(&mut engine, &mut rx, t0).await;
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000.8), ms(t0, 100)));
+        engine.flush_pulls().await;
+        let _ = cmds(&mut rx);
+
+        // Coinbase follows to 2000.8: caught up, the ask comes back
+        let t1 = ms(t0, 300);
+        feed(&mut engine, dec!(2000.8), dec!(2000.8), t1);
+        engine.quote_venue(Venue::Coinbase, t1).await;
+        let c = cmds(&mut rx);
+        assert!(placed(&c, Venue::Coinbase, Side::Sell), "ask restored");
+        assert!(engine.lead.pull.get(Venue::Coinbase).is_none(), "pull ended on catch-up");
+    }
+
+    #[tokio::test]
+    async fn e02_side_is_restored_after_pull_max_ms_even_without_catch_up() {
+        let t0 = Utc::now();
+        let (bus, mut rx, _f) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg()).with_lead(lead_pull_on());
+        pull_setup(&mut engine, &mut rx, t0).await;
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000.8), ms(t0, 100)));
+        engine.flush_pulls().await;
+        let _ = cmds(&mut rx);
+
+        // 2.2 s later Coinbase still sits at 2000: held side comes back anyway
+        let t1 = ms(t0, 2_300);
+        feed(&mut engine, dec!(2000.8), dec!(2000), t1);
+        assert_eq!(engine.lead.pull.get(Venue::Coinbase).map(|p| p.0), Some(Side::Sell));
+        engine.quote_venue(Venue::Coinbase, t1).await;
+        let c = cmds(&mut rx);
+        assert!(placed(&c, Venue::Coinbase, Side::Sell), "ask restored after pull_max_ms");
+        assert_eq!(engine.lead.pull.get(Venue::Coinbase), None);
+    }
+
+    #[tokio::test]
+    async fn e02_a_reversal_pulls_the_other_side_and_never_both() {
+        let t0 = Utc::now();
+        let (bus, mut rx, _f) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg()).with_lead(lead_pull_on());
+        pull_setup(&mut engine, &mut rx, t0).await;
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000.8), ms(t0, 100)));
+        engine.flush_pulls().await;
+        let _ = cmds(&mut rx);
+
+        // Binance falls back 6 bps within the window: bids are pulled, the ask returns
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(1999.6), ms(t0, 300)));
+        engine.flush_pulls().await;
+        let c = cmds(&mut rx);
+        assert!(placed(&c, Venue::Coinbase, Side::Sell), "ask back");
+        assert!(!placed(&c, Venue::Coinbase, Side::Buy), "bid pulled");
+        let r = engine.resting[&Venue::Coinbase];
+        assert!(r.ask.is_some() && r.bid.is_none(), "exactly one side off");
+        assert_eq!(engine.lead.pull.get(Venue::Coinbase).map(|p| p.0), Some(Side::Buy));
+    }
+
+    #[tokio::test]
+    async fn e02_stale_lead_releases_the_pull() {
+        let t0 = Utc::now();
+        let (bus, mut rx, _f) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg()).with_lead(lead_pull_on());
+        pull_setup(&mut engine, &mut rx, t0).await;
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2000.8), ms(t0, 100)));
+        engine.flush_pulls().await;
+        let _ = cmds(&mut rx);
+        // Coinbase alone updates 700 ms later: the Binance book is stale, the pull ends
+        let t1 = ms(t0, 800);
+        engine.on_orderbook(orderbook(Venue::Coinbase, dec!(2000), t1));
+        engine.quote_venue(Venue::Coinbase, t1).await;
+        assert!(placed(&cmds(&mut rx), Venue::Coinbase, Side::Sell));
+    }
+
+    #[tokio::test]
+    async fn e02_off_by_default_nothing_is_pulled() {
+        let t0 = Utc::now();
+        let (bus, mut rx, _f) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg());
+        pull_setup(&mut engine, &mut rx, t0).await;
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2010), ms(t0, 100)));
+        engine.flush_pulls().await;
+        assert!(cmds(&mut rx).is_empty());
+        assert!(engine.lead.new_pulls.is_empty());
     }
 }

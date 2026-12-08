@@ -1,21 +1,21 @@
-<p align="center"><img src="docs/img/social-preview.png" alt="MM Bot: paper market maker with a live trading terminal" width="900"></p>
+<p align="center"><img src="docs/img/social-preview.png" alt="MarketMaking: market-data terminal and paper execution" width="900"></p>
 
-<h1 align="center">MM Bot</h1>
-<p align="center"><b>A crypto market-making engine (paper trading) with a live trading terminal.</b><br>
-Quotes ETH/USDT and BTC/USDT against live Binance, Coinbase and Kraken data, fills simulated orders against the real trade tape, and streams quotes, fills, P&amp;L and risk to a Next.js dashboard.</p>
+<h1 align="center">MarketMaking</h1>
+<p align="center"><b>Real-time market-data terminal and paper execution engine</b><br>
+Inspect order flow, simulate fills, and replay the events behind each trade.</p>
 
 <p align="center">
   <a href="#screenshots"><b>Screenshots</b></a> &nbsp;&middot;&nbsp;
   <a href="#quickstart">Quickstart</a> &nbsp;&middot;&nbsp;
   <a href="docs/RUNBOOK.md">Docs</a> &nbsp;&middot;&nbsp;
-  <a href="#paper-simplifications">Paper simplifications</a> &nbsp;&middot;&nbsp;
+  <a href="llms.txt">API reference</a> &nbsp;&middot;&nbsp;
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 <p align="center">
   <a href="https://github.com/imnotkeril/MarketMaking/actions/workflows/ci.yml"><img src="https://github.com/imnotkeril/MarketMaking/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/version-0.2.0-blue" alt="version 0.2.0">
-  <img src="https://img.shields.io/badge/tests-377%20passing-brightgreen" alt="377 tests">
+  <img src="https://img.shields.io/badge/release-v0.3.0-blue" alt="Release v0.3.0">
+  <img src="https://img.shields.io/badge/tests-852%20passing-brightgreen" alt="852 Rust tests passing locally">
   <img src="https://img.shields.io/badge/License-MIT-yellow" alt="License: MIT">
   <img src="https://img.shields.io/badge/Rust-stable-orange?logo=rust&logoColor=white" alt="Rust">
   <img src="https://img.shields.io/badge/Next.js-14-black?logo=nextdotjs&logoColor=white" alt="Next.js 14">
@@ -23,34 +23,21 @@ Quotes ETH/USDT and BTC/USDT against live Binance, Coinbase and Kraken data, fil
 </p>
 
 <p align="center">
-  <a href="#screenshots"><img src="docs/img/live-eth.png" alt="Live view: print chart with our quotes and fills, order book heatmap, indicators and tape for ETH/USDT" width="900"></a>
+  <a href="#screenshots"><img src="docs/img/terminal.png" alt="Paper trading workspace with linked charts, market depth, trade tape and footprint" width="900"></a>
 </p>
 
-> **Paper only. Paper-ready, not live-ready.** `execution.mode: "paper"` is the default and the
-> only mode this repo runs. No exchange keys are needed or used. Live trading is gated behind a
-> separate build feature and a checklist (`LIVE_TRADING.md`, historical); do not enable it. Read
-> [Paper simplifications](#paper-simplifications) before reading any P&L number: paper fills are optimistic.
+> Runs locally against public market data. Orders are simulated. The fill model assumes front-of-queue execution, so displayed performance can overstate achievable fills and returns.
+
+## Try it
+
+Start with the [local quickstart](#quickstart), then open [the terminal](http://localhost:3300/terminal). Inspect market depth, recent trades and footprint bars. Open Replay to explore a recorded paper session.
 
 ## Highlights
-- **Real market data, simulated fills.** Public WebSocket feeds from three venues; a resting paper order fills only when a real trade prints through its price.
-- **Signals and regimes.** Order-flow imbalance, cumulative delta, momentum and volatility feed a regime classifier that scales quote spread and cadence.
-- **Risk first.** Inventory and price-collar limits, daily-loss and drawdown kills, stale-data and clock-drift guards, and a persistent PIN-gated KILL that survives a restart.
-- **One terminal, eight pages.** Live, Analytics, Microstructure, P&amp;L, Replay, Health, Audit and Config over a msgpack WebSocket, one bot per pair.
-- **Operable.** Runbook, kill-path drills, Prometheus and Grafana, TimescaleDB history.
 
-## Paper simplifications
-
-Read this before reading any number the dashboard shows.
-
-- **No queue position.** The paper venue fills a resting order as soon as one real trade prints through its price,
-  as if it were first in the queue, with no market impact. Fills, fill rate, spread capture and P&L are
-  **optimistic** by an unmeasured amount. They are not evidence of a profitable strategy.
-- **No testnet run and no live venue call** was ever made. Live order code exists behind the `live` feature but has
-  never run against a venue (unknown outcomes, rate limits, signing, cancel-on-disconnect untested).
-- **Live gates are not passed.** No 14-day paper stage, no backtest-live parity report (G11), no live rollout stages.
-  The project is **paper-ready, not live-ready**; live needs the owner's explicit yes per stage.
-- No outbound alerts (Telegram/email) and no outside heartbeat: a halt shows on the dashboard and in logs only.
-- Local dev credentials may still be active on the owner's machine (see RUNBOOK "Paper limits").
+- **Market data through execution.** Public WebSockets from Binance, Coinbase and Kraken drive market-making engines for ETH/USDT and BTC/USDT.
+- **Order-flow workspace.** Depth ladder, trade tape, footprint, volume profile and cumulative delta alongside linked charts.
+- **Playback and attribution.** Inspect simulated fills, post-fill markouts, and P&L components such as spread, fees and adverse selection.
+- **Risk and recovery.** Inventory limits and stale-data guards protect the paper engine. A persistent kill state survives service restarts.
 
 ## Architecture
 ```mermaid
@@ -61,34 +48,59 @@ flowchart LR
   B --> A["dashboard_api<br/>REST + msgpack WS"]
   A --> D["Next.js terminal<br/>:3300"]
   B --> M["Prometheus / Grafana"]
+  V --> R["Market-data recorder"] --> T
+  T --> A
 ```
 One bot process per pair (`bot` for ETH/USDT, `bot-btc` for BTC/USDT) serves its own API; both share one TimescaleDB and every row carries its `symbol`. Full detail: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ## Screenshots
-All shots are 1600x900, taken headless from a local Docker run against live public feeds (paper mode, ETH/USDT unless noted). Net P&amp;L is negative in these shots: the numbers include adverse selection and are not evidence of a profitable strategy.
+
+Captured at 1920×1080 on December 8, 2026 from the local Docker stack. Market feeds are public. Orders and balances are simulated.
 
 | | |
 |---|---|
-| ![Live view for ETH/USDT: print chart with quotes and fills, orderbook heatmap, indicators, tape](docs/img/live-eth.png) | ![Live view for BTC/USDT with its own quotes, heatmap and tape](docs/img/live-btc.png) |
-| **Live (ETH/USDT).** Print chart with our quotes and fills, heatmap, indicators, tape. | **Live (BTC/USDT).** Second bot instance, same terminal, pair switch in the top bar. |
-| ![Microstructure page: markout curve, adverse share vs goal, autocorrelation, cross-venue divergence](docs/img/microstructure.png) | ![P&L page: waterfall of gross spread, fees, inventory and adverse selection](docs/img/pnl.png) |
-| **Microstructure.** Markout curve by venue, adverse share vs goal, autocorrelation, cross-venue divergence. | **P&amp;L.** Waterfall splits net P&amp;L into edge, adverse selection, inventory and fees. |
-| ![Replay page: session cumulative delta with fills and a playback bar](docs/img/replay.png) | ![Health page: component status, venue latency, data quality, resource usage](docs/img/health.png) |
-| **Replay.** Step through a session with signals and fills. | **Health.** Component status, venue latency, data gaps, CPU and memory. |
-| ![Analytics page: fills, win rate, profit factor, P&L by hour, rolling Sharpe](docs/img/analytics.png) | |
-| **Analytics.** Session KPIs, P&amp;L by hour, rolling Sharpe, venue performance. | |
+| ![Trading workspace: Linked charts, market depth, trade tape and footprint.](docs/img/terminal.png) | ![Market maker: ETH/USDT paper execution, inventory and venue activity.](docs/img/live-eth.png) |
+| **Trading workspace.** Linked charts, market depth, trade tape and footprint. | **Market maker.** ETH/USDT paper execution, inventory and venue activity. |
+| ![Microstructure: Order flow, venue divergence and post-fill markouts.](docs/img/microstructure.png) | ![P&L attribution: Spread, inventory, adverse selection and fees.](docs/img/pnl.png) |
+| **Microstructure.** Order flow, venue divergence and post-fill markouts. | **P&L attribution.** Spread, inventory, adverse selection and fees. |
+| ![Session replay: Review a recorded session with signals and simulated fills.](docs/img/replay.png) | ![Session analytics: Paper performance, fills and risk over time.](docs/img/analytics.png) |
+| **Session replay.** Review a recorded session with signals and simulated fills. | **Session analytics.** Paper performance, fills and risk over time. |
+| ![Perpetual screener: Ranked instruments, volume and market activity.](docs/img/screener.png) | ![Cross-venue monitor: Basis, funding and paper activity across venues.](docs/img/arbitrage.png) |
+| **Perpetual screener.** Ranked instruments, volume and market activity. | **Cross-venue monitor.** Basis, funding and paper activity across venues. |
+| ![Market-data recorder: Recorder status, stream coverage and instrument catalog.](docs/img/data.png) | ![Prediction markets: Market quotes and paper fills.](docs/img/polymarket.png) |
+| **Market-data recorder.** Recorder status, stream coverage and instrument catalog. | **Prediction markets.** Market quotes and paper fills. |
+| ![Trade journal: Closed paper trades, fees, P&L and excursion metrics.](docs/img/journal.png) | ![Order-event audit: Recorded events across the paper order lifecycle.](docs/img/audit.png) |
+| **Trade journal.** Closed paper trades, fees, P&L and excursion metrics. | **Order-event audit.** Recorded events across the paper order lifecycle. |
+| ![BTC market maker: The independent BTC/USDT paper engine and its venue feeds.](docs/img/live-btc.png) | ![Strategy research: Recorded-data experiments and execution diagnostics.](docs/img/research.png) |
+| **BTC market maker.** The independent BTC/USDT paper engine and its venue feeds. | **Strategy research.** Recorded-data experiments and execution diagnostics. |
+
+### Feature details
+
+The focused Order Flow views use a custom workspace layout. The market data and recorded results come from the same local paper stack.
+
+| | |
+|---|---|
+| ![Footprint and depth: Bid × ask cells, volume profile, cumulative delta, open interest and order-book depth.](docs/img/terminal-footprint.png) | ![Cluster search: Find unusually large recorded bars by volume or absolute delta and inspect matching prices.](docs/img/terminal-clusters.png) |
+| **Footprint and depth.** Bid × ask cells, volume profile, cumulative delta, open interest and order-book depth. | **Cluster search.** Find unusually large recorded bars by volume or absolute delta and inspect matching prices. |
+| ![Position sizing and tape filters: The calculator shows size, stop loss and reward-to-risk while the tape filters small prints.](docs/img/terminal-position-sizing.png) | ![Trade review: Inspect an individual paper round trip, its note editor and grouped session results.](docs/img/journal-review.png) |
+| **Position sizing and tape filters.** The calculator shows size, stop loss and reward-to-risk while the tape filters small prints. | **Trade review.** Inspect an individual paper round trip, its note editor and grouped session results. |
+| ![Maker fee-tier matrix: Compare passive quoting results by instrument, maker fee and execution assumption.](docs/img/research-fee-matrix.png) | ![System health: Inspect component status, feed quality and resource usage.](docs/img/health.png) |
+| **Maker fee-tier matrix.** Compare passive quoting results by instrument, maker fee and execution assumption. | **System health.** Inspect component status, feed quality and resource usage. |
 
 ## Quickstart
 
 Requires Docker with Compose v2 (Windows 11, macOS or Linux). Building the images compiles the Rust workspace and the dashboard (several minutes the first time). Running `hash_password` below also needs a Rust toolchain (`rust-toolchain.toml`).
 
+1. Copy `.env.example` to `.env`. Set a unique `JWT_SECRET`, `CONTROL_PIN` and the three service passwords.
+2. Generate the dashboard password hash with the command below and set `AUTH_PASSWORD_HASH` in `.env`. Wrap the hash in single quotes so Compose preserves the dollar signs.
+3. Validate the configuration, start the stack and check the services.
+
 ```bash
-cp .env.example .env          # then fill AUTH_PASSWORD_HASH, JWT_SECRET, CONTROL_PIN,
-                              # POSTGRES_PASSWORD, REDIS_PASSWORD, GRAFANA_PASSWORD (openssl rand -hex 24)
+docker compose config --quiet
 docker compose up -d --build
-docker compose ps                       # all services Up, timescaledb healthy
-curl -s localhost:8080/api/health       # ETH bot: "status":"ok","halted":false
-curl -s localhost:8081/api/health       # BTC bot
+docker compose ps
+curl -fsS http://localhost:8080/api/health
+curl -fsS http://localhost:8081/api/health
 ```
 
 Then open http://localhost:3300 and log in with the password you hashed. Day-to-day operation (start/stop,
@@ -104,25 +116,17 @@ kill, clear-kill, restart behaviour, password rotation): [`docs/RUNBOOK.md`](doc
 | Prometheus / Grafana | http://localhost:9090 · http://localhost:3001 |
 
 **Credentials.** Every host port is published on `127.0.0.1` only. Compose has no
-default infra passwords: `POSTGRES_PASSWORD`, `REDIS_PASSWORD` and `GRAFANA_PASSWORD` must be set
-in `.env` or `docker compose` refuses to start. Postgres and Grafana apply their password only on
-first init of an empty volume, so on an existing stack change it in place and keep `.env` in step:
-
-```bash
-docker compose exec -T -e NEWPW="<new>" timescaledb sh -c \
-  'echo "ALTER USER :\"u\" PASSWORD :'"'"'pw'"'"';" | psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v u="$POSTGRES_USER" -v pw="$NEWPW"'
-docker compose exec -T -e NEWGF="<new>" grafana sh -c 'grafana cli admin reset-admin-password "$NEWGF"'
-```
+default infrastructure passwords. Set `POSTGRES_PASSWORD`, `REDIS_PASSWORD` and `GRAFANA_PASSWORD` before starting Compose. Use the [runbook](docs/RUNBOOK.md) to rotate credentials on an existing stack.
 
 The bot refuses to boot with a weak `JWT_SECRET` (under 32 bytes or a known dev value) or
 `CONTROL_PIN` (under 6 characters, one repeated character, trivial sequence). `MM_DEV_INSECURE=1` in `.env`
 overrides that check for **local paper development only** (loud WARN, rejected with `execution.mode: live`);
 remove it, and use a real password, PIN and secret, before anyone else can reach the stack.
 
-Dashboard password: generate the argon2 hash for `.env` (wrap the result in single quotes in `.env`) with
+Set the shell variable `MM_DASHBOARD_PASSWORD` to your chosen password, then generate its Argon2 hash:
 
 ```bash
-cargo run -p bot_core --bin hash_password -- <your-password>
+cargo run -p bot_core --bin hash_password -- "$MM_DASHBOARD_PASSWORD"
 ```
 
 PAUSE / UNPAUSE / KILL / Clear kill in the top bar ask for `CONTROL_PIN`. KILL cancels all
@@ -140,7 +144,7 @@ docker compose up -d --build --no-deps dashboard
 
 ## Testing
 
-Last full run: `cargo test --workspace` 377 passed, clippy `-D warnings` clean, dashboard `tsc` / `next lint` / `next build` clean (see [`docs/QA.md`](docs/QA.md)). CI runs the same commands (`.github/workflows/ci.yml`).
+On December 8, `cargo test --workspace --locked` passed 852 tests locally. See the [CI workflow](.github/workflows/ci.yml) for automated checks.
 
 ```bash
 # Rust workspace
@@ -163,15 +167,14 @@ The WS message contract lives in two places that must stay in sync:
 
 ## Environment variables
 
-Names only, all in `.env.example` (values live in your git-ignored `.env`):
-`DATABASE_URL`, `REDIS_URL`, `AUTH_PASSWORD_HASH`, `JWT_SECRET`, `CONTROL_PIN`, `MM_DEV_INSECURE`,
-`BINANCE_API_KEY`, `BINANCE_API_SECRET`, `COINBASE_API_KEY`, `COINBASE_API_SECRET`, `COINBASE_API_PASSPHRASE`,
-`KRAKEN_API_KEY`, `KRAKEN_API_SECRET` (live only, leave unset), `CONFIG_PATH`, `RUST_LOG`, `POSTGRES_USER`,
-`POSTGRES_PASSWORD`, `GRAFANA_PASSWORD`, `REDIS_PASSWORD`, `POSTGRES_DB`.
+| Variables | Purpose |
+|---|---|
+| `AUTH_PASSWORD_HASH`, `JWT_SECRET`, `CONTROL_PIN` | Dashboard sign-in, session signing and protected controls |
+| `POSTGRES_USER`, `POSTGRES_DB`, `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `GRAFANA_PASSWORD` | Local service configuration |
+| `DATABASE_URL`, `REDIS_URL`, `RUST_LOG` | Connection and logging settings |
+| `MM_DASHBOARD_PORT`, `MM_TSDB_PORT`, `MM_REDIS_PORT` | Optional Compose host-port overrides |
 
-Optional overrides read by Compose or the bot that are not listed in `.env.example` (see `docs/RUNBOOK.md`):
-host ports via `MM_TSDB_PORT`, `MM_REDIS_PORT`, `MM_DASHBOARD_PORT`; `MM_SYMBOL` (set by compose for `bot-btc`);
-`MM_MAX_CLOCK_DRIFT_MS` (default 30000; compose does not pass it through).
+Copy the [environment example](.env.example) and keep the resulting `.env` local.
 
 ## Configuration
 
@@ -192,19 +195,21 @@ our ask), at our quoted price, with the configured maker fee. It assumes we are
 always at the front of the queue — an optimistic simplification, documented in
 `config/config.yaml`.
 
-## What it does
+## Paper trading limits
 
-| Part | Path | What it does |
-|---|---|---|
-| `shared_core` | `crates/shared_core` | Types, venue clients (WS market data), paper venue with the fill model |
-| `bot_core` | `crates/bot_core` | Signals (OFI, cumulative delta, momentum, vol), regime classifier, quoting engine, risk manager + kill switch, TimescaleDB persistence, restart restore. Binary `mm_bot` |
-| `dashboard_api` | `crates/dashboard_api` | Axum REST + msgpack WebSocket served from the bot process (JWT auth, PIN-gated controls) |
-| `dashboard` | `dashboard/` | Next.js 14 terminal: Live (print chart, heatmap, tape, P&L, inventory, quotes, regime…), Analytics, Microstructure, P&L, Replay, Health, Audit, Config |
-| migrations | `migrations/` | TimescaleDB schema (applied by the bot on start) |
-| config | `config/config.yaml` | Strategy, risk limits, paper fees/latency, venues |
+The paper fill model assumes front-of-queue execution and omits market impact. Live exchange execution has not been validated. The paper stack uses public market data and requires no exchange credentials.
 
-One bot instance per pair (`bot` → ETH/USDT on :8080, `bot-btc` → BTC/USDT on :8081);
-both share one TimescaleDB, every row carries its `symbol`.
+## Features by workflow
+
+| Workflow | Capabilities |
+|---|---|
+| **Configure the workspace** | Drag and resize widgets, save layouts, link chart symbols, and remap paper-order hotkeys. |
+| **Read order flow** | DOM ladder, depth density and iceberg indications, trade tape with aggregation and size filters, footprint, volume profile, cumulative volume delta, open interest and historical cluster search. |
+| **Plan and manage paper orders** | Position sizing from entry, stop and target, order presets, positions, order log and fills, daily loss and profit locks. |
+| **Inspect market making** | ETH/USDT and BTC/USDT engines, simulated fills, session replay, P&L attribution, inventory and post-fill markouts. |
+| **Review trades** | Round trips, fees, maximum favorable and adverse excursions, tags and notes, grouped results by setup and time, CSV export. |
+| **Compare markets and run research** | Perpetual screener, basis and funding monitor, Polymarket paper simulation, signal diagnostics, fill-model comparisons and maker fee-tier matrix. |
+| **Monitor operations** | Recorder coverage, instrument catalog, service health, audit events and persistent paper risk controls. |
 
 ## Docs
 
@@ -230,6 +235,10 @@ config/               config.yaml
 docs/                 spec, architecture, runbook, QA, release, screenshots
 python/               regime model training (optional)
 ```
+
+## Deployment
+
+Run locally with Docker Compose. TimescaleDB and Redis persist data in Docker volumes. See the [runbook](docs/RUNBOOK.md) for startup, backups and recovery.
 
 ## Security
 Paper only, no exchange keys, all host ports bound to `127.0.0.1`, no secrets in the repo (`.env` is git-ignored, `.env.example` lists names). The bot refuses to boot with a weak secret or PIN. Policy and reporting: [`SECURITY.md`](SECURITY.md).

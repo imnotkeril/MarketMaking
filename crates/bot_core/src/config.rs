@@ -10,6 +10,7 @@ use config::{Config, Environment, File};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use shared_core::types::{BotError, Venue};
+use shared_core::venues::{FeeConfig, FillModel, LatencyConfig};
 
 /// Default path to the YAML config file, relative to the process working
 /// directory (overridable via `CONFIG_PATH`).
@@ -98,6 +99,14 @@ pub struct RegimeConfig {
     /// is used; otherwise the rule-based fallback (§5.3). Defaults to `None`.
     #[serde(default)]
     pub model_path: Option<String>,
+    /// Consecutive classifier ticks (1 s each) a new regime must hold before
+    /// it is published; CHAOTIC escalation is immediate. 0/1 = off.
+    #[serde(default = "default_regime_confirm_ticks")]
+    pub confirm_ticks: u32,
+}
+
+fn default_regime_confirm_ticks() -> u32 {
+    5
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -139,6 +148,93 @@ pub struct QuotingConfig {
     /// Toxicity-adaptive spread (S2-T02); default off.
     #[serde(default)]
     pub toxicity: ToxicityConfig,
+    /// Inventory age limit (T-09): seconds a position of at least
+    /// `inventory_age_min_frac` x max position may stay on one side before
+    /// its reducing side joins the touch. 0 = off (0..=86400).
+    #[serde(default)]
+    pub inventory_age_secs: u64,
+    /// Share of the max position (0, 1] above which the age clock runs.
+    #[serde(default = "default_inventory_age_min_frac")]
+    pub inventory_age_min_frac: Decimal,
+    /// Per-venue economics (T-06): extra distance in bps added to each side
+    /// on that venue (maker fee + measured adverse). Not scaled by the
+    /// regime multiplier. 0..=20 each; default 0.
+    #[serde(default)]
+    pub venue_spread_offset_bps: VenueSpreadOffsets,
+    /// Event-driven requote (S3-E01): a venue's book update re-runs the
+    /// requote decision for that venue at once, instead of waiting for the
+    /// next cycle. The cycle stays as the fallback (refresh, max life, stale).
+    #[serde(default)]
+    pub event_driven: bool,
+    /// Min time between two requotes of one venue on the event path, ms
+    /// (10..=10000). The order-rate cap (`risk.max_orders_per_window`) is
+    /// enforced on top of it.
+    #[serde(default = "default_min_requote_ms")]
+    pub min_requote_ms: u64,
+    /// Lead-venue fair value (S3-E03): Coinbase and Kraken are quoted around
+    /// `binance_mid + basis(venue)` instead of their own (lagging) mid. The
+    /// basis is an EWMA of `venue_mid - binance_mid`; a stale Binance book falls
+    /// back to the venue's own mid. Spread, skew and size are unchanged.
+    #[serde(default)]
+    pub lead_fair_value: bool,
+    /// Half-life of the basis EWMA, seconds (0.5..=3600).
+    #[serde(default = "default_basis_halflife_s")]
+    pub basis_halflife_s: f64,
+    /// Lead-move side pull (S3-E02); default off.
+    #[serde(default)]
+    pub lead_pull: LeadPullConfig,
+}
+
+/// `quoting.lead_pull` (S3-E02): a Binance move of `pull_move_bps` within
+/// `pull_window_ms` cancels, on Coinbase and Kraken, the side the move runs
+/// into (asks on an up-move, bids on a down-move) until that venue is within
+/// `pull_catchup_bps` of Binance or `pull_max_ms` passed.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LeadPullConfig {
+    pub enabled: bool,
+    /// Binance move that triggers a pull, bps (0.1..=50).
+    pub pull_move_bps: Decimal,
+    /// Window of the move, ms (50..=5000).
+    pub pull_window_ms: u64,
+    /// A pull ends once the venue is within this many bps of Binance (0..=20).
+    pub pull_catchup_bps: Decimal,
+    /// Longest a side stays pulled, ms (100..=30000).
+    pub pull_max_ms: u64,
+}
+
+impl Default for LeadPullConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pull_move_bps: Decimal::TWO,
+            pull_window_ms: 500,
+            pull_catchup_bps: Decimal::new(5, 1),
+            pull_max_ms: 2_000,
+        }
+    }
+}
+
+/// `quoting.venue_spread_offset_bps` (T-06).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct VenueSpreadOffsets {
+    pub binance: Decimal,
+    pub coinbase: Decimal,
+    pub kraken: Decimal,
+}
+
+impl VenueSpreadOffsets {
+    /// Offset of one venue in bps.
+    #[must_use]
+    pub fn get(&self, venue: shared_core::types::Venue) -> Decimal {
+        use shared_core::types::Venue;
+        match venue {
+            Venue::Binance => self.binance,
+            Venue::Coinbase => self.coinbase,
+            Venue::Kraken => self.kraken,
+        }
+    }
 }
 
 /// `quoting.toxicity` (S2-T02): widens both sides from the markout EWMA, VPIN
@@ -313,6 +409,14 @@ fn default_max_venue_divergence_bps() -> Decimal {
     Decimal::from(25)
 }
 
+const fn default_min_requote_ms() -> u64 {
+    100
+}
+
+const fn default_basis_halflife_s() -> f64 {
+    30.0
+}
+
 const fn default_touch_margin_ticks() -> u32 {
     1
 }
@@ -322,6 +426,10 @@ fn default_ofi_clip() -> Decimal {
 }
 
 fn default_ofi_max_shift_bps() -> Decimal {
+    Decimal::new(5, 1)
+}
+
+fn default_inventory_age_min_frac() -> Decimal {
     Decimal::new(5, 1)
 }
 
@@ -448,6 +556,14 @@ pub struct PaperFeesConfig {
     pub binance_maker_bps: Decimal,
     pub coinbase_maker_bps: Decimal,
     pub kraken_maker_bps: Decimal,
+    /// Taker fees (S4-H01): not used by the post-only MM paper venues, read
+    /// by the arbitrage research. Default 0 when absent.
+    #[serde(default)]
+    pub binance_taker_bps: Decimal,
+    #[serde(default)]
+    pub coinbase_taker_bps: Decimal,
+    #[serde(default)]
+    pub kraken_taker_bps: Decimal,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -458,12 +574,101 @@ pub struct PaperLatencyConfig {
     pub coinbase_cancel_ms: u64,
     pub kraken_placement_ms: u64,
     pub kraken_cancel_ms: u64,
+    /// One-way market-data latency per venue (S4-H01), added by the paper
+    /// venue to every placement and cancel. Default 0.
+    #[serde(default)]
+    pub binance_market_data_ms: u64,
+    #[serde(default)]
+    pub coinbase_market_data_ms: u64,
+    #[serde(default)]
+    pub kraken_market_data_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PaperConfig {
+    /// `optimistic` (S2: first in queue) or `queue` (honest, S4-H01).
+    #[serde(default)]
+    pub fill_model: FillModel,
     pub fees: PaperFeesConfig,
     pub latency: PaperLatencyConfig,
+}
+
+impl PaperConfig {
+    /// Latency and fee settings of one paper venue.
+    #[must_use]
+    pub fn venue_params(&self, venue: Venue) -> (LatencyConfig, FeeConfig) {
+        let (l, f) = (&self.latency, &self.fees);
+        let (placement_ms, cancel_ms, market_data_ms, maker_fee_bps) = match venue {
+            Venue::Binance => (l.binance_placement_ms, l.binance_cancel_ms, l.binance_market_data_ms, f.binance_maker_bps),
+            Venue::Coinbase => {
+                (l.coinbase_placement_ms, l.coinbase_cancel_ms, l.coinbase_market_data_ms, f.coinbase_maker_bps)
+            }
+            Venue::Kraken => (l.kraken_placement_ms, l.kraken_cancel_ms, l.kraken_market_data_ms, f.kraken_maker_bps),
+        };
+        (LatencyConfig { placement_ms, cancel_ms, market_data_ms }, FeeConfig { maker_fee_bps })
+    }
+
+    /// The S2 paper model, kept to report the optimistic P&L next to the
+    /// honest one (S4-H01): first in queue, maker fees 0 / 0.40 / 1.60 bps
+    /// (percent values typed as bps), 5 / 12 / 20 ms, no market-data latency.
+    pub fn set_optimistic(&mut self) {
+        self.fill_model = FillModel::Optimistic;
+        self.fees.binance_maker_bps = Decimal::ZERO;
+        self.fees.coinbase_maker_bps = Decimal::new(40, 2);
+        self.fees.kraken_maker_bps = Decimal::new(160, 2);
+        let l = &mut self.latency;
+        (l.binance_placement_ms, l.binance_cancel_ms, l.binance_market_data_ms) = (5, 5, 0);
+        (l.coinbase_placement_ms, l.coinbase_cancel_ms, l.coinbase_market_data_ms) = (12, 12, 0);
+        (l.kraken_placement_ms, l.kraken_cancel_ms, l.kraken_market_data_ms) = (20, 20, 0);
+    }
+
+    /// Paper realism overrides (S4-H01; empty = keep the file):
+    /// `MM_PAPER_PROFILE=optimistic` (the S2 model, applied first),
+    /// `MM_PAPER_FILL_MODEL=optimistic|queue`, `MM_PAPER_ORDER_LATENCY_MS`
+    /// (placement and cancel, every venue), `MM_PAPER_MD_LATENCY_MS` (every
+    /// venue), `MM_PAPER_MAKER_FEES_BPS=binance=7.5,coinbase=25,kraken=40`.
+    ///
+    /// # Errors
+    /// Returns [`BotError::ConfigError`] on an unparsable value.
+    pub fn apply_overrides(&mut self, get: &dyn Fn(&str) -> Option<String>) -> Result<(), BotError> {
+        let bad = |k: &str, e: &dyn std::fmt::Display| BotError::ConfigError(format!("{k}: {e}"));
+        if let Some(v) = get("MM_PAPER_PROFILE") {
+            match v.to_ascii_lowercase().as_str() {
+                "optimistic" => self.set_optimistic(),
+                "honest" => {}
+                other => return Err(bad("MM_PAPER_PROFILE", &format!("expected optimistic|honest, got {other:?}"))),
+            }
+        }
+        if let Some(v) = get("MM_PAPER_FILL_MODEL") {
+            self.fill_model = FillModel::parse(&v).map_err(|e| bad("MM_PAPER_FILL_MODEL", &e))?;
+        }
+        let l = &mut self.latency;
+        if let Some(v) = get("MM_PAPER_ORDER_LATENCY_MS") {
+            let ms = v.parse::<u64>().map_err(|e| bad("MM_PAPER_ORDER_LATENCY_MS", &e))?;
+            (l.binance_placement_ms, l.binance_cancel_ms) = (ms, ms);
+            (l.coinbase_placement_ms, l.coinbase_cancel_ms) = (ms, ms);
+            (l.kraken_placement_ms, l.kraken_cancel_ms) = (ms, ms);
+        }
+        if let Some(v) = get("MM_PAPER_MD_LATENCY_MS") {
+            let ms = v.parse::<u64>().map_err(|e| bad("MM_PAPER_MD_LATENCY_MS", &e))?;
+            (l.binance_market_data_ms, l.coinbase_market_data_ms, l.kraken_market_data_ms) = (ms, ms, ms);
+        }
+        if let Some(v) = get("MM_PAPER_MAKER_FEES_BPS") {
+            for pair in v.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                let (venue, bps) = pair
+                    .split_once('=')
+                    .ok_or_else(|| bad("MM_PAPER_MAKER_FEES_BPS", &format!("expected venue=bps, got {pair:?}")))?;
+                let bps = bps.trim().parse::<Decimal>().map_err(|e| bad("MM_PAPER_MAKER_FEES_BPS", &e))?;
+                match venue.trim().to_ascii_lowercase().as_str() {
+                    "binance" => self.fees.binance_maker_bps = bps,
+                    "coinbase" => self.fees.coinbase_maker_bps = bps,
+                    "kraken" => self.fees.kraken_maker_bps = bps,
+                    other => return Err(bad("MM_PAPER_MAKER_FEES_BPS", &format!("unknown venue {other:?}"))),
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -783,6 +988,9 @@ impl AppConfig {
             cfg.quoting.toxicity.enabled = ToxicityConfig::parse_enabled(&v)?;
         }
 
+        // Multi-variant paper A/B: knobs per instance (empty = keep the file).
+        cfg.apply_variant_overrides(|k| std::env::var(k).ok())?;
+
         let secrets = Self::load_secrets()?;
         let dev_insecure = std::env::var("MM_DEV_INSECURE").is_ok_and(|v| v == "1");
         for warning in check_secrets(&secrets.jwt_secret, &secrets.control_pin, cfg.execution.mode, dev_insecure)? {
@@ -791,6 +999,85 @@ impl AppConfig {
         cfg.secrets = Some(secrets);
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Per-instance overrides for the multi-variant paper A/B; `get` reads an
+    /// env var, an empty or missing value keeps the file value:
+    /// `MM_RECORDER_ENABLED=true|false`, `MM_INVENTORY_AGE_SECS`,
+    /// `MM_INVENTORY_AGE_MIN_FRAC`, `MM_VENUE_SPREAD_OFFSET_BPS=kraken=2,coinbase=1`,
+    /// `MM_EVENT_DRIVEN=true|false`, `MM_MIN_REQUOTE_MS`.
+    /// Ranges are checked in `validate`.
+    fn apply_variant_overrides(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<(), BotError> {
+        let get = |k: &str| get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let bad = |k: &str, e: &dyn std::fmt::Display| BotError::ConfigError(format!("{k}: {e}"));
+        if let Some(v) = get("MM_RECORDER_ENABLED") {
+            self.recorder.enabled = v.parse::<bool>().map_err(|e| bad("MM_RECORDER_ENABLED", &e))?;
+        }
+        if let Some(v) = get("MM_EVENT_DRIVEN") {
+            self.quoting.event_driven = v.parse::<bool>().map_err(|e| bad("MM_EVENT_DRIVEN", &e))?;
+        }
+        self.apply_lead_overrides(&get)?;
+        self.paper.apply_overrides(&get)?;
+        if let Some(v) = get("MM_MIN_REQUOTE_MS") {
+            self.quoting.min_requote_ms = v.parse::<u64>().map_err(|e| bad("MM_MIN_REQUOTE_MS", &e))?;
+        }
+        if let Some(v) = get("MM_INVENTORY_AGE_SECS") {
+            self.quoting.inventory_age_secs = v.parse::<u64>().map_err(|e| bad("MM_INVENTORY_AGE_SECS", &e))?;
+        }
+        if let Some(v) = get("MM_INVENTORY_AGE_MIN_FRAC") {
+            self.quoting.inventory_age_min_frac =
+                v.parse::<Decimal>().map_err(|e| bad("MM_INVENTORY_AGE_MIN_FRAC", &e))?;
+        }
+        if let Some(v) = get("MM_VENUE_SPREAD_OFFSET_BPS") {
+            for pair in v.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                let (venue, bps) = pair
+                    .split_once('=')
+                    .ok_or_else(|| bad("MM_VENUE_SPREAD_OFFSET_BPS", &format!("expected venue=bps, got {pair:?}")))?;
+                let bps = bps.trim().parse::<Decimal>().map_err(|e| bad("MM_VENUE_SPREAD_OFFSET_BPS", &e))?;
+                let off = &mut self.quoting.venue_spread_offset_bps;
+                match venue.trim().to_ascii_lowercase().as_str() {
+                    "binance" => off.binance = bps,
+                    "coinbase" => off.coinbase = bps,
+                    "kraken" => off.kraken = bps,
+                    other => return Err(bad("MM_VENUE_SPREAD_OFFSET_BPS", &format!("unknown venue {other:?}"))),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Lead-venue A/B knobs (S3-E02/E03): `MM_LEAD_FAIR_VALUE`, `MM_BASIS_HALFLIFE_S`,
+    /// `MM_LEAD_PULL`, `MM_PULL_MOVE_BPS`, `MM_PULL_WINDOW_MS`, `MM_PULL_CATCHUP_BPS`, `MM_PULL_MAX_MS`.
+    fn apply_lead_overrides(&mut self, get: &dyn Fn(&str) -> Option<String>) -> Result<(), BotError> {
+        fn parse<T: std::str::FromStr>(k: &str, v: &str) -> Result<T, BotError>
+        where
+            T::Err: std::fmt::Display,
+        {
+            v.parse::<T>().map_err(|e| BotError::ConfigError(format!("{k}: {e}")))
+        }
+        let q = &mut self.quoting;
+        if let Some(v) = get("MM_LEAD_FAIR_VALUE") {
+            q.lead_fair_value = parse("MM_LEAD_FAIR_VALUE", &v)?;
+        }
+        if let Some(v) = get("MM_BASIS_HALFLIFE_S") {
+            q.basis_halflife_s = parse("MM_BASIS_HALFLIFE_S", &v)?;
+        }
+        if let Some(v) = get("MM_LEAD_PULL") {
+            q.lead_pull.enabled = parse("MM_LEAD_PULL", &v)?;
+        }
+        if let Some(v) = get("MM_PULL_MOVE_BPS") {
+            q.lead_pull.pull_move_bps = parse("MM_PULL_MOVE_BPS", &v)?;
+        }
+        if let Some(v) = get("MM_PULL_WINDOW_MS") {
+            q.lead_pull.pull_window_ms = parse("MM_PULL_WINDOW_MS", &v)?;
+        }
+        if let Some(v) = get("MM_PULL_CATCHUP_BPS") {
+            q.lead_pull.pull_catchup_bps = parse("MM_PULL_CATCHUP_BPS", &v)?;
+        }
+        if let Some(v) = get("MM_PULL_MAX_MS") {
+            q.lead_pull.pull_max_ms = parse("MM_PULL_MAX_MS", &v)?;
+        }
+        Ok(())
     }
 
     /// Overrides `quoting.fair_value` / `quoting.ofi_alpha_bps` (empty = keep
@@ -953,6 +1240,31 @@ impl AppConfig {
                 "quoting.ofi_max_shift_bps must be in 0..=2".to_string(),
             ));
         }
+        let off = &self.quoting.venue_spread_offset_bps;
+        if [off.binance, off.coinbase, off.kraken]
+            .iter()
+            .any(|v| !(Decimal::ZERO..=Decimal::from(20)).contains(v))
+        {
+            return Err(BotError::ConfigError(
+                "quoting.venue_spread_offset_bps values must be in 0..=20".to_string(),
+            ));
+        }
+        if !(10..=10_000).contains(&self.quoting.min_requote_ms) {
+            return Err(BotError::ConfigError(
+                "quoting.min_requote_ms must be in 10..=10000".to_string(),
+            ));
+        }
+        self.validate_lead()?;
+        if self.quoting.inventory_age_secs > 86_400 {
+            return Err(BotError::ConfigError(
+                "quoting.inventory_age_secs must be in 0..=86400".to_string(),
+            ));
+        }
+        if self.quoting.inventory_age_min_frac <= Decimal::ZERO || self.quoting.inventory_age_min_frac > Decimal::ONE {
+            return Err(BotError::ConfigError(
+                "quoting.inventory_age_min_frac must be in (0, 1]".to_string(),
+            ));
+        }
         if self.quoting.touch_margin_ticks > 20 {
             return Err(BotError::ConfigError(
                 "quoting.touch_margin_ticks must be in 0..=20".to_string(),
@@ -962,6 +1274,29 @@ impl AppConfig {
             return Err(BotError::ConfigError(
                 "reconciler.mismatch_strikes must be in 1..=100".to_string(),
             ));
+        }
+        Ok(())
+    }
+
+    /// Ranges of the lead-venue knobs (S3-E02/E03).
+    fn validate_lead(&self) -> Result<(), BotError> {
+        let q = &self.quoting;
+        let p = &q.lead_pull;
+        let bad = |m: &str| Err(BotError::ConfigError(m.to_string()));
+        if !(0.5..=3_600.0).contains(&q.basis_halflife_s) {
+            return bad("quoting.basis_halflife_s must be in 0.5..=3600");
+        }
+        if !(Decimal::new(1, 1)..=Decimal::from(50)).contains(&p.pull_move_bps) {
+            return bad("quoting.lead_pull.pull_move_bps must be in 0.1..=50");
+        }
+        if !(50..=5_000).contains(&p.pull_window_ms) {
+            return bad("quoting.lead_pull.pull_window_ms must be in 50..=5000");
+        }
+        if !(Decimal::ZERO..=Decimal::from(20)).contains(&p.pull_catchup_bps) {
+            return bad("quoting.lead_pull.pull_catchup_bps must be in 0..=20");
+        }
+        if !(100..=30_000).contains(&p.pull_max_ms) {
+            return bad("quoting.lead_pull.pull_max_ms must be in 100..=30000");
         }
         Ok(())
     }
@@ -1002,9 +1337,10 @@ impl AppConfig {
                 "risk.all_venues_down_kill_secs must be in 1..=3600".to_string(),
             ));
         }
-        if !(0.0..=1.0).contains(&self.risk.max_drawdown_pct) {
+        // R-19: 0 used to validate and kill on the first dip.
+        if !(self.risk.max_drawdown_pct > 0.0 && self.risk.max_drawdown_pct <= 1.0) {
             return Err(BotError::ConfigError(
-                "risk.max_drawdown_pct must be in [0.0, 1.0]".to_string(),
+                "risk.max_drawdown_pct must be in (0.0, 1.0]".to_string(),
             ));
         }
         if self.quoting.cycle_interval_ms == 0 {
@@ -1391,6 +1727,8 @@ reconciler:
     #[test]
     fn order_path_keys_are_validated() {
         for (from, to, msg) in [
+            ("max_drawdown_pct: 0.2\n", "max_drawdown_pct: 0.0\n", "risk.max_drawdown_pct must be in (0.0, 1.0]"),
+            ("max_drawdown_pct: 0.2\n", "max_drawdown_pct: 1.5\n", "risk.max_drawdown_pct must be in (0.0, 1.0]"),
             ("max_drawdown_pct: 0.2\n", "max_drawdown_pct: 0.2\n  max_order_notional_pct: \"0\"\n", "risk.max_order_notional_pct must be in (0, 1]"),
             ("max_drawdown_pct: 0.2\n", "max_drawdown_pct: 0.2\n  max_order_notional_pct: \"1.5\"\n", "risk.max_order_notional_pct must be in (0, 1]"),
             ("max_drawdown_pct: 0.2\n", "max_drawdown_pct: 0.2\n  max_order_notional_pct: \"0.04\"\n", "quote_notional_pct must be <= risk.max_order_notional_pct"),
@@ -1441,7 +1779,17 @@ reconciler:
             ("ofi_clip: \"0\"", "quoting.ofi_clip must be in (0, 10]"),
             ("ofi_clip: \"11\"", "quoting.ofi_clip must be in (0, 10]"),
             ("ofi_max_shift_bps: \"2.5\"", "quoting.ofi_max_shift_bps must be in 0..=2"),
+            ("inventory_age_secs: 90000", "quoting.inventory_age_secs must be in 0..=86400"),
+            ("venue_spread_offset_bps: { kraken: \"25\" }", "quoting.venue_spread_offset_bps values must be in 0..=20"),
+            ("venue_spread_offset_bps: { coinbase: \"-1\" }", "quoting.venue_spread_offset_bps values must be in 0..=20"),
+            ("inventory_age_min_frac: \"0\"", "quoting.inventory_age_min_frac must be in (0, 1]"),
+            ("inventory_age_min_frac: \"1.5\"", "quoting.inventory_age_min_frac must be in (0, 1]"),
             ("ofi_max_shift_bps: \"-1\"", "quoting.ofi_max_shift_bps must be in 0..=2"),
+            ("basis_halflife_s: 0.1", "quoting.basis_halflife_s must be in 0.5..=3600"),
+            ("lead_pull: { pull_move_bps: \"0\" }", "quoting.lead_pull.pull_move_bps must be in 0.1..=50"),
+            ("lead_pull: { pull_window_ms: 10 }", "quoting.lead_pull.pull_window_ms must be in 50..=5000"),
+            ("lead_pull: { pull_catchup_bps: \"30\" }", "quoting.lead_pull.pull_catchup_bps must be in 0..=20"),
+            ("lead_pull: { pull_max_ms: 50 }", "quoting.lead_pull.pull_max_ms must be in 100..=30000"),
         ] {
             let err = load_err(&VALID_YAML.replace("risk_aversion_gamma: 0.1
 ", &format!("risk_aversion_gamma: 0.1
@@ -1469,6 +1817,84 @@ reconciler:
         assert_eq!(cfg.quoting.fair_value, FairValueMode::Microprice);
         assert!(cfg.apply_fair_value_override(Some("vwap"), None).is_err());
         assert!(cfg.apply_fair_value_override(None, Some("abc")).is_err());
+    }
+
+    #[test]
+    fn paper_overrides_switch_profile_fill_model_latency_and_fees() {
+        set_env();
+        let file = TempFile::new(VALID_YAML);
+        let cfg = AppConfig::load_from(&file.path).expect("load config");
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_string())
+        };
+        let mut p = cfg.paper.clone();
+        p.apply_overrides(&env(&[
+            ("MM_PAPER_PROFILE", "optimistic"),
+            ("MM_PAPER_FILL_MODEL", "queue"),
+            ("MM_PAPER_MD_LATENCY_MS", "40"),
+            ("MM_PAPER_MAKER_FEES_BPS", "binance=7.5, Kraken=40"),
+        ]))
+        .expect("overrides");
+        assert_eq!(p.fill_model, FillModel::Queue);
+        let (lat, fee) = p.venue_params(Venue::Kraken);
+        assert_eq!((lat.placement_ms, lat.market_data_ms), (20, 40));
+        assert_eq!(fee.maker_fee_bps, Decimal::from(40));
+        assert_eq!(p.venue_params(Venue::Coinbase).1.maker_fee_bps, Decimal::new(40, 2));
+        assert_eq!(p.venue_params(Venue::Binance).1.maker_fee_bps, Decimal::new(75, 1));
+        for bad in [("MM_PAPER_PROFILE", "fast"), ("MM_PAPER_FILL_MODEL", "fifo"), ("MM_PAPER_MAKER_FEES_BPS", "okx=1")] {
+            let mut p = cfg.paper.clone();
+            let pairs: &'static [(&'static str, &'static str)] = Box::leak(Box::new([bad]));
+            assert!(p.apply_overrides(&env(pairs)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn variant_env_overrides_apply_and_reject_garbage() {
+        set_env();
+        let file = TempFile::new(VALID_YAML);
+        let mut cfg = AppConfig::load_from(&file.path).expect("load config");
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_string())
+        };
+        cfg.apply_variant_overrides(env(&[
+            ("MM_RECORDER_ENABLED", "false"),
+            ("MM_INVENTORY_AGE_SECS", "300"),
+            ("MM_INVENTORY_AGE_MIN_FRAC", "0.4"),
+            ("MM_VENUE_SPREAD_OFFSET_BPS", "Kraken=2, coinbase=1"),
+            ("MM_EVENT_DRIVEN", "true"),
+            ("MM_MIN_REQUOTE_MS", "250"),
+            ("MM_LEAD_FAIR_VALUE", "true"),
+            ("MM_BASIS_HALFLIFE_S", "12.5"),
+            ("MM_LEAD_PULL", "true"),
+            ("MM_PULL_MOVE_BPS", "3"),
+            ("MM_PULL_WINDOW_MS", "400"),
+            ("MM_PULL_CATCHUP_BPS", "0.8"),
+            ("MM_PULL_MAX_MS", "1500"),
+        ]))
+        .expect("overrides");
+        assert!(cfg.quoting.lead_fair_value && cfg.quoting.lead_pull.enabled);
+        assert!((cfg.quoting.basis_halflife_s - 12.5).abs() < 1e-9);
+        assert_eq!(cfg.quoting.lead_pull.pull_move_bps, Decimal::from(3));
+        assert_eq!(cfg.quoting.lead_pull.pull_window_ms, 400);
+        assert_eq!(cfg.quoting.lead_pull.pull_catchup_bps, Decimal::new(8, 1));
+        assert_eq!(cfg.quoting.lead_pull.pull_max_ms, 1500);
+        assert!(cfg.validate().is_ok());
+        assert!(cfg.apply_variant_overrides(env(&[("MM_LEAD_PULL", "on")])).is_err());
+        assert!(cfg.quoting.event_driven);
+        assert_eq!(cfg.quoting.min_requote_ms, 250);
+        assert!(!cfg.recorder.enabled);
+        assert_eq!(cfg.quoting.inventory_age_secs, 300);
+        assert_eq!(cfg.quoting.inventory_age_min_frac, Decimal::new(4, 1));
+        assert_eq!(cfg.quoting.venue_spread_offset_bps.kraken, Decimal::from(2));
+        assert_eq!(cfg.quoting.venue_spread_offset_bps.coinbase, Decimal::ONE);
+        assert_eq!(cfg.quoting.venue_spread_offset_bps.binance, Decimal::ZERO);
+        // empty / missing = keep
+        cfg.apply_variant_overrides(env(&[("MM_INVENTORY_AGE_SECS", " ")])).expect("empty");
+        assert_eq!(cfg.quoting.inventory_age_secs, 300);
+        assert!(cfg.apply_variant_overrides(env(&[("MM_RECORDER_ENABLED", "maybe")])).is_err());
+        assert!(cfg.apply_variant_overrides(env(&[("MM_EVENT_DRIVEN", "yes")])).is_err());
+        assert!(cfg.apply_variant_overrides(env(&[("MM_VENUE_SPREAD_OFFSET_BPS", "bitmex=1")])).is_err());
+        assert!(cfg.apply_variant_overrides(env(&[("MM_VENUE_SPREAD_OFFSET_BPS", "kraken")])).is_err());
     }
 
     #[test]

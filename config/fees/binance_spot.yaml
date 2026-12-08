@@ -1,0 +1,7 @@
+venue: binance_spot
+checked: "2026-12-07"
+source: https://www.binance.com/en/fee/trading
+tiers:
+  - { id: retail, maker_bps: "10", taker_bps: "10" }
+  - { id: retail_bnb, maker_bps: "7.5", taker_bps: "7.5", requirement: "pay fees in BNB (25 % off)" }
+  - { id: vip9, maker_bps: "1.1", taker_bps: "2.3", requirement: ">= $4B 30d + 5,500 BNB" }

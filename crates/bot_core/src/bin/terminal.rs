@@ -1,0 +1,297 @@
+//! `terminal`: manual PAPER trading terminal backend (docs/plan.md Phase F2,
+//! BLUEPRINT ADR-P7 addendum). Public market data of one venue (Binance USD-M
+//! perps in v1) through the F1 connector, an in-process paper engine behind a
+//! risk gate, persistence in `tm_*` (migration 022, applied here), API + msgpack
+//! WS on :8086. There is no key, no account login and no venue order call in
+//! this process: orders only ever reach `PaperExecution`.
+//!
+//! Config: `$TM_CONFIG_PATH` (default `config/terminal.yaml`). Secrets from the
+//! environment like `platform`: `DATABASE_URL` (optional: without it nothing is
+//! persisted and restarts lose state), `JWT_SECRET`, `CONTROL_PIN`.
+
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bot_core::config::{check_secrets, ExecutionMode};
+use bot_core::persistence::connect;
+use bot_core::platform::connectors::{BinanceUsdm, ConnectorConfig};
+use bot_core::platform::exec::{FeeBook, PaperConfig, PaperExecution};
+use bot_core::platform::fees;
+use bot_core::platform::terminal::engine::{Engine, EngineCfg, EngineIo};
+use bot_core::platform::terminal::flow::{self, FlowSource, PrintRing};
+use bot_core::platform::terminal::{backfill, klines, store, Account, RiskCfg};
+use chrono::Utc;
+use config::{Config, File};
+use dashboard_api::serializers::{TmAccountDto, TmInstrumentDto};
+use dashboard_api::terminal::{serve, TmApiDeps, TmCommand};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use shared_core::market::{Instrument, InstrumentStatus, Kind, MarketData, VenueId};
+use shared_core::math::decimal::to_f64;
+use sqlx::PgPool;
+use tokio::sync::{broadcast, mpsc, watch};
+use tracing::{error, info, warn};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApiSection {
+    host: String,
+    port: u16,
+    allowed_origins: Vec<String>,
+    allowed_hosts: Vec<String>,
+    #[serde(default = "default_token_hours")]
+    trade_token_hours: u64,
+}
+
+const fn default_token_hours() -> u64 {
+    4
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccountSection {
+    id: String,
+    deposit_usdt: Decimal,
+    fee_tier: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TmConfig {
+    api: ApiSection,
+    venue: String,
+    account: AccountSection,
+    #[serde(default = "default_latency")]
+    latency_ms: i64,
+    #[serde(default)]
+    risk: RiskCfg,
+    #[serde(default = "default_fees_dir")]
+    fees_dir: String,
+}
+
+const fn default_latency() -> i64 {
+    50
+}
+
+fn default_fees_dir() -> String {
+    "config/fees".to_string()
+}
+
+fn env(key: &str) -> Result<String, String> {
+    std::env::var(key).map_err(|_| format!("{key} is required"))
+}
+
+fn load() -> Result<TmConfig, String> {
+    let path = std::env::var("TM_CONFIG_PATH").unwrap_or_else(|_| "config/terminal.yaml".to_string());
+    let cfg: TmConfig = Config::builder()
+        .add_source(File::from(Path::new(&path)).required(true))
+        .build()
+        .and_then(Config::try_deserialize)
+        .map_err(|e| format!("{path}: {e}"))?;
+    if cfg.venue != "binance_usdm" {
+        return Err(format!("venue {:?} not supported by the terminal yet (binance_usdm only)", cfg.venue));
+    }
+    if cfg.account.deposit_usdt <= Decimal::ZERO {
+        return Err("account.deposit_usdt must be > 0".into());
+    }
+    Ok(cfg)
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+    if let Err(e) = run().await {
+        error!(error = %e, "terminal failed");
+        std::process::exit(1);
+    }
+}
+
+async fn open_db() -> Option<PgPool> {
+    let Ok(url) = std::env::var("DATABASE_URL") else {
+        warn!("DATABASE_URL not set; terminal state is NOT persisted");
+        return None;
+    };
+    match tokio::time::timeout(Duration::from_secs(15), connect(&url)).await {
+        Ok(Ok(pool)) => match store::ensure_schema(&pool).await {
+            Ok(()) => Some(pool),
+            Err(e) => {
+                error!(error = %e, "terminal schema failed; running without persistence");
+                None
+            }
+        },
+        Ok(Err(e)) => {
+            warn!(error = %e, "database unreachable; running without persistence");
+            None
+        }
+        Err(_) => {
+            warn!("database connect timed out; running without persistence");
+            None
+        }
+    }
+}
+
+fn instrument_dto(i: &Instrument, risk: &RiskCfg) -> TmInstrumentDto {
+    TmInstrumentDto {
+        symbol: i.id.symbol.clone(),
+        venue: i.id.venue.to_string(),
+        base: i.base.clone(),
+        quote: i.quote.clone(),
+        tick: i.tick_size.normalize().to_string(),
+        lot: i.lot_size.normalize().to_string(),
+        min_notional: i.min_notional.map(to_f64),
+        contract_size: to_f64(i.contract_size),
+        max_leverage: to_f64(risk.leverage_cap(&i.id.symbol)),
+    }
+}
+
+/// Tradable USDT perps, sorted; retries the venue 5 times.
+async fn load_instruments(source: &BinanceUsdm) -> Result<Vec<Instrument>, String> {
+    let mut instruments = Vec::new();
+    for attempt in 1..=5u32 {
+        match source.instruments().await {
+            Ok(list) => {
+                instruments = list
+                    .into_iter()
+                    .filter(|i| i.id.kind == Kind::Perp && i.status == InstrumentStatus::Trading && i.quote == "USDT")
+                    .collect();
+                break;
+            }
+            Err(e) => {
+                warn!(attempt, error = %e, "instrument list failed; retrying");
+                tokio::time::sleep(Duration::from_secs(5 * u64::from(attempt))).await;
+            }
+        }
+    }
+    if instruments.is_empty() {
+        return Err("no tradable instruments from the venue".into());
+    }
+    instruments.sort_by(|a, b| a.id.symbol.cmp(&b.id.symbol));
+    Ok(instruments)
+}
+
+async fn run() -> Result<(), String> {
+    let cfg = load()?;
+    let jwt_secret = env("JWT_SECRET")?;
+    let control_pin = env("CONTROL_PIN")?;
+    let dev_insecure = std::env::var("MM_DEV_INSECURE").is_ok_and(|v| v == "1");
+    for w in check_secrets(&jwt_secret, &control_pin, ExecutionMode::Paper, dev_insecure).map_err(|e| e.to_string())? {
+        warn!("MM_DEV_INSECURE=1: {w}. NEVER use this outside local paper development");
+    }
+    info!(venue = %cfg.venue, account = %cfg.account.id, "terminal starting (PAPER ONLY)");
+
+    let schedules = fees::load_dir(Path::new(&cfg.fees_dir)).map_err(|e| e.to_string())?;
+    let venue = VenueId::new(&cfg.venue).map_err(|e| e.to_string())?;
+    schedules
+        .get(venue.as_str())
+        .ok_or_else(|| format!("no fee schedule for {venue}"))?
+        .rates("BTCUSDT", &cfg.account.fee_tier)
+        .map_err(|e| e.to_string())?;
+
+    let source = Arc::new(BinanceUsdm::new(ConnectorConfig::default()).map_err(|e| e.to_string())?);
+    let instruments = load_instruments(&source).await?;
+    info!(n = instruments.len(), "instruments loaded");
+    let inst_dtos: Vec<TmInstrumentDto> = instruments.iter().map(|i| instrument_dto(i, &cfg.risk)).collect();
+
+    let pool = open_db().await;
+    let pool_ro = pool.clone();
+    if let Some(p) = &pool {
+        store::upsert_account(p, &cfg.account.id, cfg.account.deposit_usdt, &cfg.account.fee_tier).await.map_err(|e| e.to_string())?;
+    }
+
+    let latency = chrono::Duration::milliseconds(cfg.latency_ms.max(0));
+    let exec = PaperExecution::new(
+        PaperConfig { order_latency: latency, cancel_latency: latency, ..PaperConfig::default() },
+        FeeBook::new(schedules, cfg.account.fee_tier.clone()),
+    );
+    let now = Utc::now();
+    let account = Account::new(cfg.account.id.clone(), cfg.account.deposit_usdt, exec, cfg.risk.clone(), now);
+
+    let out_tx = broadcast::channel(4096).0;
+    let (account_tx, account_rx) = watch::channel(Arc::new(TmAccountDto::default()));
+    let (md_tx, md_rx) = mpsc::channel(65_536);
+    let (cmd_tx, cmd_rx) = mpsc::channel(256);
+    let src: Arc<dyn MarketData> = source;
+    let mut engine = Engine::new(
+        EngineCfg::default(),
+        account,
+        pool,
+        venue.clone(),
+        instruments,
+        Some(src),
+        EngineIo { out_tx: out_tx.clone(), account_tx, md_tx },
+    );
+    engine.restore(now).await.map_err(|e| format!("restore: {e}"))?;
+
+    let ring = PrintRing::new();
+    engine.set_prints(ring.clone());
+    let backfill = Some(Arc::new(backfill::Backfill::new()?));
+    let flow = FlowSource { ring, pool: pool_ro, venue: venue.as_str().to_string(), backfill };
+    let deps = api_deps(&cfg, jwt_secret, control_pin, venue, inst_dtos, account_rx, cmd_tx, out_tx, flow)?;
+    tokio::spawn(async move {
+        if let Err(e) = serve(deps).await {
+            error!(error = %e, "terminal api stopped");
+        }
+    });
+
+    tokio::select! {
+        () = engine.run(cmd_rx, md_rx) => {}
+        _ = tokio::signal::ctrl_c() => info!("terminal stopping"),
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn api_deps(
+    cfg: &TmConfig,
+    jwt_secret: String,
+    control_pin: String,
+    venue: VenueId,
+    inst_dtos: Vec<TmInstrumentDto>,
+    account_rx: watch::Receiver<Arc<TmAccountDto>>,
+    cmd_tx: mpsc::Sender<TmCommand>,
+    out_tx: broadcast::Sender<Arc<Vec<u8>>>,
+    flow: FlowSource,
+) -> Result<Arc<TmApiDeps>, String> {
+    let api = dashboard_api::ApiConfig {
+        host: cfg.api.host.clone(),
+        port: cfg.api.port,
+        jwt_secret,
+        auth_password_hash: String::new(),
+        control_pin,
+        jwt_expiry_secs: 3600,
+        quote_interval_ms: 1000,
+        stale_threshold_ms: 0,
+        symbol: "TERMINAL".to_string(),
+        limits: dashboard_api::LimitsInfo::default(),
+        allowed_origins: cfg.api.allowed_origins.clone(),
+        allowed_hosts: cfg.api.allowed_hosts.clone(),
+    };
+    let settings = flow.pool.clone().map(|p| store::settings_handler(p, cfg.account.id.clone()));
+    let cs: std::collections::HashMap<String, rust_decimal::Decimal> =
+        inst_dtos.iter().map(|i| (i.symbol.clone(), rust_decimal::Decimal::try_from(i.contract_size).unwrap_or(rust_decimal::Decimal::ONE))).collect();
+    let journal = flow.pool.clone().map(|p| bot_core::platform::terminal::journal::journal_handler(p, cfg.account.id.clone(), flow.venue.clone(), cs));
+    let clusters = flow::clusters_handler(flow.clone());
+    let (footprint, profile) = flow::handlers(flow);
+    Ok(Arc::new(TmApiDeps {
+        cfg: api,
+        venue,
+        instruments: Arc::new(inst_dtos),
+        account: account_rx,
+        cmd_tx,
+        out_tx,
+        trade_token_secs: cfg.api.trade_token_hours.saturating_mul(3600),
+        pin_failures: Mutex::new(VecDeque::new()),
+        klines: Some(klines::fetcher()?),
+        footprint: Some(footprint),
+        profile: Some(profile),
+        clusters: Some(clusters),
+        settings,
+        journal,
+    }))
+}

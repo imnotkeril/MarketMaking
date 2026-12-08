@@ -25,7 +25,7 @@
 | **Dashboard — Page 1 Live Trading** | All 15 panels (§9, Panels 1.1–1.15) | — | §9, Page 1 |
 | **Dashboard — Page 6 System Health** | All 5 panels (§6.1–6.5 of §9) | — | §9, Page 6 |
 | **Dashboard — global top bar + nav** | Full (§9.1, §9.2). Status dot includes paper-mode indicator (see §3 below) | — | §9.1–9.2 |
-| **Dashboard — Pages 2,3,4,5,7,8** | Stub route only: "Coming soon" placeholder, present in nav | Full implementation per §9 | §9, Pages 2–8 |
+| **Dashboard — Pages 2,3,4,5,7,8** | Implemented post-MVP (originally a "Coming soon" stub) | Full implementation per §9 | §9, Pages 2–8 |
 | **Auth** | Single-user password login → JWT (1h). PIN for PAUSE/KILL. Dashboard read-only otherwise | Multi-user, refresh token rotation, roles | §15 (S-04, S-05) |
 | **Alerting** | Log-only alert channel (structured `tracing` logs + Alert Log panel 1.15) | Telegram via Alertmanager | §2.1, §8.3, §16.3 |
 | **Monitoring** | Prometheus + Grafana ship as compose services (Prometheus scraping wired) | Grafana dashboards built out | §16.1 |
@@ -260,8 +260,8 @@ Per §15 (S-04, S-05), scoped to single-user:
       Redis, Dashboard API.
 - [ ] Global top bar (§9.1) shows live status dot, regime, uptime, fill count,
       net PnL, position %, PAUSE/KILL buttons with PIN modal.
-- [ ] Navigation (§9.2) present on all pages; Pages 2,3,4,5,7,8 render a
-      "Coming soon" placeholder and do not error.
+- [ ] Navigation (§9.2) present on all pages; Pages 2,3,4,5,7,8 (originally "Coming soon"
+      stubs, implemented post-MVP) render without errors.
 - [ ] Login flow: correct password → JWT issued, dashboard loads; expired/missing
       JWT → redirected to login; WS handshake rejects missing/invalid Bearer token.
 
@@ -307,9 +307,8 @@ Not part of the original acceptance list; each is covered by tests (`docs/QA.md`
 - **No exchange API keys** of any kind (read or trade) — all market data comes from
   unauthenticated public WS/REST endpoints.
 - **Dashboard Pages 2 (Strategy Analytics), 3 (Microstructure), 4 (P&L Attribution),
-  5 (Session Replay), 7 (Audit Log), 8 (Configuration View)** — stubbed nav entries
-  with "Coming soon" only; no panel logic, no backing data endpoints required for
-  these beyond what Page 1/6 already produce.
+  5 (Session Replay), 7 (Audit Log), 8 (Configuration View)** — MVP shipped them as
+  "Coming soon" nav stubs only; they were implemented post-MVP (see §1).
 - **Grafana dashboards** — the `grafana` compose service runs (per §16.1) but no
   dashboard JSON/provisioning is built in MVP; empty Grafana instance is acceptable.
 - **Telegram alerting** — §8.3 step 5 and §16.3 step 6 ("Alert: Telegram") are

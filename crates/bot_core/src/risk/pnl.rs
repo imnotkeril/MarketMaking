@@ -76,6 +76,7 @@ impl PnLAccount {
             spread_capture: self.spread_capture,
             inventory_risk,
             adverse_selection,
+            daily_pnl: None,
             timestamp,
         }
     }

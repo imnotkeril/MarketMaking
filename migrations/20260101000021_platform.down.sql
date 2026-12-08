@@ -1,0 +1,10 @@
+DROP TABLE IF EXISTS pf_clock;
+DROP TABLE IF EXISTS pf_gaps;
+DROP TABLE IF EXISTS pf_liquidations;
+DROP TABLE IF EXISTS pf_oi;
+DROP TABLE IF EXISTS pf_mark;
+DROP TABLE IF EXISTS pf_funding;
+DROP TABLE IF EXISTS pf_trades;
+DROP TABLE IF EXISTS pf_bbo;
+DROP TABLE IF EXISTS pf_book;
+DROP TABLE IF EXISTS platform_instruments;

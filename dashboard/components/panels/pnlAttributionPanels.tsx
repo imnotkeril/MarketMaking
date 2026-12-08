@@ -120,19 +120,31 @@ export function CumulativeFees() {
 
 export function SpreadCaptureDist() {
   const fills = useFillStore((s) => s.fills);
-  const data = useMemo(() => {
-    const withPnl = fills.filter((f) => f.pnl !== null).map((f) => f.pnl as number);
-    if (withPnl.length === 0) return [];
-    const min = Math.min(...withPnl);
-    const max = Math.max(...withPnl);
+  const { data, clipped, withPnl } = useMemo(() => {
+    const vals = fills.filter((f) => f.pnl !== null).map((f) => f.pnl as number).sort((a, b) => a - b);
+    if (vals.length === 0) return { data: [], clipped: 0, withPnl: 0 };
+    // Per-fill P&L is heavy-tailed (a few large losses, median ~0): a min..max
+    // range puts nearly every fill in one bin. Bin p1..p99 and fold the tails
+    // into the edge bins.
+    const q = (p: number) => vals[Math.min(vals.length - 1, Math.floor(p * vals.length))];
+    let lo = q(0.01);
+    let hi = q(0.99);
+    if (hi <= lo) { lo = vals[0]; hi = vals[vals.length - 1]; }
     const N = 15;
-    const range = max - min || 1;
+    const range = hi - lo || 1;
     const counts = new Array(N).fill(0);
-    for (const v of withPnl) {
-      const idx = Math.min(N - 1, Math.floor(((v - min) / range) * N));
+    let clipped = 0;
+    for (const v of vals) {
+      if (v < lo || v > hi) clipped++;
+      const idx = Math.max(0, Math.min(N - 1, Math.floor(((v - lo) / range) * N)));
       counts[idx]++;
     }
-    return counts.map((c, i) => ({ bucket: fmtNum(min + (range * (i + 0.5)) / N, 2), count: c, mid: min + (range * (i + 0.5)) / N }));
+    const dec = range < 0.01 ? 5 : range < 0.1 ? 4 : range < 1 ? 3 : 2;
+    return {
+      data: counts.map((c, i) => ({ bucket: fmtNum(lo + (range * (i + 0.5)) / N, dec), count: c, mid: lo + (range * (i + 0.5)) / N })),
+      clipped,
+      withPnl: vals.length,
+    };
   }, [fills]);
 
   return (
@@ -151,6 +163,9 @@ export function SpreadCaptureDist() {
           </BarChart>
         </ResponsiveContainer>
       </div>
+      {withPnl > 0 && (
+        <div className="panel-footer">{withPnl.toLocaleString()} of {fills.length.toLocaleString()} fills have realized P&amp;L · p1–p99 range, {clipped.toLocaleString()} outliers folded into edge bins</div>
+      )}
     </div>
   );
 }

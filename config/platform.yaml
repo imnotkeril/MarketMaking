@@ -1,0 +1,47 @@
+# `platform` binary (docs/platform/BLUEPRINT.md ADR-P9): public market data only - no keys, no orders.
+# Paper / research data. Loaded from $PF_CONFIG_PATH (default config/platform.yaml).
+
+api:
+  host: 0.0.0.0
+  port: 8085
+  # The main dashboard (:3300) and a dev server (:3310).
+  allowed_origins: ["http://localhost:3300", "http://127.0.0.1:3300", "http://localhost:3310", "http://127.0.0.1:3310"]
+  allowed_hosts: ["localhost:8085", "127.0.0.1:8085", "[::1]:8085", "platform:8085"]
+
+# F1-05 instrument catalog -> platform_instruments.
+catalog:
+  refresh_min: 30
+  # Liquidity class: T1 needs both, T2 needs both, else T3 (no volume -> no class).
+  t1: { min_vol_usd: 500000000, max_spread_bps: 2.0 }
+  t2: { min_vol_usd: 20000000, max_spread_bps: 10.0 }
+  # Recorded in full (book top-20 1 s, BBO, every trade, funding, mark, OI, liquidations).
+  # T1 majors on the three perp venues + 5 T2 Binance perps (owner scope 2026-12-07).
+  full:
+    - binance_usdm:BTCUSDT:perp
+    - binance_usdm:ETHUSDT:perp
+    - binance_usdm:SOLUSDT:perp
+    - binance_usdm:XRPUSDT:perp
+    - binance_usdm:DOGEUSDT:perp
+    - bybit_linear:BTCUSDT:perp
+    - bybit_linear:ETHUSDT:perp
+    - bybit_linear:SOLUSDT:perp
+    - bybit_linear:XRPUSDT:perp
+    - bybit_linear:DOGEUSDT:perp
+    - okx_swap:BTC-USDT-SWAP:perp
+    - okx_swap:ETH-USDT-SWAP:perp
+    - okx_swap:SOL-USDT-SWAP:perp
+    - okx_swap:XRP-USDT-SWAP:perp
+    - okx_swap:DOGE-USDT-SWAP:perp
+    - binance_usdm:LINKUSDT:perp
+    - binance_usdm:AVAXUSDT:perp
+    - binance_usdm:ADAUSDT:perp
+    - binance_usdm:LTCUSDT:perp
+    - binance_usdm:SUIUSDT:perp
+  # BBO-only set per venue (best 24 h volume first, T1/T2, USD-quoted). Spot venues are REST-polled
+  # (1 request/s per symbol) and MEXC 429s fast from this IP (shared with the screener): keep them small.
+  bbo_max:
+    binance_usdm: 15
+    bybit_linear: 15
+    okx_swap: 15
+    gate: 3
+    mexc: 2

@@ -55,7 +55,9 @@ export function InventoryRisk() {
   const lossLimit = limits?.dailyLossLimitUsd ?? null;
   const pctLabel = (frac: number | null | undefined) => (frac == null ? "" : `${+(frac * 100).toFixed(2)}%`);
   const capitalLabel = limits?.capitalUsd != null ? ` of ${usd0(limits.capitalUsd)}` : "";
-  const dailyLossPct = lossLimit && pnl ? Math.max(0, (-pnl.net / lossLimit) * 100) : null;
+  // The risk manager's daily window (day-start equity), not the run P&L `net` (F1-00).
+  const dailyPnl = pnl?.daily_pnl ?? null;
+  const dailyLossPct = lossLimit && dailyPnl !== null ? Math.max(0, (-dailyPnl / lossLimit) * 100) : null;
   const sideColor = side === "SHORT" ? "text-sell" : side === "LONG" ? "text-buy" : "text-text-secondary";
   const utilC = usageColor(util);
 
@@ -135,7 +137,11 @@ export function InventoryRisk() {
           <Tile label="Daily Loss Limit">
             <span
               className={cn("text-sm font-semibold", dailyLossPct === null ? "text-text-secondary" : usageColor(dailyLossPct).text)}
-              title={lossLimit !== null ? `limit ${usd0(lossLimit)} = ${pctLabel(limits?.dailyLossPct)}${capitalLabel}` : undefined}
+              title={
+                lossLimit !== null
+                  ? `daily window P&L ${dailyPnl === null ? "n/a (bot predates daily_pnl)" : fmtUsd(dailyPnl, 0)} vs limit ${usd0(lossLimit)} = ${pctLabel(limits?.dailyLossPct)}${capitalLabel}`
+                  : undefined
+              }
             >
               {dailyLossPct === null ? "—" : `${Math.round(dailyLossPct)}%`}
               {lossLimit !== null && <span className="text-text-muted text-[10px] font-normal"> / {usd0(lossLimit)}</span>}

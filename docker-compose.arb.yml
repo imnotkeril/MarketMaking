@@ -1,0 +1,55 @@
+# S6-ARB live arbitrage monitor as its own compose project, beside the main stack (never touches it):
+# (Scratch runtime from the S6-ARB branch. The main stack now runs arb-bot itself on :8083 - stop that first.)
+#   docker compose -f docker-compose.arb.yml --env-file .env up -d --build
+# Own TimescaleDB (host 127.0.0.1:5440, db mm_arb) so the main DB schema is not changed; arb_bot API on :8083.
+# Secrets come from the same .env as the main stack (JWT_SECRET shared -> the :8080 login token works here).
+# PAPER / PUBLIC DATA ONLY: arb_bot has no key, account or order-entry code.
+name: mm-arb
+
+services:
+  arb-db:
+    image: timescale/timescaledb:latest-pg16
+    environment:
+      POSTGRES_USER: mm_arb
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: mm_arb
+    ports:
+      - "127.0.0.1:${MM_ARB_DB_PORT:-5440}:5432"
+    volumes:
+      - arb_db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mm_arb"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  arb-bot:
+    build:
+      context: .
+      dockerfile: Dockerfile.bot
+    command: ["arb_bot"]
+    environment:
+      DATABASE_URL: postgres://mm_arb:${POSTGRES_PASSWORD}@arb-db:5432/mm_arb
+      RUST_LOG: ${RUST_LOG:-info}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env (>= 32 random bytes)}
+      CONTROL_PIN: ${CONTROL_PIN:?set CONTROL_PIN in .env (6+ digits, not trivial)}
+      MM_DEV_INSECURE: ${MM_DEV_INSECURE:-}
+      ARB_CONFIG_PATH: config/arbitrage.yaml
+    volumes:
+      - ./config:/app/config:ro
+    ports:
+      - "127.0.0.1:${MM_ARB_PORT:-8083}:8083"
+    depends_on:
+      arb-db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8083 && printf 'GET /api/health HTTP/1.0\r\nHost: localhost:8083\r\n\r\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    restart: unless-stopped
+
+volumes:
+  arb_db:

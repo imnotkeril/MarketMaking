@@ -1,6 +1,6 @@
 /**
- * NavBar — primary navigation (§9.2), 8 entries. Present on all pages.
- * Pages 2,3,4,5,7,8 render "Coming soon" stubs (SPEC §6).
+ * NavBar — primary navigation (§9.2); Research added in S4, Polymarket in S5, Screener and Arbitrage in S6, Data in F1, Terminal in F2. Present on all pages.
+ * All 8 pages are implemented (originally stubbed in the MVP, SPEC §6).
  */
 "use client";
 
@@ -16,6 +16,12 @@ const NAV_ITEMS = [
   { href: "/replay", label: "Replay" },
   { href: "/health", label: "Health" },
   { href: "/audit", label: "Audit" },
+  { href: "/research", label: "Research" },
+  { href: "/polymarket", label: "Polymarket" },
+  { href: "/screener", label: "Screener" },
+  { href: "/arbitrage", label: "Arbitrage" },
+  { href: "/data", label: "Data" },
+  { href: "/terminal", label: "Terminal" },
   { href: "/config", label: "Config" },
 ] as const;
 

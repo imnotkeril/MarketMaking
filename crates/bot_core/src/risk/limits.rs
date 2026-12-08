@@ -147,12 +147,15 @@ impl RiskLimits {
                 }
             }
             // Worst case: every resting same-side order and this one fill.
-            let resulting_position = (input.net_base + input.open_same_side_base + input.order_size_base).abs();
+            let resulting_signed = input.net_base + input.open_same_side_base + input.order_size_base;
+            let resulting_position = resulting_signed.abs();
             let max_position = self.cfg.max_position_base(input.mid_price);
             // Over the limit (fills, or a mid jump shrank it) an order that
             // still leaves less exposure than now must pass, or the bot
-            // could never work back.
-            let reduces = resulting_position < input.net_base.abs();
+            // could never work back. It must not flip the position past the
+            // opposite limit though (R-31: +2.9 sell 5.6 -> -2.7 vs max 2.5).
+            let same_side = resulting_signed.is_zero() || resulting_signed.is_sign_positive() == input.net_base.is_sign_positive();
+            let reduces = resulting_position < input.net_base.abs() && same_side;
             if resulting_position > max_position && !reduces {
                 return Err(BotError::RiskLimitBreached {
                     limit: "max_position_pct".to_string(),
@@ -450,6 +453,24 @@ mod tests {
         input.open_same_side_base = dec!(-2.0); // resting sells already at the short limit
         input.order_size_base = dec!(-0.2); // worst case -2.1
         assert!(limits.check(&input).is_err());
+    }
+
+    #[test]
+    fn reducing_order_that_flips_past_the_opposite_limit_is_refused() {
+        // R-31: over the long limit, a sell big enough to land over the short limit.
+        let limits = RiskLimits::new(cfg());
+        let mut input = good_input();
+        let max = cfg().max_position_base(input.mid_price);
+        input.net_base = max + dec!(0.4);
+        input.order_size_base = -(max * dec!(2) + dec!(0.6)); // -> -(max + 0.2)
+        assert!((input.net_base + input.order_size_base).abs() < input.net_base.abs());
+        assert!(matches!(
+            limits.check(&input),
+            Err(BotError::RiskLimitBreached { ref limit, .. }) if limit == "max_position_pct"
+        ));
+        // the same sell sized to stay long passes
+        input.order_size_base = dec!(-0.5);
+        assert!(limits.check(&input).is_ok());
     }
 
     fn capital_relative_cfg() -> RiskLimitsConfig {

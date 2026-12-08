@@ -4,6 +4,9 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+### Documentation
+- Updated the README, added a local API index and refreshed the social preview and screenshot gallery from the running paper stack.
+
 ## [0.3.0] - 2026-11-23
 
 Sprint S1 "measure first" (2026-11-23).

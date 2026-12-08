@@ -1,0 +1,12 @@
+venue: polymarket
+checked: "2026-12-07"
+source: https://startpolymarket.com/tools/fee-calculator/ (secondary); per-market fee schedule is final
+# Taker fee = C x coef x p x (1-p); coef depends on market category (sports 0.05). Makers pay 0.
+tiers:
+  - { id: retail, maker_bps: "0", taker_bps: "0" }
+binary:
+  taker_coef: "0.05"
+  maker_coef: "0"
+  taker_multiplier: "1"
+  maker_multiplier: "0"
+  round_up_cents: false

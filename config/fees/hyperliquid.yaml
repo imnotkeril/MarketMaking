@@ -1,0 +1,7 @@
+venue: hyperliquid
+checked: "2026-12-07"
+source: https://hyperliquid.gitbook.io/hyperliquid-docs/trading/fees
+# Perps. Maker rebate tiers by maker-volume share exist; values not read yet (FEES.md gaps).
+tiers:
+  - { id: retail, maker_bps: "1.5", taker_bps: "4.5" }
+  - { id: tier6, maker_bps: "0", taker_bps: "2.4", requirement: "> $7B 14d volume" }

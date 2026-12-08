@@ -19,6 +19,7 @@ use bot_core::persistence::order_events::{OrderEventSink, PgOrderEventSink};
 use bot_core::persistence::repositories::risk_state;
 use bot_core::persistence::PersistenceWriter;
 use bot_core::regime::features::SignalFeatures;
+use bot_core::regime::debounce::RegimeDebouncer;
 use bot_core::regime::{build_classifier, Classifier};
 use bot_core::restore::{self, RestoredState};
 use bot_core::risk::manager::RiskBaselines;
@@ -37,7 +38,7 @@ use shared_core::math::decimal::to_f64;
 use shared_core::types::{
     Alert, AlertKind, AlertSeverity, Fill, RunMode, Venue,
 };
-use shared_core::venues::{FeeConfig, LatencyConfig, PaperVenueClient, VenueClient};
+use shared_core::venues::{PaperVenueClient, VenueClient};
 use tracing::{error, info, warn};
 
 /// Normalization divisor applied to raw cumulative delta before it enters
@@ -372,33 +373,9 @@ fn build_paper_clients(cfg: &AppConfig, bus: &Bus) -> HashMap<Venue, Arc<dyn Ven
     let orderbook_rx = bus.subscribe_orderbook();
     let mut clients: HashMap<Venue, Arc<dyn VenueClient>> = HashMap::new();
     for venue in [Venue::Binance, Venue::Coinbase, Venue::Kraken] {
-        let (placement_ms, cancel_ms, maker_fee_bps) = match venue {
-            Venue::Binance => (
-                cfg.paper.latency.binance_placement_ms,
-                cfg.paper.latency.binance_cancel_ms,
-                cfg.paper.fees.binance_maker_bps,
-            ),
-            Venue::Coinbase => (
-                cfg.paper.latency.coinbase_placement_ms,
-                cfg.paper.latency.coinbase_cancel_ms,
-                cfg.paper.fees.coinbase_maker_bps,
-            ),
-            Venue::Kraken => (
-                cfg.paper.latency.kraken_placement_ms,
-                cfg.paper.latency.kraken_cancel_ms,
-                cfg.paper.fees.kraken_maker_bps,
-            ),
-        };
-        let client = PaperVenueClient::with_config(
-            venue,
-            &orderbook_rx,
-            bus.subscribe_trades(),
-            LatencyConfig {
-                placement_ms,
-                cancel_ms,
-            },
-            FeeConfig { maker_fee_bps },
-        );
+        let (latency, fees) = cfg.paper.venue_params(venue);
+        let client = PaperVenueClient::with_config(venue, &orderbook_rx, bus.subscribe_trades(), latency, fees)
+            .with_fill_model(cfg.paper.fill_model);
         clients.insert(venue, Arc::new(client));
     }
     clients
@@ -438,13 +415,14 @@ fn spawn_signal_and_regime(cfg: &AppConfig, bus: &Bus, classifier: Box<dyn Class
         cfg.signals.large_print_tail_window_secs,
         cfg.signals.large_print_tail_threshold,
     );
+    let regime_confirm_ticks = cfg.regime.confirm_ticks;
     let bus = bus.clone();
     tokio::spawn(async move {
         let mut trade_rx = bus.subscribe_trades();
         let mut orderbook_rx = bus.subscribe_orderbook();
         let mut regime_timer = tokio::time::interval(Duration::from_millis(REGIME_INTERVAL_MS));
         let mut latest_signal: Option<shared_core::types::SignalState> = None;
-        let mut last_regime: Option<shared_core::types::Regime> = None;
+        let mut debouncer = RegimeDebouncer::new(regime_confirm_ticks);
 
         loop {
             if bus.is_shutdown() {
@@ -467,9 +445,7 @@ fn spawn_signal_and_regime(cfg: &AppConfig, bus: &Bus, classifier: Box<dyn Class
                             engine.realized_vol(),
                             CUM_DELTA_NORMALIZATION,
                         );
-                        let state = classifier.classify(&features);
-                        let changed = last_regime != Some(state.regime);
-                        last_regime = Some(state.regime);
+                        let (state, changed) = debouncer.update(classifier.classify(&features));
                         // Publish every second; aggregator/dashboard treat
                         // it as a refresh, regime *changes* get an alert.
                         if changed {

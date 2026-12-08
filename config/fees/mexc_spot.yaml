@@ -1,0 +1,7 @@
+venue: mexc_spot
+checked: "2026-12-07"
+source: https://www.mexc.com/learn/article/mexc-spot-trading-fees-maker-taker-rates-calculator/1
+# 0 maker on every pair; special-rate pairs have higher taker (per-symbol makerCommission/takerCommission in the API).
+tiers:
+  - { id: retail, maker_bps: "0", taker_bps: "5.0" }
+  - { id: retail_mx, maker_bps: "0", taker_bps: "4.0", requirement: "pay fees in MX" }

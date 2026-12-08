@@ -73,6 +73,9 @@ regime:
   # Confidence heuristic: distance-from-threshold normalized to [0.5, 1.0].
   min_confidence: 0.5
   max_confidence: 1.0
+  # A new regime must be classified on this many consecutive 1 s ticks before
+  # it is published (stops threshold flapping); CHAOTIC escalation is immediate.
+  confirm_ticks: 5
   # Regime multiplier table (§5.3).
   multipliers:
     ranging:  { spread_mult: 1.0, size_mult: 1.0 }
@@ -93,6 +96,31 @@ quoting:
   requote_threshold_bps: "1"
   # Replace resting quotes older than this even if nothing moved.
   max_quote_life_ms: 30000
+  # Event-driven requote (S3-E01): a venue's book update re-runs the requote
+  # decision for that venue at once; the cycle above stays as the fallback.
+  # Paced by min_requote_ms per venue (10..=10000) and never above
+  # risk.max_orders_per_window (the event path leaves 4 Places to the cycle).
+  # A/B override: MM_EVENT_DRIVEN / MM_MIN_REQUOTE_MS env.
+  event_driven: false
+  min_requote_ms: 100
+  # Lead-venue fair value (S3-E03): Coinbase/Kraken are quoted around
+  # binance_mid + basis (EWMA of venue_mid - binance_mid, half-life below);
+  # own mid while Binance is stale. Spread, skew and size unchanged.
+  # A/B override: MM_LEAD_FAIR_VALUE / MM_BASIS_HALFLIFE_S env.
+  lead_fair_value: false
+  basis_halflife_s: 30
+  # Lead-move side pull (S3-E02): a Binance move >= pull_move_bps within
+  # pull_window_ms cancels, on Coinbase/Kraken, the side the move runs into
+  # (asks up, bids down) until the venue is within pull_catchup_bps of Binance
+  # or pull_max_ms passed. The other side keeps quoting.
+  # A/B override: MM_LEAD_PULL, MM_PULL_MOVE_BPS, MM_PULL_WINDOW_MS,
+  # MM_PULL_CATCHUP_BPS, MM_PULL_MAX_MS env.
+  lead_pull:
+    enabled: false
+    pull_move_bps: "2"
+    pull_window_ms: 500
+    pull_catchup_bps: "0.5"
+    pull_max_ms: 2000
   # A post-only side closer than this many price ticks to the venue's opposite
   # touch joins its own touch instead (the book moves while the order is in
   # flight). 0 = only at or through the touch.
@@ -107,6 +135,19 @@ quoting:
   # ofi_norm is clipped to +-ofi_clip, and |shift| is capped at ofi_max_shift_bps.
   ofi_clip: "3"
   ofi_max_shift_bps: "0.5"
+  # Inventory age limit (T-09): once |net| >= inventory_age_min_frac x max
+  # position has stayed on one side for inventory_age_secs, the reducing side
+  # joins its own touch until the position shrinks or flips. 0 = off.
+  inventory_age_secs: 0
+  inventory_age_min_frac: "0.5"
+  # Per-venue economics (T-06): extra bps added to each side on that venue
+  # (maker fee + measured adverse), not scaled by the regime. 0..=20.
+  # 48 h paper 5 s markout net of fees: binance -1.2, coinbase -2.4..-3.2,
+  # kraken -4.2..-4.8 bps (2026-11-26). Off until an A/B.
+  venue_spread_offset_bps:
+    binance: "0"
+    coinbase: "0"
+    kraken: "0"
   # Toxicity-adaptive spread (S2-T02, formula in quoting/toxicity.rs). Off by
   # default; per-instance override for the A/B: MM_TOXICITY_ENABLED=true|false.
   # Both sides widen by factor = 1 + (max_factor - 1) * score, score in [0, 1]
@@ -116,17 +157,19 @@ quoting:
   # restored. A quote never moves inward and the inventory skew is unchanged.
   toxicity:
     enabled: false
-    max_factor: 2.0            # 1..=5
+    # Retuned 2026-11-26 after the T02 A/B (28 fills vs 17k): the normal BTC
+    # 5 s markout (~-1.5 bps) alone kept m ~0.77 at ref 2.0 -> permanent widening.
+    max_factor: 1.5            # 1..=5
     markout_ewma_alpha: 0.2    # (0, 1]
     markout_decay_secs: 60     # EWMA half-life with no new fills
-    markout_ref_bps: 2.0       # adverse 5 s markout that saturates the component
+    markout_ref_bps: 4.0       # adverse 5 s markout that saturates the component
     vpin_bucket_usd: 50000     # USD volume per VPIN bucket
     vpin_buckets: 20
     vpin_low: 0.4              # VPIN at/below -> 0
     vpin_high: 0.8             # VPIN at/above -> full weight
     dir_ofi_threshold: 1.0     # |ofi_norm| (clipped like ofi_clip)
     dir_momentum_threshold: 0.5
-    dir_widen_mult: 1.5        # 1..=3, extra widening of the hit side
+    dir_widen_mult: 1.25       # 1..=3, extra widening of the hit side
     dir_hold_ms: 3000          # hit side stays widened this long, then restored
   # Avellaneda & Stoikov risk-aversion parameter (§18.1 reference).
   risk_aversion_gamma: 0.1
@@ -160,17 +203,39 @@ risk:
   order_rate_window_secs: 10
 
 paper:
+  # Honest paper (S4-H01, research/s4_honest_paper/REPORT.md). The old S2
+  # model (first in queue, fees 0 / 0.40 / 1.60 bps = percent typed as bps,
+  # 5-20 ms) is kept as MM_PAPER_PROFILE=optimistic for comparison.
+  # "queue": an order joins the back of the displayed size at its price and
+  # fills only after that size trades (or is cancelled); "optimistic": first
+  # in queue.
+  fill_model: "queue"
+  # Lowest retail tier, public fee pages checked 2026-12-06, BTC/ETH-USDT:
+  # Binance regular 10 / 10 bps, 7.5 / 7.5 with the BNB discount (zero maker
+  # only on promo stablecoin pairs: FDUSD / BFUSD / EUR-USDC, not BTC/ETH-USDT);
+  # Coinbase Advanced entry tier (since 2026-09-16) US 50 / 90, EU-UK 25 / 50,
+  # international 9 / 10; Kraken Pro tier 1 ($0+) 40 / 80 (tier 3 $10k+ 22 / 38).
   fees:
-    binance_maker_bps: "0.0"
-    coinbase_maker_bps: "0.40"
-    kraken_maker_bps: "1.60"
+    binance_maker_bps: "7.5"
+    coinbase_maker_bps: "25"
+    kraken_maker_bps: "40"
+    binance_taker_bps: "7.5"
+    coinbase_taker_bps: "50"
+    kraken_taker_bps: "80"
+  # Home (EU) latency, one-way: order to the venue and market data from it.
+  # The paper venue adds market_data_ms to every placement and cancel.
+  # Edge pings are ~10 ms (CDN); the matching engines are Tokyo (Binance),
+  # US-East (Coinbase), EU / US (Kraken): estimates, swept in the report.
   latency:
-    binance_placement_ms: 5
-    binance_cancel_ms: 5
-    coinbase_placement_ms: 12
-    coinbase_cancel_ms: 12
-    kraken_placement_ms: 20
-    kraken_cancel_ms: 20
+    binance_placement_ms: 80
+    binance_cancel_ms: 80
+    coinbase_placement_ms: 50
+    coinbase_cancel_ms: 50
+    kraken_placement_ms: 60
+    kraken_cancel_ms: 60
+    binance_market_data_ms: 80
+    coinbase_market_data_ms: 50
+    kraken_market_data_ms: 60
 
 persistence:
   # PersistenceWriter batch flush interval (ADR-005).

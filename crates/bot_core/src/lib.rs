@@ -5,16 +5,21 @@
 //! `dashboard_api` can depend on shared types like [`bus::Bus`] and
 //! [`config::AppConfig`].
 
+pub mod arb;
 pub mod bus;
+pub mod clock;
 pub mod config;
 pub mod market_data;
 pub mod markout;
 pub mod monitors;
 pub mod persistence;
+pub mod platform;
+pub mod polymarket;
 pub mod quoting;
 pub mod regime;
 pub mod restore;
 pub mod risk;
+pub mod screener;
 pub mod routing;
 pub mod signals;
 pub mod supervisor;

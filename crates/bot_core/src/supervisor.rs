@@ -28,7 +28,7 @@ use tracing::{error, info, warn};
 use crate::bus::{Bus, OrderCmdReceiver};
 use crate::config::AppConfig;
 use crate::persistence::order_events::OrderEventSink;
-use crate::quoting::{QuotingEngine, QuotingEngineConfig, ToxicitySettings};
+use crate::quoting::{EventRequoteSettings, QuotingEngine, QuotingEngineConfig, ToxicitySettings};
 use crate::restore::{self, RestoredState};
 use crate::risk::{cancel_until_flat, CancelPolicy, FlatOutcome, KillSwitch, RiskLimitsConfig, RiskManager};
 use crate::routing::reconciler::startup_reconcile;
@@ -134,26 +134,55 @@ pub struct AppTradingFactory {
     pub halt: HaltState,
 }
 
+/// The quoting engine (§5.4) as configured by `cfg`; the live path and the
+/// backtest (S3-B01) build it here so they cannot drift apart.
+#[must_use]
+pub fn build_quoting_engine(cfg: &AppConfig, bus: &Bus) -> QuotingEngine {
+    QuotingEngine::new(
+        bus.clone(),
+        QuotingEngineConfig {
+            quoting: (&cfg.quoting).into(),
+            capital_usd: cfg.risk.capital_usd,
+            max_position_pct: cfg.risk.max_position_pct,
+            stale_threshold_ms: cfg.market_data.stale_threshold_ms,
+        },
+    )
+    .with_touch_margin_ticks(cfg.quoting.touch_margin_ticks)
+    .with_inventory_age(cfg.quoting.inventory_age_secs, cfg.quoting.inventory_age_min_frac)
+    .with_venue_spread_offsets(cfg.quoting.venue_spread_offset_bps.clone())
+    .with_event_requote(EventRequoteSettings {
+        enabled: cfg.quoting.event_driven,
+        min_requote_ms: cfg.quoting.min_requote_ms,
+        max_orders_per_window: cfg.risk.max_orders_per_window,
+        window_ms: i64::try_from(cfg.risk.order_rate_window_secs.saturating_mul(1_000)).unwrap_or(i64::MAX),
+    })
+    .with_price_collar_bps(cfg.risk.price_collar_bps)
+    .with_max_venue_divergence_bps(cfg.market_data.max_venue_divergence_bps)
+    .with_lead(lead_settings(&cfg.quoting))
+    .with_fair_value((&cfg.quoting).into())
+    .with_toxicity(ToxicitySettings::from_config(&cfg.quoting.toxicity, &cfg.signals))
+}
+
+/// `quoting.lead_*` as engine settings (S3-E02 / S3-E03).
+fn lead_settings(q: &crate::config::QuotingConfig) -> crate::quoting::LeadSettings {
+    let p = &q.lead_pull;
+    crate::quoting::LeadSettings {
+        fair_value: q.lead_fair_value,
+        basis_halflife_s: q.basis_halflife_s,
+        pull: crate::quoting::LeadPullSettings {
+            enabled: p.enabled,
+            move_bps: p.pull_move_bps,
+            window_ms: i64::try_from(p.pull_window_ms).unwrap_or(i64::MAX),
+            catchup_bps: p.pull_catchup_bps,
+            max_ms: i64::try_from(p.pull_max_ms).unwrap_or(i64::MAX),
+        },
+    }
+}
+
 impl TradingFactory for AppTradingFactory {
     fn spawn(&self, state: &RestoredState) -> TradingTasks {
         let cfg = &self.cfg;
-        let quoting = tokio::spawn(
-            QuotingEngine::new(
-                self.bus.clone(),
-                QuotingEngineConfig {
-                    quoting: (&cfg.quoting).into(),
-                    capital_usd: cfg.risk.capital_usd,
-                    max_position_pct: cfg.risk.max_position_pct,
-                    stale_threshold_ms: cfg.market_data.stale_threshold_ms,
-                },
-            )
-            .with_touch_margin_ticks(cfg.quoting.touch_margin_ticks)
-            .with_price_collar_bps(cfg.risk.price_collar_bps)
-            .with_max_venue_divergence_bps(cfg.market_data.max_venue_divergence_bps)
-            .with_fair_value((&cfg.quoting).into())
-            .with_toxicity(ToxicitySettings::from_config(&cfg.quoting.toxicity, &cfg.signals))
-            .run(),
-        );
+        let quoting = tokio::spawn(build_quoting_engine(cfg, &self.bus).run());
         let risk = build_risk_manager(cfg, &self.bus, state);
         let tracked = TrackedOrders::default();
         let mut router = Router::new(

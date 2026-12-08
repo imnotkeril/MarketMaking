@@ -1,0 +1,12 @@
+venue: bybit_linear
+checked: "2026-12-07"
+source: https://announcements.bybit.com/en/article/new-fee-structure-rpi-phase-out-passive-liquidity-protection-plan--arta469efa4263c/
+# Retail VIP0 from a secondary source (2026); Pro and MM tiers effective 2026-12-07.
+groups:
+  group1: [BTCUSDT, ETHUSDT, SOLUSDT, XRPUSDT]
+tiers:
+  - { id: retail, maker_bps: "2.0", taker_bps: "5.5" }
+  - { id: pro1, maker_bps: "0", taker_bps: "2.5", requirement: ">= $100M 30d, API volume > 20 %" }
+  - { id: pro6, maker_bps: "0", taker_bps: { group1: "1.25", default: "1.5" }, requirement: ">= $5B 30d, API volume > 20 %" }
+  - { id: mm1, maker_bps: { group1: "-0.20", default: "-0.20" }, taker_bps: "2.5", what_if: true, requirement: "weighted maker share >= 0.03 %" }
+  - { id: mm3, maker_bps: { group1: "-0.50", default: "-0.60" }, taker_bps: "2.5", what_if: true, requirement: "weighted maker share >= 1 %" }

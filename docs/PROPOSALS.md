@@ -76,7 +76,7 @@ Already closed since the first draft: D-01 TopBar clipping, D-02 modal focus, D-
 - Works: live risk-usage card next to the YAML; derived USD/base limits.
 - Improve: (1) D-11 horizontal scroll and values-first view (a table of the effective values with units, YAML collapsed). (2) **F-09 (P2, M)** editable whitelist (spread, skew, quote size, requote threshold, quote life; NOT capital or kill limits) behind the PIN, with validation by the same `config.rs` rules, a diff preview, an audit row and hot reload; every change is shown as a marker on P&L/Replay charts (needed to judge a change and because it restarts the 14-day clock).
 
-**Health** (`app/health`, `docs/img/health.png`)
+**Health** (`app/health`, `docs/screenshots/archive/health.png`)
 - Works: component grid, data-quality table with gaps (Coinbase 5, Kraken 12 per hour), resource usage.
 - Improve: (1) **U-16 (P2, S)** "Venue latency history" plots the configured paper latencies (5/12/20 ms flat lines) - it measures nothing. Plot real feed lag (exchange event time -> receive time, p50/p99) and message rate per venue, plus clock offset (already measured, R-14). (2) Add Redis to the grid (§6.1 lists it, the screen does not). (3) Error-rate bars by type with a legend and hourly buckets; link a bar to the Audit page filtered to that type.
 

@@ -1,37 +1,43 @@
 # Handoff
 status: consumed
-date: 2026-11-23
-from-chat-tokens: 175000
+date: 2026-12-07
+from-chat-tokens: 215000
 
 ## Goal
-Finish sprint S2 (docs/plan.md "Sprint S2") for the MM bot, paper only. Owner (this chat) asked: after all tasks run code tests + a browser click-through QA of the dashboard, then continue per spec, then commit, push develop, open PR develop -> main (push + PR approved by the owner in chat). Merge + tag still need a fresh yes. Use the coding-brain workflow (step-brief before each task).
+Phase F2: manual PAPER trading terminal (`/terminal`), side session of coordinator local_ba861a1b. Owner approved the full F2 scope (docs/plan.md `## Phase F2`) and wants autonomous progress; report in Russian.
 
 ## State
-- Done: S2-O00 (f070825, router drops cmds received after kill), S2-O07 (689d1e9 healthchecks + watchdog), S2-U10 (4a6fc00 Live Trading/Debug presets), S2-B01 (507ab77 order caps, reject feedback, touch margin, reconcile-mismatch halt), S2-T03 research half (8d1f4d1, 7ac7cca, 0493829 research/s2_microprice/REPORT.md).
-- Running: docker stack up. ETH bot (8080) HALTED by clock-drift kill at 13:05Z (see Next 1); BTC bot halted:false.
-- Branch/commit: develop @ 507ab77, nothing pushed this sprint (CI on develop not yet seen green).
+- Done on develop: F2-00..F2-12 + F2-V01. F2-12 (3a765c0): grid workspace (`dashboard/lib/workspace.ts` pure model + `components/terminal/Workspace.tsx`), link groups, server-side `tm_layouts` / `tm_symbol_settings`, remappable hotkeys (HotkeyHelp editor), Chart takes `symbol`/`interval` props.
+- Next unchecked: F2-13 (position calculator + chart tool, `dashboard/lib/positionMath.ts` + node test), F2-14 (lock screen + day stats), F2-15 (journal, `tm_journal`, `/terminal/journal`), F2-V02 (phase exit QA + reviewer + security-reviewer on the order path / trade token).
+- Running: compose stack; `platform` records the F1 24 h acceptance run until ~2026-12-08 02:00 UTC; `terminal` + `dashboard` rebuilt at 3a765c0. Live layout "Default" in tm_layouts, trading symbol currently ETHUSDT in the browser pane (red group).
 
 ## Decisions
-- T-03: keep `quoting.fair_value: mid` default; add `microprice` option; `ofi_alpha_bps` fitted 0.10 (default 0 until A/B), clip ofi_norm ±3, hard cap |shift| 0.5 bps, warm-up 30 s. Exact formulas in REPORT.md "Definitions".
-- Baseline before strategy work: adverse_share ETH 24h = 220 % (dashboard tile), S1 note 2.4x ETH / 2.6x BTC.
-- B01 reject rate 15 min: before 0.89 % -> after 0.15 % combined.
+- Indicators live in `bot_core::platform::indicators` (Decimal, deterministic): footprint/cvd/profile/density/iceberg/cluster_search. Terminal glue in `terminal/flow.rs`: `PrintRing` (live prints + OI per watched symbol, 6 h) joined with recorded `pf_trades` / `pf_oi`; API fns injected into `TmApiDeps` (`footprint`, `profile`, `clusters`) like `klines`. `bin/terminal.rs` builds deps in `api_deps()`.
+- Book task (`terminal/book.rs`) now gets a `DepthHandle { shared: BookShared {step, flow: FlowCfg}, prints, tasks }`; it publishes `tm_density` (2 Hz) and `tm_iceberg`. Watch body carries `density: {mode, big, huge, ice_mult, ice_min}`; defaults median 20x/60x (live tail check: 5x was ~30 % of rows), iceberg min 0 = big threshold.
+- Tape aggregation/filter/speed are client-side pure fns in `dashboard/lib/tape.ts`, tested by `node dashboard/lib/tape.test.mjs` (Node strips TS types; no JS test runner in the dashboard). No `terminal/tape.rs`. Use the same pattern for `positionMath.ts` tests (F2-13).
+- Density thresholds, tape filters, footprint options are in localStorage for now; F2-12 is meant to move per-symbol settings server-side (`tm_symbol_settings`).
+- /terminal is now `ControlStrip` + `<Workspace/>`; new widget kinds go into `WIDGET_KINDS` (workspace.ts) and `body()` in Workspace.tsx. F2-13 position tool can be a widget kind (`calc`) and/or a Chart overlay.
+- Settings API: `SettingsFn`/`SettingsOp` injected into `TmApiDeps.settings` (bot_core `store::settings_handler`). Migration 022 is still NOT in `_sqlx_migrations` (mm_bot not rebuilt), so new `tm_*` tables (F2-15 `tm_journal`) may still be appended to 022 with IF NOT EXISTS; re-check `select version from _sqlx_migrations` first.
+- Per-symbol settings save only after `loadSymbolSettings` for the current symbol (`settingsFor`), debounced 800 ms.
 
 ## Next
-1. Fix clock-drift false kill: one venue (Coinbase) briefly reported offset ~3.3e6 ms (stale exchange ts, likely snapshot/heartbeat time after reconnect) while Binance was -860 ms; the ETH bot tripped at 1692665 ms. Make the estimator robust (ignore per-venue outliers / use the median of venues / ignore non-live message types), TDD in bot_core monitors, then clear-kill the ETH bot (dev creds in CLAUDE.md) and confirm both halted:false.
-2. S2-T03 engine part (backend-dev agent): fair_value mid|microprice + OFI shift per REPORT.md, config keys, unit tests, then paper A/B >= 4 h; record adverse_share + markout_5s in STATE. Then S2-T02 toxicity spread (same flow).
-3. QA (owner request): cargo test/clippy, dashboard tsc/lint/build, browser click-through of every page (Live Trading/Debug, Analytics, Microstructure, P&L, Replay, Health, Audit, Config, pause/resume, kill tile) with the built-in browser; fix the quote-age bug (Live Quotes shows 50-72 s ages for POSTED quotes). Then S2-R review (opus), push develop, PR develop -> main, report in Russian with adverse_share before/after.
+1. Run `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --task F2-13` (then F2-14, F2-15, F2-V02), build, check, tick plan, STATE line, local commit (`git add <paths>` only).
+2. Report to coordinator (local_ba861a1b) after each: commit first + Russian summary. Past ~250k tokens write a new handoff and stop.
 
 ## Open questions
-- none. Owner items unchanged: Telegram token, rotate PIN/password + drop MM_DEV_INSECURE, Dependabot PRs #2-#4.
+- none.
 
 ## Traps
-- `git push` was blocked by the auto-mode classifier earlier; owner has now approved push + PR in chat - if blocked again, ask the owner to allow it.
-- Subagents cannot Write report files sometimes; save their text yourself.
-- Reconcile mismatch counter must be keyed by disagreement kind too (venue-only vs router-only).
-- Parallel agents share one git index: `git commit -- <paths>`; new files need `git add` first.
-- Kaspersky os error 5: run cargo in docker rust:1-bookworm with volumes mm-cargo-reg + mm-t, CARGO_TARGET_DIR=/t, SQLX_OFFLINE=true.
+- Do NOT rebuild/restart/stop `platform` or `timescaledb` until F1-V01 is ticked in docs/plan.md (another session runs F1-V01/F1-08 here from ~02:00 UTC Dec 8; re-read plan/STATE before editing them).
+- Paper only: never `execution.mode: live`, never exchange keys, never live order calls. Never open GridBot config.yaml, `Полезное/` credential files or ФЕРМА.xlsx.
+- Cargo runs in docker: `MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd):/src" -v mm-cargo-reg:/usr/local/cargo/registry -v mm-target:/src/target -w /src -e SQLX_OFFLINE=true rust:1-bookworm bash -c 'rustup component add clippy && cargo clippy --workspace --all-targets -- -D warnings'` (pedantic deny: too_many_lines/arguments(7), sort_by_key, is_multiple_of, Duration::from_mins, doc backticks).
+- Bash `grep` goes through an rtk wrapper and can hang on big trees (one call hung > 2 min): use the Grep tool or targeted files.
+- Dev login for smoke: `POST localhost:8080/api/login {"password":"admin"}` -> JWT (1 h); the dashboard redirects to /login when it expires (dev password admin). WS probe script pattern: Node 24 global WebSocket + `@msgpack/msgpack` via createRequire on dashboard/package.json, Host header `localhost:8086`.
+- Browser pane is narrow: resize_window 1700x1000 to see the terminal layout, reset to desktop after.
+- serializers.rs <-> dashboard/types/index.ts Tm* DTOs must stay in sync. Dashboard tsconfig target is old: Array.from / forEach for Map iterators.
+- BTC prices in this environment are ~48k; pf_trades side is lowercase `buy`/`sell`, venue `binance_usdm`, recording only ~8 h deep so far (cluster search days=1 sees ~84 5m bars).
 
 ## Verify
-- `docker compose ps` (bot, bot-btc, dashboard healthy; watchdog up)
-- `curl -s localhost:8080/api/health` and `curl -s localhost:8081/api/health`
-- `git log --oneline -8`
+- `git log --oneline -3` shows 3a765c0 (F2-12) under this note's commit
+- `docker compose ps` -> terminal, dashboard, platform healthy
+- `curl -s localhost:8086/api/health` -> paper_only true

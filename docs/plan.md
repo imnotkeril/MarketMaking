@@ -348,12 +348,12 @@ Decided by the orchestrator in the S1 chat (owner asked for a ready plan, not a 
   owns: docker-compose.yml, scripts/watchdog*, docs/RUNBOOK.md
   uses: [skill:verification-before-completion]
   check: `docker compose ps` shows healthy; stop bot-btc 4 min -> alert row in alerts table and on the dashboard; start it again, both halted:false
-- [~] S2-T03 · QUANT+BE · Fair value = microprice (PROPOSALS T-03): size-weighted touch of the lead venue (Binance) instead of plain mid, optional OFI alpha term (bps per unit OFI) fitted offline on md_trades/md_book (S1-F13 data); config `quoting.fair_value: mid | microprice` (default mid until the A/B), `quoting.ofi_alpha_bps`.
+- [x] S2-T03 · QUANT+BE · Fair value = microprice (PROPOSALS T-03): size-weighted touch of the lead venue (Binance) instead of plain mid, optional OFI alpha term (bps per unit OFI) fitted offline on md_trades/md_book (S1-F13 data); config `quoting.fair_value: mid | microprice` (default mid until the A/B), `quoting.ofi_alpha_bps`.
   owner: quant-research (fit) then backend-dev (engine) · model: sonnet · depends: S2-B01
   owns: crates/bot_core/src/quoting/**, crates/bot_core/src/config.rs, config/config.yaml, research/s2_microprice/**
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: unit tests microprice math + config; research/s2_microprice/REPORT.md with IC of microprice vs mid on next 1 s/5 s mid change; paper A/B >= 4 h (ETH microprice vs BTC mid, or alternating 2 h windows); adverse_share and markout_5s from /api/history/attribution recorded in STATE
-- [ ] S2-T02 · BE · Toxicity-adaptive spread (PROPOSALS T-02): widen both sides by a factor from an EWMA of 5 s markouts (fill_markouts), VPIN over volume buckets and the large-print flag; widen or pull the hit side when |OFI| and momentum exceed a threshold. Bounded config, default off; enable on paper after tests.
+- [x] S2-T02 · BE · (done, NOT adopted after 2 paper A/Bs - see STATE) Toxicity-adaptive spread (PROPOSALS T-02): widen both sides by a factor from an EWMA of 5 s markouts (fill_markouts), VPIN over volume buckets and the large-print flag; widen or pull the hit side when |OFI| and momentum exceed a threshold. Bounded config, default off; enable on paper after tests.
   owner: backend-dev · model: sonnet · depends: S2-T03
   owns: crates/bot_core/src/quoting/**, crates/bot_core/src/signals/**, crates/bot_core/src/markout/**, crates/bot_core/src/config.rs, config/config.yaml
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
@@ -367,3 +367,513 @@ Decided by the orchestrator in the S1 chat (owner asked for a ready plan, not a 
   owner: reviewer · model: opus · depends: all S2 tasks
   owns: docs/review/s2-review.md
   check: P0 = P1 = 0; PR open with CI green
+
+## Sprint S3 (2026-11-27) - beat adverse selection, then a research loop that takes minutes, not hours
+
+Why: after S2 the bot is stable on paper but loses ~1-1.5 bps per fill. Edge at the fill is ~+2 bps, the 5 s markout ~-3 bps (adverse selection), worst on the slower venues (5 s markout net of fees, 48 h: Binance -1.2, Coinbase -2.4..-3.2, Kraken -4.2..-4.8 bps). Parameter knobs (microprice, toxicity widening, venue offsets, inventory age) moved results by <= 0.5 bps, inside the instance noise. Two structural causes are visible in the code:
+1. Quotes are recomputed only on a 500 ms timer (`quoting.cycle_interval_ms`, `quoting/engine.rs` run loop); book updates are only stored. A quote stays stale for up to 500 ms after the market moves.
+2. Coinbase and Kraken are quoted around their own (lagging) books, not around Binance, which usually moves first.
+
+Order: wave A is the fast live wins, each measured on the multi-variant stand (`docker-compose.ab.yml`). Wave B is the research loop (backtest) and runs alongside wave A. Wave C needs B.
+
+A/B rule for this sprint (from the S2 lesson): judge a variant against the A/A copy of the control on the same symbol, not against the control itself. Run >= 6 h on both ETH and BTC. Adopt only if the gain beats the A/A gap and has the same sign on both symbols. Record fills, net bps, adverse bps and markout_5s per variant in STATE.
+
+### Wave 0 - close S2
+- [x] S3-O00 · OWNER+DEVOPS · Owner merges PR #7 (develop -> main). Read the A/A run (`bash scripts/ab_variants.sh report 2026-11-27T06:30:00Z 2026-11-27T12:30:00Z`) and record the noise floor (|C - control| per symbol) in STATE. That number is the bar for every S3 A/B.
+  owner: devops · model: haiku
+  check: STATE has the A/A gap per symbol; PR #7 merged (owner)
+
+### Wave A - attack adverse selection live (paper)
+- [x] S3-E01 · (not adopted: A/B = noise, see STATE) BE · Event-driven requote. On every book update of a venue, re-run `quote_venue` for that venue when the desired bid/ask moved >= `requote_threshold_bps` from what rests. Keep the timer as the fallback, for refresh, max life and stale checks. Guard: `quoting.min_requote_ms` per venue (default 100), and stay under the existing order-rate cap (45 orders / 10 s per venue). Never exceed it; log and skip when the budget is spent. Config `quoting.event_driven: bool` (default false until the A/B).
+  owner: backend-dev · model: sonnet · depends: S3-O00
+  owns: crates/bot_core/src/quoting/engine.rs, crates/bot_core/src/config.rs, config/config.yaml, docker-compose.ab.yml
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: unit tests: a book move triggers a requote; min_requote_ms is respected; the order budget is never exceeded; no requote when nothing moved. Clippy and tests pass. A/B on the stand (variant = event_driven on) vs A/A >= 6 h: markout_5s and net bps per symbol; order rate per venue stays below the cap.
+- [x] S3-E02 · (not adopted: backtest +0.29 ETH / +0.15 BTC at best, under bar; research/s3_backtest/E02_E03.md) BE · Lead-move side pull (T-04 part 1). When the Binance mid moves >= `pull_move_bps` within `pull_window_ms`, cancel at once the side on Coinbase and Kraken that the move runs into: asks on an up-move, bids on a down-move. Hold it until that venue's mid has caught up to within `pull_catchup_bps` of Binance, or for `pull_max_ms`. The other side keeps quoting. This is an instant pull, not continuous widening (S2-T02 showed widening kills fills). Default off. Also a Binance-only variant: pull its own side on a large-print / OFI spike.
+  owner: backend-dev · model: sonnet · depends: S3-E01
+  owns: crates/bot_core/src/quoting/**, crates/bot_core/src/config.rs, config/config.yaml
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: unit tests: an up-move pulls the asks on lagging venues, the side is restored on catch-up or after max_ms, and Binance is unaffected. A/B vs A/A >= 6 h: Coinbase and Kraken markout_5s improve and the fill count stays >= 70 % of A/A.
+- [x] S3-E03 · (not adopted: backtest +0.11 ETH / +0.08 BTC; research/s3_backtest/E02_E03.md) BE · Lead-venue fair value (T-04 part 2). Quote Coinbase and Kraken around `binance_mid + basis(venue)`, where basis is an EWMA (`basis_halflife_s`) of venue_mid - binance_mid while both books are fresh. Fall back to the venue's own mid when Binance is stale. Spread, skew and size are unchanged. Config `quoting.lead_fair_value: bool`, default off.
+  owner: backend-dev · model: sonnet · depends: S3-E01
+  owns: crates/bot_core/src/quoting/fair_value.rs, crates/bot_core/src/quoting/engine.rs, crates/bot_core/src/config.rs, config/config.yaml
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: unit tests: basis EWMA, the fallback on a stale lead, Binance quotes unchanged. A/B vs A/A (and E02 + E03 together) >= 6 h on both symbols.
+
+### Wave B - research loop (backtest), alongside wave A
+- [x] S3-B01 · QUANT+BE · Backtest engine (F-15). Replay `md_book` and `md_trades` (recorded since 2026-11-23, gaps where the host was down) through the same `QuotingEngine`, risk layer and paper fill matcher in simulated time. Needs a clock abstraction: the engine calls `Utc::now()` ~28 times in `quoting/engine.rs`; inject a `Clock` and keep the live behaviour identical. Binary `bot_core --bin backtest --from --to --config` writes fills and markouts to a scratch DB or CSV, plus the same attribution table as `ab_attribution.sh`. Skip data gaps: no fills across a gap.
+  owner: backend-dev (engine/clock) + quant-research (replay, report) · model: opus (clock refactor touches the live path)
+  owns: crates/bot_core/src/clock.rs, crates/bot_core/src/bin/backtest.rs, crates/bot_core/src/quoting/engine.rs, crates/shared_core/src/venues/paper.rs, research/s3_backtest/**
+  uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
+  check: Parity: replay 2026-11-26 10:00-16:00Z with the control config; fills count and net bps within +-15 % / +-0.3 bps of the live control (bot, bot-btc). One 6 h replay runs in < 5 min. Live tests unchanged and green; clippy clean.
+- [ ] S3-B02 · BE · Queue-aware paper fills (F-02). Our order joins the back of the queue at its price level. It fills only after the traded volume at that price exceeds the queue ahead (book size at post time) plus our size. Report both lines, optimistic (today) and queue-aware, in paper and backtest.
+  owner: backend-dev · model: sonnet · depends: S3-B01
+  owns: crates/shared_core/src/venues/paper.rs, crates/bot_core/src/bin/backtest.rs
+  check: unit tests for queue depletion and partial fills; backtest shows both P&L lines; the queue-aware fill count is lower and explained.
+- [ ] S3-B03 · QUANT · Wave A in the backtest. Replay E01, E02 and E03 (alone and together) on all recorded days and compare with the live A/B results. Agreement validates the backtest as the gate for later work.
+  owner: quant-research · model: sonnet · depends: S3-B01, S3-E01..E03
+  owns: research/s3_backtest/**
+  check: research/s3_backtest/REPORT.md: per config net, adverse and markout_5s by symbol and venue, and the live vs backtest delta.
+
+### Wave C - models and tuning (needs the backtest)
+- [ ] S3-T01 · QUANT+BE · Avellaneda-Stoikov quoting (T-01) as `quoting.model: as`; `linear_skew` stays the default. Sigma comes from realised vol, k is fitted per venue from fills, tau is fixed (60 s); clamp to [min, max] spread. Uses or removes the dead `risk_aversion_gamma` knob.
+  owner: quant-research (fit) + backend-dev · model: sonnet · depends: S3-B01
+  owns: crates/bot_core/src/quoting/**, crates/bot_core/src/config.rs, config/config.yaml, research/s3_as/**
+  check: unit tests for the reservation price and half-spread; backtest on all days vs the best wave-A config; live A/B vs A/A only if the backtest wins.
+- [ ] S3-B04 · QUANT · Parameter tuning (F-14). Grid or Bayesian search over base spread, max skew, size, requote threshold, quote life and the wave-A knobs. Objective: queue-aware net P&L with a drawdown penalty. Walk-forward folds plus a hold-out day; report the deflated Sharpe for the number of trials.
+  owner: quant-research · model: sonnet · depends: S3-B02, S3-B03
+  owns: research/s3_tuning/**
+  check: REPORT.md with the chosen params, hold-out result and deflated Sharpe; the chosen set A/B'd live vs A/A >= 6 h before it becomes the default.
+
+### Wave R
+- [ ] S3-R · REVIEW · Sprint S3 review (reviewer opus). Check adversarially:
+  - the event-driven path: order budget, no requote storm on a reconnect burst;
+  - the pull logic cannot leave both sides pulled forever;
+  - the clock refactor keeps live behaviour;
+  - the A/B and backtest numbers are honest.
+
+  Fix P0/P1, push develop and open a PR to main.
+  owner: reviewer · model: opus · depends: all S3 tasks
+  owns: docs/review/s3-review.md
+  check: P0 = P1 = 0; PR open with CI green
+
+Owner-only alongside S3: F-01 Telegram (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID in .env), SEC-1 (rotate PIN/password, drop MM_DEV_INSECURE). Live trading stays out of scope (gates G0-G11).
+
+## Sprint S4 (2026-12-06) - platform modules (docs/VISION.md, research/mm_research/SUMMARY.md)
+
+Why: research says touch-quoting majors at retail fees does not pay and our paper is optimistic. The owner's goal is skill, not profit: grow the system into a multi-market trading + microstructure analytics platform. Six modules, in order; each ends with a `research/<module>/REPORT.md`, its check, a STATE line, a local commit and a push of `develop`. Paper only: no keys, wallets, orders or accounts anywhere.
+
+- [x] S4-H01 · (backtest done: honest ETH -16.0 / BTC -15.0 bps per fill vs optimistic -1.8 / -1.4, fees dominate; live 3.6 h: honest ETH -14.6 / BTC -16.6 vs optimistic -3.1 / -1.2 bps per fill, in REPORT; eth-o/btc-o stopped) BE+QUANT · Honest paper (= S3-B02). Real retail maker/taker fees per venue (public fee pages; Binance zero-maker eligibility), queue-aware fills (join the back of the displayed queue; move up on trades / cancels ahead; hftbacktest risk-averse model), configurable order and market-data latency. Keep the old model as `MM_PAPER_PROFILE=optimistic`. Re-run the backtest baseline (5 windows x 3 warmups x ETH/BTC) both ways; live paper: honest controls vs optimistic variants `eth-o` / `btc-o`.
+  owns: crates/shared_core/src/venues/paper.rs, crates/bot_core/src/{config.rs,main.rs,bin/backtest.rs}, config/config.yaml, docker-compose.ab.yml, research/s4_honest_paper/**
+  check: unit tests (queue depletion, trade-through, cancels ahead, arrival post-only reject, overrides); clippy pedantic clean; backtest grid both lines in REPORT.md
+- [x] S4-S01 · (OOS IC: Binance own book imb ~0.24 @1 s, Coinbase/Kraken only the Binance lead ~0.3-0.35; capture 0.1-0.56 bps << 7.5+ bps fee; research/s4_signals/REPORT.md) QUANT+FE · Signal analytics: `research/s4_signals/signal_ic.py` (IC, rank IC, R^2 in/out of sample, hit rate, capture vs move size; 0.5/1/5/30 s; per venue and symbol; OFI, cum delta, large prints, microprice, imbalance, Binance lead) + `research_results` table, `GET /api/research/{kind}`, dashboard Research page.
+  owns: research/s4_signals/**, research/common/**, migrations/*_research_results.*, crates/dashboard_api/src/{research.rs,serializers.rs,lib.rs}, dashboard/types/index.ts, dashboard/app/research/**, dashboard/components/research/**
+  check: OOS table for every venue x symbol; endpoint test; dashboard tsc + lint + build; page shows the table
+- [x] S4-L01 · (Gate 3.5 h: spreads 28-46 bps, edge 11-23 bps eaten by 10-29 bps 5 s markout; pre-fee XTEN/ELIZAOS negative, MEME +17; at 10 bps fee only MEME touch +6.6 bps ($9.5); majors -1.3..-1.8 pre-fee; research/s4_longtail/REPORT.md) BE+QUANT · Long-tail venue MM: public-data connector for one tier-2 exchange (MEXC or Gate.io, public WS only), paper MM with wider spreads on 2-3 illiquid / new coins, recorded data, markouts and honest P&L vs majors.
+  check: connector tests; recorded data; REPORT.md comparison table
+- [x] S4-A01 · (retail taker 57-130 bps vs gaps 0.3-1.2 bps -> no executable cross arb; zero-fee Binance<->Kraken $30-70/h upper bound; funding carry 1-3.5 % net APR; research/s4_arbitrage/REPORT.md) QUANT · Arbitrage module (separate from MM quoting): cross-exchange spot gaps net of taker fees + latency; spot-perp funding / basis carry from public Binance / Bybit / OKX data. Opportunity frequency and size after costs.
+  check: REPORT.md with frequency / size tables; dashboard section
+- [x] S4-P01 · (3.1 h, 10 rewarded markets: 0-52 prints / 3 h, fills rare, rewards $4-18/day per $600 quote pair on $500-1000/day pools, adverse selection not visible, jump risk unmeasured; research/s4_polymarket/REPORT.md) QUANT · Polymarket paper MM on public CLOB data with liquidity-rewards accounting (current official rules). No wallet, no orders.
+  check: REPORT.md: simulated fills, inventory, rewards vs adverse selection
+- [x] S4-D01 · (Uniswap v3 ETH/USDC 5 bps 166 d: LVR matches sigma^2/8, fees/LVR ~4 at every width with constant snapshot liquidity (upper bound, JIT missing); Hyperliquid 3.1 h: touch -1.5..-2.1 bps pre-fee on BTC/ETH/HYPE, -5..-8 on NEAR/WIF, net -3..-9 at 1.5 bps maker; research/s4_dex/REPORT.md) QUANT · DEX: (a) Uniswap v3 LP simulator on historical pool data (fees vs LVR), (b) Hyperliquid order-book paper MM on public WS.
+  check: REPORT.md for both
+- [x] S4-R · docs/S4_SUMMARY.md: what each module taught, numbers, next ideas.
+
+## Sprint S5 (2026-12-06) - Polymarket rewards maker in the platform (docs/S4_SUMMARY.md idea 1)
+
+Why: S4-P01 found the only positive line - Polymarket liquidity rewards ($4-18/day per ~$600 two-sided quote, fills rare,
+jump risk unmeasured). S5 moves that Python replay into the Rust platform as a live paper bot with its own terminal page.
+**Paper only**: public REST/WS data, no wallet, keys, signing, orders or on-chain calls; the bot has no order-entry code.
+
+Design (ADR-S5, docs/ARCHITECTURE.md section 10): a separate binary `pm_bot` (module tree `crates/bot_core/src/polymarket/`)
+running as compose service `pm-bot` on :8082, beside the untouched `bot` / `bot-btc`. It serves its own read-only API + WS
+(`dashboard_api::polymarket`, same JWT secret, so the :8080 login token works). Schema = migration 018, applied by
+`pm_bot` idempotently via raw SQL (not the sqlx migrator) so the running bots' binaries never see an unknown migration;
+their next rebuild applies the same file through the migrator (IF NOT EXISTS everywhere).
+
+- [x] S5-C01 (connector: REST rewards listing + /book, market WS with PING/backoff/resubscribe, YES-unified book, NO prints mirrored; tests on recorded frames) · BE · Public connector: `polymarket/{types,book,connector}.rs`. Gamma/CLOB REST (`/rewards/markets/multi`
+  paged: reward rate, min size, max spread, end date, tokens; `/book`: tick, min order size), CLOB market WS (subscribe
+  both tokens, PING 10 s, backoff reconnect, resubscribe on a new market set). YES-unified book from the YES token's
+  `book` / `price_change`; NO-token `last_trade_price` mapped onto YES (price 1 - q, opposite taker side) - the S4 bug.
+  owner: backend-dev · model: opus · tier B
+  owns: crates/bot_core/src/polymarket/{mod,types,book,connector}.rs, crates/bot_core/src/lib.rs
+  uses: [rule:tests]
+  check: `cargo test -p bot_core polymarket::` (event parsing fixtures from the S4 recording, NO mapping, book deltas)
+- [x] S5-V01 (queue-aware paper quotes, fills <= print, latency; rewards score/qmin/share/accrual + minute sampler; S4 Python numbers pinned in a test) · BE · Paper venue + rewards: `polymarket/{paper,rewards}.rs`. Queue-aware fills as `paper.rs` honest
+  (back of displayed size, prints at our price eat the queue, cancels ahead shrink it, a print through fills, fills <=
+  print size), placement latency, maker fee 0. Official scoring: S = ((v - s) / v)^2 x size within v of the size-cut
+  adjusted mid, Q_min = max(min(Q1,Q2), max/3) if mid in [0.10, 0.90] else min; one sample per minute at a random
+  second; accrual = pool/day x our share / 1440 per sample (crowd = displayed book as one maker -> lower bound).
+  owner: backend-dev · model: opus · tier A (money path) · depends: S5-C01
+  owns: crates/bot_core/src/polymarket/{paper,rewards}.rs
+  check: `cargo test -p bot_core polymarket::` (queue depletion, trade-through, cancels ahead, fill <= print, latency,
+  score / qmin / adj mid vs hand-computed values, the S4 Python numbers on one fixture)
+- [x] S5-Q01 (targets in band / on tick / not crossing, worst-case cap per side, jump / burst / stale / band / resolution guards with cooldown, selector filters + pool x est. share ranking) · BE+QUANT · Strategy, risk, selector: `polymarket/{strategy,selector}.rs`. Two-sided quotes d cents from
+  the adjusted mid inside the reward band (d < v, tick-rounded, never crossing), size = k x min size; inventory cap by
+  worst case (long YES loses q x p if it resolves NO, long NO loses q x (1 - p)): the side that grows exposure stops
+  past `max_worst_loss_usd`; jump guard: pull both sides for a cooldown on a mid move > `jump_c` within `jump_window_s`,
+  on a print burst (> N prints or > X shares in W s), on a stale book, outside the mid band, and from `resolve_buffer_h`
+  before the end date. Selector: score = pool $/day x estimated share at our quote vs the live crowd (from `/book`),
+  filters (2 outcomes, mid band, end date, max |1d change|), top N, reselect every 6 h keeping markets with inventory.
+  owner: backend-dev · model: opus · tier A · depends: S5-V01
+  owns: crates/bot_core/src/polymarket/{strategy,selector}.rs
+  check: `cargo test -p bot_core polymarket::` (each guard trigger + cooldown expiry, worst-case cap per side, quotes
+  inside the band / on tick / not crossing, selector ranking + filters)
+- [x] S5-D01 (migration 018: pm_markets + 7 hypertables, applied twice on the dev DB without error; batched writer; pm_bot applies it via raw SQL) · DB · Storage: `migrations/20260101000018_polymarket.{up,down}.sql` - `pm_markets` (plain, upsert),
+  hypertables `pm_book` (top 10 per 10 s), `pm_prints`, `pm_quotes` (on change), `pm_fills`, `pm_rewards` (per sample),
+  `pm_risk_events`, `pm_pnl` (per minute per market); 1-day chunks, retention 30 days. `polymarket/store.rs` batch writer.
+  owner: backend-dev · model: sonnet · tier A (migration) · depends: S5-C01
+  owns: migrations/20260101000018_polymarket.*, crates/bot_core/src/polymarket/store.rs
+  check: migration applies twice on the dev DB without error (idempotent); writer test-compiles; rows appear in S5-A01 run
+- [x] S5-A01 (pm_bot binary + engine, read-only API/WS on :8082 behind the same Host/Origin guard + JWT, compose service pm-bot; live: 2635 rewarded markets listed, 37 scored, 8 quoted, /api/pm/state 200 with JWT / 401 without; bot and bot-btc untouched) · BE · Engine, binary, API + WS: `polymarket/engine.rs`, `bin/pm_bot.rs`, `config/polymarket.yaml`,
+  `dashboard_api/src/polymarket.rs` (`/api/health`, `/api/pm/state`, `/api/pm/fills`, `/api/pm/rewards`, `/api/pm/events`,
+  `/api/pm/pnl`, `/ws` msgpack `pm_state` 1 Hz + `pm_fill` / `pm_event` on change; Host/Origin guard + JWT), DTOs in
+  `serializers.rs` <-> `dashboard/types/index.ts`, compose service `pm-bot` (:8082), Dockerfile builds both binaries.
+  owner: backend-dev · model: opus · tier A · depends: S5-Q01, S5-D01
+  owns: crates/bot_core/src/polymarket/engine.rs, crates/bot_core/src/bin/pm_bot.rs, crates/bot_core/Cargo.toml,
+  config/polymarket.yaml, crates/dashboard_api/src/{polymarket.rs,lib.rs,serializers.rs}, dashboard/types/index.ts,
+  docker-compose.yml, Dockerfile.bot
+  check: `cargo build/test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`; `pm-bot` healthy,
+  `curl :8082/api/pm/state` with a JWT lists markets with live books and quotes; bot / bot-btc untouched (same uptime)
+- [x] S5-F01 (page /polymarket: summary KPIs, markets table, book ladder with our quotes + reward band, inventory/worst case, rewards vs trade P&L chart, fills, risk events, selector; NavBar entry; tsc/lint/build green, verified in browser on :3300) · FE · Dashboard page `/polymarket` (terminal style, WidgetGrid panels with salmon title tabs): markets
+  (selector score, pool, share, $/day, state), book ladder + our quotes for the selected market, inventory per outcome
+  with worst-case loss, fills, rewards accrued vs trade P&L (cumulative chart), risk / jump events. NavBar entry.
+  owner: frontend-dev · model: sonnet · tier C · depends: S5-A01
+  owns: dashboard/app/polymarket/**, dashboard/components/polymarket/**, dashboard/lib/pmApi.ts,
+  dashboard/components/layout/NavBar.tsx, dashboard/lib/pairs.ts
+  check: `cd dashboard && npx tsc --noEmit && npx next lint && npm run build`; page verified in the browser on :3300
+- [x] S5-R01 (run 20261206T073643Z, 3.03 h: rewards $9.33 vs trade P&L -$0.16, net +$9.17 (~$74/day on ~$780 quoted), 3 fills, peak worst case $10, 5 jump pulls; report.py + REPORT.md) · QUANT · Paper run >= 3 h and report `research/s5_polymarket/REPORT.md`: rewards $ vs trade P&L vs
+  inventory risk (worst case, marked), per market; guard triggers; comparison with the S4 replay; limits.
+  owner: quant-research · model: sonnet · depends: S5-F01
+  owns: research/s5_polymarket/**
+  check: REPORT.md tables from the DB; STATE line; plan ticked
+
+## Sprint S6 screener (2026-12-06) - where is market making worth it (docs/S4_SUMMARY.md next idea 2)
+
+Goal: a daily and rolling-intraday per-coin table for tier-2 venues (Gate.io, MEXC) with Binance as the baseline:
+median spread, depth at 10 / 50 bps, volume, trade count, volatility, 5 s / 30 s markout of simulated passive touch
+fills (S4-L01 rules), the venue's maker fee and the net bps per fill; coins ranked by measured
+`edge + markout - fee`, not by quoted spread. New-listing flag / age. PUBLIC REST ONLY: no keys, accounts or orders.
+Follows ADR-S5's pattern (separate binary + `dashboard_api` module + dashboard page): ADR-S6 = ARCHITECTURE section 11.
+Branch `claude/s6-screener-*` (parallel to S5 on develop and S6-ARB); migration 019, host port 8084.
+
+- [x] S6-SCR-P01 · ARCH · ADR-S6 (ARCHITECTURE section 11) + this plan section.
+  owner: architect · model: opus · tier B · depends: none · uses: none
+  owns: docs/ARCHITECTURE.md (section 11), docs/plan.md (this section)
+  check: `grep -q "ADR-S6" docs/ARCHITECTURE.md`
+- [x] S6-SCR-M01 · QUANT · Metrics core `screener/metrics.rs` (pure): spread / depth within x bps / realized vol from a
+  book series; touch fill simulation with the S4-L01 rules (order at the touch, back of the displayed queue, re-join on a
+  new touch price, prints at our price eat the queue first, prints through fill us, fills capped at the quote size);
+  edge vs mid, markout at 5 s / 30 s, net = edge + markout - fee, notional-weighted sums so windows aggregate exactly.
+  owner: quant-research · model: opus · tier A (the ranking number) · depends: P01 · uses: none
+  owns: crates/bot_core/src/screener/{mod.rs,metrics.rs}
+  check: `cargo test -p bot_core screener::metrics` (hand-computed fixtures: queue eat, through fill, cap, markout sign
+  for both sides, net, depth bands, vol, horizon past window end dropped)
+- [x] S6-SCR-V01 · BE · Venue adapters `screener/venues.rs`: Gate / MEXC / Binance public REST (tickers, symbols +
+  listing time, depth 50, trades since last id, server time), universe filter (USDT, tradable, no stables / leveraged
+  tokens, 24 h volume floor, top-N), per-symbol maker fee where the venue publishes it (Gate `fee`, MEXC
+  `makerCommission`), else the config value.
+  owner: backend-dev · model: sonnet · tier B · depends: P01 · uses: none
+  owns: crates/bot_core/src/screener/venues.rs
+  check: `cargo test -p bot_core screener::venues` (fixture JSON per venue: parse, side mapping, dedupe, filters)
+- [x] S6-SCR-D01 · DB · Migration `20260101000019_screener` (`scr_coins` plain, `scr_samples` hypertable 1-day chunks
+  90-day retention, `scr_daily` plain), idempotent like 018; `screener/store.rs` (schema, coin upsert, sample insert,
+  daily rollup job = one INSERT .. SELECT .. ON CONFLICT for today and yesterday, last-sampled map for the scheduler).
+  owner: backend-dev · model: sonnet · tier A (migration) · depends: M01 · uses: none
+  owns: migrations/20260101000019_screener.*, crates/bot_core/src/screener/store.rs
+  check: migration applies twice on a scratch TimescaleDB without error; `cargo test -p bot_core screener::store`
+- [x] S6-SCR-C01 · BE · Collector + binary: `screener/collector.rs` (per venue: universe refresh 30 min, clock offset,
+  listing-age lookups, scheduler = new listings first then least recently sampled, K concurrent slots, each samples a
+  coin for W minutes polling depth 1 s / trades 2 s, then metrics -> `scr_samples`), `bin/screener.rs`,
+  `config/screener.yaml`, compose service `screener` (127.0.0.1:8084), Dockerfile builds it. Bounded load: K and poll
+  intervals per venue in config, request weight well under each venue's public limit.
+  owner: backend-dev · model: opus · tier B · depends: V01, D01 · uses: none
+  owns: crates/bot_core/src/screener/collector.rs, crates/bot_core/src/bin/screener.rs, crates/bot_core/src/lib.rs,
+  config/screener.yaml, docker-compose.yml, Dockerfile.bot
+  check: `cargo build --workspace`; `cargo test -p bot_core screener::collector` (scheduler priority)
+- [x] S6-SCR-A01 · BE · API `dashboard_api/src/screener.rs` on :8084 (Host/Origin guard + JWT as ADR-S5):
+  `/api/health`, `/api/scr/status`, `/api/scr/ranking?window=1h|6h|24h|day&date=`, `/api/scr/coin?venue=&symbol=&hours=`,
+  `/api/scr/listings?days=`; DTOs `Scr*` in `serializers.rs` <-> `dashboard/types/index.ts`.
+  owner: backend-dev · model: sonnet · tier B · depends: D01 · uses: none
+  owns: crates/dashboard_api/src/{screener.rs,lib.rs,serializers.rs}, dashboard/types/index.ts
+  check: `cargo test -p dashboard_api screener` (JWT, health, empty without DB, foreign host 403)
+- [x] S6-SCR-F01 · FE · Page `/screener` (WidgetGrid, salmon-tab panels): status strip, ranked table with filters
+  (venue, window, max age, min 24 h volume, min fills; sortable; net coloured), drill-down for the selected coin
+  (spread / edge / markout / net over time + daily rows), new listings panel, venue summary. NavBar entry.
+  owner: frontend-dev · model: sonnet · tier C · depends: A01 · uses: none
+  owns: dashboard/app/screener/**, dashboard/components/screener/**, dashboard/lib/scrApi.ts,
+  dashboard/components/layout/NavBar.tsx
+  check: `cd dashboard && npx tsc --noEmit && npx next lint && npm run build`; page verified in the browser
+- [x] S6-SCR-R01 (first 1.7 h: 154 windows / 152 coins, findings in docs/S6_SCREENER.md; push left to the main session) · QUANT · Live run on real public data (scratch DB, own compose project, main stack untouched),
+  page verified with collected rows; first findings in `docs/S6_SCREENER.md` (top / bottom coins per venue, fee effect,
+  spread vs markout), limits; workspace build / test / clippy and dashboard checks green; push the branch.
+  owner: quant-research · model: sonnet · depends: C01, A01, F01 · uses: none
+  owns: docs/S6_SCREENER.md, docs/STATE.md
+  check: `cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`; `/api/scr/ranking` non-empty
+
+## Sprint S6-ARB (2026-12-06) - live arbitrage monitor in the platform (S4-A01 "next ideas")
+
+Why: S4-A01 priced arbitrage offline on recorded books (cross gaps 0.3-1.2 bps vs 57-130 bps retail taker round trip,
+zero-fee Kraken lag $30-70/h upper bound, funding carry 1-3.5 % net APR). S6-ARB makes it a live, honest monitor:
+what is the gap right now, at a size we choose, after both taker fees and a latency haircut, and what would a paper
+taker actually have made `latency_ms` later. **Paper / public data only**: public WS books + public REST funding,
+no keys, no accounts, no orders; the binary has no order-entry code.
+
+Design (ADR-S6-ARB, docs/ARCHITECTURE.md section 12): a separate binary `arb_bot` (module tree
+`crates/bot_core/src/arb/`) on :8083, same pattern as `pm_bot`. It reuses the bot's Binance / Coinbase / Kraken book
+connectors (one `Bus` per symbol, since `Orderbook` carries no symbol). Evaluation every 250 ms on the latest books
+(stale > 2 s excluded). Read-only API + msgpack WS in `dashboard_api::arbitrage` (same JWT secret). Schema = migration
+**020** (`20260101000020_arbitrage`; 019 is left to the parallel S6 screener), applied by `arb_bot` idempotently via
+raw SQL like 018. Fees = lowest retail taker tier per venue (`config/arbitrage.yaml`, same numbers as S4).
+
+- [x] S6-ARB-M01 (13 tests: depth walk, cross edge, haircut, triangle both ways + thin leg, carry, episodes, EWMA) · BE+QUANT · Math core `arb/{math,stats}.rs`: depth walk (VWAP for a USD size, partial fill when the
+  book is thinner), cross-exchange edge per (symbol, buy venue, sell venue): raw top-of-book gap, VWAP gross at size,
+  minus both taker fees and a latency haircut (fixed bps + z x sigma of the two mids over `latency_ms`, EWMA), zero-fee
+  what-if; triangular cycle on one venue (USDT>BTC>ETH>USDT and reverse) with depth and 3 taker fees; funding APR /
+  basis / net carry APR (round trip amortised over a holding horizon, capital = 1 + 1/leverage); route stats
+  (time-in-positive share, episodes, net-bps histogram, $/h upper bound = first-tick net x executable notional per
+  episode / hours, as `cross_exchange.py`).
+  owner: backend-dev · model: opus · tier A (edge math)
+  owns: crates/bot_core/src/arb/{mod,math,stats}.rs, crates/bot_core/src/lib.rs
+  check: `cargo test -p bot_core arb::` (hand-computed fee/edge, depth walk, triangular, carry, haircut, episodes)
+- [x] S6-ARB-E01 (engine + arb_bot + funding poller + would-trade log + migration 020 + compose project mm-arb; live: 10/10 books fresh, 20 routes, 9 perps, would-trades resolving) · BE · Engine + binary: `arb/{engine,funding,store}.rs`, `bin/arb_bot.rs`, `config/arbitrage.yaml`,
+  migration 020 (`arb_route_minute`, `arb_would_trades`, `arb_funding` hypertables, 30-day retention). Funding poller
+  (Binance premiumIndex + fundingRate history, Bybit tickers + history, OKX funding-rate / mark / index + history; 30 s,
+  history hourly). Paper would-trade log: net > threshold (retail fees) or zero-fee gross > threshold opens a
+  hypothetical IOC pair at the signal; its outcome = the same size re-priced on the books `latency_ms` later.
+  owner: backend-dev · model: opus · tier A · depends: S6-ARB-M01
+  owns: crates/bot_core/src/arb/{engine,funding,store}.rs, crates/bot_core/src/bin/arb_bot.rs, config/arbitrage.yaml,
+  migrations/20260101000020_arbitrage.*, Dockerfile.bot
+  check: `cargo build/test --workspace`, clippy -D clean; schema idempotency test
+- [x] S6-ARB-A01 (router tests JWT/host/WS tag, DTOs synced) · BE · API `dashboard_api/src/arbitrage.rs` (:8083): `/api/health`, `/api/arb/state`,
+  `/api/arb/trades`, `/api/arb/funding_history`, `/api/arb/basis_history`, `/ws` msgpack `arb_state` 1 Hz + `arb_trade`;
+  Host/Origin guard + JWT. DTOs `Arb*` in `serializers.rs` <-> `dashboard/types/index.ts`.
+  owner: backend-dev · model: sonnet · tier B · depends: S6-ARB-E01
+  owns: crates/dashboard_api/src/{arbitrage.rs,lib.rs,serializers.rs}, dashboard/types/index.ts
+  check: router tests (JWT 401/200, foreign host 403, WS tag); `cargo test --workspace`
+- [x] S6-ARB-F01 (tsc/lint/build green, browser-verified live) · FE · Page `/arbitrage` (WidgetGrid, salmon title tabs): summary KPIs, gap heatmap venue x venue per
+  symbol (net / gross / zero-fee toggle), route table (time-in-positive, episodes, $/h, histogram), live opportunity
+  feed, funding / basis table + funding history chart, triangular cycles, would-trade log with outcomes. NavBar entry.
+  owner: frontend-dev · model: sonnet · tier B · depends: S6-ARB-A01
+  owns: dashboard/app/arbitrage/page.tsx, dashboard/components/arbitrage/*, dashboard/lib/arbApi.ts,
+  dashboard/components/layout/NavBar.tsx
+  check: `npx tsc --noEmit && npx next lint && npm run build`
+- [x] S6-ARB-V01 (findings in research/s6_arbitrage/NOTES.md) · QA · Live run in a separate compose project (`mm-arb`: scratch TimescaleDB + `arb-bot` on :8083;
+  the main stack untouched), dashboard dev server from this worktree, page verified in the browser with live data;
+  findings -> STATE + `research/s6_arbitrage/NOTES.md`.
+  owner: qa-tester · model: sonnet · depends: S6-ARB-F01
+  check: screenshot of /arbitrage with live books, funding rows and would-trade outcomes
+
+## Phase F0 (2026-12-07) - platform blueprint (docs/platform/)
+- [x] F0-inv inventory of owner's code, specs and archive -> docs/platform/inventory/
+- [x] F0-BP BLUEPRINT.md: layers, ADR-P1..P9 (MarketData/Execution split + Instrument, sync Strategy plugin + hosts, Rust/Python boundary, fee model as data, risk as host service, catalog + DQ gate, terminal via ManualTrader, lab, process model), failure modes, absorption plan, phase plan F1-F5, open owner questions
+- [x] F0-STR STRATEGIES.md catalog (MM, grid, order flow, arb/carry, stat-arb, directional, options, ML; evidence, form, phase) + docs/platform/knowledge/ (9 notes)
+- [x] F0-FEES FEES.md: 15 venues retail / best tier / MM program, sources dated 2026-12-07, config shape, gaps
+- [x] F0-DECK roadmap slides 18-22 appended to the presentation artifact
+- [x] F0-OK owner approved blueprint + F1 scope as proposed (2026-12-07: perps Binance USD-M + Bybit + OKX, spot Gate + MEXC; full books ~20 instruments, BBO for the rest; fee tiers retail + 2 VIP + MM program what-if; CScalp hotkeys; bot/bot-btc run until F3)
+
+## Phase F1 (2026-12-07) - data + venues (docs/platform/BLUEPRINT.md ADR-P1, P4, P6)
+
+Why: every later phase (terminal, plugins, lab) needs perps data (books, trades, funding, mark, OI, liquidations) from
+more than one venue, a catalog of instruments by liquidity, and fees as data. F1 also answers the open MM question:
+where does passive quoting pay once fee tiers (retail, VIP, MM program) are applied.
+Scope (owner, 2026-12-07): perps Binance USD-M, Bybit linear, OKX swap; spot Gate, MEXC; full books for ~20 instruments
+(T1 + selected T2), BBO for the rest of the catalog; matrix tiers retail + 2 VIP + MM program (what-if).
+Process: new binary `platform` (BLUEPRINT ADR-P9) on 127.0.0.1:8085, own compose service; existing containers untouched.
+Schema = migration 021, applied idempotently by the binary (pattern of 018-020). Paper / public data only: no keys.
+
+- [x] F1-00 (code + test done; NOT deployed: ships with the next bot + dashboard rebuild) · BE+FE · Daily-loss gauge basis. Finding (2026-12-07): the risk engine is right (equity incl. fees vs
+  day-start equity; ETH bot halted 2026-12-06 22:23 UTC at loss 303.84 > 300); the Live page gauge divides the RUN net
+  P&L (`pnl.net`) by the daily limit, so it showed 110 % while the daily window was under the limit. Fix: publish
+  `daily_pnl` (risk manager window) in `PnLState` and use it in `InventoryRisk.tsx`. Deploy with the next bot rebuild.
+  owner: backend-dev · model: sonnet · tier B
+  owns: crates/shared_core/src/types/fill.rs, crates/bot_core/src/risk/{manager,pnl}.rs, crates/dashboard_api/src/serializers.rs, dashboard/types/index.ts, dashboard/components/panels/InventoryRisk.tsx
+  check: unit test daily_pnl in snapshot; tsc/lint/build
+- [x] F1-01 (10 tests, clippy -D clean) · BE · Market types + trait in `shared_core::market`: `VenueId` (string id), `InstrumentId`, `Kind`
+  (Spot/Perp/Future/Option/Binary), `Instrument` (tick, lot, min notional, contract size, quote/settle ccy, funding
+  interval, status), events `MdEvent` = Book (snapshot/top-N) | Bbo | Trade (aggressor side, venue trade id) | Funding
+  (rate, next time, predicted) | Mark (mark, index) | OpenInterest | Liquidation, all with exchange ts + local ts;
+  `trait MarketData` (instruments, server_time, subscribe(set of streams) -> event receiver, supported streams).
+  owner: backend-dev · model: opus · tier A
+  owns: crates/shared_core/src/market/*, crates/shared_core/src/lib.rs
+  check: `cargo test -p shared_core market::` (serde round trip, id parsing, Decimal fields)
+- [x] F1-02 (8 tests, clippy -D clean; loader in bot_core::platform::fees since shared_core stays parser-free) · BE · Fee model `shared_core::fees`: yaml schedules per venue (tiers, groups, per-symbol overrides,
+  `binary_pq` fee fn), lookup `(venue, instrument, tier) -> maker/taker bps`, retail tier always resolvable;
+  `config/fees/{binance_spot,binance_usdm,bybit_linear,okx_swap,gate_spot,mexc_spot,hyperliquid,polymarket,kalshi}.yaml`
+  from docs/platform/FEES.md with `checked` + `source`.
+  owner: backend-dev · model: sonnet · tier A (money)
+  owns: crates/shared_core/src/fees/*, config/fees/*
+  check: tests: every yaml loads, group/override precedence, rebate sign, Kalshi/Polymarket fee at p=0.5 hand-computed
+- [x] F1-03 · BE · Perp connectors implementing `MarketData`: Binance USD-M (`@depth20@100ms`, `@aggTrade`,
+  `@markPrice@1s` -> mark + funding, `@forceOrder`, OI REST poll 30 s, `@bookTicker` for BBO), Bybit linear
+  (`orderbook.50`, `publicTrade`, `tickers` -> funding/mark/OI, `allLiquidation`), OKX swap (`books5`/`bbo-tbt`,
+  `trades`, `funding-rate`, `mark-price`, `open-interest`, `liquidation-orders`). Reconnect with backoff, exchange
+  clock offset from `/time` per venue, stale detection. Instruments from exchangeInfo/instruments endpoints.
+  owner: backend-dev · model: opus · tier A
+  owns: crates/bot_core/src/platform/connectors/{mod,binance_usdm,bybit,okx,clock}.rs
+  check: parser tests on recorded fixture messages per stream; live smoke (ignored test / binary flag) rows > 0 per stream
+- [x] F1-04 · BE · Spot connectors Gate + MEXC under the same trait (REST polling book 1 s + trades by id, as the
+  screener; Gate WS optional), instruments with per-symbol maker fee where published.
+  owner: backend-dev · model: sonnet · tier B · depends: F1-01
+  owns: crates/bot_core/src/platform/connectors/{gate,mexc}.rs
+  check: parser tests; live smoke
+- [x] F1-05 (8 tests + live refresh 6158 rows / 5 venues) · BE · Catalog task: refresh 30 min from all connectors -> `platform_instruments` (24 h volume, median
+  spread, depth at 10/50 bps, OI, liquidity class T1/T2/T3 by config thresholds, `record_mode` full | bbo | off;
+  full = config list of ~20, default: BTC, ETH, SOL, XRP, DOGE perps on all 3 venues + 5 T2 perps on Binance).
+  owner: backend-dev · model: sonnet · tier B · depends: F1-03, F1-04
+  owns: crates/bot_core/src/platform/catalog.rs, config/platform.yaml
+  check: unit tests on classification; catalog rows after one refresh
+- [x] F1-06 · BE · Recorder + migration 021 (`platform_instruments`, hypertables `pf_book` (top-20 snapshots, 1 s
+  cadence per instrument), `pf_bbo`, `pf_trades`, `pf_funding`, `pf_mark`, `pf_oi`, `pf_liquidations`, `pf_gaps`,
+  `pf_clock`; retention 30 d raw books, compression), batched writer, DQ: gap rows on reconnect/sequence gap, clock
+  offset rows, per-stream rows/min metric; idempotent schema test.
+  owner: backend-dev · model: opus · tier A · depends: F1-03
+  owns: crates/bot_core/src/platform/{recorder,dq}.rs, migrations/20260101000021_platform.*
+  check: schema idempotency test; `cargo test --workspace`; clippy -D clean
+- [x] F1-07 (recording since 2026-12-07 01:53 UTC) · BE+FE · Binary `platform` + compose service `platform` (127.0.0.1:8085) + API (`/api/health`,
+  `/api/pf/catalog`, `/api/pf/streams` (venue x stream matrix: rows/min, last event age, clock offset, gaps),
+  `/api/pf/fees`, WS msgpack `pf_state` 1 Hz) + page `/data` (catalog table with class/record mode, stream health
+  matrix, funding/OI/liquidations panels, fee tiers table). DTOs `Pf*` synced serializers.rs <-> types/index.ts.
+  owner: backend-dev + frontend-dev · model: sonnet · tier B · depends: F1-05, F1-06, F1-02
+  owns: crates/bot_core/src/bin/platform.rs, crates/dashboard_api/src/platform.rs, Dockerfile.bot, docker-compose.yml,
+  dashboard/app/data/*, dashboard/components/data/*, dashboard/lib/pfApi.ts, NavBar
+  check: router tests; tsc/lint/build; page verified in the browser with live data
+- [x] F1-08 (no venue/class/tier net positive; research/f1_fee_matrix/REPORT.md) · QUANT · MM fee-tier matrix: replay the S4-L01/screener queue model (touch quoting, back of queue,
+  markout 5 s / 30 s) over recorded `pf_book` + `pf_trades` (and existing screener samples for T3) per venue x
+  liquidity class x fee tier (retail, VIP-a, VIP-b, MM program) -> net bps per fill, fills/h, $/day at $q; report
+  `research/f1_fee_matrix/REPORT.md` + dashboard research card.
+  owner: quant-research · model: opus · depends: F1-06 (>= 24 h of data)
+  check: hand-checked fills on one window; retail column reproduces S4/screener numbers within noise
+- [x] F1-V01 (rows > 0 on every subscribed stream; window only 13.9 h of 24, host was off; docs/platform/F1-V01.md) · QA · 24 h live run: every (venue, stream) rows > 0, gap/clock report, catalog sane, page screenshot;
+  findings -> STATE.
+  owner: qa-tester · model: sonnet · depends: F1-07
+  check: SQL counts per stream per venue; screenshot of /data
+
+## Phase F2 (2026-12-07) - manual trading terminal v1, paper only (BLUEPRINT ADR-P1 Execution, ADR-P2 ManualTrader, ADR-P5, ADR-P7)
+
+Why: the manual order-flow terminal is the owner's original goal (docs/platform/inventory/archive.md B, C1-C8, top ten).
+Exit (ROADMAP): the owner trades paper by hand in it for a session; every fill is in the journal and in P&L with fees.
+Scope status: APPROVED by the owner 2026-12-07: full Phase F2 scope as written (F2-06..F2-15, F2-V02) and the F2-00 decisions.
+
+Decisions (F2-00, recorded in BLUEPRINT ADR-P7 addendum):
+- **Own binary + service `terminal` on 127.0.0.1:8086**, not inside `platform`. Reason: the recorder is the long-running
+  data asset (24 h acceptance run now, and later runs); terminal iterations must redeploy without restarting it. The
+  terminal opens its own public WS for the symbols on screen through the F1 connectors (`MarketData` trait) and reads
+  history from `pf_trades` / `pf_book` (recorded instruments) and public REST klines. ADR-P9 "one binary" is relaxed
+  here; the StrategyHost of F3 will host `ManualTrader` in the same process as other plugins.
+- **One paper engine**: `trait Execution` + `PaperExecution` (ADR-P1) in `bot_core::platform::exec`, generic over
+  `MdEvent`s, used by the terminal now and by the F3 host later. No live `Execution` impl exists; no keys anywhere.
+- **Order path = tier A**: risk gate before order entry; idempotent client ids persisted before the ack; every intent
+  passes the RiskGate (daily loss lock incl. fees, max position, leverage cap, price collar, order rate).
+- **Session unlock**: dashboard JWT + PIN once per terminal session -> short-lived terminal token (scope `trade`,
+  4 h); every order command carries it plus an idempotency key. All other pages stay read-only (ADR-008).
+- Venue order for the terminal: Binance USD-M perps first (owner's market), Bybit / OKX selectable once the ladder works
+  (same connectors; deep book is Binance-only in v1).
+- Hotkeys default = CScalp map (BLUEPRINT open question 3): A/S limit at best bid/ask, T/Y market buy/sell, R reverse,
+  D close, Space cancel all, V stop at cursor, 1-5 size presets, +/- ladder step; remappable later (F2-12).
+
+- [x] F2-00 · PLAN · Scope, decisions above, BLUEPRINT ADR-P7 addendum.
+  owner: architect · model: opus · check: plan committed, owner approves or cuts along the way
+
+### Slice A - MVP: trade BTC by hand on paper (ladder + tape + chart + orders + loss lock)
+- [x] F2-01 (14 + 4 tests, clippy -D clean; trait is sync + clock-explicit per ADR-P2) · BE · `Execution` trait + `PaperExecution`: `OrderRequest { client_id, instrument, side, qty, kind: Limit{px}
+  | Market | StopMarket{trigger}, tif: Gtc | Ioc | PostOnly, reduce_only }`, `ExecEvent` (Ack, Reject{reason},
+  PartialFill, Fill, Cancelled, Triggered); fill model: limit rests at the back of the displayed queue, prints at our
+  price eat the queue ahead first, trade-through fills, post-only rejects when crossing; market walks the current book
+  (top-N, partial when the book is thinner), stops trigger on last trade and become market; reduce-only clamps to the
+  position; fees from `config/fees` (tier per account, retail default) maker/taker per fill; latency config; positions
+  (avg entry, realized/unrealized vs mark, fees, funding accrual hook) per instrument.
+  owner: backend-dev · model: opus · tier A (order path)
+  owns: crates/shared_core/src/market/exec.rs, crates/bot_core/src/platform/exec/*
+  check: unit tests per fill rule (queue ahead, trade-through, post-only reject, market walk + partial, stop trigger,
+  reduce-only clamp, fee sign maker/taker, avg price on add/reduce/flip); clippy -D clean
+- [x] F2-02 (9 tests + DB test on scratch Postgres; clippy -D clean) · BE · `ManualTrader` account + `RiskGate` + persistence: account (deposit, default 10 000 USDT paper, fee
+  tier), RiskGate (daily loss lock default 5 % of day-start equity incl. fees and funding -> lock until next UTC day,
+  optional profit lock, max position notional, leverage caps 5x alts / 20x BTC-ETH, price collar vs mid, order rate,
+  kill), migration 022 (`tm_accounts`, `tm_orders`, `tm_fills`, `tm_risk_days`, `tm_events`), client ids persisted before
+  the ack, restore open orders/positions on restart without duplicates.
+  owner: backend-dev · model: opus · tier A · depends: F2-01
+  owns: crates/bot_core/src/platform/terminal/{account,risk,store}.rs, migrations/20260101000022_terminal.*
+  check: tests: lock triggers at the limit incl. fees and blocks new intents (reduce-only/close still allowed), resets at
+  UTC day, leverage cap, collar, restore idempotency; schema idempotency test
+- [x] F2-03 (5 router + 2 engine tests; workspace tests green; container healthy; live smoke: market fill 5 bps taker, replay idempotent, close reduce-only, rows in tm_*; platform untouched) · BE · Binary `terminal` + API + WS + compose service (127.0.0.1:8086): subscribe on demand (symbol picked
+  in the UI -> Book + Trades + Mark + Funding + OI streams via the F1 connector; idle symbols dropped after 5 min),
+  REST `/api/health`, `/api/tm/{instruments,account,orders,fills,positions,klines}`, `POST /api/tm/unlock` (JWT + PIN ->
+  trade token), `POST /api/tm/order`, `/cancel`, `/cancel_all`, `/close`, `/reverse` (trade token + idempotency key);
+  WS msgpack topics per symbol: `tm_book` (<= 20 Hz), `tm_trades` (50 ms batches), `tm_account` (on change + 1 Hz),
+  `tm_exec` events. DTOs `Tm*` synced serializers.rs <-> types/index.ts.
+  owner: backend-dev · model: sonnet · tier A (order entry) · depends: F2-02
+  owns: crates/bot_core/src/bin/terminal.rs, crates/bot_core/src/platform/terminal/{feed,mod}.rs,
+  crates/dashboard_api/src/terminal.rs, serializers.rs (Tm*), docker-compose.yml (terminal service)
+  check: router tests (401 without JWT, 403 order without trade token, idempotent replay returns the same order);
+  `cargo test --workspace`; clippy -D clean; container healthy; `platform` container NOT restarted
+- [x] F2-04 · FE · `/terminal` page v1: canvas DOM ladder (price rows at tick step, bid/ask sizes, best bid/ask, spread,
+  own orders and stops on rows, position entry line + live PnL), click-to-trade (left = buy limit, right = sell limit,
+  shift = stop), hotkeys (CScalp map, focus-safe), size presets 1-5 (coin or USDT), order panel, position/PnL bar with
+  fees, open orders list, tape panel (buy/sell colors, size column), unlock dialog (PIN), lock banner when the daily loss
+  lock is on, symbol picker (catalog perps). Read-only rule of ADR-008 kept for every other page.
+  owner: frontend-dev · model: sonnet · tier A (order entry UI) · depends: F2-03
+  owns: dashboard/app/terminal/*, dashboard/components/terminal/*, dashboard/lib/tmApi.ts, dashboard/stores/terminalStore.ts, NavBar
+  check: tsc/lint/build; browser: unlock, buy limit by click, market by hotkey, cancel all, fill shows in position and
+  fills list with fee; lock banner after a forced loss in a test account
+- [x] F2-05 (klines parse + API tests; browser: history + live bar, fill markers, entry line) · FE+BE · Linked candle chart v1 next to the ladder: lightweight-charts, M1 default, history from public REST
+  klines through the terminal API, live bar from trades, own fills + entry/SL/TP lines overlay, symbol linked to the ladder.
+  owner: frontend-dev · model: sonnet · tier B · depends: F2-04
+  owns: dashboard/components/terminal/Chart*.tsx, crates/bot_core/src/platform/terminal/klines.rs
+  check: tsc/lint/build; chart shows history + live bar; a paper fill appears as a marker
+- [x] F2-V01 (PASS, docs/QA.md ## F2; condensed agent session, owner session moves to F2-V02) · QA · Slice A acceptance: owner (or QA on the owner's behalf) runs a 30-min paper session on BTCUSDT:
+  limit/market/stop/cancel/reverse/close by hotkeys, fills vs tape plausibility (no fill without a print at or through
+  the price), fees match the retail tier, loss lock fires on a test account, restart restores orders without duplicates.
+  owner: qa-tester · model: sonnet · depends: F2-05
+  check: QA note in docs/QA.md (F2 section) with screenshots; findings -> STATE
+
+### Slice B - order flow (the reason the owner uses ATAS/CScalp)
+- [x] F2-06 (7 unit + 3 parser tests, live smoke 3/3: 199-200 of 200 levels == REST) · BE · Deep local book for Binance USD-M: REST snapshot (`/fapi/v1/depth?limit=1000`) + `@depth@100ms` diffs
+  with `U/u/pu` continuity, resync + `Gap` on break; ladder aggregation steps (1x/5x/10x/50x tick) server-side;
+  per-row resting-order age; book frames delta-encoded to the UI (<= 20 Hz).
+  owner: backend-dev · model: opus · tier B · depends: F2-03
+  owns: crates/bot_core/src/platform/connectors/binance_depth.rs, crates/bot_core/src/platform/terminal/book.rs
+  check: parser + continuity tests on recorded fixtures (gap -> resync); live smoke: local book == REST snapshot within 1 s
+- [x] F2-07 (2 density + 2 iceberg tests; live BTC: tm_density 2 Hz, tm_iceberg events, ladder big/huge + T touches + ICE; ETH thresholds k x median) · BE+FE · Densities and icebergs on the ladder: big/huge thresholds per symbol (auto = k x median level size or
+  x avg 5-min traded volume, manual override), colors + optional sound, density age and touch count; iceberg suspect =
+  prints at a price exceed the displayed size there and the level refills (min size, multiplier); horizontal
+  volume-at-price histogram on the ladder (session).
+  owner: backend-dev + frontend-dev · model: opus · tier B · depends: F2-06
+  owns: crates/bot_core/src/platform/indicators/{density,iceberg}.rs, dashboard/components/terminal/Ladder*.tsx
+  check: unit tests on synthetic books/prints (refill = iceberg, plain fill != iceberg); browser shows markers on BTC/ETH
+- [x] F2-08 (9 indicator + 3 flow + 1 router tests; live: 1 h BTC 141k prints -> 61 bars in 0.6 s, cells sum = bar volume) · BE · Shared indicators (ADR-P2 `Indicator`, deterministic): footprint bars (time/tick/range bars; bid x ask
+  per price at a price step, delta, volume, POC, value area 70 %, imbalances ratio 150 % + min diff + stacked >= 3),
+  CVD (per bar + cumulative, session reset option), volume profile (session / custom range, POC, VA); backfill from
+  `pf_trades` for recorded instruments, live from the trades stream.
+  owner: backend-dev · model: opus · tier B · depends: F2-03
+  owns: crates/bot_core/src/platform/indicators/{footprint,cvd,profile,mod}.rs, terminal API `/api/tm/footprint`, `/profile`
+  check: known-answer tests on hand-built prints (POC, VA bounds, imbalance and stacked flags, CVD sign by aggressor)
+- [x] F2-09 (browser BTC 1m: 61 bars, cells == bar volume on all bars via API, CVD + OI panes, profile) · FE · Footprint chart (canvas): cells bid x ask / delta / volume modes, POC + VA marks, imbalance highlight,
+  per-bar delta and volume rows, CVD pane + OI pane under it, volume profile on the right; linked to the ladder symbol.
+  owner: frontend-dev · model: sonnet · tier B · depends: F2-08
+  owns: dashboard/components/terminal/{Footprint,Cvd,Oi,Profile}*.tsx
+  check: tsc/lint/build; browser on BTCUSDT M1: cells sum to bar volume (spot-check vs API), CVD moves with the tape
+- [x] F2-10 (3 node tests on dashboard/lib/tape.ts; browser min 10k USDT: 131 rows, 0 non-liq below the min, 42 aggregated rows; aggregation is client-side, no tape.rs needed) · BE+FE · Tape filters: min size (coin / USDT), aggregation of same-ms same-side prints, big-print highlight,
+  tape speed (prints/s and USDT/s with a short sparkline), liquidation prints in the tape (perps).
+  owner: frontend-dev · model: sonnet · tier B · depends: F2-04
+  owns: dashboard/components/terminal/Tape*.tsx, crates/bot_core/src/platform/terminal/tape.rs
+  check: tsc/lint/build; unit test on aggregation; browser filter hides prints under the threshold
+- [x] F2-11 (2 known-answer percentile tests + router test; live 5m/1d top 20 %: 17/84 bars listed and marked on the footprint) · BE+FE · Cluster search: bars whose volume / delta is in the top X % (1/5/10/20) of the last N days for the
+  symbol (from `pf_trades`, recorded instruments), by candle direction and time of day; marks on the footprint and a list.
+  owner: backend-dev + frontend-dev · model: sonnet · tier B · depends: F2-08, F2-09
+  owns: crates/bot_core/src/platform/indicators/cluster_search.rs, terminal API `/api/tm/clusters`, dashboard/components/terminal/ClusterSearch*.tsx
+  check: known-answer percentile test; browser marks match the list
+
+### Slice C - workspace and discipline
+- [x] F2-12 (router test + 6 node tests on lib/workspace.ts; live: tm_layouts/tm_symbol_settings rows, red group retargets 3 charts + ladder/tape/footprint, layout + intervals survive reload and a fresh browser) · FE+BE · Linked M1/M5/H1 charts + saved layouts: grid workspace (ladder, tape, footprint, 1-6 charts),
+  color link groups (changing the symbol in one widget retargets its group), named layouts and per-symbol settings
+  (ladder step, thresholds, size presets, hotkey map) stored server-side (`tm_layouts`, `tm_symbol_settings`).
+  owner: frontend-dev · model: sonnet · tier B · depends: F2-05, F2-09
+  owns: dashboard/components/terminal/Workspace*.tsx, crates/dashboard_api/src/terminal.rs (layout routes), migration 022 tables
+  check: tsc/lint/build; layout survives reload and a second browser; link group retargets 3 widgets
+- [x] F2-13 (4 node tests on lib/positionMath.ts, hand-computed incl. fees + lot rounding; browser ETH: 6.038 = 99.99 / 16.558, use size -> strip, SL line drag resizes, pick on chart) · FE · Position calculator + position tool: deposit, risk %, entry, SL, TP -> size (coin / USDT / contracts
+  rounded to lot), loss at SL incl. taker fees, gain at TP, RR, leverage needed; "use size" fills the order panel;
+  drag tool on the chart draws entry/SL/TP with the same math.
+  owner: frontend-dev · model: sonnet · tier B · depends: F2-05
+  owns: dashboard/components/terminal/{PositionCalc,PositionTool}*.tsx, dashboard/lib/positionMath.ts
+  check: unit tests on positionMath (hand-computed cases incl. fees and lot rounding); tsc/lint/build
+- [x] F2-14 (3 journal round-trip tests + router; scratch qa_lock14: lock fired at -1.01/-1.00, day_stats net -1.178 == daily_pnl; owner strip 9 trades net -0.94 == P&L; lock-screen browser check on a test account moved to F2-V02, see STATE) · FE+BE · Daily discipline UI: lock screen when the loss lock fires (reason, time to unlock, no override from
+  the UI), optional profit lock, daily stats strip (P&L incl. fees, trades, win rate, max DD, % of the limit used).
+  owner: frontend-dev · model: sonnet · tier A (risk display) · depends: F2-04
+  owns: dashboard/components/terminal/{LockScreen,DayStats}*.tsx
+  check: tsc/lint/build; browser on a test account: lock screen appears at the limit and order buttons are disabled
+- [x] F2-15 (journal.rs round-trip tests incl. partial exits + flip, excursions test, router test; 3 node tests lib/journal.ts; browser: 9 owner trips, MAE/MFE from pf_trades, note saved -> R -0.19 + setup review) · FE+BE · Trade journal: round trips built from fills (entry/exit, size, P&L gross / fees / net, R multiple,
+  duration, MAE/MFE from trades), tags by setup (density bounce, breakout, false breakout, CVD divergence, other), notes
+  + emotion log (IF/THEN, "what could I do better"), chart snapshot link, weekly review (stats by setup / hour / weekday),
+  CSV export; page `/terminal/journal`.
+  owner: backend-dev + frontend-dev · model: sonnet · tier B · depends: F2-02, F2-04
+  owns: crates/bot_core/src/platform/terminal/journal.rs, migration 022 `tm_journal`, dashboard/app/terminal/journal/*
+  check: unit test round-trip building (partial exits, flip); tsc/lint/build; browser shows the session's trades
+- [ ] F2-V02 · QA · Phase exit: owner trades a paper session using ladder + footprint + linked charts; every fill in the — QA part + reviews done 2026-12-07 (docs/QA.md F2-V02, fixes S-01/S-02/R-01/R-02/R-03/R-06/R-12 + symbol field); OPEN: owner paper session, lock-screen browser view
+  journal and in P&L; review (reviewer + security-reviewer on the order path and trade token).
+  owner: qa-tester + reviewer · model: opus · depends: all F2
+  check: QA note + review findings closed; screenshots in docs/screenshots/terminal/
+
+Later (not F2): liquidity heatmap and resting-order history (C5), density/activity screeners (C7), price/level/density
+alerts (C9), drawing objects per symbol, tick/range/seconds bars beyond the footprint, cross-venue book aggregation,
+Bybit/OKX deep books.

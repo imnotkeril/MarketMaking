@@ -7,6 +7,12 @@ pub mod auth;
 pub mod halt;
 pub mod history;
 pub mod markouts;
+pub mod arbitrage;
+pub mod platform;
+pub mod terminal;
+pub mod polymarket;
+pub mod research;
+pub mod screener;
 pub mod rest_handlers;
 pub mod serializers;
 pub mod state;
@@ -125,7 +131,7 @@ impl ApiDeps {
 /// CORS layer from the configured origin allowlist: only those origins get an
 /// `Access-Control-Allow-Origin`, methods GET/POST, headers
 /// Authorization/Content-Type (S-01).
-fn cors_layer(cfg: &ApiConfig) -> CorsLayer {
+pub(crate) fn cors_layer(cfg: &ApiConfig) -> CorsLayer {
     let origins: Vec<HeaderValue> = cfg
         .allowed_origins
         .iter()
@@ -143,31 +149,35 @@ fn cors_layer(cfg: &ApiConfig) -> CorsLayer {
 /// upgrade). A request with no `Origin` (curl, health probes, server-side
 /// fetches) passes the origin check; it still needs the JWT and PIN.
 async fn guard(State(deps): State<Arc<ApiDeps>>, req: Request, next: Next) -> Response {
+    if let Err(status) = check_host_origin(&deps.cfg, &req) {
+        return status.into_response();
+    }
+    next.run(req).await
+}
+
+/// The Host / Origin allowlist check shared by every server (`guard`, and
+/// `pm_bot`'s API in [`polymarket`]).
+pub(crate) fn check_host_origin(cfg: &ApiConfig, req: &Request) -> Result<(), StatusCode> {
     let host = req
         .headers()
         .get(header::HOST)
         .and_then(|h| h.to_str().ok());
-    if !host.is_some_and(|h| {
-        deps.cfg
-            .allowed_hosts
-            .iter()
-            .any(|a| a.eq_ignore_ascii_case(h))
-    }) {
+    if !host.is_some_and(|h| cfg.allowed_hosts.iter().any(|a| a.eq_ignore_ascii_case(h))) {
         warn!(host = ?host, path = %req.uri().path(), "rejected request: Host not allowed");
-        return StatusCode::FORBIDDEN.into_response();
+        return Err(StatusCode::FORBIDDEN);
     }
     if req.method() != Method::OPTIONS {
         if let Some(origin) = req.headers().get(header::ORIGIN) {
             let allowed = origin
                 .to_str()
-                .is_ok_and(|o| deps.cfg.allowed_origins.iter().any(|a| a == o));
+                .is_ok_and(|o| cfg.allowed_origins.iter().any(|a| a == o));
             if !allowed {
                 warn!(origin = ?origin, path = %req.uri().path(), "rejected request: Origin not allowed");
-                return StatusCode::FORBIDDEN.into_response();
+                return Err(StatusCode::FORBIDDEN);
             }
         }
     }
-    next.run(req).await
+    Ok(())
 }
 
 /// Builds the Axum router (exposed separately for tests).
@@ -188,6 +198,7 @@ pub fn router(deps: Arc<ApiDeps>) -> Router {
         .route("/api/history/markouts", get(markouts::history_markouts))
         .route("/api/history/attribution", get(markouts::history_attribution))
         .route("/api/config", get(rest_handlers::config))
+        .route("/api/research/{kind}", get(research::research_result))
         .route("/ws", get(ws_handler::ws_upgrade))
         .layer(cors)
         .layer(middleware::from_fn_with_state(Arc::clone(&deps), guard))

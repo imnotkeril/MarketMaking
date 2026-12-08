@@ -1,0 +1,131 @@
+# Multi-variant paper A/B (separate compose project, joins the main stack's
+# network). Each variant runs the same image as `bot` on the same symbol as
+# its control (bot = ETH, bot-btc = BTC) with one knob changed, and writes to
+# its own database so fills, positions, kill state and P&L never mix with the
+# control or each other. Variants do not record market data (the controls do).
+#
+#   bash scripts/ab_variants.sh up          # create DBs, start variants
+#   bash scripts/ab_variants.sh report <from> <to>
+#   bash scripts/ab_variants.sh down
+#
+# Paper only: config.yaml execution.mode stays paper; no keys are passed.
+name: mm-ab
+
+x-variant: &variant
+  image: marketmaking-bot:latest
+  volumes:
+    - ./config:/app/config:ro
+  networks: [mm]
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /api/health HTTP/1.0\\r\\nHost: localhost:8080\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
+    interval: 15s
+    timeout: 5s
+    retries: 3
+    start_period: 40s
+
+x-env: &env
+  REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis:6379
+  RUST_LOG: ${RUST_LOG:-info}
+  AUTH_PASSWORD_HASH: ${AUTH_PASSWORD_HASH:?set AUTH_PASSWORD_HASH in .env}
+  JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+  CONTROL_PIN: ${CONTROL_PIN:?set CONTROL_PIN in .env}
+  MM_DEV_INSECURE: ${MM_DEV_INSECURE:-}
+  MM_MAX_CLOCK_DRIFT_MS: ${MM_MAX_CLOCK_DRIFT_MS:-}
+  MM_RECORDER_ENABLED: "false"
+  MM_FAIR_VALUE: mid
+  MM_OFI_ALPHA_BPS: "0"
+  MM_TOXICITY_ENABLED: "false"
+
+services:
+  # B = venue spread offset (T-06): coinbase +1 bps, kraken +2 bps per side.
+  eth-b:
+    <<: *variant
+    environment:
+      <<: *env
+      DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD}@timescaledb:5432/mm_ab_eth_b
+      MM_SYMBOL: "ETH/USDT"
+      MM_VENUE_SPREAD_OFFSET_BPS: "coinbase=1,kraken=2"
+    ports: ["127.0.0.1:8090:8080"]
+  # C = A/A: identical to the control (measures the noise floor between instances).
+  eth-c:
+    <<: *variant
+    environment:
+      <<: *env
+      DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD}@timescaledb:5432/mm_ab_eth_c
+      MM_SYMBOL: "ETH/USDT"
+    ports: ["127.0.0.1:8091:8080"]
+  # D = double venue offset: coinbase +2, kraken +4 bps (dose response of B).
+  eth-d:
+    <<: *variant
+    environment:
+      <<: *env
+      DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD}@timescaledb:5432/mm_ab_eth_d
+      MM_SYMBOL: "ETH/USDT"
+      MM_VENUE_SPREAD_OFFSET_BPS: "coinbase=2,kraken=4"
+    ports: ["127.0.0.1:8092:8080"]
+  btc-b:
+    <<: *variant
+    environment:
+      <<: *env
+      DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD}@timescaledb:5432/mm_ab_btc_b
+      MM_SYMBOL: "BTC/USDT"
+      MM_VENUE_SPREAD_OFFSET_BPS: "coinbase=1,kraken=2"
+    ports: ["127.0.0.1:8093:8080"]
+  btc-c:
+    <<: *variant
+    environment:
+      <<: *env
+      DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD}@timescaledb:5432/mm_ab_btc_c
+      MM_SYMBOL: "BTC/USDT"
+    ports: ["127.0.0.1:8094:8080"]
+  btc-d:
+    <<: *variant
+    environment:
+      <<: *env
+      DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD}@timescaledb:5432/mm_ab_btc_d
+      MM_SYMBOL: "BTC/USDT"
+      MM_VENUE_SPREAD_OFFSET_BPS: "coinbase=2,kraken=4"
+    ports: ["127.0.0.1:8095:8080"]
+  # E = event-driven requote (S3-E01): a book update requotes its venue at once
+  # (min 100 ms apart, order budget below risk.max_orders_per_window).
+  eth-e:
+    <<: *variant
+    environment:
+      <<: *env
+      DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD}@timescaledb:5432/mm_ab_eth_e
+      MM_SYMBOL: "ETH/USDT"
+      MM_EVENT_DRIVEN: "true"
+    ports: ["127.0.0.1:8096:8080"]
+  btc-e:
+    <<: *variant
+    environment:
+      <<: *env
+      DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD}@timescaledb:5432/mm_ab_btc_e
+      MM_SYMBOL: "BTC/USDT"
+      MM_EVENT_DRIVEN: "true"
+    ports: ["127.0.0.1:8097:8080"]
+
+  # O = optimistic paper (S4-H01): the old S2 fill model (first in queue, fees
+  # 0 / 0.40 / 1.60 bps, 5-20 ms) beside the honest controls, to report both.
+  eth-o:
+    <<: *variant
+    environment:
+      <<: *env
+      DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD}@timescaledb:5432/mm_ab_eth_o
+      MM_SYMBOL: "ETH/USDT"
+      MM_PAPER_PROFILE: "optimistic"
+    ports: ["127.0.0.1:8098:8080"]
+  btc-o:
+    <<: *variant
+    environment:
+      <<: *env
+      DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD}@timescaledb:5432/mm_ab_btc_o
+      MM_SYMBOL: "BTC/USDT"
+      MM_PAPER_PROFILE: "optimistic"
+    ports: ["127.0.0.1:8099:8080"]
+
+networks:
+  mm:
+    name: marketmaking_default
+    external: true

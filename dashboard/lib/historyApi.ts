@@ -10,6 +10,7 @@ import { useSignalStore } from "@/stores/signalStore";
 import { useFillStore } from "@/stores/fillStore";
 import { useAlertStore } from "@/stores/alertStore";
 import { usePnlStore } from "@/stores/pnlStore";
+import { regimeChanges, useRegimeStore } from "@/stores/regimeStore";
 import type { AlertData, EquityPoint, Fill, SignalState } from "@/types";
 
 interface PnlHistoryRow {
@@ -75,6 +76,7 @@ export function backfillStores(hours = 24): Promise<void> {
       getFillsToday(),
     ]);
     useSignalStore.getState().mergeHistory(signals);
+    useRegimeStore.getState().mergeHistory(regimeChanges(signals));
     useFillStore.getState().mergeFills(fills);
     if (today) useFillStore.getState().setTodayTotals(today.count, today.wins, today.as_of);
     useAlertStore.getState().mergeAlerts(alerts);

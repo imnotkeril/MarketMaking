@@ -255,3 +255,108 @@ Gaps (stated, not hidden): no single browser run on the current production build
 | A-03 missing/expired Bearer on control routes and `/ws` | **fixed**: `crates/dashboard_api/tests/control_auth.rs` (6 tests, all pass); no product bug found (every rejection was a 401 with state unchanged), so no FAIL or H-task is needed | section 1, section 2 |
 | A-04 AC table | **done** (section 10); 5.7 coverage not measured (tool not installed), 5.4 benchmark missing | section 10 |
 | A-05 browser pass | **evidence linked** (section 11); dashboard unchanged since 43b046d verified with git; not re-run | section 11 |
+
+## F2 - manual paper terminal, slice A acceptance (F2-V01)
+
+Date: 2026-12-07 06:57-07:04 UTC · Build: `368dd9c` (develop; terminal + dashboard images from F2-05) · Env: local compose
+stack, PAPER only, Binance USD-M public data, no keys, no venue order calls · Author: QA on the owner's behalf (agent).
+Scripts (not committed, scratch): API pass in Python (urllib) against `:8086`, SQL against TimescaleDB, browser pass in the
+in-app browser at 1600x900 on `:3300/terminal`.
+
+**Verdict: PASS for slice A on paper.** Every flow of the task passed; no product bug found. Two notes below are
+model choices, not defects. The owner's own 30-min session is still open: this run was a condensed ~10-min agent
+session (API + browser); the owner's hands-on session is part of the phase exit F2-V02.
+
+### Flows (BTCUSDT, 0.002 BTC unless stated)
+
+| # | Flow | How | Result |
+|---|---|---|---|
+| 1 | Auth gates | API without JWT; order with a bad trade token | 401; 403 |
+| 2 | Unlock | browser PIN dialog -> "Paper trading unlocked · until 20:03"; API `/unlock` | PASS |
+| 3 | Limit rests, cancel | API limit 3 % below -> `open` after the 50 ms latency; `/cancel` -> `cancelled` | PASS |
+| 4 | Idempotency | same client id sent twice -> second answer `replayed: true`; one row in `tm_orders` | PASS |
+| 5 | Post-only crossing | buy post-only 0.5 % through -> `rejected: post-only would cross` | PASS |
+| 6 | Price collar | buy limit 3 % through -> `rejected: ... more than 100 bps through` | PASS |
+| 7 | Market | API market buy -> taker fill 48075.7, fee 0.0480757 = 5.00 bps; hotkey **T** -> "filled 0.002 @ 48193.1" | PASS |
+| 8 | Stop | API buy stop 4 bps above last rests, triggers on a print, fills 48087.0 (trigger 48087.2); a stop on the wrong side -> `rejected: stop would trigger immediately`; hotkey **V** at the cursor -> stop 48218.0 `open`, SL line on the chart | PASS |
+| 9 | Cancel all | API `/cancel_all`; hotkey **Space** -> no open orders | PASS |
+| 10 | Reverse | API `/reverse` 0.004 -> -0.004; hotkey **R** LONG 0.002 -> SHORT 0.002 | PASS |
+| 11 | Close | API `/close` -> flat; hotkey **D** -> flat, "Closed: BTCUSDT" | PASS |
+| 12 | Limit by hotkey | **A** -> buy limit at best bid 48223.0 `open`, then a maker fill (fee 2.00 bps) | PASS |
+| 13 | Console | browser console errors during the pass | none |
+
+### Fills vs tape plausibility (SQL, all 18 `tm_fills` of the owner account today)
+
+For every fill: count `pf_trades` prints (recorder, `binance_usdm` BTCUSDT) in `[fill ts - 5 s, fill ts + 1 s]` that are
+at or through the price for maker fills (buy: print px <= price; sell: print px >= price) or within 5 bps for taker
+fills. **Every fill has >= 7 such prints (min 7, maker fill at 07:03:26; taker fills 49-306).** No fill without a print
+at or through its price. Fees: every maker fill = 2.00 bps, every taker fill = 5.00 bps of notional = retail tier of
+`config/fees/binance_usdm.yaml` (maker 2.0 / taker 5.0).
+
+### Daily loss lock (scratch account)
+
+Scratch `terminal` process via `docker compose run --no-deps` (same image, config copy with account `qa_lock`, deposit
+20 USDT, port 8096; the `terminal`, `platform` and `timescaledb` services were not touched). Loop: market buy 0.006 +
+close. P&L after each round trip: -0.27, -0.57, -0.83, -1.07 -> lock fired: `daily loss -1.06 reached the limit -1.00
+(5.00%)`, until next UTC midnight. A new opening market order after that -> `trading locked: only orders that reduce
+the position are allowed`. Unit tests of the lock (incl. fees, reduce-only allowed, UTC reset): re-run 2026-12-07
+(`cargo test -p bot_core --lib platform::terminal`: 13 passed, 1 ignored = the scratch-Postgres store test). The scratch container was stopped and its `qa_lock` rows deleted from tm_* (40 rows), config copy removed.
+Note: the lock is checked on account change, so the realized loss can overshoot the limit by one round trip (-1.07 vs
+-1.00); a position that is still open is cut only by the trader (by design for v1, lock = no new risk).
+
+### Restart restore
+
+Three far limits (`qa-rst-0/1/2`, 5-6 % away) open -> `docker compose restart terminal` (terminal only) -> log
+`terminal state restored positions=1 open_orders=3` -> `/account` lists the same three client ids, `open`, same prices;
+re-sending one of those client ids -> `replayed: true`; `tm_orders` holds one row per client id (PK `(account,
+client_id)`). Then cancelled. PASS.
+
+### Notes (not defects)
+
+- N-F2-1: orders resting outside the visible book (top 20 levels) get `queue_ahead = 0`, fresh or restored, and keep 0
+  when price reaches them (the size there arrived after us). Optimistic but defensible; the deep book of F2-06 shows
+  more levels, so this applies to fewer orders.
+- N-F2-2: a stop fills as a market order after the 50 ms latency, so the fill can be a tick on either side of the
+  trigger (48087.0 vs 48087.2 here).
+
+Screenshots: `docs/screenshots/terminal/f2v01-a-limit-maker-fill.jpg` (A -> maker fill, LONG line),
+`f2v01-b-reverse-short.jpg` (R -> SHORT), `f2v01-c-stop-at-cursor.jpg` (V -> stop + SL line, open orders),
+`f2v01-d-flat-fills.jpg` (D -> flat, fills tab with maker/taker fees).
+Paper rows from this pass stay in tm_* (owner account, day P&L about -0.9 USDT, fees only and small moves).
+
+## F2 - phase exit (F2-V02), QA part (2026-12-07)
+
+Scope: F2-12..F2-15 on the owner paper account (`terminal` :8086, dashboard :3300). The owner's own paper session is still open (see below).
+
+### Every fill in the journal and in P&L (API + SQL)
+| Check | Result |
+|---|---|
+| `tm_fills` rows, owner, today | 18 |
+| Journal rows (`GET /api/tm/journal?days=7`) | 9 closed BTCUSDT round trips, 0 open, 20 fill references = 18 fills + 2 flip fills split across the closing and the opening trip (by design, fee pro-rata) |
+| Sum of trip net | -0.9423 |
+| `GET /api/tm/day_stats` net / trades | -0.94231428 / 9 |
+| Account `daily_pnl` | -0.94231428 |
+
+Verdict: every fill is in exactly one trip (flips in two halves), trip net == day stats net == daily P&L.
+
+### Reviews
+- Correctness: `docs/reviews/F2-V02-review.md` (1 P1, 11 P2). Security: `docs/reviews/F2-V02-security.md` (0 P0, 2 P1, 2 P2).
+- Fixed: S-01 dashboard JWT check now requires `sub == "dashboard"` (a trade token is no longer a login; unit test); S-02 control endpoint checks the action before the PIN (unknown action 404 for any PIN; integration test) and shares a process-wide limit of 5 wrong PINs/min (429; unit test); R-01 hotkey remap kept the old binding (`""` now means unbound; only single printable keys bind, which also closes R-02; node test); R-03 lock countdown restarted on every account message; R-06 MAE/MFE range filtered on exchange time (now `ts_local`, with a widened `ts` bound for chunk pruning); R-12 a zero-net trip counted as a loss; snapshot URL `http://localhost.evil...` passed a prefix check (exact host now); CSV export did not neutralise a leading tab / CR (node test).
+- Found in QA (screenshots, fresh browser): the control-strip Symbol field kept its first value when the trading symbol changed elsewhere (loaded layout, linked widget), and a blur would re-pick that stale symbol; it now follows the store. Fixed + re-shot.
+- Deferred (P2, recorded, not blocking paper use): S-03 lock does not revoke issued trade tokens (4 h max); S-04 no cap on watched symbols; R-04 day stats DB read runs inside the engine loop; R-05 a 7-day / 50 000-fill window cut mid-position can create a phantom trip; R-07 journal runs up to 500 range queries in sequence; R-08..R-11 UI nits (use-size tracking without a calc widget, position lines on a new chart, layout save gaps, saved layout with a delisted symbol).
+- Deploy note: S-01/S-02 live in `dashboard_api`, shared by the platform service; terminal + dashboard are rebuilt, the platform picks them up on its next rebuild (not restarted here: F1-V01 gate).
+
+### Screenshots
+`docs/screenshots/terminal/f2v02-a-workspace-linked.jpg`, `f2v02-b-journal.jpg`, `f2v02-c-journal-review.jpg` (headless Edge, 1700x1000).
+
+### Still open for the phase exit
+- The owner trades a paper session with ladder + footprint + linked charts (owner action).
+- Browser view of the lock screen on a locked test account (F2-14 carry-over): API lock verified on a scratch account, the overlay itself not yet seen in a browser.
+
+### Owner bug: workspace clipped, no scroll, "Layouts: terminal unreachable" (2026-12-07)
+- Cause 1: the grid always squeezed 12 rows into the viewport, so widgets were cut inside their cells and there was nothing to scroll to; the calc widget I added in F2-13 testing overlapped the footprint (the 12 x 12 screen was full) and the account had shrunk to 2 rows.
+- Cause 2: the terminal page could be scrolled sideways inside `main`, which clipped the first letters of every strip.
+- Cause 3: the layout list is fetched once on page load; a single failure (terminal restarting during a rebuild, token not ready) fell back to the unsaved default with that banner.
+- Fix: the workspace has its own vertical scroll area; rows are at least 60 px and layouts may grow below the first 12 rows (`MAX_ROWS` 36), so every panel is reachable; overlapping widgets are moved to a free spot on load (`unstack`) and new widgets go below a full screen; the page root clips sideways overflow (`overflow-clip`); layout list retried 1/2/4 s before the fallback; calc form capped at 360 px. Saved "Default" repaired (calc under the 3 small charts, account 4 rows). Node test for unstack/rows.
+- Verified (headless Edge, fresh login): 1440x900, 1920x1080, 2000x1000: no sideways overflow (`main` scrollWidth == clientWidth), no layouts error, workspace scrolls to the full account + orders panel. Before: `docs/screenshots/terminal/f2v02-layout-before.webp`; after: `f2v02-layout-1440.jpg`, `f2v02-layout-1920.jpg`, `f2v02-layout-1920-scrolled.jpg`, `f2v02-layout-2000-scrolled.jpg`.
+- Not changed: footprint column widths (each column is sized by its own bid x ask text).

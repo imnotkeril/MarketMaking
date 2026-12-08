@@ -41,7 +41,7 @@ pub async fn ws_upgrade(
 /// broadcast and writes binary WS messages. On `Lagged` (slow client) the
 /// skipped frames are dropped — every stream is either cadence-refreshed or
 /// re-sent on change, so the client converges on the next frame.
-async fn client_task(mut socket: WebSocket, mut rx: broadcast::Receiver<Arc<Vec<u8>>>) {
+pub(crate) async fn client_task(mut socket: WebSocket, mut rx: broadcast::Receiver<Arc<Vec<u8>>>) {
     info!("dashboard ws client connected");
     loop {
         tokio::select! {

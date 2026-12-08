@@ -298,3 +298,18 @@ async fn should_complete_the_ws_handshake_with_101_when_the_token_is_valid() {
         "valid token must upgrade: {status:?}"
     );
 }
+
+/// F2-V02 S-02: an unknown action is 404 whatever the PIN, so the reply
+/// cannot be used to tell a right PIN from a wrong one.
+#[tokio::test]
+async fn should_not_leak_pin_correctness_through_unknown_actions() {
+    let d = deps(HOST);
+    let bearer = format!("Bearer {}", jwt(SECRET, 60));
+    for pin in [PIN, "999999"] {
+        let resp = router(Arc::clone(&d))
+            .oneshot(control_req("nope", Some(&bearer), pin))
+            .await
+            .expect("infallible");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+}

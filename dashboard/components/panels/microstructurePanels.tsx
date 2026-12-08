@@ -15,7 +15,7 @@ import { useMarketStore } from "@/stores/marketStore";
 import { useRegimeStore } from "@/stores/regimeStore";
 import { useFillStore } from "@/stores/fillStore";
 import { usePairStore } from "@/stores/pairStore";
-import type { Regime, Venue } from "@/types";
+import type { Regime, SignalState, Venue } from "@/types";
 import { fmtNum } from "@/lib/utils";
 
 const AXIS_TICK = { fill: "#888888", fontSize: 10, fontFamily: "var(--font-jetbrains-mono)" };
@@ -31,6 +31,30 @@ function Frame({ title, header, children }: { title: string; header?: React.Reac
     </div>
   );
 }
+
+/**
+ * Seed a chart from the backfilled signal history (same store Page 1/5 use,
+ * filled by backfillStores on connect). Runs once, as soon as >1 row exists;
+ * live updates then append after it.
+ */
+function useSignalSeed(apply: (rows: SignalState[]) => void) {
+  useEffect(() => {
+    let done = false;
+    const seed = () => {
+      if (done) return;
+      const h = useSignalStore.getState().history;
+      if (h.length > 1) {
+        done = true;
+        apply(h);
+      }
+    };
+    seed();
+    return useSignalStore.subscribe(seed);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+}
+
+const secOf = (s: SignalState) => Math.floor(new Date(s.timestamp).getTime() / 1000);
 
 // --- 3.2 OFI Analysis: OFI rolling + price overlay --------------------------
 
@@ -53,6 +77,12 @@ export function OfiAnalysis() {
     ro.observe(c);
     return () => { ro.disconnect(); chart.remove(); };
   }, []);
+
+  // the signals table has no mid series, so only OFI is backfilled (mid is live)
+  useSignalSeed((rows) => {
+    ofiRef.current?.setData(rows.map((r) => ({ time: secOf(r) as UTCTimestamp, value: r.ofi })));
+    chartRef.current?.timeScale().fitContent();
+  });
 
   useEffect(() => {
     let raf: number;
@@ -102,6 +132,18 @@ export function CumDeltaExtended() {
     return () => { ro.disconnect(); chart.remove(); };
   }, []);
 
+  useSignalSeed((rows) => {
+    deltaRef.current?.setData(rows.map((r) => ({ time: secOf(r) as UTCTimestamp, value: r.cum_delta })));
+    // acceleration per second (history rows are bucketed, so divide by the gap)
+    const accel: { time: UTCTimestamp; value: number }[] = [];
+    for (let i = 1; i < rows.length; i++) {
+      const dt = secOf(rows[i]) - secOf(rows[i - 1]);
+      if (dt > 0) accel.push({ time: secOf(rows[i]) as UTCTimestamp, value: (rows[i].cum_delta - rows[i - 1].cum_delta) / dt });
+    }
+    accelRef.current?.setData(accel);
+    chartRef.current?.timeScale().fitContent();
+  });
+
   useEffect(() => {
     let raf: number;
     const loop = () => {
@@ -137,17 +179,17 @@ export function RegimeTransition() {
     const m: Record<string, Record<string, number>> = {};
     for (const a of REGIMES) m[a] = { Ranging: 0, Trending: 0, Chaotic: 0 };
     const dur: Record<string, number[]> = { Ranging: [], Trending: [], Chaotic: [] };
-    let runLen = 0;
-    for (let i = 0; i < history.length; i++) {
+    // events may repeat the same regime (prob updates): a transition is a regime change,
+    // a duration is the time from entering a regime to leaving it (seconds)
+    let runStart = history.length ? new Date(history[0].timestamp).getTime() : 0;
+    for (let i = 1; i < history.length; i++) {
+      const prev = history[i - 1].regime;
       const cur = history[i].regime;
-      runLen++;
-      if (i > 0) {
-        const prev = history[i - 1].regime;
-        if (prev !== cur) {
-          m[prev][cur] = (m[prev][cur] ?? 0) + 1;
-          dur[prev].push(runLen);
-          runLen = 0;
-        }
+      if (prev !== cur) {
+        const t = new Date(history[i].timestamp).getTime();
+        m[prev][cur] = (m[prev][cur] ?? 0) + 1;
+        dur[prev].push((t - runStart) / 1000);
+        runStart = t;
       }
     }
     return { matrix: m, durations: dur };
@@ -182,12 +224,12 @@ export function RegimeTransition() {
           </table>
         </div>
         <div>
-          <div className="text-text-muted mb-1 text-[10px] uppercase tracking-wide">Avg duration (samples)</div>
+          <div className="text-text-muted mb-1 text-[10px] uppercase tracking-wide">Avg duration (min)</div>
           <div className="flex gap-3">
             {REGIMES.map((r) => {
               const d = durations[r];
               const avg = d.length ? d.reduce((a, c) => a + c, 0) / d.length : 0;
-              return <span key={r} style={{ color: REGIME_COLOR[r] }}>{r.slice(0, 4)}: {fmtNum(avg, 1)}</span>;
+              return <span key={r} style={{ color: REGIME_COLOR[r] }}>{r.slice(0, 4)}: {fmtNum(avg / 60, 1)}</span>;
             })}
           </div>
         </div>

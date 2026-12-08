@@ -3,6 +3,7 @@
 //! fallback per §5.3) and [`classifier::GmmClassifier`] (`PyO3` GMM, behind
 //! the `ml` feature).
 
+pub mod debounce;
 pub mod features;
 pub mod rules;
 
@@ -83,6 +84,7 @@ mod tests {
                 },
             },
             model_path: None,
+            confirm_ticks: 5,
         }
     }
 
