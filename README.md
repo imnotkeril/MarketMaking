@@ -74,6 +74,19 @@ Captured at 1920×1080 on December 8, 2026 from the local Docker stack. Market f
 | ![BTC market maker: The independent BTC/USDT paper engine and its venue feeds.](docs/img/live-btc.png) | ![Strategy research: Recorded-data experiments and execution diagnostics.](docs/img/research.png) |
 | **BTC market maker.** The independent BTC/USDT paper engine and its venue feeds. | **Strategy research.** Recorded-data experiments and execution diagnostics. |
 
+### Feature details
+
+The focused Order Flow views use a custom workspace layout. The market data and recorded results come from the same local paper stack.
+
+| | |
+|---|---|
+| ![Footprint and depth: Bid × ask cells, volume profile, cumulative delta, open interest and order-book depth.](docs/img/terminal-footprint.png) | ![Cluster search: Find unusually large recorded bars by volume or absolute delta and inspect matching prices.](docs/img/terminal-clusters.png) |
+| **Footprint and depth.** Bid × ask cells, volume profile, cumulative delta, open interest and order-book depth. | **Cluster search.** Find unusually large recorded bars by volume or absolute delta and inspect matching prices. |
+| ![Position sizing and tape filters: The calculator shows size, stop loss and reward-to-risk while the tape filters small prints.](docs/img/terminal-position-sizing.png) | ![Trade review: Inspect an individual paper round trip, its note editor and grouped session results.](docs/img/journal-review.png) |
+| **Position sizing and tape filters.** The calculator shows size, stop loss and reward-to-risk while the tape filters small prints. | **Trade review.** Inspect an individual paper round trip, its note editor and grouped session results. |
+| ![Maker fee-tier matrix: Compare passive quoting results by instrument, maker fee and execution assumption.](docs/img/research-fee-matrix.png) | ![System health: Inspect component status, feed quality and resource usage.](docs/img/health.png) |
+| **Maker fee-tier matrix.** Compare passive quoting results by instrument, maker fee and execution assumption. | **System health.** Inspect component status, feed quality and resource usage. |
+
 ## Quickstart
 
 Requires Docker with Compose v2 (Windows 11, macOS or Linux). Building the images compiles the Rust workspace and the dashboard (several minutes the first time). Running `hash_password` below also needs a Rust toolchain (`rust-toolchain.toml`).
@@ -186,18 +199,17 @@ always at the front of the queue — an optimistic simplification, documented in
 
 The paper fill model assumes front-of-queue execution and omits market impact. Live exchange execution has not been validated. The paper stack uses public market data and requires no exchange credentials.
 
-## What it does
+## Features by workflow
 
-| Part | Path | What it does |
-|---|---|---|
-| `shared_core` | `crates/shared_core` | Types, venue clients (WS market data), paper venue with the fill model |
-| `bot_core` | `crates/bot_core` | Signals (OFI, cumulative delta, momentum, vol), regime classifier, quoting engine, risk manager + kill switch, TimescaleDB persistence, restart restore. Binary `mm_bot` |
-| `dashboard_api` | `crates/dashboard_api` | Axum REST + msgpack WebSocket served from the bot process (JWT auth, PIN-gated controls) |
-| `dashboard` | `dashboard/` | Next.js 14 terminal: Live (print chart, heatmap, tape, P&L, inventory, quotes, regime…), Analytics, Microstructure, P&L, Replay, Health, Audit, Config |
-| migrations | `migrations/` | TimescaleDB schema (applied by the bot on start) |
-| config | `config/config.yaml` | Strategy, risk limits, paper fees/latency, venues |
-
-The ETH and BTC market makers serve separate APIs and share TimescaleDB. The same workspace includes dedicated services for the market-data recorder, manual paper terminal, perpetual screener, arbitrage monitor and Polymarket simulator. See the [platform blueprint](docs/platform/BLUEPRINT.md).
+| Workflow | Capabilities |
+|---|---|
+| **Configure the workspace** | Drag and resize widgets, save layouts, link chart symbols, and remap paper-order hotkeys. |
+| **Read order flow** | DOM ladder, depth density and iceberg indications, trade tape with aggregation and size filters, footprint, volume profile, cumulative volume delta, open interest and historical cluster search. |
+| **Plan and manage paper orders** | Position sizing from entry, stop and target, order presets, positions, order log and fills, daily loss and profit locks. |
+| **Inspect market making** | ETH/USDT and BTC/USDT engines, simulated fills, session replay, P&L attribution, inventory and post-fill markouts. |
+| **Review trades** | Round trips, fees, maximum favorable and adverse excursions, tags and notes, grouped results by setup and time, CSV export. |
+| **Compare markets and run research** | Perpetual screener, basis and funding monitor, Polymarket paper simulation, signal diagnostics, fill-model comparisons and maker fee-tier matrix. |
+| **Monitor operations** | Recorder coverage, instrument catalog, service health, audit events and persistent paper risk controls. |
 
 ## Docs
 
