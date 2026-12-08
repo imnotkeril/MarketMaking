@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/img/social-preview.png" alt="MarketMaking features: order-flow terminal, cross-venue arbitrage and Polymarket paper trading" width="900"></p>
+<p align="center"><img src="docs/img/social-preview.png" alt="MarketMaking: order-flow terminal, live market making and microstructure analytics" width="900"></p>
 
 <h1 align="center">MarketMaking</h1>
 <p align="center"><b>Real-time market-data terminal and paper execution engine</b><br>
@@ -59,20 +59,18 @@ Captured at 1920×1080 on December 8, 2026 from the local Docker stack. Market f
 
 | | |
 |---|---|
-| ![Trading workspace: Linked charts, market depth, trade tape and footprint.](docs/img/terminal.png) | ![Market maker: ETH/USDT paper execution, inventory and venue activity.](docs/img/live-eth.png) |
-| **Trading workspace.** Linked charts, market depth, trade tape and footprint. | **Market maker.** ETH/USDT paper execution, inventory and venue activity. |
-| ![Microstructure: Order flow, venue divergence and post-fill markouts.](docs/img/microstructure.png) | ![P&L attribution: Spread, inventory, adverse selection and fees.](docs/img/pnl.png) |
-| **Microstructure.** Order flow, venue divergence and post-fill markouts. | **P&L attribution.** Spread, inventory, adverse selection and fees. |
-| ![Session replay: Review a recorded session with signals and simulated fills.](docs/img/replay.png) | ![Session analytics: Paper performance, fills and risk over time.](docs/img/analytics.png) |
-| **Session replay.** Review a recorded session with signals and simulated fills. | **Session analytics.** Paper performance, fills and risk over time. |
-| ![Perpetual screener: Ranked instruments, volume and market activity.](docs/img/screener.png) | ![Cross-venue monitor: Basis, funding and paper activity across venues.](docs/img/arbitrage.png) |
-| **Perpetual screener.** Ranked instruments, volume and market activity. | **Cross-venue monitor.** Basis, funding and paper activity across venues. |
-| ![Market-data recorder: Recorder status, stream coverage and instrument catalog.](docs/img/data.png) | ![Prediction markets: Market quotes and paper fills.](docs/img/polymarket.png) |
-| **Market-data recorder.** Recorder status, stream coverage and instrument catalog. | **Prediction markets.** Market quotes and paper fills. |
-| ![Trade journal: Closed paper trades, fees, P&L and excursion metrics.](docs/img/journal.png) | ![Order-event audit: Recorded events across the paper order lifecycle.](docs/img/audit.png) |
-| **Trade journal.** Closed paper trades, fees, P&L and excursion metrics. | **Order-event audit.** Recorded events across the paper order lifecycle. |
-| ![BTC market maker: The independent BTC/USDT paper engine and its venue feeds.](docs/img/live-btc.png) | ![Strategy research: Recorded-data experiments and execution diagnostics.](docs/img/research.png) |
-| **BTC market maker.** The independent BTC/USDT paper engine and its venue feeds. | **Strategy research.** Recorded-data experiments and execution diagnostics. |
+| ![Live ETH/USDT: loaded Print Chart, P&L, inventory risk and aggregated order book](docs/img/live-eth.png) | ![Microstructure: Order flow, venue divergence and post-fill markouts.](docs/img/microstructure.png) |
+| **Live ETH/USDT.** Print Chart after warm-up, with paper P&L, inventory risk and market depth. | **Microstructure.** Order flow, venue divergence and post-fill markouts. |
+| ![P&L attribution: Spread, inventory, adverse selection and fees.](docs/img/pnl.png) | ![Session replay: Review a recorded session with signals and simulated fills.](docs/img/replay.png) |
+| **P&L attribution.** Spread, inventory, adverse selection and fees. | **Session replay.** Review a recorded session with signals and simulated fills. |
+| ![Session analytics: Paper performance, fills and risk over time.](docs/img/analytics.png) | ![Perpetual screener: Ranked instruments, volume and market activity.](docs/img/screener.png) |
+| **Session analytics.** Paper performance, fills and risk over time. | **Perpetual screener.** Ranked instruments, volume and market activity. |
+| ![Cross-venue monitor: Basis, funding and paper activity across venues.](docs/img/arbitrage.png) | ![Market-data recorder: Recorder status, stream coverage and instrument catalog.](docs/img/data.png) |
+| **Cross-venue monitor.** Basis, funding and paper activity across venues. | **Market-data recorder.** Recorder status, stream coverage and instrument catalog. |
+| ![Prediction markets: Market quotes and paper fills.](docs/img/polymarket.png) | ![Trade journal: Closed paper trades, fees, P&L and excursion metrics.](docs/img/journal.png) |
+| **Prediction markets.** Market quotes and paper fills. | **Trade journal.** Closed paper trades, fees, P&L and excursion metrics. |
+| ![Order-event audit: Recorded events across the paper order lifecycle.](docs/img/audit.png) | ![Strategy research: Recorded-data experiments and execution diagnostics.](docs/img/research.png) |
+| **Order-event audit.** Recorded events across the paper order lifecycle. | **Strategy research.** Recorded-data experiments and execution diagnostics. |
 
 ### Feature details
 
