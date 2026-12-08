@@ -6,7 +6,7 @@
 ## Method
 
 - Data: `pf_book` (1 s, touch) + `pf_trades`, exchange clock, 2026-12-07 01:48 -> 15:22 and 23:18 -> 23:42 UTC
-  (13.6 h usable, see docs/platform/F1-V01.md). 20 instruments. Liquidity class from the catalog.
+  (14.0 h usable, see docs/platform/F1-V01.md). 20 instruments. Liquidity class from the catalog.
 - Quoter: the screener's rules (`crates/bot_core/src/screener/metrics.rs`): $q per side at the touch, back of the
   queue, through-prints capped at print size. `replay.py`; `test_replay.py` mirrors the Rust rule tests.
 - Per fill: net = edge vs mid + markout(5 s or 30 s) - maker fee. $/day = every instrument of the row quoted 24 h.
@@ -114,7 +114,7 @@ not per-fill markout, and its XTEN / ELIZAOS losses were larger.
 
 ## Limits
 
-- 13.6 h of one day. The sign is stable by hour; the size can change with the regime.
+- 14 h of one day. The sign is stable by hour; the size can change with the regime.
 - A naive quoter: no signal, no skew, re-quotes once a second. A faster, signal-driven maker faces less adverse
   selection (S4-S01: book imbalance predicts 0.1-0.6 bps). That could close OKX VIP8 T1 (-0.14), not retail (-3.1).
 - Queue position is estimated from 1 s snapshots; cancels ahead of us are seen only through the level size.
