@@ -2,13 +2,15 @@
 """S3-B04: pick parameters from the out/tune grid (sweep.sh) with walk-forward folds, a hold-out day and the
 deflated Sharpe ratio for the number of trials.
 
-Series: hourly net $ (realised FIFO P&L - fees, the backtest's net) of each config, ETH + BTC summed, per window
-(fills.csv, [from, to) of the window only, warmup excluded). Objective on a set of windows:
+Series: hourly net $ of each config, ETH + BTC summed, per window (fills.csv, [from, to) of the window only, warmup
+excluded, several warmups averaged). Default basis `mtm`: change of cash - fees + inventory x mid (last mid at a
+fill), so a config cannot look good by holding its losers open; `realised` is the backtest's own net (FIFO P&L -
+fees). The inventory carried in from the warmup is marked at the first mid of the window. Objective:
     score = total net $ - LAMBDA * max drawdown $ of the concatenated hourly series.
 Folds (expanding): test window j = 3rd..6th window, train = every window before it. Hold-out = the last two
 windows (2026-12-07), never used for selection. DSR (Bailey & Lopez de Prado 2014) of the chosen config on the
 6 training windows, trials = all configs, SR variance across the trials.
-usage: python tune.py [grid-name=tune] [profile=hon]
+usage: python tune.py [grid-name=tune] [profile=hon] [basis=mtm|realised]
 """
 import csv
 import math
@@ -35,11 +37,30 @@ def windows():
     return out
 
 
-def load(grid, prof):
+def hourly(rows, a, b, basis):
+    """Six hourly net $ of one run. rows: (ts, signed size, price, fee, realised pnl, mid), any order."""
+    h = [0.0] * 6
+    pos = 0.0
+    mark = None  # last mid; the inventory is re-marked at every fill in the window
+    for ts, qty, px, fee, pnl, mid in sorted(rows, key=lambda r: r[0]):
+        if ts >= b:
+            break
+        if ts >= a:
+            i = min(int((ts - a).total_seconds() // 3600), 5)
+            if basis == "realised":
+                h[i] += pnl - fee
+            else:
+                reval = pos * (mid - mark) if mark is not None else 0.0
+                h[i] += reval + qty * (mid - px) - fee
+            mark = mid
+        pos += qty
+    return h
+
+
+def load(grid, prof, basis="mtm"):
     wins = {w[0]: w for w in windows()}
-    # series[cfg][window] = [6 hourly net $], ETH + BTC summed
-    series = defaultdict(lambda: defaultdict(lambda: [0.0] * 6))
-    seen = defaultdict(set)
+    # runs[cfg][(window, pair)] = one hourly series per warmup
+    runs = defaultdict(lambda: defaultdict(list))
     for f in (BT / "out" / grid).glob(f"{prof}_*/*/fills.csv"):
         cfg = f.parent.parent.name[len(prof) + 1:]
         pair, rest = f.parent.name.split("_", 1)
@@ -47,16 +68,19 @@ def load(grid, prof):
         if label not in wins:
             continue
         _, a, b = wins[label]
-        seen[cfg].add((label, pair))
-        h = series[cfg][label]
+        rows = []
         for r in csv.DictReader(f.open()):
-            ts = datetime.fromisoformat(r["ts"])
-            if not (a <= ts < b):
-                continue
-            i = min(int((ts - a).total_seconds() // 3600), 5)
-            h[i] += (float(r["pnl"]) if r["pnl"] else 0.0) - float(r["fee"])
-    complete = {c for c, s in seen.items() if len(s) == 2 * len(wins)}
-    return {c: series[c] for c in complete}
+            sign = 1.0 if r["side"] == "Buy" else -1.0
+            rows.append((datetime.fromisoformat(r["ts"]), sign * float(r["size"]), float(r["price"]), float(r["fee"]),
+                         float(r["pnl"]) if r["pnl"] else 0.0, float(r["mid_at_fill"] or r["price"])))  # no mid: mark at the fill price
+        runs[cfg][(label, pair)].append(hourly(rows, a, b, basis))
+    series = {}
+    for cfg, cells in runs.items():
+        if len(cells) != 2 * len(wins):
+            continue  # incomplete config
+        series[cfg] = {w: [sum(statistics.fmean(run[i] for run in cells[(w, p)]) for p in ("eth", "btc")) for i in range(6)]
+                       for w in wins}
+    return series
 
 
 def score(s):
@@ -95,11 +119,12 @@ def dsr(xs, srs):
 def main():
     grid = sys.argv[1] if len(sys.argv) > 1 else "tune"
     prof = sys.argv[2] if len(sys.argv) > 2 else "hon"
-    series = load(grid, prof)
+    basis = sys.argv[3] if len(sys.argv) > 3 else "mtm"
+    series = load(grid, prof, basis)
     labels = [w[0] for w in windows()]
     train_all, hold = labels[:-HOLDOUT], labels[-HOLDOUT:]
     cfgs = sorted(series)
-    print(f"grid {grid}, profile {prof}: {len(cfgs)} complete configs, windows {labels}, hold-out {hold}\n")
+    print(f"grid {grid}, profile {prof}, basis {basis}: {len(cfgs)} complete configs, windows {labels}, hold-out {hold}\n")
 
     print("### Walk-forward (expanding train, one test window)\n")
     print("| test window | train windows | chosen | train score $ | test net $ chosen | test net $ base | chosen - base |")

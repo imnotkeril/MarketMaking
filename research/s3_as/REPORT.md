@@ -43,3 +43,47 @@ but k moves 3x between windows (quiet days ~1, the volatile 2026-12-06 ~0.35): a
 sigma term carries most of the regime adaptation. Realised sigma on two windows: 0.66-0.84 bps/sqrt(s) (11-26),
 1.36-1.47 (12-07). With gamma 0.1, tau 60: half spread 3.1-8.3 bps, skew at the limit 2.6-13 bps, the same range
 as the linear model (half 5 bps x regime 1-2.5, skew cap 25).
+
+## Backtest (480 runs: 5 configs x optimistic / honest x 8 windows x 3 warmups x ETH / BTC)
+
+`PROFILES="honest optimistic" sweep.sh as ../s3_as/configs.txt`, tables from `grid_agg.py as --venues`. Net bps is the
+mean over the 8 windows of the warmup-mean (realised FIFO P&L - fees). "net $ / 6 h" is the same per window in dollars.
+`base` = linear_skew, the best wave-A config (S3-B03 adopted nothing).
+
+Honest profile (the judge):
+
+| config | ETH fills | ETH net bps | vs base | windows | ETH $ / 6 h | BTC fills | BTC net bps | vs base | windows | BTC $ / 6 h |
+|---|---:|---:|---:|---|---:|---:|---:|---:|---|---:|
+| base | 741 | -15.56 | | | -225 | 455 | -14.67 | | | -211 |
+| as_g005 | 1069 | -13.44 | +2.12 | 6/8 | -261 | 611 | -14.08 | +0.60 | 5/8 | -265 |
+| as_g01 | 934 | -14.23 | +1.33 | 5/8 | -257 | 615 | -14.65 | +0.02 | 4/8 | -271 |
+| as_g02 | 855 | -14.98 | +0.58 | 4/8 | -245 | 571 | -15.89 | -1.22 | 4/8 | -259 |
+| as_g01_min6 | 920 | -13.38 | +2.18 | 6/8 | -244 | 575 | -16.18 | -1.51 | 3/8 | -266 |
+
+Optimistic profile: every AS config is within -0.11..+0.04 bps of base (ETH -1.71, BTC -1.45); as_g005 trades 1.6-1.9x
+more and loses more dollars, as_g02 trades 0.6-0.7x and loses fewer.
+
+Dollars, ETH + BTC, marked to market (`tune.py as hon mtm`; the realised basis gives the same ranking):
+
+| config | 6 training windows $ | hold-out (12-07) $ |
+|---|---:|---:|
+| base | -2,352 | -1,123 |
+| as_g02 | -2,901 | -1,121 |
+| as_g01_min6 | -2,981 | -1,095 |
+| as_g01 | -3,068 | -1,125 |
+| as_g005 | -3,127 | -1,081 |
+
+## Verdict: not adopted, `linear_skew` stays the default
+
+- The gate as written before the run was "honest net beats base on both symbols", in bps. Read literally **as_g005
+  passes it** (+2.12 / +0.60) and as_g01 ties on BTC (+0.02). This is a decision against the literal gate, for the
+  reasons below; the dollar argument was made after seeing the numbers.
+- as_g005 improves bps per dollar traded while trading 30-41 % more notional, and that flow still loses ~14 bps. Total
+  loss grows 33 % on the training windows (-3,127 $ vs -2,352 $), and base ranks first on score and net there.
+- The ETH gain leans on one window (d23b +12.1 bps; the other seven average +0.7). Across windows the gain is
+  +2.12 +- 1.47 (ETH) and +0.60 +- 0.69 (BTC) standard errors, t = 1.4 and 0.9: not significant even before
+  correcting for the 4 AS variants tried.
+- On the hold-out as_g005 is 42 $ better in total, yet 3 of its 4 symbol-window bps deltas are negative: no clear sign.
+- No config makes money under honest fills; fees dominate, and quoting less beats quoting better. With every config
+  losing, a dollar objective also rewards simply trading less, so it does not prove linear_skew is the better model.
+- No live A/B proposed. The model stays in the code behind `quoting.model: as`, default off.

@@ -416,7 +416,7 @@ A/B rule for this sprint (from the S2 lesson): judge a variant against the A/A c
   check: research/s3_backtest/REPORT.md: per config net, adverse and markout_5s by symbol and venue, and the live vs backtest delta.
 
 ### Wave C - models and tuning (needs the backtest)
-- [ ] S3-T01 · QUANT+BE · Avellaneda-Stoikov quoting (T-01) as `quoting.model: as`; `linear_skew` stays the default. Sigma comes from realised vol, k is fitted per venue from fills, tau is fixed (60 s); clamp to [min, max] spread. Uses or removes the dead `risk_aversion_gamma` knob.
+- [x] S3-T01 · (2026-12-12: not adopted; 480 runs, honest: as_g005 +2.12 ETH / +0.60 BTC bps but +33 % dollar loss and one-window driven; research/s3_as/REPORT.md) · QUANT+BE · Avellaneda-Stoikov quoting (T-01) as `quoting.model: as`; `linear_skew` stays the default. Sigma comes from realised vol, k is fitted per venue from fills, tau is fixed (60 s); clamp to [min, max] spread. Uses or removes the dead `risk_aversion_gamma` knob.
   owner: quant-research (fit) + backend-dev · model: sonnet · depends: S3-B01
   owns: crates/bot_core/src/quoting/**, crates/bot_core/src/config.rs, config/config.yaml, research/s3_as/**
   check: unit tests for the reservation price and half-spread; backtest on all days vs the best wave-A config; live A/B vs A/A only if the backtest wins.
