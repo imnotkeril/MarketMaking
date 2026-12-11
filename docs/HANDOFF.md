@@ -1,43 +1,50 @@
 # Handoff
-status: consumed
-date: 2026-12-07
-from-chat-tokens: 215000
+status: active
+date: 2026-12-12
+from-chat-tokens: 345000
 
 ## Goal
-Phase F2: manual PAPER trading terminal (`/terminal`), side session of coordinator local_ba861a1b. Owner approved the full F2 scope (docs/plan.md `## Phase F2`) and wants autonomous progress; report in Russian.
+Owner (asleep, wants autonomous progress, report in Russian): finish every unfinished phase in docs/plan.md, then
+plan and start F3 (Strategy runtime, docs/platform/BLUEPRINT.md section 5). Order: rest of Sprint S3, then F3.
 
 ## State
-- Done on develop: F2-00..F2-12 + F2-V01. F2-12 (3a765c0): grid workspace (`dashboard/lib/workspace.ts` pure model + `components/terminal/Workspace.tsx`), link groups, server-side `tm_layouts` / `tm_symbol_settings`, remappable hotkeys (HotkeyHelp editor), Chart takes `symbol`/`interval` props.
-- Next unchecked: F2-13 (position calculator + chart tool, `dashboard/lib/positionMath.ts` + node test), F2-14 (lock screen + day stats), F2-15 (journal, `tm_journal`, `/terminal/journal`), F2-V02 (phase exit QA + reviewer + security-reviewer on the order path / trade token).
-- Running: compose stack; `platform` records the F1 24 h acceptance run until ~2026-12-08 02:00 UTC; `terminal` + `dashboard` rebuilt at 3a765c0. Live layout "Default" in tm_layouts, trading symbol currently ETHUSDT in the browser pane (red group).
+- Done today: F2-V02 closed (lock screen seen in browser on scratch account), H-B23 and S3-B02 ticked (already
+  delivered by S2-B01 / S4-H01), S3-B03 done (research/s3_backtest/REPORT.md "S3-B03"), S3-T01 code done:
+  `quoting/avellaneda.rs`, `quoting.model: as` (default linear_skew), k fit research/s3_as (REPORT.md has model + k).
+- Running: background AS sweep (build + `sweep.sh as ../s3_as/configs.txt`, PROFILES "honest optimistic", 480 runs,
+  ~15-25 min). Log: research/s3_backtest/out/as_sweep.log, ends with `AS_SWEEP_EXIT <code>`; results out/as/.
+- Compose stack up (started 12-12 07:3x local). Branch develop, tree clean after this note's commit.
 
 ## Decisions
-- Indicators live in `bot_core::platform::indicators` (Decimal, deterministic): footprint/cvd/profile/density/iceberg/cluster_search. Terminal glue in `terminal/flow.rs`: `PrintRing` (live prints + OI per watched symbol, 6 h) joined with recorded `pf_trades` / `pf_oi`; API fns injected into `TmApiDeps` (`footprint`, `profile`, `clusters`) like `klines`. `bin/terminal.rs` builds deps in `api_deps()`.
-- Book task (`terminal/book.rs`) now gets a `DepthHandle { shared: BookShared {step, flow: FlowCfg}, prints, tasks }`; it publishes `tm_density` (2 Hz) and `tm_iceberg`. Watch body carries `density: {mode, big, huge, ice_mult, ice_min}`; defaults median 20x/60x (live tail check: 5x was ~30 % of rows), iceberg min 0 = big threshold.
-- Tape aggregation/filter/speed are client-side pure fns in `dashboard/lib/tape.ts`, tested by `node dashboard/lib/tape.test.mjs` (Node strips TS types; no JS test runner in the dashboard). No `terminal/tape.rs`. Use the same pattern for `positionMath.ts` tests (F2-13).
-- Density thresholds, tape filters, footprint options are in localStorage for now; F2-12 is meant to move per-symbol settings server-side (`tm_symbol_settings`).
-- /terminal is now `ControlStrip` + `<Workspace/>`; new widget kinds go into `WIDGET_KINDS` (workspace.ts) and `body()` in Workspace.tsx. F2-13 position tool can be a widget kind (`calc`) and/or a Chart overlay.
-- Settings API: `SettingsFn`/`SettingsOp` injected into `TmApiDeps.settings` (bot_core `store::settings_handler`). Migration 022 is still NOT in `_sqlx_migrations` (mm_bot not rebuilt), so new `tm_*` tables (F2-15 `tm_journal`) may still be appended to 022 with IF NOT EXISTS; re-check `select version from _sqlx_migrations` first.
-- Per-symbol settings save only after `loadSymbolSettings` for the current symbol (`settingsFor`), debounced 800 ms.
+- Wave C judged on the honest paper profile; `base` is the best wave-A config (nothing adopted in B03).
+- Backtest gates only on multi-window means (8 windows x 3 warmups); one 6 h window is +-0.4 bps noise.
+- AS k defaults fitted on the 6 training windows only (binance 0.48, coinbase 0.25, kraken 0.35); 2026-12-07
+  (d07a, d07b) is the S3-B04 hold-out and must not be used for selection.
+- AS does not apply the regime spread multiplier (sigma is the vol input); venue offset and skew cap still apply.
+- Tuning objective: hourly net $ (ETH+BTC) - 0.5 x max DD, expanding walk-forward, DSR with trials = grid size.
 
 ## Next
-1. Run `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --task F2-13` (then F2-14, F2-15, F2-V02), build, check, tick plan, STATE line, local commit (`git add <paths>` only).
-2. Report to coordinator (local_ba861a1b) after each: commit first + Russian summary. Past ~250k tokens write a new handoff and stop.
+1. When as_sweep.log shows AS_SWEEP_EXIT 0: `python research/s3_backtest/grid_agg.py as --venues`, append results +
+   verdict to research/s3_as/REPORT.md (AS wins only if multi-window honest net beats base on both symbols), tick
+   S3-T01 in docs/plan.md, STATE line, commit. Live A/B only if the backtest wins (it then needs the owner).
+2. S3-B04: `cd research/s3_backtest && WARMUPS=30 bash sweep.sh tune ../s3_tuning/configs.txt 8` (96 configs x 8
+   windows x 2 pairs = 1536 runs, ~30-40 min, run_in_background), then `python research/s3_tuning/tune.py tune hon`
+   -> research/s3_tuning/REPORT.md, tick, commit. Chosen set becomes default only after a live A/B (owner).
+3. S3-R: reviewer (opus) on S3 diff (event path budget, pull never both sides, clock refactor, AS, honesty of
+   numbers) -> docs/review/s3-review.md, fix P0/P1, commit. Do NOT push/PR (needs owner yes). Then F3 planning
+   (architect) into docs/plan.md `## Phase F3`.
 
 ## Open questions
-- none.
+- none (push/PR of S3 to main and any live A/B wait for the owner).
 
 ## Traps
-- Do NOT rebuild/restart/stop `platform` or `timescaledb` until F1-V01 is ticked in docs/plan.md (another session runs F1-V01/F1-08 here from ~02:00 UTC Dec 8; re-read plan/STATE before editing them).
-- Paper only: never `execution.mode: live`, never exchange keys, never live order calls. Never open GridBot config.yaml, `Полезное/` credential files or ФЕРМА.xlsx.
-- Cargo runs in docker: `MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd):/src" -v mm-cargo-reg:/usr/local/cargo/registry -v mm-target:/src/target -w /src -e SQLX_OFFLINE=true rust:1-bookworm bash -c 'rustup component add clippy && cargo clippy --workspace --all-targets -- -D warnings'` (pedantic deny: too_many_lines/arguments(7), sort_by_key, is_multiple_of, Duration::from_mins, doc backticks).
-- Bash `grep` goes through an rtk wrapper and can hang on big trees (one call hung > 2 min): use the Grep tool or targeted files.
-- Dev login for smoke: `POST localhost:8080/api/login {"password":"admin"}` -> JWT (1 h); the dashboard redirects to /login when it expires (dev password admin). WS probe script pattern: Node 24 global WebSocket + `@msgpack/msgpack` via createRequire on dashboard/package.json, Host header `localhost:8086`.
-- Browser pane is narrow: resize_window 1700x1000 to see the terminal layout, reset to desktop after.
-- serializers.rs <-> dashboard/types/index.ts Tm* DTOs must stay in sync. Dashboard tsconfig target is old: Array.from / forEach for Map iterators.
-- BTC prices in this environment are ~48k; pf_trades side is lowercase `buy`/`sell`, venue `binance_usdm`, recording only ~8 h deep so far (cluster search days=1 sees ~84 5m bars).
+- PowerShell `[IO.File]` uses the process cwd, not `cd`: always pass absolute paths.
+- Do not rebuild the mm-t2 binary (`e02_e03_sweep.sh build`) while a sweep runs: jobs use ./target/release/backtest.
+- Cargo tests/clippy run in docker with volume mm-target (separate from mm-t2): see CLAUDE.md / old note.
+- Honest profile: ~500-750 fills per 6 h, deltas between configs are noisy; compare means over all windows.
+- research/*/out/ is git-ignored; reports must hold the tables.
 
 ## Verify
-- `git log --oneline -3` shows 3a765c0 (F2-12) under this note's commit
+- `git log --oneline -6` shows e13f644 (tick S3-B03) and 72a683b (AS model)
+- `tail -3 research/s3_backtest/out/as_sweep.log`
 - `docker compose ps` -> terminal, dashboard, platform healthy
-- `curl -s localhost:8086/api/health` -> paper_only true
