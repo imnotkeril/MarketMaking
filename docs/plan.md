@@ -406,7 +406,7 @@ A/B rule for this sprint (from the S2 lesson): judge a variant against the A/A c
   owns: crates/bot_core/src/clock.rs, crates/bot_core/src/bin/backtest.rs, crates/bot_core/src/quoting/engine.rs, crates/shared_core/src/venues/paper.rs, research/s3_backtest/**
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: Parity: replay 2026-11-26 10:00-16:00Z with the control config; fills count and net bps within +-15 % / +-0.3 bps of the live control (bot, bot-btc). One 6 h replay runs in < 5 min. Live tests unchanged and green; clippy clean.
-- [ ] S3-B02 · BE · Queue-aware paper fills (F-02). Our order joins the back of the queue at its price level. It fills only after the traded volume at that price exceeds the queue ahead (book size at post time) plus our size. Report both lines, optimistic (today) and queue-aware, in paper and backtest.
+- [x] S3-B02 (delivered as S4-H01 "honest paper = S3-B02": paper.rs FillModel::Queue + 5 queue unit tests, backtest optimistic vs opt_queue vs honest lines in research/s4_honest_paper/REPORT.md; queue fills ETH -77 % count, explained there) · BE · Queue-aware paper fills (F-02). Our order joins the back of the queue at its price level. It fills only after the traded volume at that price exceeds the queue ahead (book size at post time) plus our size. Report both lines, optimistic (today) and queue-aware, in paper and backtest.
   owner: backend-dev · model: sonnet · depends: S3-B01
   owns: crates/shared_core/src/venues/paper.rs, crates/bot_core/src/bin/backtest.rs
   check: unit tests for queue depletion and partial fills; backtest shows both P&L lines; the queue-aware fill count is lower and explained.
