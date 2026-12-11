@@ -159,6 +159,7 @@ pub fn build_quoting_engine(cfg: &AppConfig, bus: &Bus) -> QuotingEngine {
     .with_price_collar_bps(cfg.risk.price_collar_bps)
     .with_max_venue_divergence_bps(cfg.market_data.max_venue_divergence_bps)
     .with_lead(lead_settings(&cfg.quoting))
+    .with_avellaneda(cfg.quoting.as_settings())
     .with_fair_value((&cfg.quoting).into())
     .with_toxicity(ToxicitySettings::from_config(&cfg.quoting.toxicity, &cfg.signals))
 }

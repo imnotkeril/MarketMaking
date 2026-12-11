@@ -183,6 +183,93 @@ pub struct QuotingConfig {
     /// Lead-move side pull (S3-E02); default off.
     #[serde(default)]
     pub lead_pull: LeadPullConfig,
+    /// Spread / skew model (S3-T01): `linear_skew` (default) or `as`
+    /// (Avellaneda-Stoikov, uses `risk_aversion_gamma` and `avellaneda`).
+    #[serde(default)]
+    pub model: QuotingModel,
+    /// Parameters of `model: as`.
+    #[serde(default)]
+    pub avellaneda: AvellanedaConfig,
+}
+
+/// `quoting.model` (S3-T01).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotingModel {
+    /// Regime-scaled base spread + linear inventory skew (§5.4).
+    #[default]
+    LinearSkew,
+    /// Avellaneda-Stoikov reservation price and spread (`quoting::avellaneda`).
+    As,
+}
+
+impl QuotingModel {
+    /// Parses `linear_skew` | `as` (the `MM_QUOTING_MODEL` spelling).
+    ///
+    /// # Errors
+    /// Returns a message for any other value.
+    pub fn parse(v: &str) -> Result<Self, String> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "linear_skew" | "linear" => Ok(Self::LinearSkew),
+            "as" | "avellaneda" => Ok(Self::As),
+            other => Err(format!("expected linear_skew|as, got {other:?}")),
+        }
+    }
+}
+
+/// `quoting.avellaneda` (S3-T01). `k` is fitted by `research/s3_as/fit_k.py`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct AvellanedaConfig {
+    /// Horizon in seconds (1..=3600).
+    pub tau_s: f64,
+    /// Half-life of the mid variance EWMA, seconds (1..=3600).
+    pub vol_halflife_s: f64,
+    /// Fill-intensity decay per venue, 1/bps (0, 20].
+    pub k_per_bps: AsVenueK,
+    /// Full-spread clamp in bps, 0 <= min <= max <= 200.
+    pub min_spread_bps: f64,
+    pub max_spread_bps: f64,
+}
+
+impl Default for AvellanedaConfig {
+    fn default() -> Self {
+        Self { tau_s: 60.0, vol_halflife_s: 60.0, k_per_bps: AsVenueK::default(), min_spread_bps: 2.0, max_spread_bps: 40.0 }
+    }
+}
+
+/// `quoting.avellaneda.k_per_bps`; defaults = pooled fit on the 6 training windows, ETH/BTC
+/// averaged (`research/s3_as`, the 2026-12-07 hold-out excluded).
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default)]
+pub struct AsVenueK {
+    pub binance: f64,
+    pub coinbase: f64,
+    pub kraken: f64,
+}
+
+impl Default for AsVenueK {
+    fn default() -> Self {
+        Self { binance: 0.48, coinbase: 0.25, kraken: 0.35 }
+    }
+}
+
+impl QuotingConfig {
+    /// Engine settings of `model: as`; `None` for the linear model.
+    #[must_use]
+    pub fn as_settings(&self) -> Option<crate::quoting::AsSettings> {
+        (self.model == QuotingModel::As).then(|| {
+            let a = &self.avellaneda;
+            crate::quoting::AsSettings {
+                gamma: self.risk_aversion_gamma,
+                tau_s: a.tau_s,
+                vol_halflife_s: a.vol_halflife_s,
+                k: crate::quoting::VenueK { binance: a.k_per_bps.binance, coinbase: a.k_per_bps.coinbase, kraken: a.k_per_bps.kraken },
+                min_spread_bps: a.min_spread_bps,
+                max_spread_bps: a.max_spread_bps,
+            }
+        })
+    }
 }
 
 /// `quoting.lead_pull` (S3-E02): a Binance move of `pull_move_bps` within
@@ -1046,8 +1133,12 @@ impl AppConfig {
         Ok(())
     }
 
-    /// Lead-venue A/B knobs (S3-E02/E03): `MM_LEAD_FAIR_VALUE`, `MM_BASIS_HALFLIFE_S`,
-    /// `MM_LEAD_PULL`, `MM_PULL_MOVE_BPS`, `MM_PULL_WINDOW_MS`, `MM_PULL_CATCHUP_BPS`, `MM_PULL_MAX_MS`.
+    /// Quoting A/B and backtest knobs. Lead venue (S3-E02/E03): `MM_LEAD_FAIR_VALUE`,
+    /// `MM_BASIS_HALFLIFE_S`, `MM_LEAD_PULL`, `MM_PULL_MOVE_BPS`, `MM_PULL_WINDOW_MS`,
+    /// `MM_PULL_CATCHUP_BPS`, `MM_PULL_MAX_MS`. Avellaneda-Stoikov (S3-T01): `MM_QUOTING_MODEL`,
+    /// `MM_AS_GAMMA`, `MM_AS_TAU_S`, `MM_AS_MIN_SPREAD_BPS`, `MM_AS_VOL_HALFLIFE_S`. Tuning (S3-B04):
+    /// `MM_BASE_SPREAD_BPS`, `MM_MAX_SKEW_BPS`, `MM_QUOTE_NOTIONAL_PCT`, `MM_REQUOTE_THRESHOLD_BPS`,
+    /// `MM_MAX_QUOTE_LIFE_MS`.
     fn apply_lead_overrides(&mut self, get: &dyn Fn(&str) -> Option<String>) -> Result<(), BotError> {
         fn parse<T: std::str::FromStr>(k: &str, v: &str) -> Result<T, BotError>
         where
@@ -1076,6 +1167,38 @@ impl AppConfig {
         }
         if let Some(v) = get("MM_PULL_MAX_MS") {
             q.lead_pull.pull_max_ms = parse("MM_PULL_MAX_MS", &v)?;
+        }
+        // S3-T01 Avellaneda-Stoikov knobs.
+        if let Some(v) = get("MM_QUOTING_MODEL") {
+            q.model = QuotingModel::parse(&v).map_err(|e| BotError::ConfigError(format!("MM_QUOTING_MODEL: {e}")))?;
+        }
+        if let Some(v) = get("MM_AS_GAMMA") {
+            q.risk_aversion_gamma = parse("MM_AS_GAMMA", &v)?;
+        }
+        if let Some(v) = get("MM_AS_TAU_S") {
+            q.avellaneda.tau_s = parse("MM_AS_TAU_S", &v)?;
+        }
+        if let Some(v) = get("MM_AS_MIN_SPREAD_BPS") {
+            q.avellaneda.min_spread_bps = parse("MM_AS_MIN_SPREAD_BPS", &v)?;
+        }
+        if let Some(v) = get("MM_AS_VOL_HALFLIFE_S") {
+            q.avellaneda.vol_halflife_s = parse("MM_AS_VOL_HALFLIFE_S", &v)?;
+        }
+        // S3-B04 tuning knobs (backtest grid, A/B instances).
+        if let Some(v) = get("MM_BASE_SPREAD_BPS") {
+            q.base_spread_bps = parse("MM_BASE_SPREAD_BPS", &v)?;
+        }
+        if let Some(v) = get("MM_MAX_SKEW_BPS") {
+            q.max_skew_bps = parse("MM_MAX_SKEW_BPS", &v)?;
+        }
+        if let Some(v) = get("MM_QUOTE_NOTIONAL_PCT") {
+            q.quote_notional_pct = parse("MM_QUOTE_NOTIONAL_PCT", &v)?;
+        }
+        if let Some(v) = get("MM_REQUOTE_THRESHOLD_BPS") {
+            q.requote_threshold_bps = parse("MM_REQUOTE_THRESHOLD_BPS", &v)?;
+        }
+        if let Some(v) = get("MM_MAX_QUOTE_LIFE_MS") {
+            q.max_quote_life_ms = parse("MM_MAX_QUOTE_LIFE_MS", &v)?;
         }
         Ok(())
     }
@@ -1255,6 +1378,7 @@ impl AppConfig {
             ));
         }
         self.validate_lead()?;
+        self.validate_avellaneda()?;
         if self.quoting.inventory_age_secs > 86_400 {
             return Err(BotError::ConfigError(
                 "quoting.inventory_age_secs must be in 0..=86400".to_string(),
@@ -1297,6 +1421,30 @@ impl AppConfig {
         }
         if !(100..=30_000).contains(&p.pull_max_ms) {
             return bad("quoting.lead_pull.pull_max_ms must be in 100..=30000");
+        }
+        Ok(())
+    }
+
+    /// Ranges of `quoting.model: as` (S3-T01); checked whatever the model.
+    fn validate_avellaneda(&self) -> Result<(), BotError> {
+        let q = &self.quoting;
+        let a = &q.avellaneda;
+        let bad = |m: &str| Err(BotError::ConfigError(m.to_string()));
+        if q.model == QuotingModel::As && !(q.risk_aversion_gamma > 0.0 && q.risk_aversion_gamma <= 10.0) {
+            return bad("quoting.risk_aversion_gamma must be in (0, 10] for model as");
+        }
+        if !(1.0..=3_600.0).contains(&a.tau_s) {
+            return bad("quoting.avellaneda.tau_s must be in 1..=3600");
+        }
+        if !(1.0..=3_600.0).contains(&a.vol_halflife_s) {
+            return bad("quoting.avellaneda.vol_halflife_s must be in 1..=3600");
+        }
+        let k = a.k_per_bps;
+        if [k.binance, k.coinbase, k.kraken].iter().any(|v| !(*v > 0.0 && *v <= 20.0)) {
+            return bad("quoting.avellaneda.k_per_bps values must be in (0, 20]");
+        }
+        if !(a.min_spread_bps >= 0.0 && a.min_spread_bps <= a.max_spread_bps && a.max_spread_bps <= 200.0) {
+            return bad("quoting.avellaneda spreads must satisfy 0 <= min_spread_bps <= max_spread_bps <= 200");
         }
         Ok(())
     }
@@ -1895,6 +2043,56 @@ reconciler:
         assert!(cfg.apply_variant_overrides(env(&[("MM_EVENT_DRIVEN", "yes")])).is_err());
         assert!(cfg.apply_variant_overrides(env(&[("MM_VENUE_SPREAD_OFFSET_BPS", "bitmex=1")])).is_err());
         assert!(cfg.apply_variant_overrides(env(&[("MM_VENUE_SPREAD_OFFSET_BPS", "kraken")])).is_err());
+    }
+
+    #[test]
+    fn avellaneda_defaults_off_env_switches_it_on_and_ranges_are_checked() {
+        set_env();
+        let file = TempFile::new(VALID_YAML);
+        let mut cfg = AppConfig::load_from(&file.path).expect("load config");
+        assert_eq!(cfg.quoting.model, QuotingModel::LinearSkew);
+        assert!(cfg.quoting.as_settings().is_none());
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_string())
+        };
+        cfg.apply_variant_overrides(env(&[
+            ("MM_QUOTING_MODEL", "as"),
+            ("MM_AS_GAMMA", "0.2"),
+            ("MM_AS_TAU_S", "30"),
+            ("MM_AS_MIN_SPREAD_BPS", "3"),
+            ("MM_AS_VOL_HALFLIFE_S", "120"),
+            ("MM_BASE_SPREAD_BPS", "14"),
+            ("MM_MAX_SKEW_BPS", "15"),
+            ("MM_QUOTE_NOTIONAL_PCT", "0.03"),
+            ("MM_REQUOTE_THRESHOLD_BPS", "2"),
+            ("MM_MAX_QUOTE_LIFE_MS", "10000"),
+        ]))
+        .expect("overrides");
+        assert_eq!(cfg.quoting.base_spread_bps, Decimal::from(14));
+        assert_eq!(cfg.quoting.max_skew_bps, Decimal::from(15));
+        assert_eq!(cfg.quoting.quote_notional_pct, Decimal::new(3, 2));
+        assert_eq!(cfg.quoting.requote_threshold_bps, Decimal::TWO);
+        assert_eq!(cfg.quoting.max_quote_life_ms, 10_000);
+        assert!(cfg.apply_variant_overrides(env(&[("MM_BASE_SPREAD_BPS", "wide")])).is_err());
+        cfg.validate().expect("valid");
+        let s = cfg.quoting.as_settings().expect("model as");
+        assert!((s.gamma - 0.2).abs() < 1e-12 && (s.tau_s - 30.0).abs() < 1e-12);
+        assert!((s.min_spread_bps - 3.0).abs() < 1e-12 && (s.vol_halflife_s - 120.0).abs() < 1e-12);
+        assert!((s.k.binance - 0.48).abs() < 1e-12 && (s.max_spread_bps - 40.0).abs() < 1e-12);
+        assert!(cfg.apply_variant_overrides(env(&[("MM_QUOTING_MODEL", "gbm")])).is_err());
+        cfg.quoting.risk_aversion_gamma = 0.0;
+        assert!(cfg.validate().unwrap_err().to_string().contains("risk_aversion_gamma must be in (0, 10]"));
+        for (yaml, msg) in [
+            ("avellaneda: { tau_s: 0.5 }", "quoting.avellaneda.tau_s must be in 1..=3600"),
+            ("avellaneda: { vol_halflife_s: 5000 }", "quoting.avellaneda.vol_halflife_s must be in 1..=3600"),
+            ("avellaneda: { k_per_bps: { kraken: 0 } }", "quoting.avellaneda.k_per_bps values must be in (0, 20]"),
+            ("avellaneda: { min_spread_bps: 5, max_spread_bps: 4 }", "min_spread_bps <= max_spread_bps"),
+        ] {
+            let err = load_err(&VALID_YAML.replace("risk_aversion_gamma: 0.1\n", &format!("risk_aversion_gamma: 0.1\n  {yaml}\n")));
+            assert!(err.contains(msg), "{yaml}: {err}");
+        }
+        let f = TempFile::new(&VALID_YAML.replace("risk_aversion_gamma: 0.1\n", "risk_aversion_gamma: 0.1\n  model: as\n"));
+        assert_eq!(AppConfig::load_from(&f.path).expect("model as loads").quoting.model, QuotingModel::As);
     }
 
     #[test]

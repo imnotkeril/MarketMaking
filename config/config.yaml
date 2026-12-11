@@ -121,6 +121,20 @@ quoting:
     pull_window_ms: 500
     pull_catchup_bps: "0.5"
     pull_max_ms: 2000
+  # Spread/skew model (S3-T01): linear_skew (base_spread_bps x regime + linear
+  # skew) or as (Avellaneda-Stoikov: half = gamma*sigma^2*tau/2 + ln(1+gamma/k)/gamma,
+  # reservation offset = q*gamma*sigma^2*tau, bps, q = net / max position;
+  # gamma = risk_aversion_gamma, sigma^2 = EWMA mid variance in bps^2/s).
+  # k_per_bps fitted on recorded books/prints: research/s3_as/fit_k.py.
+  # A/B override: MM_QUOTING_MODEL, MM_AS_GAMMA, MM_AS_TAU_S,
+  # MM_AS_MIN_SPREAD_BPS, MM_AS_VOL_HALFLIFE_S env.
+  model: linear_skew
+  avellaneda:
+    tau_s: 60
+    vol_halflife_s: 60
+    k_per_bps: { binance: 0.48, coinbase: 0.25, kraken: 0.35 }
+    min_spread_bps: 2
+    max_spread_bps: 40
   # A post-only side closer than this many price ticks to the venue's opposite
   # touch joins its own touch instead (the book moves while the order is in
   # flight). 0 = only at or through the touch.
@@ -171,7 +185,7 @@ quoting:
     dir_momentum_threshold: 0.5
     dir_widen_mult: 1.25       # 1..=3, extra widening of the hit side
     dir_hold_ms: 3000          # hit side stays widened this long, then restored
-  # Avellaneda & Stoikov risk-aversion parameter (§18.1 reference).
+  # Avellaneda & Stoikov risk aversion per bps; read only by model: as (S3-T01).
   risk_aversion_gamma: 0.1
 
 risk:

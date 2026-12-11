@@ -37,6 +37,7 @@ use crate::bus::{Bus, PlaceReject};
 use crate::clock::SharedClock;
 use crate::config::{usd_to_base, QuotingConfig, VenueSpreadOffsets};
 
+use super::avellaneda::{AsModel, AsSettings};
 use super::event_requote::{EventRequoteSettings, OrderBudget, RequoteTrigger, EVENT_RESERVE_ORDERS};
 use super::fair_value::{FairValue, FairValueSettings};
 use super::inventory_age::InventoryAge;
@@ -317,6 +318,9 @@ pub struct QuotingEngine {
     clock: SharedClock,
     /// Lead-venue fair value and side pull (S3-E03 / S3-E02); inert unless enabled.
     lead: LeadState,
+    /// Avellaneda-Stoikov spread and skew (S3-T01, `quoting.model: as`);
+    /// `None` = the linear model.
+    avellaneda: Option<AsModel>,
 }
 
 /// Inventory age limit (T-09): an aged position's reducing side joins its
@@ -441,7 +445,48 @@ impl QuotingEngine {
             budget_skips: 0,
             clock,
             lead: LeadState::new(LeadSettings::default()),
+            avellaneda: None,
         }
+    }
+
+    /// Sets `quoting.model: as` (S3-T01); `None` keeps the linear model.
+    #[must_use]
+    pub fn with_avellaneda(mut self, settings: Option<AsSettings>) -> Self {
+        if let Some(s) = settings {
+            info!(
+                gamma = s.gamma,
+                tau_s = s.tau_s,
+                vol_halflife_s = s.vol_halflife_s,
+                k_binance = s.k.binance,
+                k_coinbase = s.k.coinbase,
+                k_kraken = s.k.kraken,
+                min_spread_bps = s.min_spread_bps,
+                max_spread_bps = s.max_spread_bps,
+                "Avellaneda-Stoikov quoting active"
+            );
+        }
+        self.avellaneda = settings.map(AsModel::new);
+        self
+    }
+
+    /// Half-spread (price units) and skew (bps) of one venue. The AS model
+    /// replaces the regime-scaled base spread and the linear skew once its
+    /// variance estimate is warm; the venue offset (T-06) and the skew cap
+    /// `max_skew_bps` apply to both models.
+    fn spread_and_skew(&self, venue: Venue, mid: Decimal, max_position: Decimal) -> (Decimal, Decimal) {
+        let q = if max_position > Decimal::ZERO { shared_core::math::to_f64(self.net_base / max_position) } else { 0.0 };
+        let as_bps = self
+            .avellaneda
+            .as_ref()
+            .and_then(|m| m.quote(venue, q))
+            .and_then(|a| Some((Decimal::try_from(a.half_spread_bps).ok()?, Decimal::try_from(a.skew_bps).ok()?)));
+        let Some((half_bps, skew)) = as_bps else {
+            let skew = inventory_skew_bps(self.net_base, max_position, self.cfg.quoting.max_skew_bps);
+            return (self.venue_half_spread(venue, mid), skew);
+        };
+        let bps = half_bps + self.venue_spread_offsets.get(venue);
+        let cap = self.cfg.quoting.max_skew_bps.abs();
+        (mid * shared_core::math::bps_to_fraction(bps), skew.clamp(-cap, cap))
     }
 
     /// Replaces the time source (backtest: simulated time). Live keeps the
@@ -907,6 +952,12 @@ impl QuotingEngine {
 
         let now = self.clock.now();
         self.refresh_toxicity(now);
+        if self.avellaneda.is_some() {
+            let mid = self.aggregated_mid(now).map(shared_core::math::to_f64);
+            if let (Some(model), Some(mid)) = (self.avellaneda.as_mut(), mid) {
+                model.observe(mid, now);
+            }
+        }
         for venue in Venue::ALL {
             self.quote_venue(venue, now).await;
         }
@@ -1015,9 +1066,8 @@ impl QuotingEngine {
         // Fresh data: clear any prior stale-alert flag for this venue.
         self.stale_alerted.remove(&venue);
 
-        let half_spread = self.venue_half_spread(venue, mid);
         let max_position = self.cfg.max_position_base(mid);
-        let skew_bps = inventory_skew_bps(self.net_base, max_position, self.cfg.quoting.max_skew_bps);
+        let (half_spread, skew_bps) = self.spread_and_skew(venue, mid, max_position);
         // Only the centre moves (S2-T03): spread, skew and size stay on `mid`,
         // and the touch clamps below bound the result as before.
         let (fair, pulled) = self.lead_inputs(venue, mid, now);
@@ -1451,6 +1501,46 @@ mod tests {
         // 2 bps of 2000 = 0.4 per side
         assert_eq!(plain.bid - wide.bid, dec!(0.4));
         assert_eq!(wide.ask - plain.ask, dec!(0.4));
+    }
+
+    #[tokio::test]
+    async fn avellaneda_model_takes_over_spread_and_skew_once_the_variance_is_warm() {
+        use crate::quoting::avellaneda::{AsSettings, VenueK, MIN_VOL_SAMPLES};
+        let (bus, _order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let settings = AsSettings {
+            gamma: 0.1,
+            tau_s: 60.0,
+            vol_halflife_s: 60.0,
+            k: VenueK { binance: 0.5, coinbase: 0.27, kraken: 0.38 },
+            min_spread_bps: 2.0,
+            max_spread_bps: 40.0,
+        };
+        let mut engine = QuotingEngine::new(bus.clone(), cfg()).with_avellaneda(Some(settings));
+        let mut quote_rx = bus.subscribe_quotes();
+        let t0 = Utc::now();
+        engine.net_base = dec!(1); // half the 2.0 limit: q = 0.5
+        engine.orderbooks.insert(Venue::Binance, orderbook(Venue::Binance, dec!(2000), t0));
+
+        // Cold variance: the linear model (skew 0.5 * 25 = 12.5 bps).
+        engine.quote_venue(Venue::Binance, t0).await;
+        let q = quote_rx.try_recv().expect("quote sent");
+        assert!((q.skew_bps - 12.5).abs() < 1e-9, "{}", q.skew_bps);
+
+        // +-1 bp every 0.5 s -> sigma^2 = 2 bps^2/s.
+        let mut mid = 2000.0_f64;
+        for i in 0..=MIN_VOL_SAMPLES {
+            engine.avellaneda.as_mut().unwrap().observe(mid, t0 + chrono::Duration::milliseconds(500 * i64::from(i)));
+            mid *= if i % 2 == 0 { (1e-4_f64).exp() } else { (-1e-4_f64).exp() };
+        }
+        engine.resting.clear();
+        engine.quote_venue(Venue::Binance, t0).await;
+        let q = quote_rx.try_recv().expect("quote sent");
+        // skew = 0.5 * 0.1 * 2 * 60 = 6 bps; half = 6 + 10 ln 1.2 = 7.82 bps
+        assert!((q.skew_bps - 6.0).abs() < 1e-6, "{}", q.skew_bps);
+        // bid = 2000 - 2000 * (7.8232 + 6) bps = 1997.235 -> 1997.2 on the 0.1 grid
+        assert_eq!(q.bid, dec!(1997.2));
+        // ask = 2000 + 1.5646 - 1.2 = 2000.36 is inside the book: joins the best ask
+        assert_eq!(q.ask, dec!(2000.5));
     }
 
     #[tokio::test]
