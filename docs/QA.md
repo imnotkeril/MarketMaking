@@ -349,9 +349,16 @@ Verdict: every fill is in exactly one trip (flips in two halves), trip net == da
 ### Screenshots
 `docs/screenshots/terminal/f2v02-a-workspace-linked.jpg`, `f2v02-b-journal.jpg`, `f2v02-c-journal-review.jpg` (headless Edge, 1700x1000).
 
-### Still open for the phase exit
-- The owner trades a paper session with ladder + footprint + linked charts (owner action).
-- Browser view of the lock screen on a locked test account (F2-14 carry-over): API lock verified on a scratch account, the overlay itself not yet seen in a browser.
+### Closed 2026-12-12
+- Owner paper session: the owner reports having traded the terminal on paper (chat, 2026-12-12) and is keeping it as is.
+- Lock screen in a browser (F2-14 carry-over): scratch `terminal` (`docker compose run --no-deps`, account `qa_lock`,
+  deposit 20 USDT, port 8096; `terminal`/`platform`/`timescaledb` untouched) driven by 4 market buy + close round trips
+  of 0.006 BTCUSDT: net -0.20, -0.48, -0.76, -1.00 -> lock; the 5th opening order -> `trading locked: only orders that
+  reduce the position are allowed`. Dashboard dev server (:3310, `NEXT_PUBLIC_TM_API_URL=http://localhost:8096`)
+  `/terminal` shows the modal "Trading locked for the day": reason `daily loss -1.00 reached the limit -1.00 (5.00%)`,
+  locked-at, unlock at the next UTC day, countdown, "no override here"; only Close position / Cancel all are offered;
+  the day strip shows 100 % of the limit used. PASS. Screenshot `docs/screenshots/terminal/f2v02-d-lock-screen.jpg`.
+  Cleanup: scratch container removed, `qa_lock` rows deleted from tm_* (39 rows + tm_accounts).
 
 ### Owner bug: workspace clipped, no scroll, "Layouts: terminal unreachable" (2026-12-07)
 - Cause 1: the grid always squeezed 12 rows into the viewport, so widgets were cut inside their cells and there was nothing to scroll to; the calc widget I added in F2-13 testing overlapped the footprint (the 12 x 12 screen was full) and the account had shrunk to 2 rows.
