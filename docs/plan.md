@@ -249,7 +249,7 @@ Owner key: BE = backend-dev (Rust, `crates/`, `migrations/`), FE = frontend-dev 
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: cargo test/clippy -D green; mutations M25-M28 (correctness-r2.md) now killed
 
-- [ ] H-B23 · BE · (P2, user decides; R-09 from QA) Router returns per-order ack/reject to the engine; engine clears a rejected side and re-posts next cycle; router book store seeded at spawn.
+- [x] H-B23 (done in S2-B01; verified 2026-12-12: engine reject tests a_rejected_side_is_cleared_and_reposted_next_cycle + backoff, router place-reject publish tests, order_path_fault_injection 8/8 incl. start_feeds_after_boot) · BE · (P2; R-09 from QA) Router returns per-order ack/reject to the engine; engine clears a rejected side and re-posts next cycle; router book store seeded at spawn.
   owner: backend-dev · model: sonnet · owns: crates/bot_core/src/routing/router.rs, crates/bot_core/src/quoting/engine.rs
   uses: [skill:test-driven-development, skill:verification-before-completion, rule:tests]
   check: cargo test/clippy -D; test: router starts after first book, engine quote rejected, re-posted within one cycle
