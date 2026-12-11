@@ -410,7 +410,7 @@ A/B rule for this sprint (from the S2 lesson): judge a variant against the A/A c
   owner: backend-dev · model: sonnet · depends: S3-B01
   owns: crates/shared_core/src/venues/paper.rs, crates/bot_core/src/bin/backtest.rs
   check: unit tests for queue depletion and partial fills; backtest shows both P&L lines; the queue-aware fill count is lower and explained.
-- [ ] S3-B03 · QUANT · Wave A in the backtest. Replay E01, E02 and E03 (alone and together) on all recorded days and compare with the live A/B results. Agreement validates the backtest as the gate for later work.
+- [x] S3-B03 (2026-12-12: 540 runs opt+honest x 8 windows + live E01 window; research/s3_backtest/REPORT.md "S3-B03"; optimistic all +0.33/+0.29, honest = noise, live vs backtest E01 gap 0.38 bps on one window -> gate only on multi-window means; wave A stays off) · QUANT · Wave A in the backtest. Replay E01, E02 and E03 (alone and together) on all recorded days and compare with the live A/B results. Agreement validates the backtest as the gate for later work.
   owner: quant-research · model: sonnet · depends: S3-B01, S3-E01..E03
   owns: research/s3_backtest/**
   check: research/s3_backtest/REPORT.md: per config net, adverse and markout_5s by symbol and venue, and the live vs backtest delta.
