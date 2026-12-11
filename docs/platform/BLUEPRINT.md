@@ -72,6 +72,11 @@ arb) need no order side at all.
 their private connectors. Cost: the MM engine must be ported to the new traits (ADR-P2 migration path), and existing
 recorder tables keep the old `venue` text column (values already strings).
 
+**Addendum (F3-00, 2026-12-12, PROPOSED).** As built in F2, `Execution` is synchronous and clock-explicit (the caller passes
+`now` and market events, events are returned, there is no event stream), without `amend`, `balances`, FOK or StopLimit; F3
+keeps that form. Two paper engines still exist (`PaperVenueClient` for `bot`, `PaperExecution` for the platform) and differ on
+prints through our price. Binance / Coinbase / Kraken spot join `MarketData` through an adapter over the old connectors.
+
 ### ADR-P2: Strategy plugin = synchronous, deterministic event handler hosted by the runtime
 
 **Context.** "Drop in a bot" must give a new strategy risk, paper fills, persistence, A/B, backtest and a dashboard
@@ -109,6 +114,17 @@ pub trait Strategy: Send {
 container on the same day, and only after parity switches `bot`/`bot-btc` to the host. `pm_bot` follows (Binary
 instruments), then `arb_bot` becomes a data-only plugin (no intents).
 
+**Addendum (F3-00, 2026-12-12, PROPOSED).**
+- Both hosts drive one synchronous `InstanceCore`; the trait gains `restore(snapshot)`, and `Event` gains refused, stale /
+  fresh and locked / unlocked.
+- "Backtest = live paper on old data" is exact only for a capture of the host's inputs. `pf_*` history is thinner than the live
+  stream (books 1 s instead of 100 ms), so its replays are research estimates.
+- Runtime clock = receive time + measured venue offset, never backwards; staleness uses the host's monotonic clock.
+- MM parity is defined on four levels (refactor, decisions, closed-loop means over 8 windows, live) with fixed tolerances in
+  docs/plan.md Phase F3, not on one day's P&L.
+- Plugins own their indicator objects (same types as the terminal) instead of subscribing to host-level indicators.
+- `ManualTrader` stays in the `terminal` service and shares the risk gate and account code (changes the ADR-P7 addendum).
+
 ### ADR-P3: Rust/Python boundary
 
 **Decision.**
@@ -125,6 +141,10 @@ instruments), then `arb_bot` becomes a data-only plugin (no intents).
 
 **Consequences.** A new bot is a Rust module + params schema + registry line; the lab can test it on history before
 it runs. The owner's Python projects are ported as Python only for the lab (validation kit, pairs statistics).
+
+**Addendum (F3-00, 2026-12-12, PROPOSED).** Plugins start as modules in `bot_core::platform::strategies`, not as a separate
+crate (that needs indicators and runtime split out of `bot_core` first). The replay CLI is a new binary `replay --instance
+<yaml>`; the old `backtest` stays unchanged as the parity reference. `lab_runs` rows come with F4.
 
 ### ADR-P4: fee, rebate and funding model is data, not code
 
@@ -150,6 +170,11 @@ Rejections are events the strategy sees. Defaults for `ManualTrader` encode the 
 daily loss lock 5 %, profit lock optional, leverage caps 5x alts / 20x BTC-ETH, mandatory stop on every position.
 Open item carried from the handoff: the Live page showed ETH daily loss at 110 % of the limit with the kill switch
 off; F1 starts by checking which basis `risk/manager.rs` uses (fees included?) before the logic is generalised.
+
+**Addendum (F3-00, 2026-12-12, PROPOSED).** Each instance has its own paper sub-account and gate; a host-level check adds gross
+exposure and total daily loss. Daily loss locks until the next UTC midnight; drawdown, panic policy and manual kill persist
+until cleared with the PIN (the old `bot` treats daily loss as a persisted kill). The "mandatory stop on every position" for
+`ManualTrader` is not implemented as of F2 and stays open.
 
 ### ADR-P6: data layer: catalog, perps streams, DQ gate
 
@@ -208,6 +233,11 @@ phase; existing containers (`bot`, `bot-btc`, `pm-bot`, `screener`, `arb-bot`) k
 plugin reaches A/A parity, then their compose service is removed. Connectors are shared in-process (one Binance WS
 for all instances). Ports, JWT, Host/Origin guards as today. Separate containers stay allowed for heavy or risky
 components (lab jobs, replay batches).
+
+**Addendum (F3-00, 2026-12-12, PROPOSED).** The StrategyHost is its own binary and service `strategy_host` (127.0.0.1:8087), not
+part of `platform`, for the same reason as `terminal`: strategy deploys must not restart the recorder. Connectors are shared
+inside the host, not across services. Reaching parity does not by itself remove `bot` / `bot-btc`: they also record `md_*`,
+write `signals`, serve the dashboard login and feed the Live page; their removal is a separate, owner-approved task.
 
 ### Failure modes the runtime must handle (paper; live adds more under G-gates)
 

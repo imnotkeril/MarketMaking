@@ -877,3 +877,405 @@ Decisions (F2-00, recorded in BLUEPRINT ADR-P7 addendum):
 Later (not F2): liquidity heatmap and resting-order history (C5), density/activity screeners (C7), price/level/density
 alerts (C9), drawing objects per symbol, tick/range/seconds bars beyond the footprint, cross-venue book aggregation,
 Bybit/OKX deep books.
+
+## Phase F3 (2026-12-12) - strategy runtime (docs/platform/BLUEPRINT.md section 5)
+
+Why: a new bot today means a new binary with its own connectors, store, risk and API. F3 gives one `Strategy` trait, one
+live host and one replay host over the same paper engine, so a bot is one Rust module plus a params file.
+Goal = architecture and skill, not profit: every MM variant loses ~14 bps per fill under honest paper
+(research/s3_backtest, research/s3_as), and no task below is gated on P&L.
+Exit (BLUEPRINT): MM, grid, CVD divergence and pairs run in paper in one host; MM parity report vs the old `bot`.
+**PAPER ONLY**: the only `Execution` is `PaperExecution`; no keys, no live code path; gates G0-G11 stay closed.
+
+What exists (read in code 2026-12-12):
+- Reusable as is: `MarketData` connectors (5 venues), sync clock-explicit `Execution` + `PaperExecution`, `Account` +
+  `RiskGate` + `tm_*` store (write-ahead client ids, restore, UTC-day loss lock), indicators (CVD, footprint, density).
+- MM = `QuotingEngine`: decision logic is almost pure, but wired to the async `Bus` (tokio timers, `run_mode().await`,
+  `order_cmd_tx`, `Uuid::new_v4` ids). Risk sits outside it in `Router` + `RiskManager`; regime comes from a task in `main.rs`.
+- `bin/backtest.rs` replays only that engine, only `md_book` / `md_trades`, with the older `PaperVenueClient`.
+
+Where the blueprint and the code differ (the plan follows the code):
+1. MM is **spot on Binance + Coinbase + Kraken**; the platform has no `MarketData` connector for any of them and no fee
+   yaml for Coinbase / Kraken -> F3-14.
+2. "Backtest = live paper on old data, by construction" holds for the code, not for the data: `pf_book` is sampled to 1 s
+   (live 100 ms), only 20 perps have book + trades, `pf_mark` / `pf_funding` / `pf_oi` have no `ts_local`, `pf_gaps` is empty
+   across host downtime. Byte-exact replay therefore needs a capture of the host's own inputs -> F3-04.
+3. Two paper engines with different fill rules: a print through our price fills the WHOLE order in `PaperVenueClient`, but at
+   most the print size in `PaperExecution`. Closed-loop MM results will differ for that reason alone -> F3-17 isolates it.
+4. `PaperExecution` has one latency and one fee-tier name for all venues, and scans all retained orders per event -> F3-08.
+5. `RiskGate` has no order-notional, open-order, drawdown or two-sided collar check (`RiskManager` has all of them) -> F3-07.
+   The ADR-P5 "mandatory stop on every position" for `ManualTrader` was never built; out of scope here, listed under Later.
+6. Removing the `bot` containers would also stop `md_*` recording, the `signals` table, the dashboard login (:8080) and the
+   Live page. Parity alone does not make them removable -> owner question Q3.
+7. `md_book`, `md_trades` and `signals` have **30-day retention**: the oldest S3 window (2026-11-23) is dropped around
+   **2026-12-23** -> F3-01 goes first.
+
+Decisions:
+- **Own binary + service `strategy_host` on 127.0.0.1:8087**, as F2 did for `terminal`. Rejected: inside `platform`
+  (ADR-P9), every strategy deploy would restart the recorder. Proposed addendum in ADR-P9.
+- **One synchronous `InstanceCore` per instance, two thin hosts.** The core owns strategy, gate and paper engine and consumes
+  an ordered list of inputs (market event, tick, operator command, storage refusal). Live and replay differ only in who feeds
+  it. Rejected: async strategies on a paused tokio runtime (today's backtest), order then depends on the scheduler.
+- **Runtime clock** = receive time + measured venue offset, never moving backwards. Rejected: raw `ts_local` (host drifts ~57
+  ms/h and jumps) and raw exchange time (loses arrival order). Staleness uses the host's monotonic receive clock (known trap).
+- **Two kinds of replay.** Capture file (exact inputs, bounded, on demand) proves live == replay byte for byte; `pf_*` /
+  `md_*` history is for research. Rejected: recording full-rate books for everything (already ~9-10 GB/day).
+- **Deterministic ids** `<instance>-<generation>-<seq>`, generation + 1 per start and persisted first (G3). Rejected: UUIDs.
+- **One paper sub-account per instance**, stored in the existing `tm_*` tables with account `st:<instance>`; only
+  instance-level data gets new tables (migration 023). Rejected: a second `st_orders` / `st_fills` set with the same code.
+  Known simplification: instances do not compete with each other for the same printed volume.
+- **`ManualTrader` stays in `terminal`** but shares the generalised gate and account. Rejected: moving it, the trading UI
+  would restart with every strategy deploy.
+- **Plugins are modules** in `bot_core::platform::strategies` + static registry. Rejected for now: a `strategies` crate, it
+  needs indicators and runtime split out of `bot_core` first. Plugins own their indicator objects (same types as the terminal).
+- **Wrap MM, do not rewrite it**: extract a sync `QuotingCore`; the old `bot` keeps its async shell over the same core.
+- **Daily loss = lock until next UTC midnight** (as `Account`); drawdown = kill until cleared by PIN. The old bot's daily loss
+  is a persisted kill. At about -$225 per 6 h (S3, ETH) the $300 limit trips roughly every 8 h, so "running" in exit checks
+  includes "locked by its own daily limit and resumed next UTC day".
+
+MM parity = four levels, each with its own tolerance (never P&L on one window):
+| Level | Compared | Tolerance |
+|---|---|---|
+| L1 refactor | old `backtest` before / after `QuotingCore` (8 windows x ETH/BTC, warmup 30) | fills identical except random ids |
+| L2 decisions | order commands of old engine vs plugin on the same events with the same scripted fills (open loop) | >= 99.9 % identical (cycle, venue, side, price, size); every mismatch listed with its cause |
+| L3 closed loop | old `backtest` vs `replay`, honest profile, mean of 8 windows x 3 warmups per pair | orders +-5 %, fills and notional +-10 %, venue share +-5 pp, edge +-0.3 bps, 5 s markout +-0.5 bps; net bps shown with its standard error, not gated |
+| L4 live | `mm-eth` / `mm-btc` vs `bot` / `bot-btc`, >= 3 windows of up to 6 h, both sides not halted | orders/h +-10 %, fills +-20 %, edge +-0.5 bps |
+
+An L3 miss is acceptable only if replaying the OLD command stream through `PaperExecution` shows the same gap (then it is the
+fill model, not the port). Tolerances are fixed now; changing one after seeing results needs a line in the report saying so.
+
+Rules for every task:
+- A test filter that matches 0 tests is a FAIL (`cargo test` exits 0 on it). Host test binaries may be quarantined by the AV:
+  run the same command in `rust:1-bookworm` with volume `mm-target` (known trap).
+- Never rebuild volume `mm-t2` or start heavy replays while an S3 sweep runs (`docker ps`).
+- Deploy with `docker compose up -d --build --no-deps strategy-host` (or `dashboard`) only. A bare `up --build` would recreate
+  `platform`, `bot` and `bot-btc`. Prove it: `docker inspect -f '{{.State.StartedAt}}'` of those three is unchanged.
+- TDD on tier A. Parallel groups `[P gN]` have disjoint `owns`. Agents in a group do not tick or edit STATE; the orchestrator does.
+
+Owner questions (nothing is blocked from starting; defaults apply until answered):
+- **Q1 paper risk limits** (your decision per gate G1). Default per instance: deposit $10,000, max position $5,000 (pairs: per
+  leg), max order $1,000 (CVD and pairs: $5,000), daily loss 3 %, max drawdown 20 % -> kill; whole host: gross exposure
+  $40,000, daily loss $1,500 -> stop all. Needed before F3-V04.
+- **Q2 parity on ETH**: was `bot` (ETH) ever resumed after its 2026-12-06 halt? If not, resuming needs your PIN. Default: agents
+  never enter the PIN for `bot`; L4 then covers BTC only and the report says so. Needed before F3-V03.
+- **Q3 old containers after parity**: default = `bot` / `bot-btc` keep running through all of F3; retirement becomes its own task
+  after the `md_*` recorder, login and Live page have a new home.
+
+- [x] F3-00 · PLAN · This section + proposed addenda in BLUEPRINT ADR-P1, P2, P3, P5, P9.
+  owner: architect · model: opus · depends: -
+  owns: docs/plan.md (this section), docs/platform/BLUEPRINT.md
+  uses: router finance/trading-live, docs/platform/BLUEPRINT.md
+  check: `grep -c "Addendum (F3-00" docs/platform/BLUEPRINT.md` prints 5
+
+### Slice A - walking skeleton: trait + host + one trivial plugin, live paper and replay
+- [ ] F3-01 [P g1] · QUANT · Freeze the parity data before retention drops it. Copy `md_book`, `md_trades`, `signals` for the 8
+  windows of `research/s3_backtest/windows.txt` (each from 60 min before `from`, both symbols) into plain tables in schema
+  `golden` (no hypertable, no retention), measuring size first; `backtest` reads them through `search_path` in `--db-url`, no
+  code change. Record the L1 baseline from the current `develop` commit: normalised hash of `fills.csv` (without `fill_id`) per run.
+  **Deadline 2026-12-22.** Start after the S3-B04 sweep has ended.
+  owner: quant-research · model: sonnet · tier B · depends: F3-00, end of the S3-B04 sweep
+  owns: research/f3_parity/{freeze.sql,freeze.sh,baseline.sh,baseline_hashes.txt,README.md}
+  uses: stack:postgres, stack:docker-compose, research/s3_backtest/REPORT.md
+  check: `bash research/f3_parity/baseline.sh verify` (row counts golden == source per window; a second run gives the same 16 hashes)
+- [ ] F3-02 [P g1] · BE · The contract. `trait Strategy { meta, subscriptions, on_start, on_event, on_stop, snapshot, restore }`,
+  sync. `Event` = Market(MdEvent) | Exec(ExecEvent) | Refused{client_id, reason} | Timer(id) | Stale / Fresh(instrument) |
+  Locked / Unlocked. `Ctx`: `now()`, book / mark / position / open orders / equity / instrument metadata, `submit` (returns the
+  deterministic client id), `cancel`, `cancel_all`, `set_timer`, `metric`, `log`; no I/O, no wall clock. `StrategyMeta` (name,
+  category, version, params JSON schema), `InstanceCfg` (id, strategy, params, instruments, deposit, fee tier per venue,
+  limits, latency, warmup), static registry. Creates EMPTY stub files for every later module of `runtime/` and `strategies/`,
+  already declared and registered as "not implemented", so no later task edits a `mod.rs` or the registry.
+  owner: backend-dev · model: opus · tier A · depends: F3-00
+  owns: crates/bot_core/src/platform/mod.rs, crates/bot_core/src/platform/runtime/{mod,strategy,ctx,event,config}.rs (+ stubs),
+  crates/bot_core/src/platform/strategies/{mod,registry}.rs (+ stubs)
+  uses: skill:test-driven-development, stack:rust, rule:tests, BLUEPRINT ADR-P2
+  check: `cargo test -p bot_core --lib platform::runtime && cargo clippy --workspace --all-targets -- -D warnings` (ids are
+  deterministic; bad params rejected with the field name; a grep test fails on `Utc::now|Instant::now|new_v4|thread_rng` in `strategies/`)
+- [ ] F3-03 · BE · `InstanceCore`: one `step(input)` = advance clock -> paper engine -> exec events to the strategy -> strategy
+  event -> intents -> existing `RiskGate` / `Account` -> results queued as events, until the queue is empty (bounded, else the
+  instance stops). Intents come back to the host BEFORE execution so it can persist them first. Due timers fire in (time, id)
+  order. Panics are caught and stop only this instance. Warmup mode feeds events with intents muted. Every input, intent,
+  refusal and fill goes to a decision log with a running digest. Plus the trivial plugin `probe`: every N s one post-only buy at
+  the best bid, cancel after M s, close at market when filled.
+  owner: backend-dev · model: opus · tier A (order path) · depends: F3-02
+  owns: crates/bot_core/src/platform/runtime/{core,testkit}.rs, crates/bot_core/src/platform/strategies/probe.rs
+  uses: skill:test-driven-development, stack:rust, rule:tests
+  check: `cargo test -p bot_core --lib platform::runtime::core && cargo test -p bot_core --lib platform::strategies::probe` (incl.
+  a test that the gate is the only way to `Execution::submit`, and that an event loop between plugin and engine is cut)
+- [ ] F3-04 [P g2] · BE · `ReplayHost` + binary `replay --instance <yaml> (--capture <file> | --from --to [--warmup-mins N])
+  --out <dir> [--source pf | md]` (`md` stays a stub until F3-14). Capture format: length-prefixed msgpack of core inputs, header with instance config + git sha, size and time
+  cap. `pf_*` source: chunked read-only loader, runtime clock from `ts_local` + `pf_clock` (tables without `ts_local` use `ts`),
+  total order (time, stream, venue, symbol, seq / trade id), holes detected from timestamps (> 5 s without rows) -> Stale +
+  cancel, never bridged. Outputs `fills.csv`, `decisions.log`, `summary.json` with the digest. Commit one small BTCUSDT fixture.
+  owner: backend-dev · model: opus · tier A · depends: F3-03
+  owns: crates/bot_core/src/platform/runtime/{replay,source_pf,capture}.rs, crates/bot_core/src/bin/replay.rs,
+  crates/bot_core/tests/replay_determinism.rs, crates/bot_core/tests/fixtures/f3/*
+  uses: skill:test-driven-development, stack:rust, stack:postgres, docs/platform/F1-V01.md
+  check: `cargo test -p bot_core --test replay_determinism` (two replays of the fixture: identical digest and byte-identical
+  `fills.csv`; shuffled equal-time input rows: same digest; a 60 s hole: no resting order and no fill across it)
+- [ ] F3-05 [P g2] · DB · Migration 023, idempotent, applied raw by the binary (pattern 018-022): `st_instances` (config, params hash,
+  lifecycle candidate | paper | retired, desired state, generation, kill state + reason), `st_snapshots` (latest strategy JSON),
+  `st_events`, `st_equity` (1/min), `st_markouts`, `st_host` (global kill). Store: bump generation, batched write-ahead of one
+  step's intents in one transaction, read / write of all tables; orders, fills, positions, risk days reuse `terminal::store`.
+  owner: backend-dev · model: sonnet · tier A (data) · depends: F3-03
+  owns: migrations/20260101000023_strategies.{up,down}.sql, crates/bot_core/src/platform/runtime/store.rs
+  uses: skill:test-driven-development, stack:postgres, rule:tests
+  check: `ST_TEST_DATABASE_URL=<scratch db> cargo test -p bot_core --lib platform::runtime::store -- --include-ignored` (schema applied
+  twice; a reused client id is refused; `terminal` accounts untouched)
+- [ ] F3-06 · BE · Live `StrategyHost` + binary `strategy_host` + compose service `strategy-host` (127.0.0.1:8087). One subscription
+  per venue shared by all instances, one task per instance with a bounded queue (overflow = that instance goes Stale and
+  resyncs; market data is never silently dropped), ticks, write-ahead before execution, fills stored in one transaction,
+  optional capture, connectors built by one factory function (F3-14 adds the spot venues there), `/api/health` + read-only `GET /api/st/instances` (JWT). Config `config/strategies.yaml` (host) +
+  one file per instance in `config/strategies/`. Refuses to start on any execution mode other than paper.
+  owner: backend-dev · model: opus · tier A · depends: F3-04, F3-05
+  owns: crates/bot_core/src/platform/runtime/host.rs, crates/bot_core/src/bin/strategy_host.rs, crates/dashboard_api/src/{strategies,lib}.rs,
+  crates/bot_core/src/platform/connectors/mod.rs,
+  config/strategies.yaml, config/strategies/probe*.yaml, docker-compose.yml, Dockerfile.bot
+  uses: skill:test-driven-development, stack:rust, stack:docker-compose, rule:api, module:error-monitoring#build
+  check: `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && docker compose config -q` (router test 401
+  without JWT; test "non-paper mode refuses to start")
+- [ ] F3-V01 · QA · Slice A acceptance: two `probe` instances with identical params run >= 1 h on BTCUSDT perp. A/A: both have the
+  same fills. Capture of that hour replayed: digest equals the live digest. Every order has a `tm_orders` row created before its
+  first event. `platform`, `bot`, `bot-btc` start times unchanged.
+  owner: qa-tester · model: sonnet · depends: F3-06
+  owns: docs/QA.md (new section F3), research/f3_parity/v01_check.sh
+  uses: module:error-monitoring#qa, stack:docker-compose
+  check: `bash research/f3_parity/v01_check.sh` exits 0 (A/A, live digest == replay digest, write-ahead order, container start times)
+
+### Slice B - risk, kill, failures, restore (before any real plugin trades)
+- [ ] F3-07 [P g3] · BE · Generalise risk (ADR-P5). Move `RiskGate` + `Account` to `platform::account`, `terminal` re-exports them and
+  its behaviour does not change (its tests pass unedited). New optional limits, off for the terminal: max order notional, max
+  open orders per venue / total, orders per window, two-sided collar (bps from reference), instrument whitelist, max drawdown
+  -> kill. Position check keeps counting resting orders. Every refusal has a stable code the strategy receives.
+  owner: backend-dev · model: opus · tier A (risk) · depends: F3-V01
+  owns: crates/bot_core/src/platform/account/*, crates/bot_core/src/platform/mod.rs, crates/bot_core/src/platform/terminal/{account,risk,mod}.rs,
+  crates/bot_core/src/platform/runtime/core.rs
+  uses: skill:test-driven-development, rule:tests, BLUEPRINT ADR-P5
+  check: `cargo test -p bot_core --lib platform::account && cargo test -p bot_core --lib platform::terminal` (each limit: below, exactly
+  at, above; randomised sequence of 10,000 orders never exceeds position or order caps)
+- [ ] F3-08 [P g3] · BE · `PaperExecution` for several venues: latency per venue (order, cancel, market-data delay added as in
+  S4-H01), fee tier per venue, halted instrument refuses new orders but allows cancel / reduce, O(open orders) work per event.
+  Additive builders only, so `terminal` and existing tests compile unchanged. Document the rules that differ from `PaperVenueClient`.
+  owner: backend-dev · model: opus · tier A (money) · depends: F3-V01
+  owns: crates/bot_core/src/platform/exec/*
+  uses: skill:test-driven-development, rule:tests, research/s4_honest_paper/REPORT.md
+  check: `cargo test -p bot_core --lib platform::exec` (existing tests unedited + per-venue latency and fee cases + a 100k-event run
+  with 2,000 retained orders inside a fixed time budget)
+- [ ] F3-09 · BE · Host-level risk: gross exposure and daily loss over all instances, checked before each opening intent;
+  per-instance and global kill: cancel opening orders, then flatten or hold per instance config. Three ways in: automatic
+  breach, API with PIN (F3-22), kill file checked every second (works with the API down). Kill persists across restarts until
+  cleared. Kills, locks and panics write one row to `st_events` and to `alerts` (symbol = instance id), no repeats per episode, and
+  call an optional notify command from the environment (same contract as `WATCHDOG_NOTIFY_CMD`, off by default).
+  owner: backend-dev · model: opus · tier A (kill switch) · depends: F3-07
+  owns: crates/bot_core/src/platform/runtime/{portfolio,kill,host}.rs, config/strategies.yaml
+  uses: skill:test-driven-development, module:notifications#build, router trading-live G1 + G2
+  check: `cargo test -p bot_core --lib platform::runtime::portfolio && cargo test -p bot_core --lib platform::runtime::kill` (killed
+  instance cannot re-submit on the next tick; still killed after restart; one alert per episode)
+- [ ] F3-10 · BE · Failure modes (BLUEPRINT table): staleness watchdog on the monotonic clock -> Stale + cancel -> Fresh only after a
+  new book; `Gap` handling; panic -> instance stopped, event row, flatten / hold; DQ gate at start (unknown or too large clock
+  offset, no rows in the warmup window, instrument not trading -> refuse with reason); database down -> no new orders, cancels
+  still work; slow instance does not delay others. Fault-injection harness with a fake venue and a fake store.
+  owner: backend-dev · model: opus · tier A · depends: F3-08, F3-09
+  owns: crates/bot_core/src/platform/runtime/{health,host}.rs, crates/bot_core/tests/strategy_host_faults.rs
+  uses: skill:test-driven-development, rule:tests, BLUEPRINT failure-mode table
+  check: `cargo test -p bot_core --test strategy_host_faults` (one test per row of the failure table below)
+- [ ] F3-11 · BE · Restore: on start load positions, open orders, risk day, kill state and the last snapshot; run the warmup from
+  `pf_*` history with intents muted; then `restore(snapshot)`; reconcile local state against stored fills (mismatch -> instance
+  stays stopped + alert, no silent repair); only then trade, with a new generation. Snapshot saved every 10 s and on stop.
+  owner: backend-dev · model: opus · tier A · depends: F3-10
+  owns: crates/bot_core/src/platform/runtime/{restore,store,host}.rs, crates/bot_core/tests/strategy_restore.rs
+  uses: skill:test-driven-development, stack:postgres, router trading-live G3 + G5
+  check: `ST_TEST_DATABASE_URL=<scratch db> cargo test -p bot_core --test strategy_restore -- --include-ignored` (stop after the
+  write-ahead, after the fill, and during warmup: one order per client id, position == sum of fills, no order sent in warmup)
+- [ ] F3-12 · BE · Stats shared by live and replay: equity curve, P&L split (spread capture, inventory, fees, funding; the sum
+  must equal equity change), markouts 5 / 30 s per passive fill, **two fee results: chosen tier and retail tier** (ADR-P4),
+  fills / orders / refusals per hour, max drawdown. Host writes `st_equity` + `st_markouts`; `replay` puts them in `summary.json`.
+  owner: backend-dev · model: sonnet · tier A (P&L) · depends: F3-11
+  owns: crates/bot_core/src/platform/runtime/{stats,host}.rs, crates/bot_core/src/bin/replay.rs
+  uses: skill:test-driven-development, rule:tests, BLUEPRINT ADR-P4
+  check: `cargo test -p bot_core --lib platform::runtime::stats` (hand-computed case with a flip, a funding payment and a rebate;
+  components sum to the equity change exactly)
+- [ ] F3-V02 · QA · Slice B drills on the running service with `probe`: kill by breach (tiny limit), by kill file, restart while
+  killed, restart with an open order and a position, database stopped for 60 s using a scratch database (never the main one).
+  Build gate for the slice.
+  owner: qa-tester · model: sonnet · depends: F3-12
+  owns: docs/QA.md (section F3), research/f3_parity/v02_drills.sh
+  uses: module:notifications#qa, module:error-monitoring#qa
+  check: `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && bash research/f3_parity/v02_drills.sh`
+
+Failure table covered by F3-10 / F3-11:
+| Failure | Response |
+|---|---|
+| Socket down or book older than `stale_ms` | Stale event, opening intents refused, resting orders cancelled; Fresh after a new book |
+| Sequence gap, hole in history | same as stale; replay never fills across it |
+| Clock offset unknown or above limit | instance does not start; if running, opening intents refused |
+| Strategy panic or event loop | that instance stops, flatten or hold, others continue |
+| Restart mid-order | same client ids, new generation, reconcile before trading |
+| Database unavailable | new orders refused, cancels allowed, resume after a successful write |
+| Instrument halted | opening orders refused, reduce and cancel allowed |
+| Funding time while holding a perp | accrued from the last predicted rate; no rate seen -> flagged, not guessed |
+| One leg of a pair filled | plugin timeout: complete at market or unwind (F3-20) |
+
+### Slice C - market making port and parity (F3-13 can start right after F3-01)
+- [ ] F3-13 [P g4] · BE · Extract a synchronous `QuotingCore` from `QuotingEngine`: inputs (book, trade, regime, position, fill,
+  reject, cycle, run mode) + `now` in, ordered commands / quotes / alerts out, order ids from an injected generator. The async
+  `QuotingEngine` becomes a shell with the same public API. No behaviour change; nothing is deployed (`bot` / `bot-btc` untouched).
+  owner: backend-dev · model: opus · tier A · depends: F3-01
+  owns: crates/bot_core/src/quoting/{engine,core,mod}.rs
+  uses: skill:test-driven-development, stack:rust, research/f3_parity/README.md
+  check: `cargo test -p bot_core --lib quoting && bash research/f3_parity/baseline.sh compare` (existing engine tests unedited; L1: all
+  16 hashes equal to F3-01)
+- [ ] F3-14 [P g4] · BE · Spot feeds for the port: `MarketData` adapter over the existing Binance / Coinbase / Kraken spot
+  connectors (private bus) -> `MdEvent` with venues `binance_spot`, `coinbase_spot`, `kraken_spot`; tick / lot / min notional from
+  public endpoints; fee yamls `coinbase_spot` (25 bps maker) and `kraken_spot` (40 bps) with source and date, Binance uses
+  the existing `retail_bnb` (7.5). Replay source for `md_book` / `md_trades` / `signals` (same arrival rules as
+  `backtest.rs`, incl. late Coinbase trades), reading `golden` or `public`.
+  owner: backend-dev · model: sonnet · tier A · depends: F3-V01
+  owns: crates/bot_core/src/platform/connectors/{mod,legacy_spot}.rs, crates/bot_core/src/platform/runtime/source_md.rs,
+  config/fees/{coinbase_spot,kraken_spot}.yaml, config/fees/README.md
+  uses: skill:test-driven-development, mcp:context7, known-traps (trade side per venue, snapshot trades)
+  check: `cargo test -p bot_core --lib platform::connectors::legacy_spot && cargo test -p bot_core --lib platform::runtime::source_md &&
+  cargo test -p bot_core --lib platform::fees` (aggressor side per venue; book + trade counts of one window == `backtest` counts)
+- [ ] F3-15 · BE · Plugin `mm`: `QuotingCore` + signal engine + regime classifier + debouncer inside the plugin, 500 ms timer,
+  `CancelAllVenue` -> cancel per instrument, `Place` -> post-only limit floored to the real lot, refusals -> the engine's reject
+  backoff, limits equal to `config.yaml` `risk` (F3-07). Regime source: computed live, recorded in `md_*` replay. Instances
+  `mm-eth`, `mm-btc`.
+  owner: backend-dev · model: opus · tier A · depends: F3-07, F3-08, F3-13, F3-14
+  owns: crates/bot_core/src/platform/strategies/mm/*, config/strategies/mm-*.yaml
+  uses: skill:test-driven-development, rule:tests, crates/bot_core/src/supervisor.rs (`build_quoting_engine`)
+  check: `cargo test -p bot_core --lib platform::strategies::mm` (incl. params built from `config.yaml` equal the live engine settings)
+- [ ] F3-16 · QUANT · L2 decision parity: `mm_parity` feeds the same golden events and the same scripted fills to the old async
+  engine and to the plugin, logs both command streams (before lot rounding) and diffs them; mismatches are grouped by cause.
+  The effect of lot rounding is reported separately.
+  owner: quant-research · model: opus · tier A · depends: F3-15
+  owns: crates/bot_core/src/bin/mm_parity.rs, research/f3_parity/decision.sh
+  uses: skill:test-driven-development, docs/plan.md F3 parity table
+  check: `bash research/f3_parity/decision.sh` exits 0 only if >= 99.9 % match on all 8 windows x 2 pairs and no mismatch is unexplained
+- [ ] F3-17 · QUANT · L3 closed loop: 8 windows x 3 warmups x 2 pairs, honest profile, old `backtest` vs `replay`; plus the old
+  command stream through `PaperExecution` to separate the fill model from the port. Report with tolerance table, standard
+  errors, verdict per level.
+  owner: quant-research · model: opus · tier A · depends: F3-12, F3-16
+  owns: research/f3_parity/{closed_loop.sh,agg.py,REPORT.md}
+  uses: stack:python, stack:pytest, research/s3_backtest/REPORT.md, research/s3_as/REPORT.md
+  check: `bash research/f3_parity/closed_loop.sh && python research/f3_parity/agg.py --gate` (exit 0 = inside L3 tolerances, or every miss
+  is matched by the fill-model control)
+- [ ] F3-V03 · QA · L4 live parity: `mm-eth` + `mm-btc` run next to `bot` + `bot-btc`; same UTC windows, only while both sides are not
+  halted or locked. Adds section "L4 live" to the report. The old containers are only read, never restarted.
+  owner: qa-tester · model: sonnet · depends: F3-11, F3-17 · Q2 for ETH
+  owns: research/f3_parity/{live.sql,live.sh,REPORT.md}
+  uses: stack:postgres, scripts/ab_attribution.sh
+  check: `bash research/f3_parity/live.sh --gate` (>= 3 windows per compared pair, inside L4 tolerances, halted time excluded and printed)
+
+### Slice D - three plugins (parallel, one file each; `probe` stays as the smoke test)
+All three: Binance USD-M perps, retail tier, parameters fixed in the config before the first replay, snapshot + restore,
+test "same fixture twice = same digest" and test "truncating the future does not change past decisions".
+- [ ] F3-18 [P g5] · BE · Plugin `grid` (GR-1 / GR-2, logic from GridBot `core/grid.py`; its `config.yaml` is never opened): uniform or
+  log levels around a centre, a fill re-arms the opposite level, rebuild on range exit / inactivity / volatility change, inventory
+  cap, trend stop -> flatten. Refuses params with spacing below 2 x maker fee. Instance `grid-sol` (SOLUSDT).
+  owner: backend-dev · model: sonnet · tier A · depends: F3-07, F3-08
+  owns: crates/bot_core/src/platform/strategies/grid.rs, config/strategies/grid-*.yaml
+  uses: skill:test-driven-development, docs/platform/knowledge/grid.md, docs/platform/inventory/code-projects.md 3.6
+  check: `cargo test -p bot_core --lib platform::strategies::grid` (levels known-answer; a trend never exceeds the cap; partial fill re-arms
+  only the filled size; restore does not duplicate levels)
+- [ ] F3-19 [P g5] · BE · Plugin `cvd_div` (OF-1, owner setup archive.md D8) on range bars + `Cvd` from `platform::indicators`:
+  second approach to an extreme while CVD is beyond its own value at that extreme -> fade; entry on the next event, stop beyond the
+  extreme, break-even after fees, take profit 1/3 at +0.3 %, 1/3 at 3R, rest trailed. Uses CVD change between the two extremes, not
+  a z-score of the running total. "10-range" is ambiguous in the source: bar range is a parameter in bps, default 5. Instance `cvd-btc`.
+  owner: backend-dev · model: opus · tier A · depends: F3-07, F3-08
+  owns: crates/bot_core/src/platform/strategies/cvd_div.rs, config/strategies/cvd-*.yaml
+  uses: skill:test-driven-development, docs/platform/knowledge/order-flow.md, docs/platform/inventory/archive.md D8
+  check: `cargo test -p bot_core --lib platform::strategies::cvd_div` (synthetic long, mirrored short, no signal without divergence, stop
+  always present after entry, thirds sum to the position after lot rounding)
+- [ ] F3-20 [P g5] · BE · Plugin `pairs` (SA-1), two perp legs: 1 min closes from trades, hedge ratio (OLS) and half-life on a
+  trailing window that ends before the signal bar, z-score entry / exit / stop with separate exit level (bug F6), time stop, entry
+  only if expected edge > 4 x (taker fee + slippage) + funding over the half-life. Leg control: second leg within a timeout, else
+  unwind; legs sized by hedge ratio and lot. Static hedge only, Kalman is F4. Instance `pairs-eth-btc`.
+  owner: backend-dev · model: opus · tier A · depends: F3-07, F3-08
+  owns: crates/bot_core/src/platform/strategies/pairs.rs, config/strategies/pairs-*.yaml
+  uses: skill:test-driven-development, docs/platform/knowledge/stat-arb.md, docs/platform/inventory/code-projects.md 3.1
+  check: `cargo test -p bot_core --lib platform::strategies::pairs` (OLS + half-life known-answer; no look-ahead; one leg refused or partly
+  filled -> flat within the timeout; funding booked on both legs; no flapping around the exit level)
+- [ ] F3-21 · QUANT · Replay each plugin over the recorded `pf_*` days (holes excluded and listed) with the committed params: fills,
+  P&L split, chosen and retail tier, drawdown, markouts, number of parameter sets tried (1 unless stated), grid vs buy-and-hold.
+  States plainly that 1 s books limit fill realism. No tuning, no profit gate; hypotheses go to F4.
+  owner: quant-research · model: sonnet · tier B · depends: F3-12, F3-18, F3-19, F3-20
+  owns: research/f3_plugins/*
+  uses: stack:python, router finance/_family (integrity checklist), docs/platform/knowledge/validation.md
+  check: `bash research/f3_plugins/run.sh && python research/f3_plugins/check.py` (digests reproduce on a second run; per plugin P&L split
+  sums to equity change; 5 fills per plugin have a print or book level at their price)
+
+### Slice E - API and Strategies page
+- [ ] F3-22 · BE · API of `strategy_host`: `GET /api/st/{strategies,instances}`, `/api/st/instances/{id}/{equity,fills,orders,events}`, WS
+  `st_state` 1 Hz; `POST /api/st/instances/{id}/{start,stop,kill,clear_kill}`, `/api/st/{kill_all,clear_kill_all}`, lifecycle change
+  (candidate | paper | retired, no live value). Reads need the JWT; kill and stop need only the JWT (safe direction); start,
+  clear and lifecycle need the PIN with the process-wide wrong-PIN limit. Params are read-only (change = file + restart). `St*`
+  DTOs synced serializers.rs <-> types/index.ts.
+  owner: backend-dev · model: sonnet · tier A (control) · depends: F3-12
+  owns: crates/dashboard_api/src/{strategies,serializers}.rs, dashboard/types/index.ts, crates/bot_core/src/platform/runtime/host.rs,
+  crates/bot_core/src/bin/strategy_host.rs
+  uses: skill:test-driven-development, rule:api, rule:auth, docs/reviews/F2-V02-security.md
+  check: `cargo test -p dashboard_api strategies && cargo test --workspace && cd dashboard && npx tsc --noEmit` (401 without JWT, 403 / 429
+  on wrong PIN, trade token refused, repeated kill is a no-op)
+- [ ] F3-23 · FE · Page `/strategies`: table of instances (state, lock / kill reason, uptime, position, equity, day P&L vs limit,
+  P&L chosen tier and retail tier, fills/h, data health), host exposure vs limits, kill one / kill all / start with
+  confirm + PIN, empty / stale / host-down states, "PAPER" label and the research disclaimer.
+  owner: frontend-dev · model: sonnet · tier A (risk display) · depends: F3-22
+  owns: dashboard/app/strategies/page.tsx, dashboard/components/strategies/list/*, dashboard/lib/{stApi.ts,stFormat.ts,stFormat.test.mjs},
+  dashboard/components/layout/NavBar.tsx
+  uses: rule:frontend, stack:nextjs, stack:zustand, existing pattern `/data` + `pfApi.ts`
+  check: `cd dashboard && node lib/stFormat.test.mjs && npx tsc --noEmit && npx next lint && npm run build`
+- [ ] F3-24 · FE · Instance page `/strategies/[id]`: equity curve with drawdown, P&L split, price chart with fills, markouts, open
+  orders, events, params, and the plugin's `snapshot()` (generic key-value view; small custom views for grid levels, pair
+  z-score, CVD extremes, MM quotes).
+  owner: frontend-dev · model: sonnet · tier C · depends: F3-23
+  owns: dashboard/app/strategies/[id]/page.tsx, dashboard/components/strategies/detail/*
+  uses: rule:frontend, stack:lightweight-charts, stack:recharts
+  check: `cd dashboard && npx tsc --noEmit && npx next lint && npm run build`
+
+### Slice F - review, exit run, docs
+- [ ] F3-25 · REVIEW · Adversarial review + security review of the F3 diff: any path around the gate, double order after restart,
+  trading while killed / stale / warming up, position above limit via resting orders or partial fills, hidden wall clock or map
+  order in a strategy, look-ahead in plugins and replay, P&L sums, honesty of the parity report, PIN / JWT scope, any live path.
+  G1-G11 table: pass / not applicable in paper, with file:line.
+  owner: reviewer + security-reviewer · model: opus · depends: F3-V03, F3-21, F3-24
+  owns: docs/reviews/F3-review.md, docs/reviews/F3-security.md
+  uses: router trading-live (gates), router finance/_family (integrity checklist)
+  check: `grep -c "^| G" docs/reviews/F3-review.md` prints 11 and both files list every finding with severity and file:line
+- [ ] F3-26 · BE+FE · Fix all P0 / P1 with a failing test first; P2 fixed or listed as deferred with a reason. Single writer. If a fix
+  touches `quoting`, `exec`, `account` or `runtime/core`, rerun L1, L2 and the determinism test.
+  owner: backend-dev · model: opus · tier A · depends: F3-25
+  owns: files named in the findings, docs/reviews/F3-*.md (status column)
+  uses: skill:test-driven-development, routers/tasks/debug.md
+  check: `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && bash research/f3_parity/decision.sh && cd dashboard
+  && npx tsc --noEmit && npx next lint && npm run build`
+- [ ] F3-V04 · QA · Phase exit on the fixed build: `mm-eth`, `mm-btc`, `grid-sol`, `cvd-btc`, `pairs-eth-btc` run >= 24 h of host uptime in
+  one process; each is running or locked by its own daily limit; one restart and one kill / clear drill during the run; stored
+  position == sum of fills; a captured hour per plugin replays to the live digest; `/strategies` checked in a browser with
+  screenshots. An instance with few or no signals passes if its decision log shows evaluations.
+  owner: qa-tester · model: sonnet · depends: F3-26 · Q1
+  owns: docs/QA.md (section F3), docs/screenshots/strategies/*, research/f3_parity/v04_exit.sh
+  uses: module:notifications#qa, module:error-monitoring#qa, mcp:playwright
+  check: `bash research/f3_parity/v04_exit.sh` exits 0 (uptime, states, reconciliation, digests, untouched containers)
+- [ ] F3-27 · DOCS · RUNBOOK (start / stop, the kill paths, clearing a kill, reconcile mismatch, adding a plugin in five steps),
+  ARCHITECTURE (runtime, tables, clock rule), README, STRATEGIES evidence column, BLUEPRINT addenda proposed -> accepted if
+  the owner agreed. Phase build gate.
+  owner: tech-writer · model: sonnet · depends: F3-V04
+  owns: docs/{RUNBOOK,ARCHITECTURE}.md, README.md, CHANGELOG.md, docs/platform/{STRATEGIES,BLUEPRINT}.md
+  uses: router trading-live (docs row), process/docs.md
+  check: `cargo test --workspace && cd dashboard && npm run build && cd .. && test -z "$(grep -L strategy-host docs/RUNBOOK.md docs/ARCHITECTURE.md README.md)"`
+
+Order: F3-00 -> g1 (01, 02) -> 03 -> g2 (04, 05) -> 06 -> V01 -> g3 (07, 08) with g4 (13, 14) -> 09 -> 10 -> 11 -> 12 -> V02. F3-15
+after 07 + 08 + 13 + 14, then 16 -> 17 -> V03. g5 (18, 19, 20) after 07 + 08, next to 09-12. F3-21 after 12 + g5. 22 -> 23 -> 24
+after 12. Then 25 -> 26 -> V04 -> 27. `host.rs` is edited only by 06, 09, 10, 11, 12, 22 and `runtime/core.rs` by 03, 07: both
+sequential. `docs/QA.md` by V01, V02, V04: sequential. F3-13 and F3-14 share no file with g3 or with each other.
+
+| Exit item | Tasks |
+|---|---|
+| `Strategy` trait, `StrategyHost`, `ReplayHost` | F3-02, 03, 04, 06; V01 |
+| RiskGate generalised, kill, failure modes, restore | F3-07, 08, 09, 10, 11; V02 |
+| MM port + parity report vs old `bot` | F3-01, 13, 14, 15, 16, 17; V03 |
+| grid, CVD divergence, pairs | F3-18, 19, 20, 21 |
+| 4 plugins running in paper, visible in the dashboard | F3-12, 22, 23, 24; V04 |
+
+Later (not F3): retiring `bot` / `bot-btc` (Q3), `pm_bot` and `arb_bot` as plugins (F5), mandatory stop for `ManualTrader`,
+FOK / StopLimit / amend, Kalman hedge and hypothesis registry (F4), funding carry plugin AR-3, shared liquidity between
+instances, retention for `pf_trades` / `pf_mark` (they grow without limit).
