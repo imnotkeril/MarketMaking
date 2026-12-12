@@ -5,7 +5,8 @@
 //! ```text
 //! backtest --from 2026-11-26T10:00:00Z --to 2026-11-26T16:00:00Z \
 //!          [--config config/config.yaml] [--out DIR] [--warmup-mins 30] \
-//!          [--gap-secs 5] [--chunk-mins 30] [--db-url URL] [--regime recorded|computed]
+//!          [--gap-secs 5] [--chunk-mins 30] [--db-url URL] [--regime recorded|computed] \
+//!          [--loss-halt on|off]
 //! ```
 //!
 //! The config is loaded exactly like a bot instance (file + `MM_*` env
@@ -28,6 +29,13 @@
 //!   their markouts (+1/5/30/60 s, same history rule as the live job) go to
 //!   CSV, plus the `ab_attribution.sh` table over `[from, to)`.
 //!
+//! * the daily-loss and drawdown limits stop the replay as they stop the bot
+//!   (`halted_at` in `summary.txt` and `run.csv`, resting orders cancelled).
+//!   `--loss-halt off` keeps quoting instead: research only, a config must not
+//!   look better because the limit cut its losses (S3R-01);
+//! * `run.csv` marks the inventory at both ends of the window, so a position
+//!   left open is not hidden.
+//!
 //! The replay starts `--warmup-mins` before `--from` so the inventory and the
 //! regime are warm when the measured window opens (live had been running).
 //! Paper only: a config with `execution.mode: live` is refused.
@@ -36,7 +44,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context};
@@ -84,6 +92,8 @@ struct Args {
     db_url: Option<String>,
     /// Regime from the live `signals` table (default) or recomputed.
     regime: RegimeSource,
+    /// Whether a daily-loss / drawdown breach stops the replay (live: yes).
+    loss_halt: bool,
 }
 
 /// Where the regime (spread / size multipliers) comes from.
@@ -131,9 +141,14 @@ fn parse_args(raw: &[String]) -> anyhow::Result<Args> {
             "computed" => RegimeSource::Computed,
             other => bail!("--regime must be recorded or computed, got {other:?}"),
         },
+        loss_halt: match kv.get("loss-halt").copied().unwrap_or("on") {
+            "on" => true,
+            "off" => false,
+            other => bail!("--loss-halt must be on or off, got {other:?}"),
+        },
     };
     if let Some(k) = kv.keys().find(|k| {
-        !["from", "to", "config", "out", "warmup-mins", "gap-secs", "chunk-mins", "db-url", "regime"].contains(k)
+        !["from", "to", "config", "out", "warmup-mins", "gap-secs", "chunk-mins", "db-url", "regime", "loss-halt"].contains(k)
     }) {
         bail!("unknown option --{k}");
     }
@@ -445,6 +460,11 @@ struct Collected {
     markouts: Vec<MarkoutRow>,
     /// Published regime per 1 s tick, with its simulated time.
     regimes: Vec<(DateTime<Utc>, String)>,
+    /// Aggregated mid at the start and at the end of the measured window.
+    mid_start: Option<Decimal>,
+    mid_end: Option<Decimal>,
+    /// When the risk limits stopped trading; `None` = ran to the end.
+    halted_at: Option<DateTime<Utc>>,
 }
 
 /// Records fills and computes their markouts on the simulated clock (the
@@ -454,6 +474,7 @@ async fn collect(
     mut fills_rx: FillPersistReceiver,
     clock: SharedClock,
     stale_ms: u64,
+    (from, to): (DateTime<Utc>, DateTime<Utc>),
     mut stop: tokio::sync::oneshot::Receiver<()>,
 ) -> Collected {
     let mut out = Collected::default();
@@ -489,6 +510,12 @@ async fn collect(
                 let mid = mids.aggregate(now, stale_ms);
                 if mid > Decimal::ZERO {
                     history.push(now, mid);
+                    if now <= from || out.mid_start.is_none() {
+                        out.mid_start = Some(mid);
+                    }
+                    if now < to {
+                        out.mid_end = Some(mid);
+                    }
                 }
                 for (p, have) in &mut pending {
                     let rows = due_markouts(p, have, now, &history);
@@ -569,6 +596,13 @@ async fn feed(bus: &Bus, clock: &TokioClock, chunks: &Receiver<anyhow::Result<Ve
 
 /// Runs the replay inside the paused runtime.
 async fn run_sim(cfg: &AppConfig, args: &Args, chunks: Receiver<anyhow::Result<Vec<Timed>>>) -> anyhow::Result<(FeedStats, Collected)> {
+    let mut cfg = cfg.clone();
+    if !args.loss_halt {
+        // The whole capital: out of reach for any sane window. Live never gets here.
+        cfg.risk.daily_loss_pct = Decimal::ONE;
+        cfg.risk.max_drawdown_pct = 1.0;
+    }
+    let cfg = &cfg;
     let tclock = TokioClock::starting_at(args.from - args.warmup);
     let clock: SharedClock = Arc::new(tclock);
     let stale_ms = cfg.market_data.stale_threshold_ms;
@@ -587,16 +621,32 @@ async fn run_sim(cfg: &AppConfig, args: &Args, chunks: Receiver<anyhow::Result<V
     }
     spawn_position_publisher(cfg, &bus, &clock);
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-    let collector = tokio::spawn(collect(bus.clone(), fill_persist_rx, Arc::clone(&clock), stale_ms, stop_rx));
+    let collector = tokio::spawn(collect(bus.clone(), fill_persist_rx, Arc::clone(&clock), stale_ms, (args.from, args.to), stop_rx));
     tokio::spawn(build_quoting_engine(cfg, &bus).with_clock(Arc::clone(&clock)).run());
     let risk = build_risk_manager(cfg, &bus, &RestoredState::default()).with_clock(clock::as_fn(&clock));
-    tokio::spawn(Router::new(bus.clone(), order_cmd_rx, risk, clients, stale_ms).with_clock(Arc::clone(&clock)).run());
+    let venues: Vec<Arc<dyn VenueClient>> = Venue::ALL.iter().filter_map(|v| clients.get(v).cloned()).collect();
+    let router = Router::new(bus.clone(), order_cmd_rx, risk, clients, stale_ms).with_clock(Arc::clone(&clock));
+    let halted = Arc::new(OnceLock::new());
+    tokio::spawn({
+        let (halted, clock) = (Arc::clone(&halted), Arc::clone(&clock));
+        async move {
+            // The router returns only on a kill. Live, the supervisor then
+            // cancels every venue at once (S3R-12).
+            router.run().await;
+            let _ = halted.set(clock.now());
+            for client in venues {
+                tokio::spawn(async move { client.cancel_all().await });
+            }
+        }
+    });
 
     let stats = feed(&bus, &tclock, &chunks, args.gap).await?;
     tokio::time::sleep(Duration::from_secs(DRAIN_SECS)).await;
+    let halted_at = halted.get().copied();
     bus.trigger_kill_switch();
     let _ = stop_tx.send(());
-    let collected = collector.await.context("collector task")?;
+    let mut collected = collector.await.context("collector task")?;
+    collected.halted_at = halted_at;
     Ok((stats, collected))
 }
 
@@ -677,6 +727,54 @@ fn attribution(symbol: &str, c: &Collected, from: DateTime<Utc>, to: DateTime<Ut
     rows
 }
 
+/// The measured window marked to market: what the position is worth at the
+/// end, not only what was realised.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Mark {
+    inventory_start: Decimal,
+    inventory_end: Decimal,
+    notional: Decimal,
+    /// Cash flow of the window's fills, fees included, plus the change in
+    /// value of the inventory.
+    net_usd: Decimal,
+}
+
+fn mark_window(c: &Collected, from: DateTime<Utc>, to: DateTime<Utc>) -> Mark {
+    let mut m = Mark::default();
+    let mut cash = Decimal::ZERO;
+    for f in c.fills.iter().map(|r| &r.fill).filter(|f| f.timestamp < to) {
+        let signed = if f.side == Side::Buy { f.size } else { -f.size };
+        m.inventory_end += signed;
+        if f.timestamp < from {
+            m.inventory_start += signed;
+        } else {
+            cash -= signed * f.price + f.fee;
+            m.notional += f.size * f.price;
+        }
+    }
+    m.net_usd = cash + m.inventory_end * c.mid_end.unwrap_or_default() - m.inventory_start * c.mid_start.unwrap_or_default();
+    m
+}
+
+/// `run.csv`: one row per replay, for the aggregation scripts.
+fn run_csv(symbol: &str, args: &Args, c: &Collected, m: &Mark) -> String {
+    format!(
+        "symbol,from,to,loss_halt,halted_at,inventory_start,inventory_end,mid_start,mid_end,notional_usd,mtm_net_usd,mtm_net_bps\n\
+         {symbol},{},{},{},{},{},{},{},{},{:.2},{:.4},{}\n",
+        args.from.to_rfc3339(),
+        args.to.to_rfc3339(),
+        if args.loss_halt { "on" } else { "off" },
+        c.halted_at.map(|t| t.to_rfc3339()).unwrap_or_default(),
+        m.inventory_start,
+        m.inventory_end,
+        opt(c.mid_start),
+        opt(c.mid_end),
+        m.notional,
+        m.net_usd,
+        Attr::bps(m.net_usd, m.notional),
+    )
+}
+
 const ATTR_HEADER: [&str; 8] =
     ["symbol", "fills", "notional_usd", "edge_bps", "adverse_bps", "markout_5s_bps", "adverse_share", "net_bps"];
 
@@ -711,7 +809,7 @@ fn opt(d: Option<Decimal>) -> String {
     d.map(|v| v.to_string()).unwrap_or_default()
 }
 
-fn write_outputs(dir: &Path, c: &Collected, rows: &[(String, Attr)], summary: &str) -> anyhow::Result<()> {
+fn write_outputs(dir: &Path, c: &Collected, rows: &[(String, Attr)], run: &str, summary: &str) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let mut fills = String::from("fill_id,ts,arrival,venue,side,price,size,fee,pnl,mid_at_quote,mid_at_fill\n");
     for r in &c.fills {
@@ -733,6 +831,7 @@ fn write_outputs(dir: &Path, c: &Collected, rows: &[(String, Attr)], summary: &s
         let _ = writeln!(csv, "{name},{}", a.cells().join(","));
     }
     std::fs::write(dir.join("attribution.csv"), csv)?;
+    std::fs::write(dir.join("run.csv"), run)?;
     std::fs::write(dir.join("summary.txt"), summary)?;
     Ok(())
 }
@@ -796,6 +895,21 @@ fn main() -> anyhow::Result<()> {
         stats.regimes,
         regime_counts(&collected, args.from, args.to)
     );
+    let mark = mark_window(&collected, args.from, args.to);
+    let _ = writeln!(
+        summary,
+        "loss halt {} | halted_at {}",
+        if args.loss_halt { "on" } else { "off" },
+        collected.halted_at.map_or_else(|| "never".to_string(), |t| t.to_rfc3339())
+    );
+    let _ = writeln!(
+        summary,
+        "marked to market: net {:.2} USD, {} bps | inventory {} -> {}",
+        mark.net_usd,
+        Attr::bps(mark.net_usd, mark.notional),
+        mark.inventory_start,
+        mark.inventory_end
+    );
     let paper = &cfg.paper;
     let _ = write!(summary, "paper: fill_model {:?} |", paper.fill_model);
     for venue in Venue::ALL {
@@ -815,7 +929,7 @@ fn main() -> anyhow::Result<()> {
         PathBuf::from("research/s3_backtest/out")
             .join(format!("{}_{}", symbol.replace('/', "-"), args.from.format("%Y%m%dT%H%M")))
     });
-    write_outputs(&out, &collected, &rows, &summary)?;
+    write_outputs(&out, &collected, &rows, &run_csv(&symbol, &args, &collected, &mark), &summary)?;
     println!("outputs: {}", out.display());
     Ok(())
 }
@@ -1029,5 +1143,48 @@ mod tests {
                 assert_eq!((again.len(), diff), (first.len(), None), "fills differ, event_driven {event_driven}");
             }
         }
+    }
+
+    #[test]
+    fn should_halt_on_the_loss_limit_only_when_the_switch_is_on() {
+        let mut cfg = shipped_config();
+        cfg.risk.daily_loss_pct = dec!(0.0005); // 5 USD: the fees alone reach it
+        let t0 = DateTime::parse_from_rfc3339("2026-11-26T10:00:00Z").unwrap().with_timezone(&Utc);
+        let market = synthetic_market(t0, 3_000);
+        let mut args = args_at(t0, t0 + chrono::Duration::minutes(5));
+        assert!(args.loss_halt, "a replay stops like the bot by default");
+
+        let stopped = replay(&cfg, &args, &market);
+        let halted_at = stopped.halted_at.expect("halted");
+        assert!(halted_at < args.to);
+        // A cancel takes up to 160 ms per order: nothing can rest after that.
+        let late = stopped.fills.iter().filter(|r| r.at > halted_at + chrono::Duration::milliseconds(400)).count();
+        assert_eq!(late, 0, "orders left resting after the halt");
+
+        args.loss_halt = false;
+        let full = replay(&cfg, &args, &market);
+        assert_eq!(full.halted_at, None);
+        assert!(full.fills.iter().any(|r| r.at > halted_at + chrono::Duration::minutes(1)), "keeps trading");
+        let csv = run_csv("ETH/USDT", &args, &stopped, &mark_window(&stopped, args.from, args.to));
+        assert!(csv.contains(&halted_at.to_rfc3339()), "{csv}");
+    }
+
+    #[test]
+    fn should_mark_the_open_inventory_at_the_window_ends() {
+        let t0 = DateTime::parse_from_rfc3339("2026-11-26T10:00:00Z").unwrap().with_timezone(&Utc);
+        let rec = |mins: i64, side, price| {
+            let at = t0 + chrono::Duration::minutes(mins);
+            FillRec { fill: Fill { timestamp: at, ..fill(side, price, price, dec!(0), dec!(0.5)) }, at }
+        };
+        let c = Collected {
+            // Warmup buys 1; the window buys 1 more; the last fill is outside.
+            fills: vec![rec(-5, Side::Buy, dec!(90)), rec(5, Side::Buy, dec!(100)), rec(70, Side::Sell, dec!(1))],
+            mid_start: Some(dec!(101)),
+            mid_end: Some(dec!(95)),
+            ..Collected::default()
+        };
+        let m = mark_window(&c, t0, t0 + chrono::Duration::hours(1));
+        // -100 - 0.5 fee + 2 x 95 - 1 x 101 = -11.5
+        assert_eq!(m, Mark { inventory_start: dec!(1), inventory_end: dec!(2), notional: dec!(100), net_usd: dec!(-11.5) });
     }
 }

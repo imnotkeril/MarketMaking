@@ -429,7 +429,7 @@ A/B rule for this sprint (from the S2 lesson): judge a variant against the A/A c
 - [x] S3-F1 · BE · S3R-02 deterministic backtest: router on the injected clock, `biased` selects or a seeded RNG in the replay.
   owner: backend-dev · model: opus · owns: crates/bot_core/src/{routing/router.rs,quoting/engine.rs,bin/backtest.rs}
   check: test "two honest replays give identical fills"; the 2026-11-26 03-05Z ETH run twice = same fills.csv (without fill_id)
-- [ ] S3-F2 · BE · S3R-01 + S3R-12: backtest-only switch so the daily-loss limit does not end a replay; `halted_at` always in
+- [x] S3-F2 · BE · S3R-01 + S3R-12: backtest-only switch so the daily-loss limit does not end a replay; `halted_at` always in
   summary + CSV; orders cancelled on a kill; inventory marked at window end. Live risk behaviour unchanged.
   owner: backend-dev · model: sonnet · depends: S3-F1 · owns: crates/bot_core/src/bin/backtest.rs
   check: a run that loses more than $300 keeps quoting with the switch and reports `halted_at` without it
