@@ -53,3 +53,6 @@ question, with your recommendation. Meanwhile take the next task that does not d
 - The owner allowed the orchestrator to merge checked branches of these sessions into local `develop`. Never push them.
 - Before a merge: branch committed, `check:` output in the report, only `owns` touched. After it: workspace tests and clippy on `develop`.
 - Code does not wait for trading tests; only a real code or data dependency blocks.
+- Standing permission (owner, 2026-12-13, until this work ends): restart and rebuild `bot`, `bot-btc`, `platform` in paper mode; push
+  `develop` and open PRs in this repository. Only the orchestrator decides when; a worker needs it named in its brief. Still ask every time:
+  merge to `main`, money and servers, exchange keys, live, deleting data. The PIN is entered by the owner only.
