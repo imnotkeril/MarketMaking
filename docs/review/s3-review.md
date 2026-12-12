@@ -1,5 +1,61 @@
 # Sprint S3 review (S3-R)
 
+## Second pass, 2026-12-13 (after S3-F1..F4 and S3-B04, code at e2d6335)
+
+**Verdict: P0 = 0, P1 = 0, P2 = 2 new, P3 = 5 new.** The four P1 of the first pass are fixed. "Nothing adopted" (wave A, AS, tuning)
+is supported by the data. Nothing here blocks QUEUE row 5. The S3 PR may be opened; CI still has to confirm it.
+
+### First-pass findings
+- Fixed, read in the code or scripts: S3R-01..12. S3R-14 (`grid_agg.py`): not re-checked.
+- Still open, no task covers them: S3R-13, 15, 16, 17, 18 (P2 / P3; wave F left them out).
+
+### New findings
+- **S3R-19 | P2 | `quoting/engine.rs:169` with `:219`, `:1122`** | A size change of any amount re-sends both sides. Size is notional / mid,
+  rounded to the finest size step seen in the book; on Coinbase and Kraken that step is so fine that nearly every mid tick changes it.
+  Measured in `base`, `pull` and `event` on 3 pair-windows: **70-91 % of Coinbase / Kraken re-posts keep the same price** (Binance 47-65 %),
+  median size change 0.0005-0.006 %. Each one gives up the queue position. The timer alone uses up to 40 of the 45 Places / 10 s;
+  `config.yaml` says "~1 order/s per venue", Kraken gets 3.3-3.5.
+  Effect of ignoring changes under 1 % (3 windows x 2 pairs): Places -72 % Coinbase, -76 % Kraken in `base`; net moves by 0.09 bps at most;
+  pull vs base +3.05 -> +2.98, event vs base +0.60 -> +0.47. **No S3 verdict changes.** It matters for a live venue and for the fast path.
+  Fix task: ignore a size change below a configured fraction (default 1 %) when both prices are unchanged.
+  `owns: crates/bot_core/src/{quoting/engine.rs,config.rs}, config/config.yaml`.
+  `check:` unit test "a 0.01 % size change sends nothing, a regime size change still re-sends"; ETH d26a replay: Kraken Places down >= 60 %.
+  It changes the F3-01 hashes: do it after the parity step F3-V03, or record a new baseline in the same commit.
+- **S3R-20 | P2 | process** | The corrected paper model and the in-flight router have never run live. Images `bot` / `bot-btc` date from
+  2026-12-07 03:19Z, before S3-F1..F3, and both bots are halted. The S3-B01 parity (+-15 % fills, +-0.3 bps) was measured on the old model.
+  Fix task: after the next permitted paper restart, replay the same >= 6 h window and compare.
+  `owns: research/s3_backtest/**`. `check:` fills within 15 % and net within 0.3 bps on both pairs, or the gap explained.
+- **S3R-21 | P3 | `quoting/engine.rs` `send_within_budget`** | With the budget spent a venue stays without quotes until the window frees: 5.3-9.5 s
+  in hostile synthetic markets with `event_driven` or `lead_pull` on. On real windows it is 0-1.8 % of the time. Both are off by default.
+- **S3R-22 | P3 | `RECHECK.md`, `s3_tuning/REPORT.md`** | The sd printed next to a delta is over warmups. The standard error between the 8 windows is
+  usually larger: lat20 +0.12 +- 0.09 / +0.17 +- 0.08 (ETH / BTC), e02 +2.32 +- 0.18 / +3.26 +- 0.38. RECHECK says so in its limits; the
+  tables should show it. The 20 ms gain is not established either way.
+- **S3R-23 | P3 | `s3_tuning/REPORT.md:29`** | "+3.4 to +7.2 bps in all 39 pairs" leaves out the pair of `base` itself: 40 pairs, minimum +3.20.
+  Before fees the pull gives +0.06 to +0.42, median +0.25.
+- **S3R-24 | P3 | `README.md:198`, `config.yaml:8-11`, `docs/S4_SUMMARY.md:12`** | Still describe front-of-queue paper or the voided -16.0 / -15.0 bps.
+- **S3R-25 | P3 | `routing/router.rs:252-256`** | On a kill, Places waiting for a cancel are dropped without a REJECT event: CREATED stays open in the log.
+
+### Questions of the task
+1. **Order budget, reconnect burst.** Probe through engine, router and paper venues (lead +-4 bps every 150 ms; 800 books in 400 ms after a
+   3 s silence, on Binance and on Coinbase; four modes): at most 45 Places in any 10 s, never two orders on one side. Cancels are not capped (up to 53 / 10 s).
+2. **Pulls.** Lead trending 40 s with laggards that never follow, and a lead that jumps and goes silent: the pulled side was off for at most
+   2.45 s, and with the pull alone the other side kept quoting. No stuck pull.
+3. **Clock and kill.** Live defaults to the wall clock. A Place in flight at a kill is swept by the second cancel pass (`supervisor.rs:324`). Read, not run live.
+4. **Numbers.** All 3072 tuning runs recomputed from `fills.csv` with separate code: largest difference to `run.csv` 0.0001 $, 0 halted,
+   0 fills from prints over 5 s late, inventory never above 4,970 $ (limit 5,000). `tune.py` output equals the report. The nine RECHECK configs I
+   recomputed match. A fresh build of HEAD gave **byte-identical fills in 6 of 6** stored runs.
+   Hold-out: h12 of the chosen config is 35 fills per warmup, as weak as the report says.
+
+### Evidence
+`rust:1-bookworm`, clean `git archive` of e2d6335: `bot_core` lib 736 passed, backtest 8, platform 2, replay 2, fault injection 8, replay determinism 7,
+`shared_core` 82; 0 failed, TEST_EXIT 0. Clippy `-D warnings --all-targets` for both crates: CLIPPY_EXIT 0.
+A pattern scan of the 12,190 lines added since `origin/main` found no secrets; the dashboard is unchanged since `origin/main`.
+**Not done:** `dashboard_api` tests (CI runs them), the mutation run of the S3-F tests (started, stopped without results), the Japan latencies (LAT-04).
+
+---
+
+## First pass, 2026-12-12
+
 Date 2026-12-12. Reviewer: opus. Scope: 89ad32c, ac36682, 18e79ac, 22a779f, ea5d1c3, 72a683b, e63430a, c6aeb8c,
 plus `tune.py` and `research/s3_as/REPORT.md` as of 974b1d6. Paper only; no product code or research script changed.
 
