@@ -452,7 +452,7 @@ A/B rule for this sprint (from the S2 lesson): judge a variant against the A/A c
   owner: quant-research (fit) + backend-dev · model: sonnet · depends: S3-B01
   owns: crates/bot_core/src/quoting/**, crates/bot_core/src/config.rs, config/config.yaml, research/s3_as/**
   check: unit tests for the reservation price and half-spread; backtest on all days vs the best wave-A config; live A/B vs A/A only if the backtest wins.
-- [ ] S3-B04 · (2026-12-12: first grid stopped at 315/1536 runs and discarded, see S3-F1..F4; rerun after them, >= 3 replicates per cell unless S3-F1 makes runs identical) · QUANT · Parameter tuning (F-14). Grid or Bayesian search over base spread, max skew, size, requote threshold, quote life and the wave-A knobs. Objective: queue-aware net P&L with a drawdown penalty. Walk-forward folds plus a hold-out day; report the deflated Sharpe for the number of trials.
+- [~] S3-B04 · (2026-12-12: tuning and hold-out done, nothing adopted, research/s3_tuning/REPORT.md; open: live A/B >= 6 h, needs a bot restart = owner) · (first grid stopped at 315/1536 runs and discarded, see S3-F1..F4; rerun after them, >= 3 replicates per cell unless S3-F1 makes runs identical) · QUANT · Parameter tuning (F-14). Grid or Bayesian search over base spread, max skew, size, requote threshold, quote life and the wave-A knobs. Objective: queue-aware net P&L with a drawdown penalty. Walk-forward folds plus a hold-out day; report the deflated Sharpe for the number of trials.
   owner: quant-research · model: sonnet · depends: S3-B02, S3-B03
   owns: research/s3_tuning/**
   check: REPORT.md with the chosen params, hold-out result and deflated Sharpe; the chosen set A/B'd live vs A/A >= 6 h before it becomes the default.

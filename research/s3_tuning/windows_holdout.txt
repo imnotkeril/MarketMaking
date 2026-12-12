@@ -1,0 +1,6 @@
+# label from to: hold-out as run. Decided 2026-12-12 ~21:45Z from data coverage only, before any hold-out replay existed.
+# h08 unchanged: 1 gap over 10 s in 4 h (Coinbase BTC, 14.7 s at 05:18Z).
+# h12 was fixed as 09:00-13:00Z (research/s3_backtest/windows_holdout.txt). The PC lost power and the last book row is 12:19:52Z,
+# so the end is cut to 12:15Z for every config alike. The start is not moved. The host clock stepped forward ~1.8 s at about 09:00-09:04Z.
+h08 2026-12-08T03:30:00Z 2026-12-08T07:30:00Z
+h12 2026-12-12T09:00:00Z 2026-12-12T12:15:00Z

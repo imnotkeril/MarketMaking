@@ -15,7 +15,7 @@ hourly notional): same hours, so the market cancels. Sharpe and DSR (Bailey & Lo
 the size of the grid, dropped configs included. `sd` next to a delta is the standard deviation of that delta over the
 warmup replicates (path noise).
 
-All windows of windows.txt are training (2026-12-07 was seen by waves A and AS). The hold-out is windows_holdout.txt in
+All windows of windows.txt are training (2026-12-07 was seen by waves A and AS). The hold-out is ./windows_holdout.txt in
 out/<grid>_holdout: printed for the chosen config and base only.
 usage: python tune.py [grid=tune] [profile=hon] [configs=configs.txt]
 """
@@ -221,7 +221,7 @@ def main():
         print(f"- it still LOSES {-g.bps(best, labels):.2f} bps per $ traded: less bad than base, not an edge")
 
     root = BT / "out" / f"{grid}_holdout"
-    hwins = windows("windows_holdout.txt")
+    hwins = windows(HERE / "windows_holdout.txt")  # an absolute path replaces BT
     h = Grid(root, prof, hwins, ["base", best])
     if len(h.cells) < 2:
         print(f"- hold-out: not run yet (missing runs: {h.dropped})")
