@@ -126,13 +126,18 @@ def main():
                     for line in read_lines(path, torn):
                         row = json.loads(line)
                         r = row["r"]
-                        if not since <= r < until:
+                        if r >= until:
                             continue
-                        used = True
                         if "snap" in row:
                             book.snapshot(row["snap"])
                             continue
                         d = row["d"]
+                        if r < since:
+                            # The book is rebuilt from before the window, nothing is counted.
+                            if kind == "depth":
+                                book.apply(d)
+                            continue
+                        used = True
                         rows[kind] += 1
                         first_r, last_r = min(first_r, r), max(last_r, r)
                         if kind in last_recv:

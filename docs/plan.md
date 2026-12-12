@@ -27,7 +27,7 @@ a side branch. If a row conflicts with a `depends:` in a task, the dependency wi
 reports where speed pays and where it does not, and is run again when strategy, fees, venue or order size change. It decides the
 order of work, not whether the work exists. Money steps (server, keys) still need the owner's yes each time.
 
-Waiting for the owner, blocks nothing: LAT-01 (sync the Windows clock), Q1 (risk limits, before F3-V04), Q2 (ETH bot, before F3-V03),
+Waiting for the owner, blocks nothing: Q1 (risk limits, before F3-V04), Q2 (ETH bot, before F3-V03),
 Q3 (old containers), F-01 Telegram, SEC-1, push and PR of S3, AWS account, test keys.
 Old unchecked lines in STATE (H-D1 / H-P1 / H-G1, "owner picks direction", F2-V02 leftovers): triaged in step 4 with S3-R, each
 gets a row here or a line under "Not doing".
@@ -1380,6 +1380,9 @@ alone (0.2-1 bps, docs/platform/FEES.md) does not fix it. Paper only. Every repo
   owner: backend-dev · model: sonnet · owns: config/config.yaml (recorder), crates/bot_core/src/persistence/recorder.rs
   check: 1 h live: 100 levels stored for ETH and BTC on Binance, 0 dropped rows, projected 30-day size fits the free disk;
   share of `mm` orders with unknown queue on that hour, before / after
+  state 2026-12-12: hour 09:07-10:07Z passed live, 100 levels, 0 gaps, 19 GB / 30 d vs 166 GB free. OPEN: the last part. `mm` has
+  not quoted since 2026-12-07 14:41Z, so only a proxy exists (old quote distances vs that hour's books): unknown queue
+  20 levels 84 / 76 % (BTC / ETH), 100 levels 65 / 26 %, 1000 levels 0 %. The paper model does not read the recorder files yet.
 - [ ] BIG-02 · BE · Fee and size scenarios in the replay: deposit $10k / $100k / $1M x tier retail / VIP / MM program per venue
   (FEES.md is the source), limits scaled with the deposit. The volume or maker share each tier requires is checked against the
   volume the run really makes; a tier it would not earn is marked "not reachable".
@@ -1408,12 +1411,15 @@ average for its timer. Benefit for P&L is not shown (S3-E01 = noise), so LAT-05 
 file they own; stage 1 is F3 Slice G; stages 2-3 come after F3. Paper only; items marked OWNER need the owner's yes.
 
 ### Stage 0 - measure (now, in parallel)
-- [ ] LAT-01 · OWNER · Sync the Windows clock (about 1.7 s behind Binance on 2026-12-12).
+- [x] LAT-01 · OWNER · Sync the Windows clock (about 1.7 s behind Binance on 2026-12-12).
   check: offset below 20 ms against Binance `serverTime`
+  done 2026-12-12 ~09:04Z: +2..+3 ms (RTT 7-10 ms), w32time Running / Automatic. Containers use the WSL clock, not this one.
 - [ ] LAT-02 · BE · Record raw spot `bookTicker` + trades for BTCUSDT and ETHUSDT with receive time, as a separate process writing
   compressed files; running bots are not restarted and the main database is not used. At least 3 full days.
   owner: backend-dev · model: sonnet · owns: research/latency/record/**
   check: 3 days without unexplained gaps in update ids; reconnects listed; size per day and free disk noted
+  state 2026-12-12: recording since 09:03:59Z (research/latency/record, README there); run the check not before
+  2026-12-15 09:04Z: `python research/latency/record/check.py`
 - [ ] LAT-03 · BE · `criterion` benches of parse, book update, quote decision and risk check; results = baseline.
   owner: backend-dev · model: sonnet · depends: F3-13 (the pure `QuotingCore`) · owns: crates/bot_core/benches/**, bench entries in Cargo.toml
   check: `cargo bench -p bot_core` runs; p50 / p99 written to docs/LATENCY_PLAN.md

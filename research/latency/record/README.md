@@ -44,4 +44,4 @@ by itself after a crash and when Docker starts again. Docker Desktop itself must
 - Reconnect backoff 1 to 60 s; a socket silent for 30 s is dropped. Every 23 h (and on
   `serverShutdown`) a second socket takes over before the first closes, so no gap.
 - Disk: recording stops when free space is under `MIN_FREE_GB` (25) or `data/` passes
-  `MAX_DATA_GB` (90), and resumes when there is room. About 1.4 GB a day in calm hours.
+  `MAX_DATA_GB` (90), and resumes when there is room. About 0.6 GB a day in a calm hour.
