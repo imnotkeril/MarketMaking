@@ -426,7 +426,7 @@ A/B rule for this sprint (from the S2 lesson): judge a variant against the A/A c
   check: REPORT.md with the chosen params, hold-out result and deflated Sharpe; the chosen set A/B'd live vs A/A >= 6 h before it becomes the default.
 
 ### Wave F - fixes from the S3 review (docs/review/s3-review.md; before S3-B04 is rerun)
-- [ ] S3-F1 · BE · S3R-02 deterministic backtest: router on the injected clock, `biased` selects or a seeded RNG in the replay.
+- [x] S3-F1 · BE · S3R-02 deterministic backtest: router on the injected clock, `biased` selects or a seeded RNG in the replay.
   owner: backend-dev · model: opus · owns: crates/bot_core/src/{routing/router.rs,quoting/engine.rs,bin/backtest.rs}
   check: test "two honest replays give identical fills"; the 2026-11-26 03-05Z ETH run twice = same fills.csv (without fill_id)
 - [ ] S3-F2 · BE · S3R-01 + S3R-12: backtest-only switch so the daily-loss limit does not end a replay; `halted_at` always in

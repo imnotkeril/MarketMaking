@@ -218,4 +218,5 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 - [x] F3-02 (2026-12-12): Strategy / Ctx / World / Outbox / Event / Params / InstanceCfg / registry + stubs in platform/{runtime,strategies}; 134 platform tests pass, clippy clean. LimitsCfg carries limits the gate does not enforce until F3-07.
 - [x] F3-01 data freeze (2026-12-12): 8 windows x 2 symbols x 3 tables in schema `golden` (about 7.2 GB, no retention), verified 48 of 48 against the source. Hash baseline still open, after S3-F1 and S3-F3.
 - [x] F3-03 (2026-12-12): InstanceCore (step/resume, intents out before execution, decision-log digest, panic and event-loop cut) + `probe` plugin; 158 platform tests pass, clippy clean. Order caps and drawdown limit stay unenforced until F3-07 and are logged as such at start.
-- [ ] Next: S3-F1 deterministic backtest, then S3-F2, S3-F3, F3-01 hash baseline, S3-F4, S3-B04 rerun.
+- [x] S3-F1 (2026-12-12): replay is deterministic: router on the injected clock, biased selects (router, engine, backtest), total order in the loader SQL. ETH 2026-11-26 03-05Z: two runs and a third from schema `golden` give the same fills.csv hash (was 193 vs 123 fills). The select priority also applies to the live bot once its image is rebuilt.
+- [ ] Next: S3-F2, then S3-F3, F3-01 hash baseline, S3-F4, S3-B04 rerun.

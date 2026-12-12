@@ -873,10 +873,32 @@ impl QuotingEngine {
                 break;
             }
 
+            // Fixed priority instead of tokio's random pick, so a replay is
+            // reproducible (S3R-02): own-order news first (rare, and the next
+            // decision depends on it), then the cycle, then the two busy feeds.
+            // The cycle drains the books, so it can never be starved by them.
             tokio::select! {
+                biased;
+                Ok(fill) = fill_rx.recv() => {
+                    self.on_fill(&fill);
+                }
+                Ok(reject) = reject_rx.recv() => {
+                    self.on_place_reject(&reject);
+                }
+                Ok(position) = position_rx.recv() => {
+                    self.net_base = position.net_eth;
+                }
+                Ok(regime) = regime_rx.recv() => {
+                    self.regime = regime;
+                }
                 _ = ticker.tick() => {
                     self.drain_updates(&mut orderbook_rx, &mut regime_rx, &mut position_rx);
                     self.run_cycle().await;
+                }
+                Ok(trade) = trade_rx.recv(), if tox_on => {
+                    if trade.venue == LEAD_VENUE {
+                        self.toxicity.on_trade(&trade, self.clock.now());
+                    }
                 }
                 Ok(ob) = orderbook_rx.recv() => {
                     let venue = ob.venue;
@@ -884,23 +906,6 @@ impl QuotingEngine {
                     self.flush_pulls().await;
                     if self.event.enabled {
                         self.on_book_event(venue, self.clock.now()).await;
-                    }
-                }
-                Ok(regime) = regime_rx.recv() => {
-                    self.regime = regime;
-                }
-                Ok(position) = position_rx.recv() => {
-                    self.net_base = position.net_eth;
-                }
-                Ok(fill) = fill_rx.recv() => {
-                    self.on_fill(&fill);
-                }
-                Ok(reject) = reject_rx.recv() => {
-                    self.on_place_reject(&reject);
-                }
-                Ok(trade) = trade_rx.recv(), if tox_on => {
-                    if trade.venue == LEAD_VENUE {
-                        self.toxicity.on_trade(&trade, self.clock.now());
                     }
                 }
             }

@@ -19,17 +19,18 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use chrono::Utc;
 use rust_decimal::Decimal;
 use shared_core::types::{BotError, Fill, OrderCmd, Orderbook, PlaceOrderCmd, Venue, VenueStatus};
 use shared_core::venues::VenueClient;
 use tokio::sync::{broadcast, mpsc};
+use tokio::time::Instant;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::bus::{Bus, OrderCmdReceiver, PlaceReject};
+use crate::clock::SharedClock;
 use crate::market_data::OrderbookStore;
 use crate::markout::stamp_mids;
 use crate::persistence::order_events::{spawn_event_writer, OrderEvent, OrderEventKind, OrderEventSink, SinkError};
@@ -56,6 +57,8 @@ pub struct Router {
     reject_alerts: HashMap<(Venue, String), Instant>,
     /// Published after every change to the resting-order set (R-29).
     tracked: Option<TrackedOrders>,
+    /// Stamps and ages books (staleness check) and stamps alerts.
+    clock: SharedClock,
 }
 
 /// Remembered client order ids (oldest evicted first).
@@ -87,7 +90,16 @@ impl Router {
             seen_order: VecDeque::new(),
             reject_alerts: HashMap::new(),
             tracked: None,
+            clock: crate::clock::system(),
         }
+    }
+
+    /// Replaces the time source (backtest: simulated time). Live keeps the
+    /// default wall clock.
+    #[must_use]
+    pub fn with_clock(mut self, clock: SharedClock) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Attaches the order event log (CREATED/ACK/REJECT/CANCEL).
@@ -119,7 +131,7 @@ impl Router {
     fn drain_books(&mut self, rx: &mut broadcast::Receiver<Orderbook>) {
         loop {
             match rx.try_recv() {
-                Ok(ob) => self.books.update(ob, Utc::now()),
+                Ok(ob) => self.books.update(ob, self.clock.now()),
                 Err(broadcast::error::TryRecvError::Lagged(_)) => {}
                 Err(_) => break,
             }
@@ -157,7 +169,17 @@ impl Router {
             if self.bus.is_killed() {
                 break;
             }
+            // Fixed priority instead of tokio's random pick, so a replay is
+            // reproducible (S3R-02). A fill first: the next command is checked
+            // against the position it left. Books last cannot starve: every
+            // command drains them before its check.
             tokio::select! {
+                biased;
+                result = fill_rx.recv() => {
+                    if !self.handle_fill_result(result) {
+                        break;
+                    }
+                }
                 Some(cmd) = self.order_cmd_rx.0.recv() => {
                     // The kill flag can rise while this task waits in select;
                     // a command received after it must never reach a venue.
@@ -168,12 +190,7 @@ impl Router {
                     self.handle_cmd(cmd).await;
                 }
                 Ok(ob) = orderbook_rx.recv() => {
-                    self.books.update(ob, Utc::now());
-                }
-                result = fill_rx.recv() => {
-                    if !self.handle_fill_result(result) {
-                        break;
-                    }
+                    self.books.update(ob, self.clock.now());
                 }
             }
         }
@@ -220,7 +237,7 @@ impl Router {
             }
         }
 
-        let now = Utc::now();
+        let now = self.clock.now();
         let mid_price = self.books.get(venue).and_then(Orderbook::mid_price).unwrap_or(Decimal::ZERO);
         let data_age_ms = self.books.age_ms(venue, now).unwrap_or(u64::MAX);
         let venue_status = if self.books.is_stale(venue, now, self.stale_threshold_ms) {
@@ -418,7 +435,7 @@ impl Router {
             kind,
             venue,
             message,
-            timestamp: Utc::now(),
+            timestamp: self.clock.now(),
         });
     }
 
@@ -429,7 +446,7 @@ impl Router {
             kind: shared_core::types::AlertKind::VenueError,
             venue: Some(venue),
             message: err.to_string(),
-            timestamp: Utc::now(),
+            timestamp: self.clock.now(),
         };
         let _ = self.bus.alert_tx.send(alert);
     }
@@ -520,6 +537,7 @@ fn forward_fill(bus: &Bus, fill: Fill) {
 #[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
     use super::*;
+    use chrono::Utc;
     use rust_decimal_macros::dec;
     use shared_core::types::{CancelOrderCmd, PlaceOrderCmd, Side};
     use shared_core::venues::PaperVenueClient;

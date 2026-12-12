@@ -179,7 +179,9 @@ fn levels(px: Vec<Decimal>, sz: Vec<Decimal>) -> Vec<Level> {
     px.into_iter().zip(sz).map(|(p, s)| Level::new(p, s)).collect()
 }
 
-/// Rows of `[from, to)` (by `ts`) as time-ordered events.
+/// Rows of `[from, to)` (by `ts`) as time-ordered events. The order is total:
+/// the queries sort ties and the final sort is stable (books, then trades, then
+/// regimes), so it does not depend on the plan the database picks (S3R-02).
 async fn load_chunk(
     conn: &mut sqlx::PgConnection,
     spec: &LoadSpec,
@@ -189,7 +191,8 @@ async fn load_chunk(
     let symbol = spec.symbol.as_str();
     let books = sqlx::query(
         "SELECT ts, venue, bid_px, bid_sz, ask_px, ask_sz FROM md_book
-         WHERE symbol = $1 AND ts >= $2 AND ts < $3",
+         WHERE symbol = $1 AND ts >= $2 AND ts < $3
+         ORDER BY ts, venue",
     )
     .bind(symbol)
     .bind(from)
@@ -199,7 +202,8 @@ async fn load_chunk(
     .context("md_book query")?;
     let trades = sqlx::query(
         "SELECT ts, recv_ts, venue, price, size, side, trade_id FROM md_trades
-         WHERE symbol = $1 AND ts >= $2 AND ts < $3",
+         WHERE symbol = $1 AND ts >= $2 AND ts < $3
+         ORDER BY recv_ts, ts, venue, length(trade_id), trade_id, price, size, side",
     )
     .bind(symbol)
     .bind(from)
@@ -253,7 +257,8 @@ async fn load_regimes(
 ) -> anyhow::Result<Vec<Timed>> {
     let rows = sqlx::query(
         "SELECT ts, regime, confidence::float8 AS confidence FROM signals
-         WHERE symbol = $1 AND ts >= $2 AND ts < $3 AND regime IS NOT NULL",
+         WHERE symbol = $1 AND ts >= $2 AND ts < $3 AND regime IS NOT NULL
+         ORDER BY ts, regime, confidence",
     )
     .bind(symbol)
     .bind(from)
@@ -386,6 +391,7 @@ fn spawn_signal_and_regime(cfg: &AppConfig, bus: &Bus, clock: &SharedClock) {
         let mut latest = None;
         loop {
             tokio::select! {
+                biased;
                 Ok(trade) = trade_rx.recv() => engine.on_trade_at(&trade, clock.now()),
                 Ok(ob) = orderbook_rx.recv() => {
                     engine.on_orderbook(&ob);
@@ -459,7 +465,14 @@ async fn collect(
     let mut tick = tokio::time::interval(Duration::from_millis(SAMPLE_EVERY_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        // Books first: a fill is stamped with the mid of its own instant.
         tokio::select! {
+            biased;
+            res = ob_rx.recv() => match res {
+                Ok(ob) => if let Some(mid) = ob.mid_price() { mids.update(ob.venue, mid, clock.now()) },
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            },
             Some(mut fill) = fills_rx.0.recv() => {
                 let at = clock.now();
                 let mid = mids.aggregate(at, stale_ms);
@@ -471,11 +484,6 @@ async fn collect(
                 out.fills.push(FillRec { fill, at });
             }
             Ok(r) = regime_rx.recv() => out.regimes.push((clock.now(), format!("{:?}", r.regime))),
-            res = ob_rx.recv() => match res {
-                Ok(ob) => if let Some(mid) = ob.mid_price() { mids.update(ob.venue, mid, clock.now()) },
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            },
             _ = tick.tick() => {
                 let now = clock.now();
                 let mid = mids.aggregate(now, stale_ms);
@@ -582,7 +590,7 @@ async fn run_sim(cfg: &AppConfig, args: &Args, chunks: Receiver<anyhow::Result<V
     let collector = tokio::spawn(collect(bus.clone(), fill_persist_rx, Arc::clone(&clock), stale_ms, stop_rx));
     tokio::spawn(build_quoting_engine(cfg, &bus).with_clock(Arc::clone(&clock)).run());
     let risk = build_risk_manager(cfg, &bus, &RestoredState::default()).with_clock(clock::as_fn(&clock));
-    tokio::spawn(Router::new(bus.clone(), order_cmd_rx, risk, clients, stale_ms).run());
+    tokio::spawn(Router::new(bus.clone(), order_cmd_rx, risk, clients, stale_ms).with_clock(Arc::clone(&clock)).run());
 
     let stats = feed(&bus, &tclock, &chunks, args.gap).await?;
     tokio::time::sleep(Duration::from_secs(DRAIN_SECS)).await;
@@ -918,5 +926,108 @@ mod tests {
         assert_eq!(watcher.await.unwrap(), RunMode::Paused, "paused inside the gap");
         assert_eq!(bus.run_mode().await, RunMode::Running, "running when data returns");
         assert!(clock.now() < next && clock.now() >= next - chrono::Duration::milliseconds(1));
+    }
+
+    /// A seeded random walk on three venues: books every 100 ms, prints at and
+    /// through the touch. All venues share timestamps, so most events tie.
+    fn synthetic_market(t0: DateTime<Utc>, steps: u32) -> Vec<Timed> {
+        let mut seed: u64 = 7;
+        let mut rnd = move |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let mut mid = dec!(3000);
+        let mut out = Vec::new();
+        for i in 0..steps {
+            let at = t0 + chrono::Duration::milliseconds(i64::from(i) * 100);
+            mid += (Decimal::from(rnd(21)) - dec!(10)) / dec!(20);
+            for venue in Venue::ALL {
+                let level = |sign: Decimal, k: u32| Level::new(mid + sign * (dec!(0.05) + Decimal::from(k) / dec!(10)), dec!(0.5));
+                let book = Orderbook {
+                    venue,
+                    bids: (0..20).map(|k| level(-Decimal::ONE, k)).collect(),
+                    asks: (0..20).map(|k| level(Decimal::ONE, k)).collect(),
+                    timestamp: at,
+                    sequence: 0,
+                };
+                out.push(Timed { at, event: Event::Book(book) });
+                let side = if rnd(2) == 0 { Side::Buy } else { Side::Sell };
+                let off = Decimal::from(rnd(30)) / dec!(10);
+                let trade = Trade {
+                    trade_id: format!("{venue}-{i}"),
+                    venue,
+                    side,
+                    size: dec!(2),
+                    price: if side == Side::Buy { mid + off } else { mid - off },
+                    timestamp: at,
+                    is_our_fill: false,
+                };
+                out.push(Timed { at, event: Event::Trade(trade) });
+            }
+        }
+        out
+    }
+
+    /// The shipped config (honest paper: queue model, 100-160 ms latencies).
+    fn shipped_config() -> AppConfig {
+        // Loading requires the variables to exist; the replay uses none of them.
+        for (k, v) in [
+            ("DATABASE_URL", "postgres://test"),
+            ("REDIS_URL", "redis://test"),
+            ("AUTH_PASSWORD_HASH", "hash"),
+            ("JWT_SECRET", "test-value-used-by-no-service-0123"),
+            ("CONTROL_PIN", "482916"),
+        ] {
+            std::env::set_var(k, v);
+        }
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/config.yaml");
+        AppConfig::load_from(path).expect("config")
+    }
+
+    fn replay(cfg: &AppConfig, args: &Args, market: &[Timed]) -> Collected {
+        let (tx, rx) = sync_channel(1);
+        tx.send(Ok(market.to_vec())).unwrap();
+        drop(tx);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+        rt.block_on(run_sim(cfg, args, rx)).unwrap().1
+    }
+
+    fn args_at(from: DateTime<Utc>, to: DateTime<Utc>) -> Args {
+        let raw = ["--from", &from.to_rfc3339(), "--to", &to.to_rfc3339(), "--warmup-mins", "0"].map(String::from);
+        parse_args(&raw).unwrap()
+    }
+
+    /// Everything in `fills.csv` except the random ids.
+    fn fill_lines(c: &Collected) -> Vec<String> {
+        c.fills
+            .iter()
+            .map(|r| {
+                let f = &r.fill;
+                format!(
+                    "{} {} {} {:?} {} {} {} {:?} {:?} {:?}",
+                    f.timestamp, r.at, f.venue, f.side, f.price, f.size, f.fee, f.pnl, f.mid_at_quote, f.mid_at_fill
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn should_give_identical_fills_when_the_same_honest_replay_runs_twice() {
+        let cfg = shipped_config();
+        assert_eq!(cfg.paper.fill_model, shared_core::venues::FillModel::Queue, "the honest model");
+        let t0 = DateTime::parse_from_rfc3339("2026-11-26T10:00:00Z").unwrap().with_timezone(&Utc);
+        let market = synthetic_market(t0, 3_000);
+        let args = args_at(t0, t0 + chrono::Duration::minutes(5));
+        for event_driven in [false, true] {
+            let mut cfg = cfg.clone();
+            cfg.quoting.event_driven = event_driven;
+            let first = fill_lines(&replay(&cfg, &args, &market));
+            assert!(first.len() > 20, "only {} fills: the replay proves nothing", first.len());
+            for _ in 0..3 {
+                let again = fill_lines(&replay(&cfg, &args, &market));
+                let diff = first.iter().zip(&again).position(|(a, b)| a != b);
+                assert_eq!((again.len(), diff), (first.len(), None), "fills differ, event_driven {event_driven}");
+            }
+        }
     }
 }
