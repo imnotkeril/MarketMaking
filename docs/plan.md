@@ -994,6 +994,7 @@ Owner questions (nothing is blocked from starting; defaults apply until answered
   code change. Record the L1 baseline from the current `develop` commit: normalised hash of `fills.csv` (without `fill_id`) per run.
   **Deadline 2026-12-22.** The data freeze can start now (the S3-B04 sweep was stopped). The hash baseline needs S3-F1: the honest
   backtest is not deterministic today (S3R-02), so L1 "identical fills" cannot be checked before it. Take it after S3-F3.
+  **Status 2026-12-12: data freeze DONE** (`freeze.sh verify`: 48 of 48 table windows equal to the source). Open: the hash baseline.
   owner: quant-research · model: sonnet · tier B · depends: F3-00, end of the S3-B04 sweep
   owns: research/f3_parity/{freeze.sql,freeze.sh,baseline.sh,baseline_hashes.txt,README.md}
   uses: stack:postgres, stack:docker-compose, research/s3_backtest/REPORT.md
@@ -1011,7 +1012,7 @@ Owner questions (nothing is blocked from starting; defaults apply until answered
   uses: skill:test-driven-development, stack:rust, rule:tests, BLUEPRINT ADR-P2
   check: `cargo test -p bot_core --lib platform::runtime && cargo clippy --workspace --all-targets -- -D warnings` (ids are
   deterministic; bad params rejected with the field name; a grep test fails on `Utc::now|Instant::now|new_v4|thread_rng` in `strategies/`)
-- [ ] F3-03 · BE · `InstanceCore`: one `step(input)` = advance clock -> paper engine -> exec events to the strategy -> strategy
+- [x] F3-03 · BE · `InstanceCore`: one `step(input)` = advance clock -> paper engine -> exec events to the strategy -> strategy
   event -> intents -> existing `RiskGate` / `Account` -> results queued as events, until the queue is empty (bounded, else the
   instance stops). Intents come back to the host BEFORE execution so it can persist them first. Due timers fire in (time, id)
   order. Panics are caught and stop only this instance. Warmup mode feeds events with intents muted. Every input, intent,

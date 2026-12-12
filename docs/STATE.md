@@ -216,4 +216,6 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 - [x] S3-R review (2026-12-12): P0 0, P1 4, P2 9, P3 5 -> docs/review/s3-review.md. Live path with S3 features off is sound; all P1 are in the honest backtest (silent daily-loss halt, non-determinism, latency per command, unknown queue = front). Tuning grid stopped at 315/1536 and discarded. Fixes = S3-F1..F4 in docs/plan.md, then rerun S3-B04. AS verdict unchanged, report corrected.
 - [x] F3-00 plan for Phase F3 (32 tasks, docs/plan.md end) + proposed BLUEPRINT addenda; owner questions Q1-Q3 open with defaults.
 - [x] F3-02 (2026-12-12): Strategy / Ctx / World / Outbox / Event / Params / InstanceCfg / registry + stubs in platform/{runtime,strategies}; 134 platform tests pass, clippy clean. LimitsCfg carries limits the gate does not enforce until F3-07.
-- [ ] Next: F3-01 data freeze (retention deadline 2026-12-22), S3-F1 deterministic backtest, F3-03 InstanceCore.
+- [x] F3-01 data freeze (2026-12-12): 8 windows x 2 symbols x 3 tables in schema `golden` (about 7.2 GB, no retention), verified 48 of 48 against the source. Hash baseline still open, after S3-F1 and S3-F3.
+- [x] F3-03 (2026-12-12): InstanceCore (step/resume, intents out before execution, decision-log digest, panic and event-loop cut) + `probe` plugin; 158 platform tests pass, clippy clean. Order caps and drawdown limit stay unenforced until F3-07 and are logged as such at start.
+- [ ] Next: S3-F1 deterministic backtest, then S3-F2, S3-F3, F3-01 hash baseline, S3-F4, S3-B04 rerun.
