@@ -1107,7 +1107,7 @@ Owner questions (nothing is blocked from starting; defaults apply until answered
   uses: skill:test-driven-development, rule:tests, BLUEPRINT ADR-P5
   check: `cargo test -p bot_core --lib platform::account && cargo test -p bot_core --lib platform::terminal` (each limit: below, exactly
   at, above; randomised sequence of 10,000 orders never exceeds position or order caps)
-- [ ] F3-08 [P g3] · BE · `PaperExecution` for several venues: latency per venue (order, cancel, market-data delay added as in
+- [x] F3-08 [P g3] · BE · `PaperExecution` for several venues: latency per venue (order, cancel, market-data delay added as in
   S4-H01), fee tier per venue, halted instrument refuses new orders but allows cancel / reduce, O(open orders) work per event.
   Additive builders only, so `terminal` and existing tests compile unchanged. Document the rules that differ from `PaperVenueClient`.
   owner: backend-dev · model: opus · tier A (money) · depends: F3-V01
