@@ -22,7 +22,18 @@ both symbols, into plain tables in schema `golden` of the main database (no hype
 
 Do not edit `golden` by hand; a difference shows up in `freeze.sh verify`.
 
-## L1 baseline (open)
+## L1 baseline (done 2026-12-12)
 
-`baseline.sh` + `baseline_hashes.txt` (hash of `fills.csv` without `fill_id`, 16 runs) come after S3-F1 and S3-F3: until the
-honest backtest is deterministic, two runs of the same binary differ (S3R-02).
+`baseline_hashes.txt`: fills and sha256 of `fills.csv` without `fill_id` (random) for 16 runs, 8 windows x ETH/BTC. Binary of
+commit cfdeeba (after S3-F1 deterministic replay, S3-F2 and S3-F3). Honest paper profile, warmup 30 min, `--loss-halt off`, so
+every run covers its whole window.
+
+```
+bash research/f3_parity/baseline.sh build     # backtest of the current checkout, own binary name
+bash research/f3_parity/baseline.sh verify    # golden rows against the manifest, then 16 runs against the hashes (~1.5 min)
+```
+
+- `verify` fails on the first different run set and prints recorded and new hashes.
+- A wanted change of the paper venue, the router, the engine or `config/config.yaml` changes the hashes. Then `record` them
+  again in the same commit and say why; line 2 of the file names the commit and the config hash they belong to.
+- L1 parity of the strategy runtime (Phase F3) means: ReplayHost with the `mm` plugin gives these 16 hashes.

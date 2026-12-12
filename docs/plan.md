@@ -988,13 +988,14 @@ Owner questions (nothing is blocked from starting; defaults apply until answered
   check: `grep -c "Addendum (F3-00" docs/platform/BLUEPRINT.md` prints 5
 
 ### Slice A - walking skeleton: trait + host + one trivial plugin, live paper and replay
-- [ ] F3-01 [P g1] · QUANT · Freeze the parity data before retention drops it. Copy `md_book`, `md_trades`, `signals` for the 8
+- [x] F3-01 [P g1] · QUANT · Freeze the parity data before retention drops it. Copy `md_book`, `md_trades`, `signals` for the 8
   windows of `research/s3_backtest/windows.txt` (each from 60 min before `from`, both symbols) into plain tables in schema
   `golden` (no hypertable, no retention), measuring size first; `backtest` reads them through `search_path` in `--db-url`, no
   code change. Record the L1 baseline from the current `develop` commit: normalised hash of `fills.csv` (without `fill_id`) per run.
   **Deadline 2026-12-22.** The data freeze can start now (the S3-B04 sweep was stopped). The hash baseline needs S3-F1: the honest
   backtest is not deterministic today (S3R-02), so L1 "identical fills" cannot be checked before it. Take it after S3-F3.
-  **Status 2026-12-12: data freeze DONE** (`freeze.sh verify`: 48 of 48 table windows equal to the source). Open: the hash baseline.
+  **Status 2026-12-12: data freeze DONE** (`freeze.sh verify`: 48 of 48 table windows equal to the source). Hash baseline DONE the same day:
+  16 runs recorded at commit cfdeeba, a second run gives the same 16 hashes.
   owner: quant-research · model: sonnet · tier B · depends: F3-00, end of the S3-B04 sweep
   owns: research/f3_parity/{freeze.sql,freeze.sh,baseline.sh,baseline_hashes.txt,README.md}
   uses: stack:postgres, stack:docker-compose, research/s3_backtest/REPORT.md
