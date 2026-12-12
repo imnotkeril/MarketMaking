@@ -1076,7 +1076,7 @@ Owner questions (nothing is blocked from starting; defaults apply until answered
   uses: skill:test-driven-development, stack:postgres, rule:tests
   check: `ST_TEST_DATABASE_URL=<scratch db> cargo test -p bot_core --lib platform::runtime::store -- --include-ignored` (schema applied
   twice; a reused client id is refused; `terminal` accounts untouched)
-- [ ] F3-06 · BE · Live `StrategyHost` + binary `strategy_host` + compose service `strategy-host` (127.0.0.1:8087). One subscription
+- [x] F3-06 · BE · Live `StrategyHost` + binary `strategy_host` + compose service `strategy-host` (127.0.0.1:8087). One subscription
   per venue shared by all instances, one task per instance with a bounded queue (overflow = that instance goes Stale and
   resyncs; market data is never silently dropped), ticks, write-ahead before execution, fills stored in one transaction,
   optional capture, connectors built by one factory function (F3-14 adds the spot venues there), `/api/health` + read-only `GET /api/st/instances` (JWT). Config `config/strategies.yaml` (host) +
