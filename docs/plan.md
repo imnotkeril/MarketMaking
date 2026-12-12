@@ -1171,13 +1171,13 @@ Failure table covered by F3-10 / F3-11:
 | One leg of a pair filled | plugin timeout: complete at market or unwind (F3-20) |
 
 ### Slice C - market making port and parity (F3-13 can start right after F3-01)
-- [ ] F3-13 [P g4] · BE · Extract a synchronous `QuotingCore` from `QuotingEngine`: inputs (book, trade, regime, position, fill,
+- [x] F3-13 [P g4] · BE · Extract a synchronous `QuotingCore` from `QuotingEngine`: inputs (book, trade, regime, position, fill,
   reject, cycle, run mode) + `now` in, ordered commands / quotes / alerts out, order ids from an injected generator. The async
   `QuotingEngine` becomes a shell with the same public API. No behaviour change; nothing is deployed (`bot` / `bot-btc` untouched).
   owner: backend-dev · model: opus · tier A · depends: F3-01
   owns: crates/bot_core/src/quoting/{engine,core,mod}.rs
   uses: skill:test-driven-development, stack:rust, research/f3_parity/README.md
-  check: `cargo test -p bot_core --lib quoting && bash research/f3_parity/baseline.sh compare` (existing engine tests unedited; L1: all
+  check: `cargo test -p bot_core --lib quoting && bash research/f3_parity/baseline.sh check` (existing engine tests unedited; L1: all
   16 hashes equal to F3-01)
 - [ ] F3-14 [P g4] · BE · Spot feeds for the port: `MarketData` adapter over the existing Binance / Coinbase / Kraken spot
   connectors (private bus) -> `MdEvent` with venues `binance_spot`, `coinbase_spot`, `kraken_spot`; tick / lot / min notional from
