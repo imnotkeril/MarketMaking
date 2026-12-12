@@ -1056,7 +1056,7 @@ Owner questions (nothing is blocked from starting; defaults apply until answered
   uses: skill:test-driven-development, stack:rust, rule:tests
   check: `cargo test -p bot_core --lib platform::runtime::core && cargo test -p bot_core --lib platform::strategies::probe` (incl.
   a test that the gate is the only way to `Execution::submit`, and that an event loop between plugin and engine is cut)
-- [ ] F3-04 [P g2] · BE · `ReplayHost` + binary `replay --instance <yaml> (--capture <file> | --from --to [--warmup-mins N])
+- [x] F3-04 [P g2] · BE · `ReplayHost` + binary `replay --instance <yaml> (--capture <file> | --from --to [--warmup-mins N])
   --out <dir> [--source pf | md]` (`md` stays a stub until F3-14). Capture format: length-prefixed msgpack of core inputs, header with instance config + git sha, size and time
   cap. `pf_*` source: chunked read-only loader, runtime clock from `ts_local` + `pf_clock` (tables without `ts_local` use `ts`),
   total order (time, stream, venue, symbol, seq / trade id), holes detected from timestamps (> 5 s without rows) -> Stale +
