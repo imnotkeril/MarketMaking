@@ -45,3 +45,11 @@ Own context above 300k: write /handoff for yourself and ask the owner to open a 
 ## Ask the owner only for
 money, keys, push / PR, deleting, restarting the three containers, changing the QUEUE order, or when the same task failed twice. One short
 question, with your recommendation. Meanwhile take the next task that does not depend on the answer. Decide everything else yourself.
+
+## Parallel mode (owner, 2026-12-13; replaces "one writing session at a time")
+- Several writers may run at once when their `owns` do not overlap: one git worktree, branch and cargo target volume per writer. Opus for
+  hard tasks, Sonnet for the rest. Limits: about 6 compiling sessions (31 GB RAM), drive D: never below 25 GB free.
+- Workers do not edit `docs/plan.md` / `docs/STATE.md`; they report the tick and the STATE line, the orchestrator writes them when merging.
+- The owner allowed the orchestrator to merge checked branches of these sessions into local `develop`. Never push them.
+- Before a merge: branch committed, `check:` output in the report, only `owns` touched. After it: workspace tests and clippy on `develop`.
+- Code does not wait for trading tests; only a real code or data dependency blocks.
