@@ -16,6 +16,7 @@ pub mod binance_usdm;
 pub mod bybit;
 pub mod clock;
 pub mod gate;
+pub mod legacy_spot;
 pub mod mexc;
 pub mod okx;
 pub(crate) mod spot;
@@ -39,6 +40,7 @@ pub use binance_usdm::BinanceUsdm;
 pub use bybit::BybitLinear;
 pub use clock::ClockOffset;
 pub use gate::GateSpot;
+pub use legacy_spot::LegacySpot;
 pub use mexc::MexcSpot;
 pub use okx::OkxSwap;
 

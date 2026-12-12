@@ -1,0 +1,8 @@
+venue: coinbase_spot
+checked: "2026-12-12"
+source: https://www.coinbase.com/blog/were-lowering-fees-for-many-active-traders-on-coinbase-advanced
+# Coinbase Advanced entry tier since 2026-09-16; it depends on the region. `retail` is EU / UK.
+tiers:
+  - { id: retail, maker_bps: "25", taker_bps: "50" }
+  - { id: retail_us, maker_bps: "50", taker_bps: "90", requirement: "US account" }
+  - { id: retail_intl, maker_bps: "9", taker_bps: "10", requirement: "account in Brazil, India or another international market" }
