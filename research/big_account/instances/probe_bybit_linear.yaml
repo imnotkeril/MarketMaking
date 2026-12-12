@@ -1,0 +1,9 @@
+# BIG-02 table: the probe is a runtime smoke test, not a market maker.
+id: big02-by
+strategy: probe
+params: { every_secs: 30, cancel_after_secs: 10, order_usd: "200" }
+instruments: ["bybit_linear:BTCUSDT:perp"]
+deposit: "10000"
+fee_tier: { bybit_linear: retail }
+latency: { bybit_linear: { order_ms: 50, cancel_ms: 50 } }
+limits: { max_position_usd: "5000", max_order_usd: "1000" }

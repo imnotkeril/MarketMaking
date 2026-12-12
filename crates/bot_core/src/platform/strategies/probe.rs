@@ -35,7 +35,7 @@ pub fn meta() -> StrategyMeta {
             int("cancel_after_secs", 3_599, 10, "Seconds until an unfilled order is cancelled."),
             ParamSpec {
                 name: "order_usd",
-                kind: ParamKind::Decimal { min: Decimal::ONE, max: Decimal::from(1_000) },
+                kind: ParamKind::Decimal { min: Decimal::ONE, max: Decimal::from(1_000_000) },
                 default: Some(json!("200")),
                 description: "Order notional, quote units.",
             },
