@@ -18,7 +18,7 @@
 //! while !out.intents.is_empty() { out = core.resume(store(&out.intents))?; }
 //! ```
 //!
-//! Every order goes through [`Account::submit`], i.e. the risk gate; there is
+//! Every order goes through [`Account::place`], i.e. the risk gate; there is
 //! no other path to the paper engine (tested below).
 
 use std::any::Any;
@@ -41,17 +41,12 @@ use super::ctx::{Action, Ctx, MarketView, NewOrder, Outbox, World};
 use super::event::{Event, TimerId};
 use super::params::FieldError;
 use super::strategy::Strategy;
+use crate::platform::account::{Account, RiskCfg, RiskCode};
 use crate::platform::exec::{FeeBook, PaperConfig, PaperExecution};
-use crate::platform::terminal::risk::only_reduces;
-use crate::platform::terminal::{Account, RiskCfg};
 
 /// Events one input may cause before the instance is stopped: a strategy that
 /// answers every refusal with a new order would otherwise never finish.
 pub const MAX_EVENTS_PER_STEP: usize = 1_000;
-
-/// Configured limits the risk gate does not check yet (task F3-07). Reported in
-/// the decision log at every start, so nobody relies on them.
-pub const UNENFORCED_LIMITS: [&str; 3] = ["max_order_usd", "max_open_orders", "max_drawdown_pct"];
 
 /// Terminal orders kept for lookups; the engine scans them on every event.
 const RETAIN_TERMINAL: usize = 200;
@@ -105,7 +100,8 @@ pub enum State {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refusal {
     pub client_id: String,
-    /// Stable: `warmup`, `stopped`, `storage`, `instrument`, `stale`, `risk`.
+    /// Stable: `warmup`, `stopped`, `storage`, `instrument`, `stale`, or the
+    /// limit that refused it ([`RiskCode::as_str`]).
     pub code: String,
     pub reason: String,
 }
@@ -190,8 +186,7 @@ fn single<'a, T: PartialEq>(field: &str, mut values: impl Iterator<Item = &'a T>
     Ok(first)
 }
 
-/// Paper account `st:<instance>` with the limits the gate supports today (see
-/// [`UNENFORCED_LIMITS`] for the rest).
+/// Paper account `st:<instance>` with every limit of `cfg`.
 ///
 /// # Errors
 /// The config field that cannot be honoured: an instrument missing from
@@ -229,6 +224,12 @@ pub fn build_account(
         max_position_usd: cfg.limits.max_position_usd,
         collar_bps: cfg.limits.collar_bps,
         max_orders_per_sec: cfg.limits.max_orders_per_sec,
+        worst_case_position: true,
+        instruments: Some(cfg.instruments.iter().cloned().collect()),
+        max_order_usd: Some(cfg.limits.max_order_usd),
+        band_bps: Some(cfg.limits.collar_bps),
+        max_open_orders: Some(cfg.limits.max_open_orders),
+        max_drawdown_pct: Some(cfg.limits.max_drawdown_pct),
         ..RiskCfg::default()
     };
     Ok(Account::new(format!("st:{}", cfg.id), cfg.deposit, exec, risk, now))
@@ -489,15 +490,15 @@ impl InstanceCore {
     fn submit(&mut self, req: OrderRequest) {
         let id = req.client_id.clone();
         let Some(market) = self.world.markets.get(&req.instrument) else {
-            return self.refuse(id, "instrument", format!("{} is not an instrument of this instance", req.instrument));
+            let reason = format!("{} is not an instrument of this instance", req.instrument);
+            return self.refuse(id, RiskCode::Instrument.as_str(), reason);
         };
-        let position = self.account.exec().position(&req.instrument).qty;
-        if !market.fresh && !req.reduce_only && !only_reduces(req.side, req.qty, position) {
+        if !market.fresh && !self.account.reduces(&req) {
             return self.refuse(id, "stale", format!("no fresh market data for {}", req.instrument));
         }
-        match self.account.submit(req, self.world.now) {
+        match self.account.place(req, self.world.now) {
             Ok(events) => self.executed(events),
-            Err(reason) => self.refuse(id, "risk", reason),
+            Err(r) => self.refuse(id, r.code.as_str(), r.reason),
         }
     }
 
@@ -524,16 +525,15 @@ impl InstanceCore {
     }
 
     fn lock_reason(&self) -> String {
+        let drawdown = || self.account.drawdown_kill().map(|k| k.reason.clone());
         let day = || self.account.risk_day().lock.as_ref().map(|l| l.reason.clone());
-        self.kill_reason.clone().or_else(day).unwrap_or_default()
+        self.kill_reason.clone().or_else(drawdown).or_else(day).unwrap_or_default()
     }
 
     fn apply(&mut self, kind: InputKind) {
         match kind {
             InputKind::Start { warmup } if self.state == State::Created => {
                 self.set_state(if warmup { State::Warmup } else { State::Running });
-                let note = format!("limits not enforced yet: {}", UNENFORCED_LIMITS.join(", "));
-                self.record(RecordKind::State, &note);
                 if let Some(actions) = self.call(|s, ctx| s.on_start(ctx)) {
                     self.plan(actions, false);
                 }
@@ -672,8 +672,9 @@ fn panic_text(panic: &(dyn Any + Send)) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::runtime::config::LimitsCfg;
     use crate::platform::runtime::testkit::{
-        book, btc, cfg, core, drive, input, limit, market, schedules, t, trade, Scripted,
+        book, btc, cfg, core, drive, input, instrument, limit, market, schedules, t, trade, Scripted,
     };
     use rust_decimal_macros::dec;
     use shared_core::market::{ExecKind, StreamGap};
@@ -706,7 +707,7 @@ mod tests {
 
     #[test]
     fn should_return_intents_before_anything_executes() {
-        let mut c = running(once(limit(Side::Buy, dec!(1), dec!(99))));
+        let mut c = running(once(limit(Side::Buy, dec!(1), dec!(99.5))));
         let out = c.step(input(10, InputKind::Tick)).unwrap();
         assert_eq!(out.intents.iter().map(|o| o.client_id.as_str()).collect::<Vec<_>>(), ["probe-1-1"]);
         assert!(c.account().exec().order("probe-1-1").is_none(), "nothing may execute before storage");
@@ -721,7 +722,7 @@ mod tests {
     fn should_refuse_orders_but_still_cancel_when_storage_fails() {
         let strategy = Scripted::new(|ev, ctx| match ev {
             Some(Event::Fresh(_)) => {
-                ctx.submit(limit(Side::Buy, dec!(1), dec!(99)));
+                ctx.submit(limit(Side::Buy, dec!(1), dec!(99.5)));
             }
             Some(Event::Timer(1)) => {
                 ctx.submit(limit(Side::Buy, dec!(1), dec!(98)));
@@ -743,12 +744,80 @@ mod tests {
 
     #[test]
     fn should_stop_every_order_the_gate_refuses_before_the_engine() {
-        // Limit: 5,000 USD; 60 x 100 = 6,000.
+        // Limit: 1,000 USD per order; 60 x 100.05 = 6,003.
         let mut c = running(once(limit(Side::Buy, dec!(60), dec!(100))));
         let out = drive(&mut c, input(10, InputKind::Tick));
-        assert_eq!(out.refused[0].code, "risk");
-        assert!(out.refused[0].reason.contains("max 5000"), "{}", out.refused[0].reason);
+        assert_eq!(out.refused[0].code, "max_order");
+        assert!(out.refused[0].reason.contains("max 1000"), "{}", out.refused[0].reason);
         assert!(c.account().exec().order("probe-1-1").is_none());
+    }
+
+    /// Started core with these limits and a book 100.0 / 100.1.
+    fn limited(strategy: Scripted, limits: LimitsCfg) -> InstanceCore {
+        let cfg = InstanceCfg { limits, ..cfg(0) };
+        let account = build_account(&cfg, &[instrument()], schedules(), t(0)).unwrap();
+        let mut c = InstanceCore::new(&cfg, account, Box::new(strategy), 1, t(0)).unwrap();
+        drive(&mut c, input(0, InputKind::Start { warmup: false }));
+        drive(&mut c, book(1, dec!(100), dec!(100.1)));
+        c
+    }
+
+    #[test]
+    fn should_enforce_every_order_limit_of_the_config_and_tell_the_strategy_which() {
+        let d = LimitsCfg::default;
+        let bid = |qty, price| limit(Side::Buy, qty, price);
+        for (limits, orders, code) in [
+            (d(), vec![bid(dec!(9.9), dec!(100)), bid(dec!(10), dec!(100))], "max_order"),
+            (d(), vec![bid(dec!(1), dec!(99.1)), bid(dec!(1), dec!(99))], "collar"),
+            (d(), vec![bid(dec!(1), dec!(101)), bid(dec!(1), dec!(101.1))], "collar"),
+            (LimitsCfg { max_open_orders: 2, ..d() }, vec![bid(dec!(1), dec!(99.5)); 3], "max_open_orders"),
+            (LimitsCfg { max_orders_per_sec: 2, ..d() }, vec![bid(dec!(1), dec!(99.5)); 3], "order_rate"),
+            (LimitsCfg { max_position_usd: dec!(1500), ..d() }, vec![bid(dec!(7), dec!(99.5)); 3], "max_position"),
+        ] {
+            let passing = orders.len() - 1;
+            let strategy = Scripted::new(move |ev, ctx| {
+                if matches!(ev, Some(Event::Fresh(_))) {
+                    for order in &orders {
+                        ctx.submit(order.clone());
+                    }
+                }
+            });
+            let seen = strategy.seen();
+            let c = limited(strategy, limits);
+            let last = format!("probe-1-{}", passing + 1);
+            let refused: Vec<_> = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|e| if let Event::Refused { client_id, code, .. } = e { Some((client_id.clone(), code.clone())) } else { None })
+                .collect();
+            assert_eq!(refused, [(last, code.to_owned())], "only the last order is over the limit");
+            assert!(c.account().exec().order(&format!("probe-1-{passing}")).is_some());
+        }
+    }
+
+    #[test]
+    fn should_kill_on_drawdown_tell_the_strategy_and_trade_again_once_cleared() {
+        let strategy = Scripted::new(|ev, ctx| match ev {
+            Some(Event::Fresh(_)) => {
+                ctx.submit(limit(Side::Buy, dec!(9), dec!(100.1)));
+            }
+            Some(Event::Locked { .. } | Event::Unlocked) => {
+                ctx.submit(limit(Side::Buy, dec!(1), dec!(89.5)));
+            }
+            _ => {}
+        });
+        let seen = strategy.seen();
+        let limits = LimitsCfg { max_drawdown_pct: dec!(0.005), ..LimitsCfg::default() };
+        let mut c = limited(strategy, limits);
+        // 9 x -10 = -90 USD of 10,000.
+        let out = drive(&mut c, book(11, dec!(90), dec!(90.1)));
+        assert_eq!(out.refused[0].code, "locked");
+        assert!(c.account().drawdown_kill().is_some());
+        assert!(seen.lock().unwrap().iter().any(|e| matches!(e, Event::Locked { reason } if reason.contains("drawdown"))));
+        drive(&mut c, input(12, InputKind::Kill { on: false, reason: String::new() }));
+        assert!(!c.account().locked());
+        assert_eq!(c.account().exec().open_orders().len(), 1);
     }
 
     #[test]
@@ -800,7 +869,7 @@ mod tests {
             Scripted::new(|ev, ctx| match ev {
                 None => ctx.set_timer(1, t(10)),
                 Some(Event::Fresh(_)) => {
-                    ctx.submit(limit(Side::Buy, dec!(1), dec!(99)));
+                    ctx.submit(limit(Side::Buy, dec!(1), dec!(99.5)));
                 }
                 Some(Event::Timer(1)) => {
                     ctx.submit(limit(Side::Buy, dec!(1), dec!(98)));
@@ -825,7 +894,7 @@ mod tests {
     fn should_mute_orders_in_warmup_and_trade_after_it() {
         let strategy = Scripted::new(|ev, ctx| {
             if matches!(ev, Some(Event::Market(_))) {
-                ctx.submit(limit(Side::Buy, dec!(1), dec!(99)));
+                ctx.submit(limit(Side::Buy, dec!(1), dec!(99.5)));
             }
         });
         let mut c = core(Box::new(strategy), 0);
@@ -872,7 +941,7 @@ mod tests {
         let strategy = Scripted::new(|ev, ctx| match ev {
             None => ctx.set_timer(1, t(10)),
             Some(Event::Timer(1)) => {
-                ctx.submit(limit(Side::Buy, dec!(1), dec!(99)));
+                ctx.submit(limit(Side::Buy, dec!(1), dec!(99.5)));
             }
             Some(Event::Exec(e)) if matches!(e.kind, ExecKind::Fill(_)) => ctx.metric("pos", ctx.position_qty(&btc())),
             _ => {}
@@ -887,7 +956,7 @@ mod tests {
     fn should_cancel_and_refuse_opening_orders_while_stale() {
         let strategy = Scripted::new(|ev, ctx| {
             if matches!(ev, Some(Event::Fresh(_) | Event::Stale(_))) {
-                ctx.submit(limit(Side::Buy, dec!(1), dec!(99)));
+                ctx.submit(limit(Side::Buy, dec!(1), dec!(99.5)));
             }
         });
         let seen = strategy.seen();
@@ -916,13 +985,13 @@ mod tests {
     fn should_lock_on_kill_and_unlock_after() {
         let strategy = Scripted::new(|ev, ctx| {
             if matches!(ev, Some(Event::Fresh(_) | Event::Locked { .. })) {
-                ctx.submit(limit(Side::Buy, dec!(1), dec!(99)));
+                ctx.submit(limit(Side::Buy, dec!(1), dec!(99.5)));
             }
         });
         let seen = strategy.seen();
         let mut c = running(strategy);
         let out = drive(&mut c, input(5, InputKind::Kill { on: true, reason: "kill file".into() }));
-        assert_eq!(out.refused[0].code, "risk");
+        assert_eq!(out.refused[0].code, "locked");
         assert!(c.account().exec().open_orders().is_empty());
         drive(&mut c, input(6, InputKind::Kill { on: false, reason: String::new() }));
         let seen = seen.lock().unwrap();
@@ -931,11 +1000,16 @@ mod tests {
 
     #[test]
     fn should_tell_the_strategy_about_the_daily_loss_lock() {
-        let strategy = once(limit(Side::Buy, dec!(40), dec!(100.1)));
+        let strategy = Scripted::new(|ev, ctx| {
+            if matches!(ev, Some(Event::Fresh(_))) {
+                for _ in 0..4 {
+                    ctx.submit(limit(Side::Buy, dec!(9.9), dec!(100.1)));
+                }
+            }
+        });
         let seen = strategy.seen();
         let mut c = running(strategy);
-        drive(&mut c, input(10, InputKind::Tick));
-        // 40 x -10 = -400 USD, limit 3 % of 10,000.
+        // 39.6 x -10 = -396 USD, limit 3 % of 10,000.
         drive(&mut c, book(11, dec!(90), dec!(90.1)));
         assert!(seen.lock().unwrap().iter().any(|e| matches!(e, Event::Locked { reason } if reason.contains("daily loss"))));
     }
@@ -956,7 +1030,7 @@ mod tests {
     fn should_cancel_orders_and_refuse_new_ones_on_a_clean_stop() {
         let mut c = running(Scripted::new(|ev, ctx| {
             if matches!(ev, Some(Event::Fresh(_))) {
-                ctx.submit(limit(Side::Buy, dec!(1), dec!(99)));
+                ctx.submit(limit(Side::Buy, dec!(1), dec!(99.5)));
             }
         }));
         drive(&mut c, input(5, InputKind::Stop));
@@ -969,7 +1043,7 @@ mod tests {
     #[test]
     fn should_give_the_same_digest_for_the_same_inputs_only() {
         let run = |price: Decimal, stored: Result<(), String>| {
-            let mut c = running(once(limit(Side::Buy, dec!(1), dec!(99))));
+            let mut c = running(once(limit(Side::Buy, dec!(1), dec!(99.5))));
             c.step(input(10, InputKind::Tick)).unwrap();
             c.resume(stored).unwrap();
             drive(&mut c, trade(11, price, dec!(5), Side::Sell));
@@ -991,7 +1065,7 @@ mod tests {
 
     #[test]
     fn should_refuse_settings_the_engine_cannot_honour() {
-        let meta = [crate::platform::runtime::testkit::instrument()];
+        let meta = [instrument()];
         let field = |c: &InstanceCfg, metas: &[Instrument]| build_account(c, metas, schedules(), t(0)).unwrap_err().field;
         let mut c = cfg(0);
         assert!(build_account(&c, &meta, schedules(), t(0)).is_ok());

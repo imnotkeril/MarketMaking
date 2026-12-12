@@ -1,7 +1,15 @@
-//! The `ManualTrader` paper account (BLUEPRINT ADR-P2, F2-02): the paper
-//! engine behind the risk gate, equity, the UTC daily window with its loss /
-//! profit lock, and funding settlement. Synchronous and clock-explicit, like
-//! the engine; the terminal binary owns persistence and I/O.
+//! The paper account of the manual terminal and of every strategy instance
+//! (BLUEPRINT ADR-P2, ADR-P5): the paper engine behind the risk gate, equity,
+//! the UTC daily window with its loss / profit lock, the drawdown kill, and
+//! funding settlement. Synchronous and clock-explicit, like the engine; the
+//! host owns persistence and I/O.
+
+pub mod risk;
+
+#[cfg(test)]
+mod account_tests;
+#[cfg(test)]
+mod gate_tests;
 
 use std::collections::HashMap;
 
@@ -13,7 +21,7 @@ use shared_core::market::{
 };
 use shared_core::types::Side;
 
-use super::risk::{RiskCfg, RiskGate, RiskView};
+pub use self::risk::{OpenOrders, OrderWindow, RiskCfg, RiskCode, RiskGate, RiskRefusal, RiskView};
 use crate::platform::exec::PaperExecution;
 
 /// Why trading is locked for the rest of the UTC day.
@@ -31,6 +39,13 @@ pub struct RiskDay {
     pub day: NaiveDate,
     pub start_equity: Decimal,
     pub lock: Option<LockInfo>,
+}
+
+/// The drawdown limit was reached: no opening orders until it is cleared.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrawdownKill {
+    pub at: DateTime<Utc>,
+    pub reason: String,
 }
 
 /// A position with its live valuation.
@@ -74,7 +89,7 @@ fn next_midnight(now: DateTime<Utc>) -> DateTime<Utc> {
     (now.date_naive() + chrono::Days::new(1)).and_hms_opt(0, 0, 0).map_or(now, |d| d.and_utc())
 }
 
-/// Paper account of the manual trader.
+/// Paper account.
 #[derive(Debug)]
 pub struct Account {
     id: String,
@@ -82,7 +97,11 @@ pub struct Account {
     exec: PaperExecution,
     gate: RiskGate,
     day: RiskDay,
+    /// Kill switch of the operator.
     killed: bool,
+    drawdown: Option<DrawdownKill>,
+    /// Highest equity seen while a drawdown limit is set.
+    peak: Decimal,
     /// Last predicted funding (rate, settlement time) per instrument.
     funding: HashMap<InstrumentId, (Decimal, DateTime<Utc>)>,
     /// The daily window changed (roll or lock): persist it.
@@ -100,10 +119,13 @@ impl Account {
             gate: RiskGate::new(risk),
             day: RiskDay { day: now.date_naive(), start_equity: deposit, lock: None },
             killed: false,
+            drawdown: None,
+            peak: deposit,
             funding: HashMap::new(),
             day_dirty: true,
         };
         a.day.start_equity = a.equity();
+        a.peak = a.day.start_equity;
         a
     }
 
@@ -140,16 +162,45 @@ impl Account {
         }
     }
 
+    /// Why the drawdown limit killed the account, if it did.
+    #[must_use]
+    pub const fn drawdown_kill(&self) -> Option<&DrawdownKill> {
+        self.drawdown.as_ref()
+    }
+
+    /// Equity the drawdown is measured from; persist it with the account.
+    #[must_use]
+    pub const fn peak_equity(&self) -> Decimal {
+        self.peak
+    }
+
+    /// Restores the persisted peak, after the positions.
+    pub const fn restore_peak(&mut self, peak: Decimal) {
+        self.peak = peak;
+    }
+
     /// Kill switch: only reducing orders pass while on; turning it on cancels
-    /// every opening order.
+    /// every opening order. Turning it off also clears a drawdown kill, and the
+    /// drawdown then starts from the current equity.
     pub fn set_killed(&mut self, on: bool, now: DateTime<Utc>) -> Vec<ExecEvent> {
         self.killed = on;
-        if on { self.cancel_opening(now) } else { Vec::new() }
+        if on {
+            return self.cancel_opening(now);
+        }
+        if self.drawdown.take().is_some() {
+            self.peak = self.equity();
+        }
+        Vec::new()
+    }
+
+    /// Either kind of kill.
+    const fn is_killed(&self) -> bool {
+        self.killed || self.drawdown.is_some()
     }
 
     #[must_use]
     pub const fn locked(&self) -> bool {
-        self.killed || self.day.lock.is_some()
+        self.is_killed() || self.day.lock.is_some()
     }
 
     fn mark_of(&self, id: &InstrumentId, fallback: Decimal) -> Decimal {
@@ -173,36 +224,53 @@ impl Account {
         self.balance() + self.unrealized()
     }
 
-    fn risk_view(&self, req: &OrderRequest) -> RiskView {
+    fn risk_view(&self, req: &OrderRequest) -> (RiskView, OpenOrders) {
         let pos = self.exec.position(&req.instrument);
-        let open_same_side = self
-            .exec
-            .open_orders()
+        let open = self.exec.open_orders();
+        let open_same_side = open
             .iter()
             .filter(|o| o.req.instrument == req.instrument && o.req.side == req.side && !o.req.reduce_only)
             .map(OrderView::remaining)
             .sum();
-        RiskView {
+        let on_venue = open.iter().filter(|o| o.req.instrument.venue == req.instrument.venue).count();
+        let view = RiskView {
             equity: self.equity(),
             reference: self.exec.reference_price(&req.instrument),
             position: pos.qty,
             open_same_side,
             contract_size: pos.contract_size,
             locked: self.locked(),
-        }
+        };
+        (view, OpenOrders { venue: on_venue, total: open.len() })
+    }
+
+    /// `true` when the gate takes the order for one that can only shrink the
+    /// position.
+    #[must_use]
+    pub fn reduces(&self, req: &OrderRequest) -> bool {
+        self.gate.reduces(req, &self.risk_view(req).0)
     }
 
     /// Risk check, then the engine.
     ///
     /// # Errors
+    /// The limit that refuses the order; nothing reached the engine.
+    pub fn place(&mut self, req: OrderRequest, now: DateTime<Utc>) -> Result<Vec<ExecEvent>, RiskRefusal> {
+        self.roll_day(now);
+        let (view, open) = self.risk_view(&req);
+        self.gate.check(&req, &view, now)?;
+        self.gate.check_open_orders(&req, &view, open)?;
+        let mut out = self.exec.submit(req, now);
+        out.extend(self.check_limits(now));
+        Ok(out)
+    }
+
+    /// [`Self::place`] for callers that only show the reason.
+    ///
+    /// # Errors
     /// The risk gate's reason; nothing reached the engine.
     pub fn submit(&mut self, req: OrderRequest, now: DateTime<Utc>) -> Submitted {
-        self.roll_day(now);
-        let view = self.risk_view(&req);
-        self.gate.check(&req, &view, now)?;
-        let mut out = self.exec.submit(req, now);
-        out.extend(self.check_lock(now));
-        Ok(out)
+        self.place(req, now).map_err(|r| r.reason)
     }
 
     pub fn cancel(&mut self, client_id: &str, now: DateTime<Utc>) -> Vec<ExecEvent> {
@@ -271,7 +339,7 @@ impl Account {
             }
         }
         let mut out = self.exec.on_market(ev);
-        out.extend(self.check_lock(ev.ts_local));
+        out.extend(self.check_limits(ev.ts_local));
         out
     }
 
@@ -279,7 +347,7 @@ impl Account {
     pub fn tick(&mut self, now: DateTime<Utc>) -> Vec<ExecEvent> {
         self.roll_day(now);
         let mut out = self.exec.advance(now);
-        out.extend(self.check_lock(now));
+        out.extend(self.check_limits(now));
         out
     }
 
@@ -293,6 +361,26 @@ impl Account {
     fn cancel_opening(&mut self, now: DateTime<Utc>) -> Vec<ExecEvent> {
         let ids: Vec<String> = self.exec.open_orders().into_iter().filter(|o| !o.req.reduce_only).map(|o| o.req.client_id).collect();
         ids.iter().flat_map(|id| self.exec.cancel(id, now)).collect()
+    }
+
+    fn check_limits(&mut self, now: DateTime<Utc>) -> Vec<ExecEvent> {
+        let mut out = self.check_drawdown(now);
+        out.extend(self.check_lock(now));
+        out
+    }
+
+    /// Equity vs its peak; kills and cancels opening orders on breach.
+    fn check_drawdown(&mut self, now: DateTime<Utc>) -> Vec<ExecEvent> {
+        let Some(pct) = self.gate.cfg().max_drawdown_pct else { return Vec::new() };
+        let equity = self.equity();
+        self.peak = self.peak.max(equity);
+        let (fall, limit) = (self.peak - equity, self.peak * pct);
+        if self.drawdown.is_some() || fall < limit {
+            return Vec::new();
+        }
+        let reason = format!("drawdown {fall:.2} from the peak {:.2} reached the limit {limit:.2} ({}%)", self.peak, pct * Decimal::ONE_HUNDRED);
+        self.drawdown = Some(DrawdownKill { at: now, reason });
+        self.cancel_opening(now)
     }
 
     /// Daily P&L vs the limits; locks and cancels opening orders on breach.
@@ -343,7 +431,7 @@ impl Account {
             daily_loss_limit: self.day.start_equity * self.gate.cfg().daily_loss_pct,
             daily_profit_lock: self.gate.cfg().profit_lock_pct.map(|p| self.day.start_equity * p),
             lock: self.day.lock.clone(),
-            killed: self.killed,
+            killed: self.is_killed(),
             positions,
             open_orders: self.exec.open_orders(),
         }
