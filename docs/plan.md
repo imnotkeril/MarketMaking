@@ -1254,6 +1254,38 @@ test "same fixture twice = same digest" and test "truncating the future does not
   uses: rule:frontend, stack:lightweight-charts, stack:recharts
   check: `cd dashboard && npx tsc --noEmit && npx next lint && npm run build`
 
+### Slice G - fast path in paper (stage 1 of docs/LATENCY_PLAN.md; after V03, does not block the phase exit)
+Starts only after MM parity is proven: the ported `mm` keeps its 500 ms timer and 100 ms book, the fast path is a separate
+instance. Paper only, no keys: the real order client is LAT-06. If gate LAT-05 fails, the owner decides whether to do it as skill work.
+- [ ] F3-28 · BE · Binance spot `bookTicker` as a fast `Bbo` stream next to the depth book, ordered by update id so an older depth
+  batch never overwrites a newer touch. Other plugins see no change unless they subscribe.
+  owner: backend-dev · model: sonnet · tier A · depends: F3-V03, LAT-05
+  owns: crates/bot_core/src/platform/connectors/{mod,legacy_spot}.rs
+  uses: skill:test-driven-development, docs/LATENCY_PLAN.md
+  check: `cargo test -p bot_core --lib platform::connectors::legacy_spot` (recorded streams: the touch never goes back in update id)
+- [ ] F3-29 · BE · Paper cancel-replace: one command and one unit of the order budget per side, not atomic (the cancel can succeed while
+  the new order fails), exposure counts both orders until confirmed. Same semantics as `order.cancelReplace`.
+  owner: backend-dev · model: opus · tier A · depends: F3-08, F3-V03
+  owns: crates/bot_core/src/platform/exec/*, crates/bot_core/src/platform/runtime/core.rs
+  uses: skill:test-driven-development, rule:tests
+  check: `cargo test -p bot_core --lib platform::exec` (all four cancel / place outcomes; existing tests unedited)
+- [ ] F3-30 · BE · Write-ahead journal: intents are appended to a local file before execution and stored in the database in the
+  background, instead of waiting ~5 ms per disk flush. An unwritable or full journal refuses new orders, cancels still work. Start
+  reconciles journal, database and open orders. Changes guarantee G3, so it needs its own review.
+  owner: backend-dev · model: opus · tier A · depends: F3-11, F3-V03
+  owns: crates/bot_core/src/platform/runtime/{journal,store,host,restore}.rs, crates/bot_core/tests/strategy_journal.rs
+  uses: skill:test-driven-development, router trading-live G3 + G5
+  check: `cargo test -p bot_core --test strategy_journal` (killed between append and execution, and before the database write: one order
+  per client id after restart)
+- [ ] F3-31 · BE+QUANT · Instances `mm-eth-fast`, `mm-btc-fast`: quote on `Bbo` events, timer as fallback, pacing from the order budget
+  (venue limit 200,000 orders per day = ~1 two-sided requote per second), cancels never need budget. Host exports p50 / p99 of
+  receive -> decision -> send. A/B against `mm-*` for >= 6 h.
+  owner: backend-dev + quant-research · model: opus · tier A · depends: F3-28, F3-29, F3-30
+  owns: crates/bot_core/src/platform/strategies/mm/*, config/strategies/mm-*-fast.yaml, research/latency/ab/*
+  uses: skill:test-driven-development, scripts/ab_attribution.sh
+  check: plugin tests + L2 parity of the unchanged `mm-*`; no requote storm on reconnect; report with latency per segment and net bps
+  against the A/A noise floor
+
 ### Slice F - review, exit run, docs
 - [ ] F3-25 · REVIEW · Adversarial review + security review of the F3 diff: any path around the gate, double order after restart,
   trading while killed / stale / warming up, position above limit via resting orders or partial fills, hidden wall clock or map
@@ -1337,3 +1369,45 @@ alone (0.2-1 bps, docs/platform/FEES.md) does not fix it. Paper only. Every repo
   check: research/big_account/REPORT.md with hold-out result and deflated Sharpe
 
 Order: BIG-01 now, next to S3 / F3. BIG-02 after F3-04, BIG-04 after F3-15, BIG-03 when 7 days of deep books exist, BIG-05 last.
+
+## Phase LAT (2026-12-12) - latency: from hundreds of ms to single-digit ms on Binance (owner request)
+Why and all numbers: docs/LATENCY_PLAN.md. The owner's PC is ~4 ms (p50) from the Binance WebSocket API, while the bot waits 250 ms on
+average for its timer. Benefit for P&L is not shown (S3-E01 = noise), so LAT-05 is a gate. Stage 0 runs next to S3 / F3 and touches no
+file they own; stage 1 is F3 Slice G; stages 2-3 come after F3. Paper only; items marked OWNER need the owner's yes.
+
+### Stage 0 - measure (now, in parallel)
+- [ ] LAT-01 · OWNER · Sync the Windows clock (about 1.7 s behind Binance on 2026-12-12).
+  check: offset below 20 ms against Binance `serverTime`
+- [ ] LAT-02 · BE · Record raw spot `bookTicker` + trades for BTCUSDT and ETHUSDT with receive time, as a separate process writing
+  compressed files; running bots are not restarted and the main database is not used. At least 3 full days.
+  owner: backend-dev · model: sonnet · owns: research/latency/record/**
+  check: 3 days without unexplained gaps in update ids; reconnects listed; size per day and free disk noted
+- [ ] LAT-03 · BE · `criterion` benches of parse, book update, quote decision and risk check; results = baseline.
+  owner: backend-dev · model: sonnet · depends: F3-13 (the pure `QuotingCore`) · owns: crates/bot_core/benches/**, bench entries in Cargo.toml
+  check: `cargo bench -p bot_core` runs; p50 / p99 written to docs/LATENCY_PLAN.md
+- [ ] LAT-04 · QUANT · Latencies measured from Japan (Binance ~2-5 ms one way, Coinbase ~95, Kraken ~125) as a named profile passed by
+  override. The committed EU values stay, otherwise the parity hashes change.
+  owner: quant-research · model: sonnet · owns: research/latency/profiles/**
+  check: `bash research/f3_parity/baseline.sh verify` still OK; one window run with both profiles
+- [ ] LAT-05 · QUANT · **Gate**: replay LAT-02 data at 250 / 50 / 10 / 5 / 2 ms total latency; net bps per fill and 5 s markout vs latency.
+  Pass = 250 -> 10 ms gains more than 0.3 bps on both pairs. Fail = stages 2-3 are dropped, Slice G only as skill work.
+  owner: quant-research · model: opus · depends: LAT-02, LAT-04, F3-04, F3-15 · owns: research/latency/gate/**
+  check: research/latency/gate/REPORT.md with replicate sd next to every delta and the verdict
+
+### After F3 - order client, stage 2 (AWS Tokyo), stage 3 (tuning)
+- [ ] LAT-06 · BE · Binance WebSocket API order client: Ed25519 logon, place / cancel / cancel-replace by order id, user stream by signature,
+  pipelined. Fixes a defect: the present live client gets fills through `POST /api/v3/userDataStream`, which answers 410 Gone. Built
+  and tested against a mock server behind the `live` feature; no run mode enables it.
+  owner: backend-dev · model: opus · tier A · depends: F3-V04, F3-29
+  owns: crates/shared_core/src/venues/live/binance*.rs
+  check: mock-server tests: reconnect, lost ack, duplicate, 429, all replace outcomes; Spot Testnet run only after OWNER gives a test key
+- [ ] LAT-07 · OWNER+DEVOPS · AWS account with a billing alarm; one `t3.micro` per Tokyo zone for an hour, same probe as at home.
+  depends: LAT-05 passed, F3-31 · check: p50 / p99 per zone id; go only if p99 is at least 2x better than home; machines deleted
+- [ ] LAT-08 · OWNER+DEVOPS · Trading process and journal alone on a server (from ~$80 a month), database and dashboard at home over a
+  private tunnel, no public ports, kill switch without the dashboard.
+  depends: LAT-07 = go · check: tunnel cut does not stop or slow it; clock error < 1 ms; 72 h paper soak next to home
+- [ ] LAT-09 · BE · Tuning, only of the largest measured segment: release profile, single-thread hot path, integer ticks, SBE feed, FIX.
+  SBE and FIX need an API key (OWNER).
+  depends: LAT-08, LAT-03 · check: each change kept only if it wins at p99; before / after in docs/LATENCY_PLAN.md
+
+Order: LAT-01, 02, 04 now; 03 after F3-13; 05 after F3-15; Slice G after V03; 06 after V04; then 07 -> 08 -> 09.
