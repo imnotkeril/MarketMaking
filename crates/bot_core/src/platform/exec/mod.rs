@@ -5,5 +5,7 @@
 //! in the codebase: no keys, no venue order calls.
 
 mod paper;
+#[cfg(test)]
+mod venue_tests;
 
-pub use paper::{FeeBook, PaperConfig, PaperExecution};
+pub use paper::{FeeBook, PaperConfig, PaperExecution, VenueLatency};

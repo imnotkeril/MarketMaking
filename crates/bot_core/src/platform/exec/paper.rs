@@ -18,15 +18,46 @@
 //!   `cancel_latency` (fills can still happen in between).
 //! - Fees per fill from the venue schedule at the account tier: maker for
 //!   resting fills, taker for walking fills.
+//!
+//! Several venues (F3-08): latency and fee tier can be set per venue
+//! ([`PaperExecution::with_venue_latency`], [`FeeBook::with_venue_tier`]);
+//! venues without an entry use [`PaperConfig`] and the account tier.
+//! `market_data` latency is added to every order and cancel instead of delaying
+//! the feed: a decision made on data that is `market_data` old reaches the venue
+//! `market_data + order` after the event it reacted to (S4-H01). Whatever is due
+//! at one call happens in time order, also across venues.
+//!
+//! Halted instrument (set with [`PaperExecution::register`]): new orders are
+//! refused, also those still in flight when the halt is registered. Cancels and
+//! reduce-only orders work; the latter fill against the last known book, which
+//! is optimistic for a venue that really stopped matching. Resting orders stay.
+//!
+//! # Differences from `shared_core::venues::PaperVenueClient` (queue model)
+//!
+//! Results of the old `backtest` / `bot` and of this engine differ for these
+//! reasons alone (F3-17 measures them):
+//!
+//! | rule | here | `PaperVenueClient` |
+//! |---|---|---|
+//! | print through our price | fills at most the print size | fills the whole order, uses none of the print |
+//! | level deeper than the shown book | queue ahead counted as 0: fills at our price (optimistic) | queue unknown: no fill at our price until the level is shown |
+//! | our level vanishes inside the shown book | queue ahead kept | queue ahead becomes 0 |
+//! | own orders hit by one print | in submission order | best price first, then submission order |
+//! | side of a print through our price | any aggressor | only the opposite aggressor |
+//! | repeated or > 5 s old prints | matched; the feed must drop them | dropped |
+//! | post-only that crosses | rejected on arrival only | rejected at send and on arrival |
+//! | order types | limit, market, stop, IOC, reduce-only | post-only limit |
+//! | lot, tick, minimum notional, halt | checked | not checked |
+//! | fees | maker and taker from the venue schedule | one maker rate |
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
 use shared_core::fees::{FeeSchedule, Role};
 use shared_core::market::{
     ExecEvent, ExecKind, Execution, FillInfo, Instrument, InstrumentId, InstrumentStatus, MdEvent, MdPayload, OrderKind,
-    OrderRequest, OrderStatus, OrderView, Position, Tif,
+    OrderRequest, OrderStatus, OrderView, Position, Tif, VenueId,
 };
 use shared_core::types::{Level, Side};
 
@@ -47,29 +78,57 @@ impl Default for PaperConfig {
     }
 }
 
+/// Simulated one-way latencies of one venue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VenueLatency {
+    /// Our order -> venue.
+    pub order: Duration,
+    /// Our cancel -> venue.
+    pub cancel: Duration,
+    /// Venue -> us; added to both of the above (see the module docs).
+    pub market_data: Duration,
+}
+
 /// Fee schedules by venue id plus the account's tier.
 #[derive(Debug, Clone)]
 pub struct FeeBook {
     schedules: BTreeMap<String, FeeSchedule>,
     tier: String,
+    /// Venues where the account has another tier than `tier`.
+    venue_tiers: BTreeMap<String, String>,
 }
 
 impl FeeBook {
     #[must_use]
     pub const fn new(schedules: BTreeMap<String, FeeSchedule>, tier: String) -> Self {
-        Self { schedules, tier }
+        Self { schedules, tier, venue_tiers: BTreeMap::new() }
+    }
+
+    /// Sets the tier of one venue. A tier the venue's schedule does not have
+    /// makes [`Self::fee`] return `None`, so its orders are rejected.
+    #[must_use]
+    pub fn with_venue_tier(mut self, venue: &VenueId, tier: impl Into<String>) -> Self {
+        self.venue_tiers.insert(venue.as_str().to_owned(), tier.into());
+        self
     }
 
     /// Fee in quote units; `None` when the venue has no schedule or tier.
     #[must_use]
     pub fn fee(&self, inst: &InstrumentId, role: Role, notional: Decimal) -> Option<Decimal> {
         let s = self.schedules.get(inst.venue.as_str())?;
-        s.rates(&inst.symbol, &self.tier).ok().map(|r| r.fee(role, notional))
+        s.rates(&inst.symbol, self.tier_of(&inst.venue)).ok().map(|r| r.fee(role, notional))
     }
 
+    /// Account tier: used by every venue without its own.
     #[must_use]
     pub fn tier(&self) -> &str {
         &self.tier
+    }
+
+    /// Tier that applies at `venue`.
+    #[must_use]
+    pub fn tier_of(&self, venue: &VenueId) -> &str {
+        self.venue_tiers.get(venue.as_str()).unwrap_or(&self.tier)
     }
 }
 
@@ -113,6 +172,8 @@ struct Order {
     view: OrderView,
     activate_at: Option<DateTime<Utc>>,
     cancel_at: Option<DateTime<Utc>>,
+    /// Rested before a restart, so a halt does not refuse it on re-arming.
+    at_venue: bool,
     /// Sum of fill notional, for the average price.
     notional: Decimal,
 }
@@ -129,11 +190,18 @@ fn at_or_better(side: Side, price: Decimal, other: Decimal) -> bool {
 #[derive(Debug)]
 pub struct PaperExecution {
     cfg: PaperConfig,
+    /// Venues with their own latency; the rest use `cfg`.
+    latency: HashMap<VenueId, VenueLatency>,
     fees: FeeBook,
     instruments: HashMap<InstrumentId, Instrument>,
     markets: HashMap<InstrumentId, Market>,
     /// Submission order = matching priority among our own orders.
     orders: BTreeMap<u64, Order>,
+    /// Keys of `orders` that are not terminal. Work per event loops over these,
+    /// never over the retained terminal orders.
+    open: BTreeSet<u64>,
+    /// Keys of `orders` that are terminal.
+    closed: BTreeSet<u64>,
     by_client: HashMap<String, u64>,
     /// Every client id ever accepted or rejected (idempotency).
     seen: HashSet<String>,
@@ -146,10 +214,13 @@ impl PaperExecution {
     pub fn new(cfg: PaperConfig, fees: FeeBook) -> Self {
         Self {
             cfg,
+            latency: HashMap::new(),
             fees,
             instruments: HashMap::new(),
             markets: HashMap::new(),
             orders: BTreeMap::new(),
+            open: BTreeSet::new(),
+            closed: BTreeSet::new(),
             by_client: HashMap::new(),
             seen: HashSet::new(),
             positions: BTreeMap::new(),
@@ -157,12 +228,30 @@ impl PaperExecution {
         }
     }
 
+    /// Sets the latency of one venue.
+    #[must_use]
+    pub fn with_venue_latency(mut self, venue: VenueId, latency: VenueLatency) -> Self {
+        self.latency.insert(venue, latency);
+        self
+    }
+
+    /// Decision -> order at the venue.
+    fn order_delay(&self, venue: &VenueId) -> Duration {
+        self.latency.get(venue).map_or(self.cfg.order_latency, |l| l.order + l.market_data)
+    }
+
+    /// Decision -> cancel at the venue.
+    fn cancel_delay(&self, venue: &VenueId) -> Duration {
+        self.latency.get(venue).map_or(self.cfg.cancel_latency, |l| l.cancel + l.market_data)
+    }
+
     #[must_use]
     pub const fn fees(&self) -> &FeeBook {
         &self.fees
     }
 
-    /// Makes an instrument tradable (metadata from the venue catalog).
+    /// Makes an instrument known (metadata from the venue catalog). Register it
+    /// again when the venue changes its status, e.g. to `Halted`.
     pub fn register(&mut self, inst: Instrument) {
         self.instruments.insert(inst.id.clone(), inst);
     }
@@ -206,11 +295,13 @@ impl PaperExecution {
         }
         self.seq += 1;
         let notional = view.avg_price.unwrap_or_default() * view.filled_qty;
+        let at_venue = view.status != OrderStatus::Pending;
         let status = if view.filled_qty.is_zero() { OrderStatus::Pending } else { OrderStatus::PartiallyFilled };
         self.by_client.insert(view.req.client_id.clone(), self.seq);
+        self.open.insert(self.seq);
         self.orders.insert(
             self.seq,
-            Order { view: OrderView { status, queue_ahead: None, updated_at: now, ..view }, activate_at: Some(now), cancel_at: None, notional },
+            Order { view: OrderView { status, queue_ahead: None, updated_at: now, ..view }, activate_at: Some(now), cancel_at: None, at_venue, notional },
         );
     }
 
@@ -218,11 +309,19 @@ impl PaperExecution {
         ExecEvent { ts, client_id: view.req.client_id.clone(), instrument: view.req.instrument.clone(), side: view.req.side, kind }
     }
 
+    /// A halted instrument takes only reduce-only orders. A plain closing order
+    /// does not count: it is not clamped and could flip the position.
+    fn check_status(inst: &Instrument, req: &OrderRequest) -> Result<(), String> {
+        match inst.status {
+            InstrumentStatus::Trading => Ok(()),
+            InstrumentStatus::Halted if req.reduce_only => Ok(()),
+            status => Err(format!("instrument not trading ({status:?})")),
+        }
+    }
+
     fn validate(&self, req: &OrderRequest) -> Result<(), String> {
         let inst = self.instruments.get(&req.instrument).ok_or("unknown instrument")?;
-        if inst.status != InstrumentStatus::Trading {
-            return Err(format!("instrument not trading ({:?})", inst.status));
-        }
+        Self::check_status(inst, req)?;
         if req.qty <= Decimal::ZERO {
             return Err("qty must be > 0".into());
         }
@@ -230,7 +329,7 @@ impl PaperExecution {
             return Err(format!("qty {} not a multiple of lot {}", req.qty, inst.lot_size));
         }
         if self.fees.fee(&req.instrument, Role::Taker, Decimal::ONE).is_none() {
-            return Err(format!("no fee schedule for {} tier {}", req.instrument.venue, self.fees.tier()));
+            return Err(format!("no fee schedule for {} tier {}", req.instrument.venue, self.fees.tier_of(&req.instrument.venue)));
         }
         let px = match req.kind {
             OrderKind::Limit { price } => Some(price),
@@ -299,11 +398,22 @@ impl PaperExecution {
         o.view.status = if remaining.is_zero() { OrderStatus::Filled } else { OrderStatus::PartiallyFilled };
         let ev = Self::ev(&o.view, ts, ExecKind::Fill(FillInfo { price, qty, role, fee, remaining }));
         let cs = inst.contract_size;
+        if remaining.is_zero() {
+            self.close(seq);
+        }
         self.positions.entry(id.clone()).or_insert_with(|| Position::flat(id, cs)).apply_fill(side, qty, price, fee);
         ev
     }
 
+    /// Files an order under the terminal ones.
+    fn close(&mut self, seq: u64) {
+        self.open.remove(&seq);
+        self.closed.insert(seq);
+    }
+
+    /// Ends an order; `status` is a terminal one.
     fn finish(&mut self, seq: u64, status: OrderStatus, ts: DateTime<Utc>, kind: ExecKind) -> ExecEvent {
+        self.close(seq);
         let o = self.orders.get_mut(&seq).expect("order exists");
         o.view.status = status;
         o.view.updated_at = ts;
@@ -343,13 +453,18 @@ impl PaperExecution {
 
     /// Order reaches the venue.
     fn activate(&mut self, seq: u64, ts: DateTime<Utc>, out: &mut Vec<ExecEvent>) {
-        let (req, market) = {
+        let (req, at_venue, market) = {
             let o = self.orders.get_mut(&seq).expect("order exists");
             o.activate_at = None;
-            (o.view.req.clone(), self.markets.get(&o.view.req.instrument).cloned().unwrap_or_default())
+            (o.view.req.clone(), o.at_venue, self.markets.get(&o.view.req.instrument).cloned().unwrap_or_default())
         };
         if req.reduce_only && self.fillable(&self.orders[&seq]).is_zero() {
             out.push(self.finish(seq, OrderStatus::Cancelled, ts, ExecKind::Cancelled { reason: "reduce-only: no position to reduce".into() }));
+            return;
+        }
+        let status = self.instruments.get(&req.instrument).map_or(Ok(()), |i| Self::check_status(i, &req));
+        if let (Err(reason), false) = (status, at_venue) {
+            out.push(self.finish(seq, OrderStatus::Rejected, ts, ExecKind::Reject { reason }));
             return;
         }
         let opposite_best = market.side(req.side.opposite()).first().map(|l| l.price);
@@ -406,6 +521,12 @@ impl PaperExecution {
         out.push(Self::ev(&o.view, ts, ExecKind::Ack));
     }
 
+    /// Sends a cancel unless one is already on its way.
+    fn request_cancel(&mut self, seq: u64, now: DateTime<Utc>) {
+        let at = now + self.cancel_delay(&self.orders[&seq].view.req.instrument.venue);
+        self.orders.get_mut(&seq).expect("order exists").cancel_at.get_or_insert(at);
+    }
+
     /// Cancels the unfilled rest of a taker order, if any.
     fn close_unfilled(&mut self, seq: u64, ts: DateTime<Utc>, reason: &str, out: &mut Vec<ExecEvent>) {
         if !self.orders[&seq].view.status.is_terminal() {
@@ -415,13 +536,13 @@ impl PaperExecution {
 
     fn on_book(&mut self, id: &InstrumentId) {
         let Some(m) = self.markets.get(id) else { return };
-        let (bids, asks) = (m.bids.clone(), m.asks.clone());
-        for o in self.orders.values_mut() {
+        for seq in &self.open {
+            let o = self.orders.get_mut(seq).expect("open order exists");
             if o.view.req.instrument != *id || !matches!(o.view.status, OrderStatus::Open | OrderStatus::PartiallyFilled) {
                 continue;
             }
             let (OrderKind::Limit { price }, Some(ahead)) = (o.view.req.kind, o.view.queue_ahead) else { continue };
-            let book = if o.view.req.side == Side::Buy { &bids } else { &asks };
+            let book = m.side(o.view.req.side);
             let shown = book.iter().find(|l| l.price == price).map(|l| l.size);
             let better_than_best = book.first().is_none_or(|b| at_or_better(o.view.req.side, price, b.price) && b.price != price);
             let new_ahead = match shown {
@@ -436,10 +557,9 @@ impl PaperExecution {
     fn on_trade(&mut self, id: &InstrumentId, price: Decimal, qty: Decimal, aggressor: Side, ts: DateTime<Utc>) -> Vec<ExecEvent> {
         let mut out = Vec::new();
         let seqs: Vec<u64> = self
-            .orders
-            .iter()
+            .open_iter()
             .filter(|(_, o)| o.view.req.instrument == *id && matches!(o.view.status, OrderStatus::Open | OrderStatus::PartiallyFilled))
-            .map(|(s, _)| *s)
+            .map(|(s, _)| s)
             .collect();
         let mut print_left = qty;
         for seq in seqs {
@@ -488,15 +608,14 @@ impl PaperExecution {
     /// Cancels reduce-only orders left with nothing to reduce.
     fn sweep_reduce_only(&mut self, id: &InstrumentId, ts: DateTime<Utc>) -> Vec<ExecEvent> {
         let stale: Vec<u64> = self
-            .orders
-            .iter()
+            .open_iter()
             .filter(|(_, o)| {
                 o.view.req.instrument == *id
                     && o.view.req.reduce_only
                     && matches!(o.view.status, OrderStatus::Open | OrderStatus::PartiallyFilled)
                     && self.reduce_capacity(id, o.view.req.side).is_zero()
             })
-            .map(|(s, _)| *s)
+            .map(|(s, _)| s)
             .collect();
         stale
             .into_iter()
@@ -504,13 +623,17 @@ impl PaperExecution {
             .collect()
     }
 
+    /// Orders that are not terminal, in submission order.
+    fn open_iter(&self) -> impl Iterator<Item = (u64, &Order)> {
+        self.open.iter().map(|s| (*s, &self.orders[s]))
+    }
+
+    /// Forgets the oldest terminal orders above the retention limit.
     fn prune(&mut self) {
-        let terminal: Vec<u64> = self.orders.iter().filter(|(_, o)| o.view.status.is_terminal()).map(|(s, _)| *s).collect();
-        if terminal.len() > self.cfg.retain_terminal {
-            for s in &terminal[..terminal.len() - self.cfg.retain_terminal] {
-                if let Some(o) = self.orders.remove(s) {
-                    self.by_client.remove(&o.view.req.client_id);
-                }
+        while self.closed.len() > self.cfg.retain_terminal {
+            let Some(seq) = self.closed.pop_first() else { return };
+            if let Some(o) = self.orders.remove(&seq) {
+                self.by_client.remove(&o.view.req.client_id);
             }
         }
     }
@@ -534,7 +657,9 @@ impl Execution for PaperExecution {
             updated_at: now,
         };
         self.by_client.insert(view.req.client_id.clone(), seq);
-        self.orders.insert(seq, Order { view, activate_at: Some(now + self.cfg.order_latency), cancel_at: None, notional: Decimal::ZERO });
+        let activate_at = Some(now + self.order_delay(&view.req.instrument.venue));
+        self.orders.insert(seq, Order { view, activate_at, cancel_at: None, at_venue: false, notional: Decimal::ZERO });
+        self.open.insert(seq);
         if let Err(reason) = check {
             self.orders.get_mut(&seq).expect("inserted").activate_at = None;
             return vec![self.finish(seq, OrderStatus::Rejected, now, ExecKind::Reject { reason })];
@@ -548,22 +673,18 @@ impl Execution for PaperExecution {
 
     fn cancel(&mut self, client_id: &str, now: DateTime<Utc>) -> Vec<ExecEvent> {
         let Some(&seq) = self.by_client.get(client_id) else { return Vec::new() };
-        let o = self.orders.get_mut(&seq).expect("indexed");
-        if o.view.status.is_terminal() {
+        if !self.open.contains(&seq) {
             return Vec::new();
         }
-        if o.cancel_at.is_none() {
-            o.cancel_at = Some(now + self.cfg.cancel_latency);
-        }
+        self.request_cancel(seq, now);
         self.advance(now)
     }
 
     fn cancel_all(&mut self, instrument: Option<&InstrumentId>, now: DateTime<Utc>) -> Vec<ExecEvent> {
-        let at = now + self.cfg.cancel_latency;
-        for o in self.orders.values_mut() {
-            if !o.view.status.is_terminal() && instrument.is_none_or(|i| *i == o.view.req.instrument) && o.cancel_at.is_none() {
-                o.cancel_at = Some(at);
-            }
+        let seqs: Vec<u64> =
+            self.open_iter().filter(|(_, o)| instrument.is_none_or(|i| *i == o.view.req.instrument)).map(|(s, _)| s).collect();
+        for seq in seqs {
+            self.request_cancel(seq, now);
         }
         self.advance(now)
     }
@@ -600,31 +721,29 @@ impl Execution for PaperExecution {
 
     fn advance(&mut self, now: DateTime<Utc>) -> Vec<ExecEvent> {
         let mut out = Vec::new();
-        let due: Vec<u64> = self
-            .orders
-            .iter()
-            .filter(|(_, o)| o.activate_at.is_some_and(|t| t <= now) || o.cancel_at.is_some_and(|t| t <= now))
-            .map(|(s, _)| *s)
+        // By time, then submission order. Both timers of one order may be due.
+        let mut due: Vec<(DateTime<Utc>, u64)> = self
+            .open_iter()
+            .flat_map(|(seq, o)| o.activate_at.into_iter().chain(o.cancel_at).map(move |at| (at, seq)))
+            .filter(|(at, _)| *at <= now)
             .collect();
-        for seq in due {
-            let (act, can) = (self.orders[&seq].activate_at, self.orders[&seq].cancel_at);
-            if let Some(a) = act.filter(|a| *a <= now && can.is_none_or(|c| *a < c)) {
-                self.activate(seq, a, &mut out);
+        due.sort_unstable();
+        for (at, seq) in due {
+            if !self.open.contains(&seq) {
+                continue;
             }
-            if let Some(c) = can.filter(|c| *c <= now) {
-                let o = self.orders.get_mut(&seq).expect("order exists");
-                o.cancel_at = None;
-                o.activate_at = None;
-                if !o.view.status.is_terminal() {
-                    out.push(self.finish(seq, OrderStatus::Cancelled, c, ExecKind::Cancelled { reason: "cancelled".into() }));
-                }
+            // At the same time the cancel wins: the order never rests.
+            if self.orders[&seq].cancel_at.is_some_and(|c| c <= at) {
+                out.push(self.finish(seq, OrderStatus::Cancelled, at, ExecKind::Cancelled { reason: "cancelled".into() }));
+            } else {
+                self.activate(seq, at, &mut out);
             }
         }
         out
     }
 
     fn open_orders(&self) -> Vec<OrderView> {
-        self.orders.values().filter(|o| !o.view.status.is_terminal()).map(|o| o.view.clone()).collect()
+        self.open_iter().map(|(_, o)| o.view.clone()).collect()
     }
 
     fn order(&self, client_id: &str) -> Option<OrderView> {
