@@ -9,6 +9,13 @@
 //! reconnect) waits for the chunk of its arrival and is dropped if it comes
 //! after the window. At equal times: books, then prints, then regimes, each in
 //! the order of the query.
+//!
+//! The host clock ran behind the exchange for a part of the recording, so a
+//! print can be received "before" its own `ts` and come with a chunk that starts
+//! later. The `backtest` hands it over at once, at the simulated time it has
+//! reached; here [`MdRow::at`] is raised to that time, so it never goes back. Only
+//! rows next to a chunk boundary are affected: parity needs its chunk
+//! ([`BACKTEST_CHUNK_MINS`]).
 
 use std::str::FromStr;
 
@@ -21,6 +28,9 @@ use sqlx::{PgConnection, Row as _};
 
 use super::source_pf::Timed;
 use crate::platform::connectors::legacy_spot::venue_name;
+
+/// Default `--chunk-mins` of the `backtest`.
+pub const BACKTEST_CHUNK_MINS: i64 = 30;
 
 /// Where the recording is read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +133,14 @@ fn release(carry: &mut Vec<MdRow>, loaded: Vec<MdRow>, until: DateTime<Utc>) -> 
     all
 }
 
+/// Raises every arrival to the time already reached (see the module docs).
+fn never_back(rows: &mut [MdRow], reached: &mut DateTime<Utc>) {
+    for r in rows {
+        *reached = r.at.max(*reached);
+        r.at = *reached;
+    }
+}
+
 /// Chunked loader of `[start, end)` of one trading symbol.
 #[derive(Debug)]
 pub struct MdSource {
@@ -137,6 +155,8 @@ pub struct MdSource {
     end: DateTime<Utc>,
     chunk: Duration,
     carry: Vec<MdRow>,
+    /// Latest arrival handed over.
+    reached: DateTime<Utc>,
 }
 
 impl MdSource {
@@ -154,7 +174,18 @@ impl MdSource {
         chunk: Duration,
     ) -> Self {
         let chunk = chunk.max(Duration::seconds(1));
-        Self { conn, schema, symbol: symbol.to_string(), instruments, regimes, next: start, end, chunk, carry: Vec::new() }
+        Self {
+            conn,
+            schema,
+            symbol: symbol.to_string(),
+            instruments,
+            regimes,
+            next: start,
+            end,
+            chunk,
+            carry: Vec::new(),
+            reached: start,
+        }
     }
 
     /// Next rows in order of arrival (may be empty); `None` after the window.
@@ -168,7 +199,9 @@ impl MdSource {
         let until = (self.next + self.chunk).min(self.end);
         let loaded = self.load(self.next, until).await?;
         self.next = until;
-        Ok(Some(release(&mut self.carry, loaded, until)))
+        let mut rows = release(&mut self.carry, loaded, until);
+        never_back(&mut rows, &mut self.reached);
+        Ok(Some(rows))
     }
 
     /// Rows with `ts` in `[from, to)`: books, then prints, then regimes.
@@ -273,6 +306,20 @@ mod tests {
     }
 
     #[test]
+    fn should_hand_over_a_print_received_before_its_chunk_at_the_time_reached() {
+        let id = &ids()[0];
+        let mut reached = t(0);
+        let mut first = vec![book_row(id, t(28), vec![], vec![])];
+        never_back(&mut first, &mut reached);
+        // Chunk [30, 60), host 20 behind the exchange.
+        let mut next = release(&mut Vec::new(), vec![book_row(id, t(31), vec![], vec![]), trade_row(id, t(30), t(10), print("a"))], t(60));
+        never_back(&mut next, &mut reached);
+        assert_eq!(times(&next), [t(28), t(31)]);
+        let event = next.remove(0).into_timed().unwrap().event;
+        assert_eq!((event.ts_exchange, event.ts_local), (t(30), t(10)), "the recorded times stay");
+    }
+
+    #[test]
     fn should_keep_the_query_order_at_equal_times() {
         let id = &ids()[0];
         let regime = MdRow { at: t(5), item: Item::Regime { regime: Regime::Ranging, confidence: 1.0 } };
@@ -305,22 +352,27 @@ mod tests {
             .collect();
         let conn = connect_read_only(&env("MD_URL")).await.unwrap();
         let window = (ts("MD_FROM"), ts("MD_TO"));
-        let mut src = MdSource::new(conn, env("MD_SCHEMA").parse().unwrap(), &symbol, ids, true, window, Duration::minutes(30));
+        let mut src = MdSource::new(conn, env("MD_SCHEMA").parse().unwrap(), &symbol, ids, true, window, Duration::minutes(BACKTEST_CHUNK_MINS));
         let (mut books, mut trades, mut regimes) = (0u64, 0u64, 0u64);
         let mut last = DateTime::<Utc>::MIN_UTC;
+        let (mut raised, mut behind) = (0u64, Duration::zero());
         while let Some(rows) = src.next_chunk().await.unwrap() {
             for r in rows {
                 assert!(r.at >= last, "out of order");
                 last = r.at;
                 match r.item {
-                    Item::Market(e) => match e.payload {
-                        MdPayload::Book(_) => books += 1,
-                        _ => trades += 1,
-                    },
+                    Item::Market(e) => {
+                        raised += u64::from(r.at > e.ts_local);
+                        behind = behind.max(e.ts_exchange - e.ts_local);
+                        match e.payload {
+                            MdPayload::Book(_) => books += 1,
+                            _ => trades += 1,
+                        }
+                    }
                     Item::Regime { .. } => regimes += 1,
                 }
             }
         }
-        println!("books {books} trades {trades} regimes {regimes}");
+        println!("books {books} trades {trades} regimes {regimes} | raised {raised}, host behind by up to {} ms", behind.num_milliseconds());
     }
 }

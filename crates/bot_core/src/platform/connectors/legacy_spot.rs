@@ -2,7 +2,7 @@
 //! the `bot` ([`crate::market_data`]) run unchanged on a private [`Bus`] per
 //! instrument, and their books and prints become [`MdEvent`]s of
 //! `binance_spot`, `coinbase_spot` and `kraken_spot`. Instrument metadata and
-//! the server time come from public REST. No keys, no order entry.
+//! the server time come from public endpoints. No keys, no order entry.
 //!
 //! The feeds reconnect on their own and do not say so. A [`StreamGap`] is
 //! therefore derived from what they publish: the book sequence going back
@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures_util::{SinkExt, StreamExt};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use shared_core::market::{
@@ -25,6 +26,7 @@ use shared_core::market::{
 use shared_core::types::{BotError, Orderbook, Trade, Venue};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc};
+use tokio_tungstenite::tungstenite::Message;
 use tracing::warn;
 
 use super::gate::spot_symbols;
@@ -42,6 +44,7 @@ const SUPPORTED: [Stream; 3] = [Stream::Book, Stream::Bbo, Stream::Trades];
 const BINANCE_REST: &str = "https://api.binance.com/api/v3";
 const COINBASE_REST: &str = "https://api.coinbase.com/api/v3/brokerage";
 const KRAKEN_REST: &str = "https://api.kraken.com/0/public";
+const KRAKEN_WS: &str = "wss://ws.kraken.com/v2";
 
 /// Binance publishes a book every 100 ms on a liquid pair, and its reconnect
 /// (backoff, connect, REST snapshot) takes longer than this.
@@ -91,7 +94,10 @@ impl TimeSource for Inner {
         let url = match self.spot {
             Venue::Binance => format!("{BINANCE_REST}/time"),
             Venue::Coinbase => format!("{COINBASE_REST}/time"),
-            Venue::Kraken => format!("{KRAKEN_REST}/Time"),
+            Venue::Kraken => {
+                let time = tokio::time::timeout(self.cfg.http_timeout, kraken_time()).await;
+                return time.unwrap_or_else(|_| Err("ping timed out".into())).map_err(|e| venue_err(&self.venue, e));
+            }
         };
         let v: serde_json::Value = get_json(&self.http, &self.venue, &url).await?;
         parse_time(self.spot, &v).ok_or_else(|| venue_err(&self.venue, "bad server time"))
@@ -284,12 +290,30 @@ impl Relay {
 
 // ---------- REST metadata ----------
 
-/// Kraken reports whole seconds: the middle of the second is taken.
+/// Kraken's REST time has whole seconds, too coarse for a clock offset; the
+/// answer to a WS ping has microseconds. [`measure_clock`] takes the result as
+/// the time in the middle of the call, so the connecting part is taken off.
+async fn kraken_time() -> Result<DateTime<Utc>, String> {
+    let started = Utc::now();
+    let (mut ws, _) = tokio_tungstenite::connect_async(KRAKEN_WS).await.map_err(|e| format!("connect: {e}"))?;
+    let connecting = Utc::now() - started;
+    ws.send(Message::Text(r#"{"method":"ping"}"#.into())).await.map_err(|e| format!("ping: {e}"))?;
+    while let Some(msg) = ws.next().await {
+        let Message::Text(text) = msg.map_err(|e| format!("read: {e}"))? else { continue };
+        // The connection opens with a status message.
+        let time = serde_json::from_str(&text).ok().and_then(|v| parse_time(Venue::Kraken, &v));
+        if let Some(time) = time {
+            return Ok(time - connecting / 2);
+        }
+    }
+    Err("closed before the pong".into())
+}
+
 fn parse_time(venue: Venue, v: &serde_json::Value) -> Option<DateTime<Utc>> {
     let ms = match venue {
         Venue::Binance => v.get("serverTime")?.as_i64()?,
         Venue::Coinbase => v.get("epochMillis")?.as_str()?.parse().ok()?,
-        Venue::Kraken => v.get("result")?.get("unixtime")?.as_i64()?.checked_mul(1000)?.checked_add(500)?,
+        Venue::Kraken => return v.get("time_in")?.as_str()?.parse().ok(),
     };
     DateTime::from_timestamp_millis(ms)
 }
@@ -301,7 +325,7 @@ fn parse_instruments(venue: Venue, id: &VenueId, v: serde_json::Value) -> Result
         Venue::Coinbase => serde_json::from_value::<CoinbaseProducts>(v).map_err(bad)?.products.into_iter().filter_map(coinbase_row).collect(),
         Venue::Kraken => {
             let pairs = serde_json::from_value::<KrakenPairs>(v).map_err(bad)?;
-            pairs.result.into_values().filter_map(kraken_row).collect::<Vec<Row>>()
+            pairs.result.values().filter_map(kraken_row).collect::<Vec<Row>>()
         }
     };
     Ok(rows.into_iter().filter_map(|r| r.into_instrument(id)).collect())
@@ -371,7 +395,7 @@ fn kraken_asset(name: &str) -> &str {
     }
 }
 
-fn kraken_row(p: KrakenPair) -> Option<Row> {
+fn kraken_row(p: &KrakenPair) -> Option<Row> {
     let (base, quote) = p.wsname.as_deref()?.split_once('/')?;
     let (base, quote) = (kraken_asset(base), kraken_asset(quote));
     Some(Row {
@@ -504,7 +528,10 @@ mod tests {
         let at = |v, raw: &str| parse_time(v, &serde_json::from_str(raw).unwrap()).unwrap().timestamp_millis();
         assert_eq!(at(Venue::Binance, r#"{"serverTime":1797111785879}"#), 1_797_111_785_879);
         assert_eq!(at(Venue::Coinbase, r#"{"epochMillis":"1797111787236"}"#), 1_797_111_787_236);
-        assert_eq!(at(Venue::Kraken, r#"{"result":{"unixtime":1797111787}}"#), 1_797_111_787_500);
+        let pong = r#"{"method":"pong","time_in":"2026-12-12T21:43:07.236123Z","time_out":"2026-12-12T21:43:07.236150Z"}"#;
+        assert_eq!(at(Venue::Kraken, pong), 1_797_111_787_236);
+        let status = serde_json::json!({ "channel": "status", "type": "update", "data": [] });
+        assert_eq!(parse_time(Venue::Kraken, &status), None);
     }
 
     /// The port must pay what `paper.fees` of `config.yaml` charges the `bot`.
@@ -607,7 +634,7 @@ mod tests {
         let first = rx.recv().await.unwrap();
         let second = rx.recv().await.unwrap();
         assert_eq!(kinds(&[first, second]), ["book", "gap book"]);
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        tokio::time::sleep(Duration::from_mins(1)).await;
         assert!(rx.try_recv().is_err(), "one gap per silence");
         drop(rx);
         pump.await.unwrap();
@@ -625,10 +652,10 @@ mod tests {
     #[tokio::test]
     #[ignore = "live network"]
     async fn live_smoke() {
-        for (venue, symbol) in [(Venue::Binance, "ETHUSDT"), (Venue::Coinbase, "ETH-USDT"), (Venue::Kraken, "ETH/USDT")] {
+        // USD on Coinbase and Kraken: their USDT pairs can go a minute without a print.
+        for (venue, symbol) in [(Venue::Binance, "ETHUSDT"), (Venue::Coinbase, "BTC-USD"), (Venue::Kraken, "BTC/USD")] {
             let md = LegacySpot::new(venue, ConnectorConfig::default()).unwrap();
-            // Kraken and Coinbase ETH/USDT are thin: the side is printed, not asserted.
-            super::super::smoke::run(&md, &[symbol], 30, venue == Venue::Binance).await;
+            super::super::smoke::run(&md, &[symbol], 60, true).await;
         }
     }
 }
