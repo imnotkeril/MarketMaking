@@ -1067,7 +1067,7 @@ Owner questions (nothing is blocked from starting; defaults apply until answered
   uses: skill:test-driven-development, stack:rust, stack:postgres, docs/platform/F1-V01.md
   check: `cargo test -p bot_core --test replay_determinism` (two replays of the fixture: identical digest and byte-identical
   `fills.csv`; shuffled equal-time input rows: same digest; a 60 s hole: no resting order and no fill across it)
-- [ ] F3-05 [P g2] · DB · Migration 023, idempotent, applied raw by the binary (pattern 018-022): `st_instances` (config, params hash,
+- [x] F3-05 [P g2] · DB · Migration 023, idempotent, applied raw by the binary (pattern 018-022): `st_instances` (config, params hash,
   lifecycle candidate | paper | retired, desired state, generation, kill state + reason), `st_snapshots` (latest strategy JSON),
   `st_events`, `st_equity` (1/min), `st_markouts`, `st_host` (global kill). Store: bump generation, batched write-ahead of one
   step's intents in one transaction, read / write of all tables; orders, fills, positions, risk days reuse `terminal::store`.
