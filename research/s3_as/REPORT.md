@@ -87,3 +87,17 @@ Dollars, ETH + BTC, marked to market (`tune.py as hon mtm`; the realised basis g
 - No config makes money under honest fills; fees dominate, and quoting less beats quoting better. With every config
   losing, a dollar objective also rewards simply trading less, so it does not prove linear_skew is the better model.
 - No live A/B proposed. The model stays in the code behind `quoting.model: as`, default off.
+
+## Correction after the S3 review (2026-12-12, docs/review/s3-review.md)
+
+The numbers above are weaker than they look; "not adopted" stands, because it keeps the default.
+
+- **Halted runs (S3R-01).** The -$300 daily-loss kill stopped quoting in 19 of 48 base runs and 27 of 48 as_g005 runs
+  (honest). Dollar totals are capped by that limit, above all on the hold-out, and the bps of halted windows (d23b: +12.1)
+  compare different hours. Open inventory is not marked after the halt.
+- **Replicate noise (S3R-02).** The honest backtest is not deterministic. The same base config gave -14.14 bps (ETH) in the
+  S3-B03 sweep and -15.56 here: 1.4 bps, as large as the AS gains.
+- **Latency and queue (S3R-03, S3R-04).** Simulated latency adds up per command, which penalises requoting; orders outside
+  the recorded book are treated as first in the queue.
+- **Model variant (S3R-13).** One fill is 0.1 of the position limit, not 1, so the volatility part of the spread is about
+  10x too large relative to the skew. This is a verdict on this variant, not on Avellaneda-Stoikov in general.

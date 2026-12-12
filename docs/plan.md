@@ -420,10 +420,30 @@ A/B rule for this sprint (from the S2 lesson): judge a variant against the A/A c
   owner: quant-research (fit) + backend-dev · model: sonnet · depends: S3-B01
   owns: crates/bot_core/src/quoting/**, crates/bot_core/src/config.rs, config/config.yaml, research/s3_as/**
   check: unit tests for the reservation price and half-spread; backtest on all days vs the best wave-A config; live A/B vs A/A only if the backtest wins.
-- [ ] S3-B04 · QUANT · Parameter tuning (F-14). Grid or Bayesian search over base spread, max skew, size, requote threshold, quote life and the wave-A knobs. Objective: queue-aware net P&L with a drawdown penalty. Walk-forward folds plus a hold-out day; report the deflated Sharpe for the number of trials.
+- [ ] S3-B04 · (2026-12-12: first grid stopped at 315/1536 runs and discarded, see S3-F1..F4; rerun after them, >= 3 replicates per cell unless S3-F1 makes runs identical) · QUANT · Parameter tuning (F-14). Grid or Bayesian search over base spread, max skew, size, requote threshold, quote life and the wave-A knobs. Objective: queue-aware net P&L with a drawdown penalty. Walk-forward folds plus a hold-out day; report the deflated Sharpe for the number of trials.
   owner: quant-research · model: sonnet · depends: S3-B02, S3-B03
   owns: research/s3_tuning/**
   check: REPORT.md with the chosen params, hold-out result and deflated Sharpe; the chosen set A/B'd live vs A/A >= 6 h before it becomes the default.
+
+### Wave F - fixes from the S3 review (docs/review/s3-review.md; before S3-B04 is rerun)
+- [ ] S3-F1 · BE · S3R-02 deterministic backtest: router on the injected clock, `biased` selects or a seeded RNG in the replay.
+  owner: backend-dev · model: opus · owns: crates/bot_core/src/{routing/router.rs,quoting/engine.rs,bin/backtest.rs}
+  check: test "two honest replays give identical fills"; the 2026-11-26 03-05Z ETH run twice = same fills.csv (without fill_id)
+- [ ] S3-F2 · BE · S3R-01 + S3R-12: backtest-only switch so the daily-loss limit does not end a replay; `halted_at` always in
+  summary + CSV; orders cancelled on a kill; inventory marked at window end. Live risk behaviour unchanged.
+  owner: backend-dev · model: sonnet · depends: S3-F1 · owns: crates/bot_core/src/bin/backtest.rs
+  check: a run that loses more than $300 keeps quoting with the switch and reports `halted_at` without it
+- [ ] S3-F3 · BE · S3R-03 + S3R-04 + S3R-07: latency charged once and venues independent; unknown queue depth is its own state;
+  duplicate and old prints dropped; pull budget S3R-05 / S3R-06.
+  owner: backend-dev · model: opus · depends: S3-F1 · owns: crates/shared_core/src/venues/paper.rs,
+  crates/bot_core/src/{routing/router.rs,quoting/engine.rs,market_data/coinbase.rs}
+  check: reviewer probes as tests (80 + 80 ms: both old quotes gone and both new resting by ~160 ms; order below the shown book
+  is not filled at-price while its queue is unknown; a repeated trade id fills nothing)
+- [ ] S3-F4 · QUANT · S3R-08..11, 14: tune.py / grid_agg.py (sort by arrival, report dropped and halted runs, net bps and paired
+  statistics, hold-out = days after 2026-12-07 shown for the chosen config only); rerun the honest baseline, correct the claims
+  in research/s3_backtest/REPORT.md and research/s4_honest_paper/REPORT.md.
+  owner: quant-research · model: sonnet · depends: S3-F2, S3-F3 · owns: research/{s3_tuning,s3_backtest,s4_honest_paper}/**
+  check: replicate sd printed next to every delta; corrected reports
 
 ### Wave R
 - [ ] S3-R · REVIEW · Sprint S3 review (reviewer opus). Check adversarially:
@@ -972,12 +992,13 @@ Owner questions (nothing is blocked from starting; defaults apply until answered
   windows of `research/s3_backtest/windows.txt` (each from 60 min before `from`, both symbols) into plain tables in schema
   `golden` (no hypertable, no retention), measuring size first; `backtest` reads them through `search_path` in `--db-url`, no
   code change. Record the L1 baseline from the current `develop` commit: normalised hash of `fills.csv` (without `fill_id`) per run.
-  **Deadline 2026-12-22.** Start after the S3-B04 sweep has ended.
+  **Deadline 2026-12-22.** The data freeze can start now (the S3-B04 sweep was stopped). The hash baseline needs S3-F1: the honest
+  backtest is not deterministic today (S3R-02), so L1 "identical fills" cannot be checked before it. Take it after S3-F3.
   owner: quant-research · model: sonnet · tier B · depends: F3-00, end of the S3-B04 sweep
   owns: research/f3_parity/{freeze.sql,freeze.sh,baseline.sh,baseline_hashes.txt,README.md}
   uses: stack:postgres, stack:docker-compose, research/s3_backtest/REPORT.md
   check: `bash research/f3_parity/baseline.sh verify` (row counts golden == source per window; a second run gives the same 16 hashes)
-- [ ] F3-02 [P g1] · BE · The contract. `trait Strategy { meta, subscriptions, on_start, on_event, on_stop, snapshot, restore }`,
+- [x] F3-02 [P g1] · BE · The contract. `trait Strategy { meta, subscriptions, on_start, on_event, on_stop, snapshot, restore }`,
   sync. `Event` = Market(MdEvent) | Exec(ExecEvent) | Refused{client_id, reason} | Timer(id) | Stale / Fresh(instrument) |
   Locked / Unlocked. `Ctx`: `now()`, book / mark / position / open orders / equity / instrument metadata, `submit` (returns the
   deterministic client id), `cancel`, `cancel_all`, `set_timer`, `metric`, `log`; no I/O, no wall clock. `StrategyMeta` (name,

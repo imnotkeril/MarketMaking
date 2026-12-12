@@ -9,4 +9,6 @@ pub mod exec;
 pub mod fees;
 pub mod indicators;
 pub mod recorder;
+pub mod runtime;
+pub mod strategies;
 pub mod terminal;
