@@ -64,6 +64,9 @@ a 7.5 bps maker fee on Binance. Current recordings cannot answer it either: the 
 | L0-4 | Record raw `bookTicker` and trades for BTC/ETH spot with receive time, at least 3 days | no gaps; disk use per day noted |
 | L0-5 | Correct paper latencies for Japan (D2) as a named profile; keep the EU profile so parity hashes stay valid | `research/f3_parity/baseline.sh verify` still OK |
 
+**Owner, 2026-12-12: G-A is not a kill switch.** Speed work stays in the plan whatever the result; a test covers only its own
+conditions. G-A is now a map of where speed pays, rerun when conditions change (plan.md QUEUE, LAT-05). The text below is the old rule.
+
 **Gate G-A (go / no-go).** Replay the L0-4 data at 250, 50, 10, 5 and 2 ms total latency. Plot net bps per fill and 5 s markout against latency.
 Go on for profit only if 250 -> 10 ms improves net by more than 0.3 bps on both symbols. Otherwise Stage 1 is a learning project and
 Stages 2-3 are not worth paying for.

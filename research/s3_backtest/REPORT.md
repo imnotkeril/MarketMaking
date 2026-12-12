@@ -67,6 +67,16 @@ Known systematic gaps (both from the recording, not the engine):
   The router's own book staleness and alert throttling still read the wall clock (router.rs is not on the
   clock). In a replay its books always look fresh. The engine pauses stale venues on the simulated clock first.
 
+# Correction (S3-F4, 2026-12-12): read [RECHECK.md](RECHECK.md) first
+
+- Parity above was measured on the optimistic paper. That part stands, apart from its "Deterministic" line: the honest profile
+  became deterministic only with S3-F1.
+- The honest half of the wave-A section below is **void**: runs halted at -$300, replays were not repeatable and latency added up.
+  On the corrected backtest, vs base (sd over warmups), ETH / BTC: e01 +0.28 (0.01) / +0.42 (0.03), e02 +2.32 (0.04) / +3.26 (0.07),
+  e03 +0.74 (0.03) / +1.00 (0.10), all +2.68 (0.05) / +3.56 (0.06).
+- "None is adopted, every variant is worse on Binance" is wrong. On Binance e02 is +0.18 / +0.24 and `all` +0.19 / +0.22 bps; the
+  large totals come from fewer Coinbase / Kraken fills. Adoption is decided in S3-B04, whose grid contains the pull.
+
 # S3-B03 wave A in the backtest (2026-12-12)
 
 Run: `wave_a_sweep.sh run 8` (540 runs: 5 configs x 2 paper profiles x 9 windows x ETH/BTC x warmups 15/30/45),

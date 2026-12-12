@@ -1,5 +1,36 @@
 # MM Bot — Build Plan (MVP / Paper Trading)
 
+## QUEUE (2026-12-12) - the only task order; read this first
+One task in progress at a time, top to bottom. Only data recording and replays may run in the background. The task text, `owns` and
+checks stay in the phase sections below; their own "Order" lines are superseded by this table. A new idea gets a row here, never
+a side branch. If a row conflicts with a `depends:` in a task, the dependency wins: fix the row and say so in STATE.
+
+| # | Step | Tasks, in order |
+|---|---|---|
+| 1 | Close the S3 recheck | S3-F4 |
+| 2 | Parameter tuning on the running grid, then the hold-out | S3-B04 |
+| 3 | One separate recorder for Binance spot: `bookTicker`, trades, deep book. Own process, no bot restart | LAT-02 + BIG-01 |
+| 4 | Real latencies from Japan; repeat the S3-B04 finalists with them; S3 review | LAT-04, S3-R |
+| 5 | Runtime: replay host, storage, live host | F3-04, F3-05, F3-06, F3-V01 |
+| 6 | Risk, fees, failures, restore, stats; account size and fee tiers | F3-07, F3-08, F3-09, F3-10, F3-11, F3-12, F3-V02, BIG-02 |
+| 7 | Port the current `mm`, parity with the old bot | F3-13, F3-14, F3-15, F3-16, F3-17, F3-V03, LAT-03 |
+| 8 | Latency map: which conditions make speed pay | LAT-05 |
+| 9 | Fast path | F3-28, F3-29, F3-30, F3-31 |
+| 10 | Large account: own impact, `mm_pro` (on the fast path), latency map again on `mm_pro`, verdict | BIG-03, BIG-04, LAT-05 rerun, BIG-05 |
+| 11 | Dashboard pages | F3-22, F3-23, F3-24 |
+| 12 | Grid, CVD divergence, pairs | F3-18, F3-19, F3-20, F3-21 |
+| 13 | Review, fixes, 24 h exit run, docs | F3-25, F3-26, F3-V04, F3-27 |
+| 14 | Order client without enabling trading, Tokyo server, tuning | LAT-06, LAT-07, LAT-08, LAT-09 |
+
+**Speed is never dropped (owner, 2026-12-12).** A test that shows no gain only covers the conditions it tested. LAT-05 therefore
+reports where speed pays and where it does not, and is run again when strategy, fees, venue or order size change. It decides the
+order of work, not whether the work exists. Money steps (server, keys) still need the owner's yes each time.
+
+Waiting for the owner, blocks nothing: LAT-01 (sync the Windows clock), Q1 (risk limits, before F3-V04), Q2 (ETH bot, before F3-V03),
+Q3 (old containers), F-01 Telegram, SEC-1, push and PR of S3, AWS account, test keys.
+Old unchecked lines in STATE (H-D1 / H-P1 / H-G1, "owner picks direction", F2-V02 leftovers): triaged in step 4 with S3-R, each
+gets a row here or a line under "Not doing".
+
 > Dependency-ordered, layer-tagged task breakdown for orchestrator dispatch.
 > Layers: **[INFRA] [DB] [BACKEND] [FRONTEND] [TEST] [DOCS]**.
 > Each task: `id · [LAYER] · what · depends-on · acceptance`. Priority: **P0** = MVP-critical,
@@ -439,7 +470,7 @@ A/B rule for this sprint (from the S2 lesson): judge a variant against the A/A c
   crates/bot_core/src/{routing/router.rs,quoting/engine.rs,market_data/coinbase.rs}
   check: reviewer probes as tests (80 + 80 ms: both old quotes gone and both new resting by ~160 ms; order below the shown book
   is not filled at-price while its queue is unknown; a repeated trade id fills nothing)
-- [ ] S3-F4 · QUANT · S3R-08..11, 14: tune.py / grid_agg.py (sort by arrival, report dropped and halted runs, net bps and paired
+- [x] S3-F4 · QUANT · S3R-08..11, 14: tune.py / grid_agg.py (sort by arrival, report dropped and halted runs, net bps and paired
   statistics, hold-out = days after 2026-12-07 shown for the chosen config only); rerun the honest baseline, correct the claims
   in research/s3_backtest/REPORT.md and research/s4_honest_paper/REPORT.md.
   owner: quant-research · model: sonnet · depends: S3-F2, S3-F3 · owns: research/{s3_tuning,s3_backtest,s4_honest_paper}/**
@@ -1256,7 +1287,7 @@ test "same fixture twice = same digest" and test "truncating the future does not
 
 ### Slice G - fast path in paper (stage 1 of docs/LATENCY_PLAN.md; after V03, does not block the phase exit)
 Starts only after MM parity is proven: the ported `mm` keeps its 500 ms timer and 100 ms book, the fast path is a separate
-instance. Paper only, no keys: the real order client is LAT-06. If gate LAT-05 fails, the owner decides whether to do it as skill work.
+instance. Paper only, no keys: the real order client is LAT-06. Built whatever LAT-05 shows (owner, 2026-12-12).
 - [ ] F3-28 · BE · Binance spot `bookTicker` as a fast `Bbo` stream next to the depth book, ordered by update id so an older depth
   batch never overwrites a newer touch. Other plugins see no change unless they subscribe.
   owner: backend-dev · model: sonnet · tier A · depends: F3-V03, LAT-05
@@ -1341,8 +1372,8 @@ market and needs depth, queue and hedge logic. Known before we start: F1-08 foun
 plain touch quoting (research/f1_fee_matrix/REPORT.md), and the current `mm` loses ~1-2 bps per fill before fees, so a rebate
 alone (0.2-1 bps, docs/platform/FEES.md) does not fix it. Paper only. Every report shows the chosen tier AND the retail tier.
 - [ ] BIG-01 · BE · Deep book recording, first because it cannot be recorded afterwards. Today `md_book` keeps 20 levels, while
-  ~90 % of our Binance orders rest deeper (S3-F3). Raise `recorder.depth` to 100 (already the allowed maximum; the Binance feed
-  publishes 200), measure rows/day, size/day after compression, dropped rows and bps covered per venue and pair. If 100 levels
+  ~90 % of our Binance orders rest deeper (S3-F3). Superseded 2026-12-12: done inside the separate LAT-02 recorder, so
+  `bot` and `bot-btc` are NOT restarted. Original text: raise `recorder.depth` to 100 (the Binance feed publishes 200), measure rows/day, size/day after compression, dropped rows and bps covered per venue and pair. If 100 levels
   cover < 15 bps, add price-bucketed depth beyond them. Needs a restart of `bot` and `bot-btc`: only with the owner's yes, and
   after the S3 hold-out window h12 ends (2026-12-12 13:00Z).
   owner: backend-dev · model: sonnet · owns: config/config.yaml (recorder), crates/bot_core/src/persistence/recorder.rs
@@ -1372,7 +1403,7 @@ Order: BIG-01 now, next to S3 / F3. BIG-02 after F3-04, BIG-04 after F3-15, BIG-
 
 ## Phase LAT (2026-12-12) - latency: from hundreds of ms to single-digit ms on Binance (owner request)
 Why and all numbers: docs/LATENCY_PLAN.md. The owner's PC is ~4 ms (p50) from the Binance WebSocket API, while the bot waits 250 ms on
-average for its timer. Benefit for P&L is not shown (S3-E01 = noise), so LAT-05 is a gate. Stage 0 runs next to S3 / F3 and touches no
+average for its timer. Benefit for P&L is not shown (S3-E01 = noise), so LAT-05 maps where it pays. Stage 0 runs next to S3 / F3 and touches no
 file they own; stage 1 is F3 Slice G; stages 2-3 come after F3. Paper only; items marked OWNER need the owner's yes.
 
 ### Stage 0 - measure (now, in parallel)
@@ -1389,8 +1420,9 @@ file they own; stage 1 is F3 Slice G; stages 2-3 come after F3. Paper only; item
   override. The committed EU values stay, otherwise the parity hashes change.
   owner: quant-research · model: sonnet · owns: research/latency/profiles/**
   check: `bash research/f3_parity/baseline.sh verify` still OK; one window run with both profiles
-- [ ] LAT-05 · QUANT · **Gate**: replay LAT-02 data at 250 / 50 / 10 / 5 / 2 ms total latency; net bps per fill and 5 s markout vs latency.
-  Pass = 250 -> 10 ms gains more than 0.3 bps on both pairs. Fail = stages 2-3 are dropped, Slice G only as skill work.
+- [ ] LAT-05 · QUANT · **Latency map**: replay LAT-02 data at 250 / 50 / 10 / 5 / 2 ms total latency; net bps per fill and 5 s markout vs latency.
+  Split by volatility, spread, distance from the touch, order size and fee tier, not only the average. Mark = 250 -> 10 ms gains more
+  than 0.3 bps on both pairs; below it nothing is dropped, the report names the untested conditions. Rerun on `mm_pro` (QUEUE 10).
   owner: quant-research · model: opus · depends: LAT-02, LAT-04, F3-04, F3-15 · owns: research/latency/gate/**
   check: research/latency/gate/REPORT.md with replicate sd next to every delta and the verdict
 
@@ -1402,7 +1434,7 @@ file they own; stage 1 is F3 Slice G; stages 2-3 come after F3. Paper only; item
   owns: crates/shared_core/src/venues/live/binance*.rs
   check: mock-server tests: reconnect, lost ack, duplicate, 429, all replace outcomes; Spot Testnet run only after OWNER gives a test key
 - [ ] LAT-07 · OWNER+DEVOPS · AWS account with a billing alarm; one `t3.micro` per Tokyo zone for an hour, same probe as at home.
-  depends: LAT-05 passed, F3-31 · check: p50 / p99 per zone id; go only if p99 is at least 2x better than home; machines deleted
+  depends: LAT-05 report, F3-31 · check: p50 / p99 per zone id; go only if p99 is at least 2x better than home; machines deleted
 - [ ] LAT-08 · OWNER+DEVOPS · Trading process and journal alone on a server (from ~$80 a month), database and dashboard at home over a
   private tunnel, no public ports, kill switch without the dashboard.
   depends: LAT-07 = go · check: tunnel cut does not stop or slow it; clock error < 1 ms; 72 h paper soak next to home

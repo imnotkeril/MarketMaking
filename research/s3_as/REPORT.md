@@ -101,3 +101,6 @@ The numbers above are weaker than they look; "not adopted" stands, because it ke
   the recorded book are treated as first in the queue.
 - **Model variant (S3R-13).** One fill is 0.1 of the position limit, not 1, so the volatility part of the spread is about
   10x too large relative to the skew. This is a verdict on this variant, not on Avellaneda-Stoikov in general.
+- **Rerun (S3-F4, ../s3_backtest/RECHECK.md).** Corrected backtest, marked to market, ETH / BTC: as_g005 +0.76 (sd 0.02) / +1.04 (0.06)
+  bps vs base, 8 of 8 windows on both; as_g01 +0.37 / +0.66, 5 of 8. So the per-dollar gain of as_g005 is real in this data, but it
+  trades 1.4-1.6x the notional and loses more: -$805 / -$1,052 per 6 h vs -$627 / -$713. "Not adopted" stands for that reason.

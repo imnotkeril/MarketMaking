@@ -4,6 +4,30 @@ Date 2026-12-06. Paper only. Code: `crates/shared_core/src/venues/paper.rs` (que
 latency), `crates/bot_core/src/config.rs` (`paper.*`, env overrides), `config/config.yaml` (honest default).
 Grid: `sweep.sh run`, tables: `python agg.py` (full output in `backtest_tables.md`), dashboard: `python publish.py`.
 
+## Correction (S3-F4, 2026-12-12): read [../s3_backtest/RECHECK.md](../s3_backtest/RECHECK.md) first
+
+The backtest tables and points 1-5 under "What we learned" came from a venue model with three faults: latency added up per
+command, an unknown queue counted as empty, and runs stopped at the -$300 daily loss. Corrected, 8 windows x 3 warmups, marked
+to market, ETH / BTC (sd over warmups <= 0.1 bps):
+
+| config | net bps ETH | net bps BTC | vs honest ETH | vs honest BTC |
+|---|---:|---:|---:|---:|
+| honest | -12.16 | -13.02 | - | - |
+| honest, no fees | -1.45 | -1.15 | +10.71 | +11.87 |
+| honest, 10+10 ms | -12.04 | -12.85 | +0.12 | +0.17 |
+| honest, 150+150 ms | -12.64 | -13.55 | -0.48 | -0.53 |
+| optimistic | -1.69 | -1.47 | +10.47 | +11.55 |
+| optimistic + real fees | -12.04 | -12.37 | +0.12 | +0.65 |
+| optimistic + queue | -1.51 | -1.30 | +10.65 | +11.72 |
+| optimistic + latency | -1.85 | -1.50 | +10.32 | +11.52 |
+
+- Still true: fees are almost the whole loss, and the queue hardly matters for quotes far behind the touch (it cuts the number
+  of fills about 5x, not the result per dollar).
+- Corrected: the honest baseline is **-12.2 / -13.0 bps and -$627 / -$713 per 6 h**, not -16 / -15 and -$180..190.
+- Withdrawn: "latency halves the fill count and doubles edge and adverse selection" (point 3). That was the serial latency.
+- Withdrawn as evidence: "live confirms the backtest". Live ran on the same faulty paper venue and stopped at the same limits.
+- Latencies are for an EU host; from Japan Binance is a few ms (docs/LATENCY_PLAN.md D2). The 10+10 ms row shows how little that moves.
+
 ## What changed
 
 | part | optimistic (S2, `MM_PAPER_PROFILE=optimistic`) | honest (default now) |
