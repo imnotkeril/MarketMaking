@@ -179,7 +179,7 @@ impl Reach {
         match self {
             Self::Reachable(why) => format!("reachable: {why}"),
             Self::NotReachable(why) => format!("**not reachable**: {why}"),
-            Self::Unchecked(why) => format!("unchecked: {why}"),
+            Self::Unchecked(why) => format!("not fully checked: {why}"),
             Self::NoRates(why) => format!("no rates, run at retail: {why}"),
         }
     }
@@ -261,10 +261,11 @@ pub fn reach(rule: &TierRule, deposit: Decimal, traded: &Traded) -> Reach {
         }
     }
     if let Some(also) = &rule.also {
-        open.push(also.clone());
+        open.push(format!("needs {also}"));
     }
     if !open.is_empty() {
-        return Reach::Unchecked(open.join("; "));
+        met.extend(open);
+        return Reach::Unchecked(met.join("; "));
     }
     Reach::Reachable(if met.is_empty() { "no requirement".into() } else { met.join("; ") })
 }
@@ -680,7 +681,9 @@ mod tests {
         assert!(matches!(reach(&share, dec!(1), &whole(dec!(1000))), Reach::Reachable(_)));
         assert!(matches!(reach(&share, dec!(1), &whole(dec!(1001))), Reach::NotReachable(_)));
         let token = TierRule { also: Some("100 BNB held".into()), ..TierRule::default() };
-        assert!(matches!(reach(&token, dec!(1), &traded(dec!(1), dec!(1))), Reach::Unchecked(_)));
+        let token = TierRule { volume_usd: Some(dec!(30)), ..token };
+        let want = Reach::Unchecked("30d volume $30 >= $30; needs 100 BNB held".into());
+        assert_eq!(reach(&token, dec!(1), &traded(dec!(1), dec!(1))), want);
     }
 
     #[test]
