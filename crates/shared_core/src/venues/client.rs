@@ -61,6 +61,14 @@ pub trait VenueClient: Send + Sync {
     /// The venue this client represents.
     fn name(&self) -> Venue;
 
+    /// Commands may be sent without waiting for the previous answer: the venue
+    /// applies them in the order they were sent, and a `cancel_all` never
+    /// touches an order placed after it. `false` (the default) makes the router
+    /// wait for every answer.
+    fn pipelined(&self) -> bool {
+        false
+    }
+
     /// Rolling p50 of placement/cancel latency, in milliseconds
     /// (§5.5 — venue paused if this exceeds 200ms).
     fn latency_p50_ms(&self) -> f64;

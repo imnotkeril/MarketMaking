@@ -6,7 +6,7 @@
 //! Maintains an internal resting-order book and fills orders against the
 //! live trade tape per the fill model in SPEC §2.3.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -36,7 +36,9 @@ pub struct LatencyConfig {
     /// same delayed data the engine sees, so a decision made on data that is
     /// `market_data_ms` old reaches the venue `market_data_ms + placement_ms`
     /// after the event it reacted to. The client therefore adds it to every
-    /// placement and cancel delay: same arrival times as delaying the feed.
+    /// placement and cancel delay. That equals delaying the feed only because
+    /// the router does not wait between commands ([`VenueClient::pipelined`]):
+    /// all commands of one decision travel together (S3R-03).
     pub market_data_ms: u64,
 }
 
@@ -82,7 +84,9 @@ pub enum FillModel {
     /// at our price first eats the queue ahead, then us; a print through our
     /// price means the level is gone and fills us. A book update that shows
     /// less size at our level than our queue ahead moves us up (cancels
-    /// ahead). Post-only cross check on arrival.
+    /// ahead). A level deeper than the shown book has an unknown queue: no fill
+    /// at our price until it becomes visible, then we join its back (S3R-04).
+    /// Post-only cross check on arrival.
     Queue,
 }
 
@@ -137,8 +141,59 @@ struct RestingOrder {
     /// Placement order on this venue: the time priority among our orders.
     seq: u64,
     /// Displayed size still ahead of us at our price (queue model only;
-    /// always zero in the optimistic model).
-    queue_ahead: Decimal,
+    /// always zero in the optimistic model). `None` = unknown: our level is
+    /// deeper than the shown book.
+    queue_ahead: Option<Decimal>,
+}
+
+/// How many orders reached the book with an unknown queue (queue model).
+#[derive(Debug, Default)]
+pub struct QueueStats {
+    /// Orders that came to rest.
+    pub orders: AtomicU64,
+    /// Of those, orders whose level was deeper than the shown book.
+    pub unknown_depth: AtomicU64,
+}
+
+/// A print older than this on arrival is history (a re-send after a
+/// reconnect), not a trade our resting orders could have met.
+const MAX_PRINT_AGE_MS: i64 = 5_000;
+/// Remembered trade ids per venue (oldest evicted first).
+const SEEN_PRINTS_CAP: usize = 50_000;
+
+/// Keeps prints out of the matcher that cannot fill a resting order: ids
+/// already matched and prints that arrive late (S3R-07).
+#[derive(Debug, Default)]
+struct PrintFilter {
+    seen: HashSet<String>,
+    order: VecDeque<String>,
+    late: u64,
+}
+
+impl PrintFilter {
+    fn accepts(&mut self, trade: &Trade, now: chrono::DateTime<Utc>) -> bool {
+        if !trade.trade_id.is_empty() {
+            if !self.seen.insert(trade.trade_id.clone()) {
+                return false;
+            }
+            self.order.push_back(trade.trade_id.clone());
+            if self.order.len() > SEEN_PRINTS_CAP {
+                if let Some(old) = self.order.pop_front() {
+                    self.seen.remove(&old);
+                }
+            }
+        }
+        let age_ms = (now - trade.timestamp).num_milliseconds();
+        if age_ms <= MAX_PRINT_AGE_MS {
+            return true;
+        }
+        self.late += 1;
+        // A clock running ahead would make every print late: keep it visible.
+        if self.late.is_power_of_two() {
+            warn!(venue = %trade.venue, age_ms, late = self.late, "late trade print not matched");
+        }
+        false
+    }
 }
 
 impl RestingOrder {
@@ -214,11 +269,13 @@ pub struct PaperVenueClient {
     queue_model: Arc<std::sync::atomic::AtomicBool>,
     /// Client order ids already used on this venue; a reused id is rejected
     /// like a real venue does (G3 idempotency).
-    used_client_ids: Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
-    /// Time source of order timestamps: the wall clock live, simulated time
-    /// in the backtest (S3-B01). Latency sleeps use `tokio::time`, which the
-    /// backtest pauses and drives itself.
-    clock: PaperClock,
+    used_client_ids: Arc<std::sync::Mutex<HashSet<Uuid>>>,
+    /// Time source of order timestamps and print ages: the wall clock live,
+    /// simulated time in the backtest (S3-B01). Latency sleeps use
+    /// `tokio::time`, which the backtest pauses and drives itself. Shared with
+    /// the fill matcher, which is spawned before the builder sets it.
+    clock: Arc<std::sync::Mutex<PaperClock>>,
+    queue_stats: Arc<QueueStats>,
     /// Next [`RestingOrder::seq`].
     order_seq: AtomicU64,
 }
@@ -272,8 +329,9 @@ impl PaperVenueClient {
             latency_tracker: Arc::new(LatencyTracker::default()),
             book: Arc::new(std::sync::Mutex::new(None)),
             queue_model: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            used_client_ids: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
-            clock: Arc::new(Utc::now),
+            used_client_ids: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            clock: Arc::new(std::sync::Mutex::new(Arc::new(Utc::now) as PaperClock)),
+            queue_stats: Arc::new(QueueStats::default()),
             order_seq: AtomicU64::new(0),
         };
 
@@ -321,20 +379,27 @@ impl PaperVenueClient {
         Ok(())
     }
 
-    /// Displayed size ahead of a new order at `price` on `side`.
-    fn displayed_ahead(&self, side: Side, price: Decimal) -> Decimal {
-        self.book
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|b| level_size(b, side, price).unwrap_or(Decimal::ZERO)))
-            .unwrap_or(Decimal::ZERO)
+    /// Displayed size ahead of a new order at `price` on `side`; `None` when
+    /// the book does not show that level (or there is no book yet).
+    fn displayed_ahead(&self, side: Side, price: Decimal) -> Option<Decimal> {
+        let guard = self.book.lock().ok()?;
+        level_size(guard.as_ref()?, side, price)
     }
 
-    /// Replaces the wall clock used for order timestamps (backtest).
+    /// Replaces the wall clock used for order timestamps and print ages
+    /// (backtest).
     #[must_use]
-    pub fn with_clock(mut self, clock: PaperClock) -> Self {
-        self.clock = clock;
+    pub fn with_clock(self, clock: PaperClock) -> Self {
+        if let Ok(mut guard) = self.clock.lock() {
+            *guard = clock;
+        }
         self
+    }
+
+    /// Counters of the queue model, readable after the client is boxed.
+    #[must_use]
+    pub fn queue_stats(&self) -> Arc<QueueStats> {
+        Arc::clone(&self.queue_stats)
     }
 
     /// Spawns the background task that consumes the trade broadcast and
@@ -346,6 +411,8 @@ impl PaperVenueClient {
         let fees = self.fees;
         let fill_seq = Arc::new(AtomicU64::new(0));
         let queue_model = Arc::clone(&self.queue_model);
+        let clock = Arc::clone(&self.clock);
+        let mut prints = PrintFilter::default();
 
         tokio::spawn(async move {
             loop {
@@ -354,6 +421,9 @@ impl PaperVenueClient {
                         if trade.venue != venue {
                             // A single incoming trade can only fill orders on
                             // the venue it printed on (SPEC §2.3).
+                            continue;
+                        }
+                        if !prints.accepts(&trade, read_clock(&clock)) {
                             continue;
                         }
                         let model = if queue_model.load(Ordering::Relaxed) {
@@ -396,7 +466,8 @@ impl PaperVenueClient {
                             let mut guard = orders.lock().await;
                             for order in guard.values_mut().filter(|o| o.state.is_open()) {
                                 if let Some(shown) = level_size(&update, order.side, order.price) {
-                                    order.queue_ahead = order.queue_ahead.min(shown);
+                                    // An unknown queue becomes the whole level.
+                                    order.queue_ahead = Some(order.queue_ahead.map_or(shown, |q| q.min(shown)));
                                 }
                             }
                         }
@@ -411,6 +482,18 @@ impl PaperVenueClient {
         });
     }
 
+    /// One cancel round trip for all of `ids`: they travel together and leave
+    /// the book together; until then they can still fill. An order still on
+    /// its way is cancelled at the same moment, not at once for free: it may
+    /// reach the book first. Returns how many had not filled meanwhile.
+    async fn cancel_after_latency(&self, ids: &[String]) -> usize {
+        let delay = self.latency.effective_cancel_ms();
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        self.latency_tracker.record(delay);
+        let mut guard = self.orders.lock().await;
+        ids.iter().filter_map(|id| guard.remove(id)).filter(cancellable).count()
+    }
+
     /// Returns a fresh subscription to this venue's orderbook stream
     /// (re-derived from the template receiver passed at construction).
     fn resubscribe_orderbook(&self) -> broadcast::Receiver<Orderbook> {
@@ -421,6 +504,15 @@ impl PaperVenueClient {
     fn resubscribe_trades(&self) -> broadcast::Receiver<Trade> {
         self.trade_rx_template.resubscribe()
     }
+}
+
+/// On the book, or on its way there.
+fn cancellable(order: &RestingOrder) -> bool {
+    order.state.is_open() || order.state == OrderState::Sent
+}
+
+fn read_clock(clock: &std::sync::Mutex<PaperClock>) -> chrono::DateTime<Utc> {
+    clock.lock().map_or_else(|_| Utc::now(), |c| c())
 }
 
 /// Displayed size at `price` on `side` of `book`: `Some(size)` for a shown
@@ -511,8 +603,10 @@ async fn process_trade(
             order.remaining_size
         } else {
             if model == FillModel::Queue {
-                let eaten = order.queue_ahead.min(remaining_trade_size);
-                order.queue_ahead -= eaten;
+                // Unknown queue: we cannot claim to be next in line.
+                let Some(ahead) = order.queue_ahead else { continue };
+                let eaten = ahead.min(remaining_trade_size);
+                order.queue_ahead = Some(ahead - eaten);
                 remaining_trade_size -= eaten;
             }
             let size = remaining_trade_size.min(order.remaining_size);
@@ -612,7 +706,7 @@ impl VenueClient for PaperVenueClient {
         }
 
         let order_id = Uuid::new_v4().to_string();
-        let now = (self.clock)();
+        let now = read_clock(&self.clock);
         let seq = self.order_seq.fetch_add(1, Ordering::Relaxed);
 
         // CREATED -> SENT: insert immediately in SENT state.
@@ -629,7 +723,7 @@ impl VenueClient for PaperVenueClient {
                     state: OrderState::Sent,
                     created_at: now,
                     seq,
-                    queue_ahead: Decimal::ZERO,
+                    queue_ahead: Some(Decimal::ZERO),
                 },
             );
         }
@@ -647,7 +741,7 @@ impl VenueClient for PaperVenueClient {
             }
         }
         {
-            let ahead = if queue { self.displayed_ahead(side, price) } else { Decimal::ZERO };
+            let ahead = if queue { self.displayed_ahead(side, price) } else { Some(Decimal::ZERO) };
             let mut guard = self.orders.lock().await;
             if let Some(order) = guard.get_mut(&order_id) {
                 // Could have been cancelled while waiting for ACK (cancel
@@ -657,13 +751,15 @@ impl VenueClient for PaperVenueClient {
                     order.state = OrderState::Ack;
                     // Queue model: join the back of the displayed size.
                     order.queue_ahead = ahead;
+                    self.queue_stats.orders.fetch_add(1, Ordering::Relaxed);
+                    if ahead.is_none() {
+                        self.queue_stats.unknown_depth.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             } else {
-                // Cancelled before ACK — SPEC §2.2: "Orders not yet ACKed
-                // when cancelled are cancelled immediately (no fill risk
-                // window)." Treat as a successful placement that was
-                // immediately cancelled; the caller's cancel already
-                // resolved separately.
+                // The cancel overtook the placement (cancel latency shorter
+                // than what was left of ours): never rested. Treat as a
+                // successful placement; the cancel resolved separately.
                 debug!(order_id = %order_id, "order cancelled before ACK");
             }
         }
@@ -673,69 +769,23 @@ impl VenueClient for PaperVenueClient {
 
     #[instrument(skip(self), fields(venue = %self.venue))]
     async fn cancel_order(&self, order_id: &str) -> Result<(), BotError> {
-        let was_open = {
-            let mut guard = self.orders.lock().await;
-            match guard.get(order_id) {
-                Some(order) if order.state == OrderState::Sent => {
-                    // Not yet ACKed: cancel immediately, no latency, no
-                    // fill risk window (SPEC §2.2).
-                    guard.remove(order_id);
-                    false
-                }
-                Some(order) if order.state.is_open() => true,
-                // Already terminal (Filled/Cancelled), or unknown id.
-                Some(_) | None => {
-                    return Err(BotError::OrderNotFound {
-                        venue: self.venue,
-                        order_id: order_id.to_string(),
-                    });
-                }
-            }
-        };
-
-        if was_open {
-            // Simulated cancel latency before the resting order is removed:
-            // it can still fill meanwhile.
-            let delay = self.latency.effective_cancel_ms();
-            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-            self.latency_tracker.record(delay);
-
-            let mut guard = self.orders.lock().await;
-            if let Some(order) = guard.get_mut(order_id) {
-                order.state = OrderState::Cancelled;
-                order.remaining_size = Decimal::ZERO;
-            }
-            guard.remove(order_id);
+        // Terminal (Filled/Cancelled) or unknown id: nothing to cancel.
+        if !self.orders.lock().await.get(order_id).is_some_and(cancellable) {
+            return Err(BotError::OrderNotFound { venue: self.venue, order_id: order_id.to_string() });
         }
-
+        self.cancel_after_latency(&[order_id.to_string()]).await;
         Ok(())
     }
 
     #[instrument(skip(self), fields(venue = %self.venue))]
     async fn cancel_all(&self) -> Result<usize, BotError> {
-        let open_ids: Vec<String> = {
-            let guard = self.orders.lock().await;
-            let mut open: Vec<(u64, String)> = guard
-                .iter()
-                .filter(|(_, o)| o.state.is_open() || o.state == OrderState::Sent)
-                .map(|(id, o)| (o.seq, id.clone()))
-                .collect();
-            // Oldest first, independent of the map's iteration order.
-            open.sort_unstable();
-            open.into_iter().map(|(_, id)| id).collect()
-        };
-
-        let mut cancelled = 0usize;
-        for order_id in open_ids {
-            // Best-effort: if an order transitioned to a terminal state
-            // concurrently (e.g. filled by the matcher task), cancel_order
-            // returns OrderNotFound — not a hard error for cancel_all.
-            if self.cancel_order(&order_id).await.is_ok() {
-                cancelled += 1;
-            }
+        // The set is fixed now: orders sent later are not touched.
+        let ids: Vec<String> =
+            self.orders.lock().await.values().filter(|o| cancellable(o)).map(|o| o.order_id.clone()).collect();
+        if ids.is_empty() {
+            return Ok(0);
         }
-
-        Ok(cancelled)
+        Ok(self.cancel_after_latency(&ids).await)
     }
 
     async fn get_open_orders(&self) -> Result<Vec<OpenOrder>, BotError> {
@@ -761,6 +811,11 @@ impl VenueClient for PaperVenueClient {
 
     fn name(&self) -> Venue {
         self.venue
+    }
+
+    /// The simulated venue keeps send order (one latency per command kind).
+    fn pipelined(&self) -> bool {
+        true
     }
 
     fn latency_p50_ms(&self) -> f64 {
@@ -1219,5 +1274,70 @@ mod tests {
         assert_eq!(level_size(&book, Side::Sell, dec!(12)), None);
         assert_eq!(FillModel::parse(" Queue ").unwrap(), FillModel::Queue);
         assert!(FillModel::parse("fifo").is_err());
+    }
+
+    #[tokio::test]
+    async fn queue_model_does_not_fill_at_our_price_while_the_queue_is_unknown() {
+        let (client, ob_tx, trade_tx) = queue_client().await;
+        let mut fill_rx = client.subscribe_fills();
+        // 1998 is below the shown book (2000, 1999).
+        client.place_limit_order(Uuid::new_v4(), Side::Buy, dec!(1), dec!(1998), true).await.unwrap();
+        trade_tx.send(make_trade(Venue::Binance, Side::Sell, dec!(1998), dec!(0.3))).unwrap();
+        settle().await;
+        assert!(fill_rx.try_recv().is_err(), "unknown queue is not an empty queue");
+        // The level comes into view with 4: we join its back.
+        ob_tx
+            .send(book_levels(Venue::Binance, &[(dec!(1998), dec!(4)), (dec!(1997), dec!(1))], &[(dec!(2001), dec!(2))]))
+            .unwrap();
+        settle().await;
+        trade_tx.send(make_trade(Venue::Binance, Side::Sell, dec!(1998), dec!(4.25))).unwrap();
+        assert_eq!(fill_rx.recv().await.unwrap().size, dec!(0.25));
+        let stats = client.queue_stats();
+        assert_eq!((stats.orders.load(Ordering::Relaxed), stats.unknown_depth.load(Ordering::Relaxed)), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn queue_model_fills_an_unknown_queue_when_a_print_goes_through() {
+        let (client, _ob_tx, trade_tx) = queue_client().await;
+        let mut fill_rx = client.subscribe_fills();
+        client.place_limit_order(Uuid::new_v4(), Side::Buy, dec!(1), dec!(1998), true).await.unwrap();
+        trade_tx.send(make_trade(Venue::Binance, Side::Sell, dec!(1997), dec!(0.1))).unwrap();
+        assert_eq!(fill_rx.recv().await.unwrap().size, dec!(1), "the level is gone");
+    }
+
+    #[tokio::test]
+    async fn repeated_and_late_prints_fill_nothing() {
+        let (client, _ob_tx, trade_tx) = make_client(Venue::Coinbase);
+        let mut fill_rx = client.subscribe_fills();
+        client.place_limit_order(Uuid::new_v4(), Side::Buy, dec!(5), dec!(2000), true).await.unwrap();
+        let print = make_trade(Venue::Coinbase, Side::Sell, dec!(2000), dec!(1));
+        trade_tx.send(print.clone()).unwrap();
+        assert_eq!(fill_rx.recv().await.unwrap().size, dec!(1));
+        trade_tx.send(print).unwrap();
+        let mut late = make_trade(Venue::Coinbase, Side::Sell, dec!(2000), dec!(1));
+        late.timestamp = Utc::now() - chrono::Duration::seconds(60);
+        trade_tx.send(late).unwrap();
+        settle().await;
+        assert!(fill_rx.try_recv().is_err(), "a re-sent or an old print was matched");
+        trade_tx.send(make_trade(Venue::Coinbase, Side::Sell, dec!(2000), dec!(1))).unwrap();
+        assert_eq!(fill_rx.recv().await.unwrap().size, dec!(1), "a fresh print still fills");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancel_all_takes_one_round_trip_and_spares_later_orders() {
+        let (client, _ob_tx, _trade_tx) = make_client(Venue::Binance);
+        let client = PaperVenueClient { latency: LatencyConfig { placement_ms: 80, cancel_ms: 80, market_data_ms: 80 }, ..client };
+        for (side, price) in [(Side::Buy, dec!(1999)), (Side::Sell, dec!(2001))] {
+            client.place_limit_order(Uuid::new_v4(), side, dec!(1), price, true).await.unwrap();
+        }
+        let start = tokio::time::Instant::now();
+        let (n, new) = tokio::join!(
+            client.cancel_all(),
+            client.place_limit_order(Uuid::new_v4(), Side::Buy, dec!(1), dec!(1998), true)
+        );
+        assert_eq!(n.unwrap(), 2);
+        assert!(start.elapsed() <= std::time::Duration::from_millis(165), "{:?}", start.elapsed());
+        let open = client.get_open_orders().await.unwrap();
+        assert_eq!(open.iter().map(|o| &o.order_id).collect::<Vec<_>>(), vec![&new.unwrap()]);
     }
 }

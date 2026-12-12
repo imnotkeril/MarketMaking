@@ -312,6 +312,8 @@ pub struct QuotingEngine {
     budget: OrderBudget,
     /// Last time a requote was sent per venue (any trigger).
     last_requote: HashMap<Venue, DateTime<Utc>>,
+    /// Last immediate pull per venue, paced by `min_requote_ms` (S3R-05).
+    last_pull: HashMap<Venue, DateTime<Utc>>,
     /// Requotes skipped because the order budget was spent.
     budget_skips: u64,
     /// Time source (S3-B01): the wall clock live, simulated time in the backtest.
@@ -442,6 +444,7 @@ impl QuotingEngine {
             event: EventRequoteSettings::default(),
             budget: OrderBudget::new(usize::MAX, 10_000),
             last_requote: HashMap::new(),
+            last_pull: HashMap::new(),
             budget_skips: 0,
             clock,
             lead: LeadState::new(LeadSettings::default()),
@@ -509,10 +512,18 @@ impl QuotingEngine {
                 window_ms = settings.window_ms,
                 "event-driven requote active"
             );
-            self.budget = OrderBudget::new(settings.max_orders_per_window, settings.window_ms);
         }
         self.event = settings;
+        self.set_budget();
         self
+    }
+
+    /// The order budget applies as soon as any path can send between cycles:
+    /// book events or lead pulls (S3R-05).
+    fn set_budget(&mut self) {
+        if self.event.enabled || self.lead.settings.pull.enabled {
+            self.budget = OrderBudget::new(self.event.max_orders_per_window, self.event.window_ms);
+        }
     }
 
     /// Sets `quoting.lead_fair_value` / `basis_halflife_s` / `lead_pull` (S3-E03 / S3-E02).
@@ -531,6 +542,7 @@ impl QuotingEngine {
             );
         }
         self.lead = LeadState::new(settings);
+        self.set_budget();
         self
     }
 
@@ -688,7 +700,7 @@ impl QuotingEngine {
         }
         if let Some(side) = self.lead.pull.on_lead_mid(lead_ts, lead_mid) {
             for v in Venue::ALL.into_iter().filter(|v| *v != LEAD_VENUE) {
-                if self.lead.pull.start(v, side, lead_ts) {
+                if self.lead.pull.start(v, side, lead_ts) && !self.lead.new_pulls.contains(&v) {
                     self.lead.new_pulls.push(v);
                 }
             }
@@ -696,18 +708,29 @@ impl QuotingEngine {
     }
 
     /// Acts at once on the side pulls the last lead update started (S3-E02):
-    /// the venue is requoted now, which cancels the pulled side.
+    /// the venue is requoted now, which cancels the pulled side. A venue pulled
+    /// less than `min_requote_ms` ago waits for a later book update, so a lead
+    /// that bounces cannot flood it (S3R-05).
     async fn flush_pulls(&mut self) {
+        self.flush_pulls_at(self.clock.now()).await;
+    }
+
+    async fn flush_pulls_at(&mut self, now: DateTime<Utc>) {
         let venues = std::mem::take(&mut self.lead.new_pulls);
         if venues.is_empty() || self.bus.run_mode().await != RunMode::Running {
             return;
         }
-        let now = self.clock.now();
+        let min_ms = i64::try_from(self.event.min_requote_ms).unwrap_or(i64::MAX);
         for v in venues {
+            if self.last_pull.get(&v).is_some_and(|t| (now - *t).num_milliseconds() < min_ms) {
+                self.lead.new_pulls.push(v);
+                continue;
+            }
             if self.divergent.contains(&v) || self.stale_alerted.contains(&v) || !self.resting.contains_key(&v) {
                 continue;
             }
-            self.quote_venue_as(v, now, RequoteTrigger::BookEvent).await;
+            self.last_pull.insert(v, now);
+            self.quote_venue_as(v, now, RequoteTrigger::Pull).await;
         }
     }
 
@@ -1135,7 +1158,7 @@ impl QuotingEngine {
             let r = self.resting[&venue];
             (r.bid.unwrap_or(desired_bid), r.ask.unwrap_or(desired_ask))
         };
-        if trigger == RequoteTrigger::BookEvent && !sent {
+        if trigger != RequoteTrigger::Cycle && !sent {
             return;
         }
 
@@ -1155,8 +1178,11 @@ impl QuotingEngine {
     }
 
     /// Sends the requote when the venue's order budget has room for its
-    /// Places (the event path also leaves [`EVENT_RESERVE_ORDERS`] to the
-    /// cycle); otherwise logs and skips. Returns whether it was sent.
+    /// Places (the event paths also leave [`EVENT_RESERVE_ORDERS`] to the
+    /// cycle). Without room the Places are skipped and logged, but a cancel
+    /// never needs budget (S3R-06): a pull and the cycle still take the outdated
+    /// quotes off; a plain book event leaves that to the next cycle. Returns
+    /// whether the requote was sent.
     async fn send_within_budget(
         &mut self,
         venue: Venue,
@@ -1167,11 +1193,15 @@ impl QuotingEngine {
         trigger: RequoteTrigger,
     ) -> bool {
         let n = usize::from(sides.0) + usize::from(sides.1);
-        let reserve = if trigger == RequoteTrigger::BookEvent { EVENT_RESERVE_ORDERS } else { 0 };
+        let reserve = if trigger == RequoteTrigger::Cycle { 0 } else { EVENT_RESERVE_ORDERS };
         if !self.budget.allows(venue, n, reserve, now) {
             self.budget_skips += 1;
             if self.budget_skips.is_power_of_two() {
                 warn!(venue = ?venue, trigger = ?trigger, skips = self.budget_skips, "order budget spent, requote skipped");
+            }
+            let rests = self.resting.get(&venue).is_some_and(|r| r.bid.is_some() || r.ask.is_some());
+            if sides.2 && rests && trigger != RequoteTrigger::BookEvent {
+                self.place_quote(venue, prices, (false, false, true), size, now, mid_at_quote).await;
             }
             return false;
         }
@@ -2801,7 +2831,7 @@ mod tests {
 
         // Binance falls back 6 bps within the window: bids are pulled, the ask returns
         engine.on_orderbook(orderbook(Venue::Binance, dec!(1999.6), ms(t0, 300)));
-        engine.flush_pulls().await;
+        engine.flush_pulls_at(Utc::now() + chrono::Duration::milliseconds(200)).await;
         let c = cmds(&mut rx);
         assert!(placed(&c, Venue::Coinbase, Side::Sell), "ask back");
         assert!(!placed(&c, Venue::Coinbase, Side::Buy), "bid pulled");
@@ -2836,5 +2866,53 @@ mod tests {
         engine.flush_pulls().await;
         assert!(cmds(&mut rx).is_empty());
         assert!(engine.lead.new_pulls.is_empty());
+    }
+
+    fn pull_budget(cap: usize, enabled: bool) -> EventRequoteSettings {
+        EventRequoteSettings { enabled, ..event_on(cap) }
+    }
+
+    /// S3R-05: pulls alone (no event path) also respect the order budget and
+    /// `min_requote_ms`.
+    #[tokio::test]
+    async fn e02_a_bouncing_lead_cannot_flood_a_venue() {
+        let t0 = Utc::now();
+        let (bus, mut rx, _f) = Bus::new();
+        let mut engine = QuotingEngine::new(bus, cfg()).with_event_requote(pull_budget(45, false)).with_lead(lead_pull_on());
+        pull_setup(&mut engine, &mut rx, t0).await;
+        let (mut posted, mut sweeps) = (0, 0);
+        for step in 1..=200_i64 {
+            // The lead jumps 10 bps up or down every 150 ms; the others follow nothing.
+            let t = ms(t0, step * 50);
+            let mid = if step / 3 % 2 == 0 { dec!(2000) } else { dec!(2002) };
+            for v in [Venue::Coinbase, Venue::Kraken] {
+                engine.on_orderbook(orderbook(v, dec!(2000), t));
+            }
+            engine.on_orderbook(orderbook(Venue::Binance, mid, t));
+            engine.flush_pulls_at(t).await;
+            let c = cmds(&mut rx);
+            posted += c.iter().filter(|c| matches!(c, OrderCmd::Place(p) if p.venue == Venue::Coinbase)).count();
+            sweeps += usize::from(cancelled(&c, Venue::Coinbase));
+        }
+        assert!(posted <= 45, "{posted} Places in 10 s");
+        assert!(sweeps <= 101, "{sweeps} pulls in 10 s at min_requote_ms 100");
+        assert!(posted > 10, "the probe must exercise the pull ({posted})");
+    }
+
+    /// S3R-06: with the budget spent the exposed side still comes off.
+    #[tokio::test]
+    async fn e02_a_pull_cancels_even_when_the_order_budget_is_spent() {
+        let t0 = Utc::now();
+        let (bus, mut rx, _f) = Bus::new();
+        // Two Places per venue fit: the first quote uses them all.
+        let mut engine = QuotingEngine::new(bus, cfg()).with_event_requote(pull_budget(2, true)).with_lead(lead_pull_on());
+        pull_setup(&mut engine, &mut rx, t0).await;
+        engine.on_orderbook(orderbook(Venue::Binance, dec!(2003), ms(t0, 100)));
+        engine.flush_pulls_at(ms(t0, 100)).await;
+        let c = cmds(&mut rx);
+        assert!(cancelled(&c, Venue::Coinbase), "a cancel needs no budget");
+        assert!(!c.iter().any(|c| matches!(c, OrderCmd::Place(_))), "no Place beyond the budget");
+        let r = engine.resting[&Venue::Coinbase];
+        assert!(r.bid.is_none() && r.ask.is_none(), "the engine knows nothing rests");
     }
 }

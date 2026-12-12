@@ -16,13 +16,23 @@
 //! whose book hasn't updated within `stale_threshold_ms` is treated as
 //! [`VenueStatus::Down`] (orders to it are rejected by the risk manager, not
 //! placed).
+//!
+//! **Commands in flight (S3R-03).** A [`VenueClient::pipelined`] venue (paper)
+//! gets its commands without waiting for the previous answer, so one venue's
+//! round trip never delays another command. The exposure of an order counts
+//! from the moment it is sent until the venue confirms it is gone: an order
+//! being cancelled can still fill. A Place that does not fit only because of
+//! such orders waits for the cancel instead of being refused. Other venues keep
+//! the strict one-command-at-a-time path.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use rust_decimal::Decimal;
-use shared_core::types::{BotError, Fill, OrderCmd, Orderbook, PlaceOrderCmd, Venue, VenueStatus};
+use shared_core::types::{BotError, CancelOrderCmd, Fill, OrderCmd, Orderbook, PlaceOrderCmd, Venue, VenueStatus};
 use shared_core::venues::VenueClient;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
@@ -59,6 +69,34 @@ pub struct Router {
     tracked: Option<TrackedOrders>,
     /// Stamps and ages books (staleness check) and stamps alerts.
     clock: SharedClock,
+    /// Venue calls not answered yet.
+    in_flight: FuturesUnordered<BoxFuture<'static, Done>>,
+    /// Send order of the Places: a `cancel_all` covers those sent before it.
+    next_seq: u64,
+    sent: HashMap<String, (Venue, u64)>,
+    /// `cancel_all`s in flight per venue, and the Places waiting for them.
+    cancelling: HashMap<Venue, usize>,
+    deferred: Vec<PlaceOrderCmd>,
+}
+
+/// The answer of a venue call.
+enum Done {
+    Placed { place: PlaceOrderCmd, result: Result<String, BotError> },
+    Cancelled { cancel: CancelOrderCmd, result: Result<(), BotError> },
+    Swept { venue: Venue, below: u64, result: Result<usize, BotError> },
+}
+
+/// Risk-tracking id of an order the venue has not acknowledged yet.
+const PENDING_PREFIX: &str = "pending:";
+
+fn pending_id(place: &PlaceOrderCmd) -> String {
+    format!("{PENDING_PREFIX}{}", place.client_order_id)
+}
+
+/// The breach goes away when resting orders do.
+fn frees_with_cancels(err: &BotError) -> bool {
+    matches!(err, BotError::RiskLimitBreached { limit, .. }
+        if limit == "max_position_pct" || limit.starts_with("max_open_orders"))
 }
 
 /// Remembered client order ids (oldest evicted first).
@@ -91,6 +129,11 @@ impl Router {
             reject_alerts: HashMap::new(),
             tracked: None,
             clock: crate::clock::system(),
+            in_flight: FuturesUnordered::new(),
+            next_seq: 0,
+            sent: HashMap::new(),
+            cancelling: HashMap::new(),
+            deferred: Vec::new(),
         }
     }
 
@@ -119,10 +162,13 @@ impl Router {
         self
     }
 
-    /// Copies the venue's tracked order ids to the shared view.
+    /// Copies the venue's acknowledged order ids to the shared view (the venue
+    /// does not list an order before it acknowledged it).
     fn publish_tracked(&self, venue: Venue) {
         if let Some(tracked) = &self.tracked {
-            tracked.set(venue, self.risk.open_order_ids(venue));
+            let mut ids = self.risk.open_order_ids(venue);
+            ids.retain(|id| !id.starts_with(PENDING_PREFIX));
+            tracked.set(venue, ids);
         }
     }
 
@@ -170,11 +216,19 @@ impl Router {
                 break;
             }
             // Fixed priority instead of tokio's random pick, so a replay is
-            // reproducible (S3R-02). A fill first: the next command is checked
-            // against the position it left. Books last cannot starve: every
-            // command drains them before its check.
+            // reproducible (S3R-02). Venue answers first: an order must be
+            // tracked before its fill is applied. Then fills: the next command
+            // is checked against the position they left. Books last cannot
+            // starve: every command drains them before its check.
             tokio::select! {
                 biased;
+                Some(done) = self.in_flight.next(), if !self.in_flight.is_empty() => {
+                    self.finish(done);
+                    if !self.deferred.is_empty() {
+                        self.drain_books(&mut orderbook_rx);
+                        self.retry_deferred().await;
+                    }
+                }
                 result = fill_rx.recv() => {
                     if !self.handle_fill_result(result) {
                         break;
@@ -187,7 +241,7 @@ impl Router {
                         break;
                     }
                     self.drain_books(&mut orderbook_rx);
-                    self.handle_cmd(cmd).await;
+                    self.start_cmd(cmd).await;
                 }
                 Ok(ob) = orderbook_rx.recv() => {
                     self.books.update(ob, self.clock.now());
@@ -195,6 +249,11 @@ impl Router {
             }
         }
 
+        // What was sent is answered before the task ends, as with a call that
+        // was awaited in place; Places still waiting for room are dropped.
+        while let Some(done) = self.in_flight.next().await {
+            self.finish(done);
+        }
         info!("order router stopped");
     }
 
@@ -220,15 +279,18 @@ impl Router {
         }
     }
 
-    /// Runs the §8.1 pre-trade check for `cmd` and, if approved, dispatches
-    /// it to the targeted venue's client.
+    /// [`Self::start_cmd`] and everything that follows from it.
+    #[cfg(test)]
     async fn handle_cmd(&mut self, cmd: OrderCmd) {
-        let venue = match &cmd {
-            OrderCmd::Place(p) => p.venue,
-            OrderCmd::Cancel(c) => c.venue,
-            OrderCmd::CancelAllVenue(v) => *v,
-        };
+        self.start_cmd(cmd).await;
+        while let Some(done) = self.in_flight.next().await {
+            self.finish(done);
+            self.retry_deferred().await;
+        }
+    }
 
+    /// Records a Place (G3) and sends `cmd` if the §8.1 pre-trade check passes.
+    async fn start_cmd(&mut self, cmd: OrderCmd) {
         // G3: the client id is recorded (CREATED) before anything else happens
         // to a Place, so a crash after the send still leaves a trace.
         if let OrderCmd::Place(place) = &cmd {
@@ -236,7 +298,28 @@ impl Router {
                 return;
             }
         }
+        self.dispatch(cmd).await;
+    }
 
+    /// Sends the Places whose venue has no cancel in flight any more.
+    async fn retry_deferred(&mut self) {
+        let (ready, waiting) = std::mem::take(&mut self.deferred)
+            .into_iter()
+            .partition(|p| self.cancelling.get(&p.venue).copied().unwrap_or(0) == 0);
+        self.deferred = waiting;
+        for place in ready {
+            self.dispatch(OrderCmd::Place(place)).await;
+        }
+    }
+
+    /// Runs the §8.1 pre-trade check for `cmd` and, if approved, sends it to
+    /// the targeted venue's client.
+    async fn dispatch(&mut self, cmd: OrderCmd) {
+        let venue = match &cmd {
+            OrderCmd::Place(p) => p.venue,
+            OrderCmd::Cancel(c) => c.venue,
+            OrderCmd::CancelAllVenue(v) => *v,
+        };
         let now = self.clock.now();
         let mid_price = self.books.get(venue).and_then(Orderbook::mid_price).unwrap_or(Decimal::ZERO);
         let data_age_ms = self.books.age_ms(venue, now).unwrap_or(u64::MAX);
@@ -254,6 +337,14 @@ impl Router {
             .risk
             .check_order_with_book(&cmd, mid_price, data_age_ms, venue_status, touch)
         {
+            let cancelling = self.cancelling.get(&venue).is_some_and(|n| *n > 0);
+            match cmd {
+                OrderCmd::Place(place) if cancelling && frees_with_cancels(&err) => {
+                    self.deferred.push(place);
+                    return;
+                }
+                _ => {}
+            }
             warn!(venue = %venue, error = %err, "order command rejected by pre-trade check");
             if let OrderCmd::Place(place) = &cmd {
                 self.reject_place(place, &err.to_string(), Some(reject_class(&err)));
@@ -268,15 +359,81 @@ impl Router {
             }
             return;
         };
+        let pipelined = client.pipelined();
+        let call = self.venue_call(cmd, client);
+        if pipelined {
+            self.in_flight.push(call);
+        } else {
+            let done = call.await;
+            self.finish(done);
+        }
+    }
 
+    /// Books `cmd` as sent and returns the venue call to run.
+    fn venue_call(&mut self, cmd: OrderCmd, client: Arc<dyn VenueClient>) -> BoxFuture<'static, Done> {
         match cmd {
             OrderCmd::Place(place) => {
-                match client
-                    .place_limit_order(place.client_order_id, place.side, place.size, place.price, place.post_only)
-                    .await
-                {
+                let id = pending_id(&place);
+                self.risk.track_open(place.venue, place.side, place.size, &id);
+                self.sent.insert(id, (place.venue, self.next_seq));
+                self.next_seq += 1;
+                Box::pin(async move {
+                    let result = client
+                        .place_limit_order(place.client_order_id, place.side, place.size, place.price, place.post_only)
+                        .await;
+                    Done::Placed { place, result }
+                })
+            }
+            OrderCmd::Cancel(cancel) => Box::pin(async move {
+                let result = client.cancel_order(&cancel.order_id).await;
+                Done::Cancelled { cancel, result }
+            }),
+            OrderCmd::CancelAllVenue(venue) => {
+                *self.cancelling.entry(venue).or_default() += 1;
+                // A Place decided before this cancel is outdated.
+                let (outdated, kept): (Vec<_>, Vec<_>) =
+                    std::mem::take(&mut self.deferred).into_iter().partition(|p| p.venue == venue);
+                self.deferred = kept;
+                for place in &outdated {
+                    let mut ev = place_event(place, OrderEventKind::Reject);
+                    ev.reason = Some("superseded while waiting for a cancel".to_string());
+                    self.emit_best_effort(ev);
+                }
+                let below = self.next_seq;
+                Box::pin(async move {
+                    let result = client.cancel_all().await;
+                    Done::Swept { venue, below, result }
+                })
+            }
+        }
+    }
+
+    /// Takes every order sent to `venue` before `below` off the books.
+    fn untrack_swept(&mut self, venue: Venue, below: u64) {
+        for id in self.risk.open_order_ids(venue) {
+            if self.sent.get(&id).is_none_or(|(_, seq)| *seq < below) {
+                self.risk.untrack_order(&id);
+            }
+        }
+        // Filled orders leave the risk manager by themselves: forget them too.
+        self.sent.retain(|_, (v, seq)| *v != venue || *seq >= below);
+    }
+
+    /// Applies a venue's answer.
+    fn finish(&mut self, done: Done) {
+        match done {
+            Done::Placed { place, result } => {
+                let venue = place.venue;
+                let id = pending_id(&place);
+                self.risk.untrack_order(&id);
+                // No entry: a later `cancel_all` already swept this order.
+                let seq = self.sent.remove(&id).map(|(_, seq)| seq);
+                match result {
                     Ok(order_id) => {
-                        self.risk.track_open(venue, place.side, place.size, &order_id);
+                        if let Some(seq) = seq {
+                            self.risk.track_open(venue, place.side, place.size, &order_id);
+                            self.sent.insert(order_id.clone(), (venue, seq));
+                        }
                         self.publish_tracked(venue);
                         if let Some(mid) = place.mid_at_quote {
                             self.bus.order_mids.insert(&order_id, mid);
@@ -295,39 +452,48 @@ impl Router {
                     }
                 }
             }
-            OrderCmd::Cancel(cancel) => match client.cancel_order(&cancel.order_id).await {
+            Done::Cancelled { cancel, result } => match result {
                 Ok(()) => {
-                    self.risk.untrack_order(&cancel.order_id);
-                    self.publish_tracked(venue);
-                    let mut ev = OrderEvent::new(venue, OrderEventKind::Cancel);
+                    self.forget_order(cancel.venue, &cancel.order_id);
+                    let mut ev = OrderEvent::new(cancel.venue, OrderEventKind::Cancel);
                     ev.order_id = Some(cancel.order_id.clone());
                     self.emit_best_effort(ev);
                 }
                 Err(err) => {
                     // The order is gone either way when the venue does not know it.
                     if matches!(err, BotError::OrderNotFound { .. }) {
-                        self.risk.untrack_order(&cancel.order_id);
+                        self.forget_order(cancel.venue, &cancel.order_id);
+                    }
+                    self.report_venue_error(cancel.venue, &err);
+                }
+            },
+            Done::Swept { venue, below, result } => {
+                if let Some(n) = self.cancelling.get_mut(&venue) {
+                    *n = n.saturating_sub(1);
+                }
+                match result {
+                    Ok(n) => {
+                        self.untrack_swept(venue, below);
                         self.publish_tracked(venue);
+                        // R-32: the engine cancel-alls every cycle while paused/stale;
+                        // an empty one is not an order event.
+                        if n > 0 {
+                            info!(venue = %venue, n, "cancelled all open orders");
+                            let mut ev = OrderEvent::new(venue, OrderEventKind::Cancel);
+                            ev.reason = Some(format!("cancel_all: {n} order(s)"));
+                            self.emit_best_effort(ev);
+                        }
                     }
-                    self.report_venue_error(venue, &err);
+                    Err(err) => self.report_venue_error(venue, &err),
                 }
-            },
-            OrderCmd::CancelAllVenue(_) => match client.cancel_all().await {
-                Ok(n) => {
-                    self.risk.untrack_all_on(venue);
-                    self.publish_tracked(venue);
-                    // R-32: the engine cancel-alls every cycle while paused/stale;
-                    // an empty one is not an order event.
-                    if n > 0 {
-                        info!(venue = %venue, n, "cancelled all open orders");
-                        let mut ev = OrderEvent::new(venue, OrderEventKind::Cancel);
-                        ev.reason = Some(format!("cancel_all: {n} order(s)"));
-                        self.emit_best_effort(ev);
-                    }
-                }
-                Err(err) => self.report_venue_error(venue, &err),
-            },
+            }
         }
+    }
+
+    fn forget_order(&mut self, venue: Venue, order_id: &str) {
+        self.risk.untrack_order(order_id);
+        self.sent.remove(order_id);
+        self.publish_tracked(venue);
     }
 
     /// Idempotency + CREATED persistence for a Place. `false` = the order must
@@ -399,7 +565,7 @@ impl Router {
     /// Writes the CREATED row inline, bounded by [`CREATED_TIMEOUT`]: a slow
     /// or hung database fails the Place (not sent) instead of stalling the
     /// router (R-21).
-    async fn emit_created(&self, event: OrderEvent) -> Result<(), SinkError> {
+    async fn emit_created(&mut self, event: OrderEvent) -> Result<(), SinkError> {
         let Some(sink) = &self.events else {
             return Ok(());
         };
@@ -1321,5 +1487,116 @@ mod tests {
         let mut router = make_router(bus, order_cmd_rx, HashMap::new());
         assert!(router.handle_fill_result(Err(broadcast::error::RecvError::Lagged(3))));
         assert!(!router.handle_fill_result(Err(broadcast::error::RecvError::Closed)));
+    }
+
+    // ---- S3-F3: commands in flight (S3R-03) ----
+
+    const MS_80: shared_core::venues::LatencyConfig =
+        shared_core::venues::LatencyConfig { placement_ms: 80, cancel_ms: 80, market_data_ms: 80 };
+
+    /// Router with 80 + 80 ms paper venues and a book on each.
+    fn slow_router(venues: &[Venue]) -> Router {
+        let (bus, order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let orderbook_rx = bus.subscribe_orderbook();
+        let mut clients: HashMap<Venue, Arc<dyn VenueClient>> = HashMap::new();
+        for v in venues {
+            let fees = shared_core::venues::FeeConfig::for_venue(*v);
+            let client = PaperVenueClient::with_config(*v, &orderbook_rx, bus.subscribe_trades(), MS_80, fees);
+            clients.insert(*v, Arc::new(client));
+        }
+        let mut router = make_router(bus, order_cmd_rx, clients);
+        for v in venues {
+            seed_book(&mut router, *v, dec!(1999.5), dec!(2000.5));
+        }
+        router
+    }
+
+    /// Polls the calls in flight for `ms` of simulated time, as `run` does.
+    async fn run_for(router: &mut Router, ms: u64) {
+        let until = Instant::now() + Duration::from_millis(ms);
+        while let Ok(Some(done)) = tokio::time::timeout_at(until, router.in_flight.next()).await {
+            router.finish(done);
+            router.retry_deferred().await;
+        }
+        tokio::time::sleep_until(until).await;
+    }
+
+    async fn open_prices(router: &Router, venue: Venue) -> Vec<Decimal> {
+        let mut p: Vec<Decimal> =
+            router.clients[&venue].get_open_orders().await.unwrap().iter().map(|o| o.price).collect();
+        p.sort_unstable();
+        p
+    }
+
+    /// The reviewer's probe: was 161 / 321 / 481 / 641 ms, and 801 for Kraken.
+    #[tokio::test(start_paused = true)]
+    async fn should_replace_both_quotes_in_one_round_trip_and_not_block_other_venues() {
+        let mut router = slow_router(&[Venue::Binance, Venue::Kraken]);
+        router.handle_cmd(place_cmd(Venue::Binance, Side::Buy, dec!(1999), dec!(0.1))).await;
+        router.handle_cmd(place_cmd(Venue::Binance, Side::Sell, dec!(2001), dec!(0.1))).await;
+
+        router.start_cmd(OrderCmd::CancelAllVenue(Venue::Binance)).await;
+        router.start_cmd(place_cmd(Venue::Binance, Side::Buy, dec!(1998), dec!(0.1))).await;
+        router.start_cmd(place_cmd(Venue::Binance, Side::Sell, dec!(2002), dec!(0.1))).await;
+        router.start_cmd(place_cmd(Venue::Kraken, Side::Buy, dec!(1998), dec!(0.1))).await;
+        run_for(&mut router, 155).await;
+        assert_eq!(open_prices(&router, Venue::Binance).await, vec![dec!(1999), dec!(2001)], "still the old pair");
+        run_for(&mut router, 10).await;
+        assert_eq!(open_prices(&router, Venue::Binance).await, vec![dec!(1998), dec!(2002)], "old gone, new resting");
+        assert_eq!(open_prices(&router, Venue::Kraken).await, vec![dec!(1998)]);
+        assert_eq!(router.risk.open_order_ids(Venue::Binance).len(), 2, "only the new pair is tracked");
+        assert!(router.risk.open_order_ids(Venue::Binance).iter().all(|id| !id.starts_with(PENDING_PREFIX)));
+    }
+
+    /// An order on its way counts, so a burst cannot pass the limit (2.0 base).
+    #[tokio::test(start_paused = true)]
+    async fn should_count_orders_in_flight_against_the_position_limit() {
+        let venues = [Venue::Binance, Venue::Coinbase, Venue::Kraken];
+        let mut router = slow_router(&venues);
+        for v in venues {
+            router.start_cmd(place_cmd(v, Side::Buy, dec!(1999), dec!(0.8))).await;
+        }
+        run_for(&mut router, 200).await;
+        assert_eq!(open_count(&router, Venue::Binance).await, 1);
+        assert_eq!(open_count(&router, Venue::Kraken).await, 0, "0.8 x 3 would allow 2.4");
+    }
+
+    /// A replacement that does not fit next to the order it replaces waits for
+    /// the cancel: never both on the book, and no reject.
+    #[tokio::test(start_paused = true)]
+    async fn should_hold_a_replacement_back_until_the_cancel_frees_the_room() {
+        let mut router = slow_router(&[Venue::Binance]);
+        let mut rejects = router.bus.subscribe_place_rejects();
+        router.handle_cmd(place_cmd(Venue::Binance, Side::Buy, dec!(1999), dec!(1.5))).await;
+        router.start_cmd(OrderCmd::CancelAllVenue(Venue::Binance)).await;
+        router.start_cmd(place_cmd(Venue::Binance, Side::Buy, dec!(1998), dec!(1.5))).await;
+        assert_eq!(router.deferred.len(), 1);
+        run_for(&mut router, 400).await;
+        assert_eq!(open_prices(&router, Venue::Binance).await, vec![dec!(1998)]);
+        assert!(router.deferred.is_empty() && rejects.try_recv().is_err());
+
+        // A newer cancel makes a waiting Place outdated.
+        router.start_cmd(OrderCmd::CancelAllVenue(Venue::Binance)).await;
+        router.start_cmd(place_cmd(Venue::Binance, Side::Buy, dec!(1997), dec!(1.5))).await;
+        router.start_cmd(OrderCmd::CancelAllVenue(Venue::Binance)).await;
+        run_for(&mut router, 400).await;
+        assert!(open_prices(&router, Venue::Binance).await.is_empty());
+        assert!(router.risk.open_order_ids(Venue::Binance).is_empty());
+    }
+
+    /// Cancel sent while the Place is still travelling: the order is gone and
+    /// leaves no exposure behind, whichever answer comes first.
+    #[tokio::test(start_paused = true)]
+    async fn should_leave_no_exposure_when_a_cancel_chases_a_place() {
+        for gap_ms in [0, 50, 159, 160] {
+            let mut router = slow_router(&[Venue::Binance]);
+            router.start_cmd(place_cmd(Venue::Binance, Side::Buy, dec!(1999), dec!(0.1))).await;
+            run_for(&mut router, gap_ms).await;
+            router.start_cmd(OrderCmd::CancelAllVenue(Venue::Binance)).await;
+            run_for(&mut router, 400).await;
+            assert_eq!(open_count(&router, Venue::Binance).await, 0, "gap {gap_ms}");
+            assert!(router.risk.open_order_ids(Venue::Binance).is_empty(), "gap {gap_ms}");
+            assert!(router.sent.is_empty(), "gap {gap_ms}");
+        }
     }
 }

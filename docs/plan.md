@@ -433,7 +433,7 @@ A/B rule for this sprint (from the S2 lesson): judge a variant against the A/A c
   summary + CSV; orders cancelled on a kill; inventory marked at window end. Live risk behaviour unchanged.
   owner: backend-dev · model: sonnet · depends: S3-F1 · owns: crates/bot_core/src/bin/backtest.rs
   check: a run that loses more than $300 keeps quoting with the switch and reports `halted_at` without it
-- [ ] S3-F3 · BE · S3R-03 + S3R-04 + S3R-07: latency charged once and venues independent; unknown queue depth is its own state;
+- [x] S3-F3 · BE · S3R-03 + S3R-04 + S3R-07: latency charged once and venues independent; unknown queue depth is its own state;
   duplicate and old prints dropped; pull budget S3R-05 / S3R-06.
   owner: backend-dev · model: opus · depends: S3-F1 · owns: crates/shared_core/src/venues/paper.rs,
   crates/bot_core/src/{routing/router.rs,quoting/engine.rs,market_data/coinbase.rs}

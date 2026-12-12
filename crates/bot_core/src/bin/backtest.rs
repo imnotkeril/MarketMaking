@@ -43,6 +43,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -65,7 +66,7 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use shared_core::math::markout::HORIZONS_S;
 use shared_core::types::{Fill, Level, Orderbook, Regime, RegimeState, RunMode, Side, Trade, Venue};
-use shared_core::venues::{PaperVenueClient, VenueClient};
+use shared_core::venues::{PaperVenueClient, QueueStats, VenueClient};
 use sqlx::{Connection, Row};
 use tracing::info;
 
@@ -368,8 +369,11 @@ fn release(carry: &mut Vec<Timed>, loaded: Vec<Timed>, until: DateTime<Utc>) -> 
     all
 }
 
-/// Paper venues as in `main.rs` (`build_paper_clients`), on the given clock.
-fn build_paper_clients(cfg: &AppConfig, bus: &Bus, clock: &SharedClock) -> HashMap<Venue, Arc<dyn VenueClient>> {
+type PaperClients = (HashMap<Venue, Arc<dyn VenueClient>>, Vec<(Venue, Arc<QueueStats>)>);
+
+/// Paper venues as in `main.rs` (`build_paper_clients`), on the given clock,
+/// with their queue counters.
+fn build_paper_clients(cfg: &AppConfig, bus: &Bus, clock: &SharedClock) -> PaperClients {
     let orderbook_rx = bus.subscribe_orderbook();
     Venue::ALL
         .into_iter()
@@ -377,10 +381,11 @@ fn build_paper_clients(cfg: &AppConfig, bus: &Bus, clock: &SharedClock) -> HashM
             let (latency, fees) = cfg.paper.venue_params(venue);
             let client = PaperVenueClient::with_config(venue, &orderbook_rx, bus.subscribe_trades(), latency, fees)
                 .with_fill_model(cfg.paper.fill_model)
-            .with_clock(clock::as_fn(clock));
-            (venue, Arc::new(client) as Arc<dyn VenueClient>)
+                .with_clock(clock::as_fn(clock));
+            let stats = (venue, client.queue_stats());
+            ((venue, Arc::new(client) as Arc<dyn VenueClient>), stats)
         })
-        .collect()
+        .unzip()
 }
 
 /// The live signal + regime task (`main.rs`), on the simulated clock.
@@ -465,6 +470,9 @@ struct Collected {
     mid_end: Option<Decimal>,
     /// When the risk limits stopped trading; `None` = ran to the end.
     halted_at: Option<DateTime<Utc>>,
+    /// Orders that came to rest, and those of them deeper than the shown book
+    /// (queue unknown, S3R-04), per venue, warmup included.
+    queue: Vec<(Venue, u64, u64)>,
 }
 
 /// Records fills and computes their markouts on the simulated clock (the
@@ -608,7 +616,7 @@ async fn run_sim(cfg: &AppConfig, args: &Args, chunks: Receiver<anyhow::Result<V
     let stale_ms = cfg.market_data.stale_threshold_ms;
     let (bus, order_cmd_rx, fill_persist_rx) = Bus::new();
 
-    let clients = build_paper_clients(cfg, &bus, &clock);
+    let (clients, queue_stats) = build_paper_clients(cfg, &bus, &clock);
     // One forwarder per venue in a fixed order (the map's order is random):
     // same-instant fills on two venues then always reach the FIFO the same way.
     let pnl = Arc::new(FillPnlTracker::new());
@@ -647,6 +655,10 @@ async fn run_sim(cfg: &AppConfig, args: &Args, chunks: Receiver<anyhow::Result<V
     let _ = stop_tx.send(());
     let mut collected = collector.await.context("collector task")?;
     collected.halted_at = halted_at;
+    collected.queue = queue_stats
+        .iter()
+        .map(|(v, q)| (*v, q.orders.load(Ordering::Relaxed), q.unknown_depth.load(Ordering::Relaxed)))
+        .collect();
     Ok((stats, collected))
 }
 
@@ -910,6 +922,11 @@ fn main() -> anyhow::Result<()> {
         mark.inventory_start,
         mark.inventory_end
     );
+    let _ = write!(summary, "orders below the shown book (queue unknown):");
+    for (venue, orders, unknown) in &collected.queue {
+        let _ = write!(summary, " {venue} {unknown}/{orders} |");
+    }
+    summary.push('\n');
     let paper = &cfg.paper;
     let _ = write!(summary, "paper: fill_model {:?} |", paper.fill_model);
     for venue in Venue::ALL {
