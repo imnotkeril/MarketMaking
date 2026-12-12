@@ -1,7 +1,8 @@
 # MM Bot — Build Plan (MVP / Paper Trading)
 
 ## QUEUE (2026-12-12) - the only task order; read this first
-One task in progress at a time, top to bottom. Only data recording and replays may run in the background. The task text, `owns` and
+Top to bottom; one session writes product code at a time. Code does not wait for trading tests: while a replay, recording or
+measurement of one row runs, the next row whose `depends:` are met starts. Only a real code or data dependency blocks. The task text, `owns` and
 checks stay in the phase sections below; their own "Order" lines are superseded by this table. A new idea gets a row here, never
 a side branch. If a row conflicts with a `depends:` in a task, the dependency wins: fix the row and say so in STATE.
 
