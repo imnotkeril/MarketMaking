@@ -1302,3 +1302,38 @@ sequential. `docs/QA.md` by V01, V02, V04: sequential. F3-13 and F3-14 share no 
 Later (not F3): retiring `bot` / `bot-btc` (Q3), `pm_bot` and `arb_bot` as plugins (F5), mandatory stop for `ManualTrader`,
 FOK / StopLimit / amend, Kalman hedge and hypothesis registry (F4), funding carry plugin AR-3, shared liquidity between
 instances, retention for `pf_trades` / `pf_mark` (they grow without limit).
+
+## Phase BIG (2026-12-12) - large account: size, fee tiers, better quoting (owner request)
+Why: everything so far assumes a $10k deposit, ~$500 orders and the retail fee. A large account gets better fees but moves the
+market and needs depth, queue and hedge logic. Known before we start: F1-08 found no venue / class / fee tier net positive for
+plain touch quoting (research/f1_fee_matrix/REPORT.md), and the current `mm` loses ~1-2 bps per fill before fees, so a rebate
+alone (0.2-1 bps, docs/platform/FEES.md) does not fix it. Paper only. Every report shows the chosen tier AND the retail tier.
+- [ ] BIG-01 · BE · Deep book recording, first because it cannot be recorded afterwards. Today `md_book` keeps 20 levels, while
+  ~90 % of our Binance orders rest deeper (S3-F3). Raise `recorder.depth` to 100 (already the allowed maximum; the Binance feed
+  publishes 200), measure rows/day, size/day after compression, dropped rows and bps covered per venue and pair. If 100 levels
+  cover < 15 bps, add price-bucketed depth beyond them. Needs a restart of `bot` and `bot-btc`: only with the owner's yes, and
+  after the S3 hold-out window h12 ends (2026-12-12 13:00Z).
+  owner: backend-dev · model: sonnet · owns: config/config.yaml (recorder), crates/bot_core/src/persistence/recorder.rs
+  check: 1 h live: 100 levels stored for ETH and BTC on Binance, 0 dropped rows, projected 30-day size fits the free disk;
+  share of `mm` orders with unknown queue on that hour, before / after
+- [ ] BIG-02 · BE · Fee and size scenarios in the replay: deposit $10k / $100k / $1M x tier retail / VIP / MM program per venue
+  (FEES.md is the source), limits scaled with the deposit. The volume or maker share each tier requires is checked against the
+  volume the run really makes; a tier it would not earn is marked "not reachable".
+  owner: backend-dev · model: sonnet · depends: F3-04
+  check: hand-computed fee and rebate for one fill per tier; one table, 3 deposits x 3 tiers, with reachability
+- [ ] BIG-03 · QUANT · Own impact and capacity: our displayed size and our fills change the market. Estimate the mid response to
+  large prints and to large resting levels from recorded data, add it to the paper fill model as an option (off = today's
+  numbers), then draw net bps and $/day against order size per venue and pair.
+  owner: quant-research · model: opus · depends: BIG-01 (>= 7 days of data), BIG-02
+  check: option off gives the same 16 hashes of `baseline.sh verify`; capacity curve with its error band; size where net = 0
+- [ ] BIG-04 · QUANT+BE · `mm_pro` plugin on the F3 runtime: ladder of several levels, queue-aware keep / cancel (do not give up a
+  good place), size and skew from book imbalance and microprice, side pull on toxic flow, hedge of residual inventory on perps
+  (2 bps maker / 5 bps taker retail). Each part is switchable and measured on its own.
+  owner: quant-research + backend-dev · model: opus · depends: F3-15 (mm plugin), BIG-02
+  check: each part vs `mm` on the same windows, delta with replicate sd; hold-out read for the chosen set only
+- [ ] BIG-05 · QUANT · Verdict: is there a deposit x tier x venue where `mm_pro` is net positive after impact? If yes, the smallest
+  such account and what must be applied for; if no, say so and stop the line.
+  owner: quant-research · model: opus · depends: BIG-03, BIG-04
+  check: research/big_account/REPORT.md with hold-out result and deflated Sharpe
+
+Order: BIG-01 now, next to S3 / F3. BIG-02 after F3-04, BIG-04 after F3-15, BIG-03 when 7 days of deep books exist, BIG-05 last.
