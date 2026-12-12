@@ -29,7 +29,7 @@ use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer};
-use shared_core::market::{InstrumentId, Kind, MdEvent, MdPayload, Stream, StreamGap, Subscription, VenueId};
+use shared_core::market::{InstrumentId, Kind, MarketData, MdEvent, MdPayload, Stream, StreamGap, Subscription, VenueId};
 use shared_core::types::{BotError, Level};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
@@ -78,6 +78,21 @@ impl Default for ConnectorConfig {
             http_timeout: Duration::from_secs(10),
         }
     }
+}
+
+/// The connector of `venue`: the one place that maps venue ids to connectors.
+///
+/// # Errors
+/// An unknown venue, or an HTTP client that cannot be built.
+pub fn build(venue: &VenueId, cfg: ConnectorConfig) -> Result<Arc<dyn MarketData>, BotError> {
+    Ok(match venue.as_str() {
+        "binance_usdm" => Arc::new(BinanceUsdm::new(cfg)?),
+        "bybit_linear" => Arc::new(BybitLinear::new(cfg)?),
+        "okx_swap" => Arc::new(OkxSwap::new(cfg)?),
+        "gate" => Arc::new(GateSpot::new(cfg)?),
+        "mexc" => Arc::new(MexcSpot::new(cfg)?),
+        _ => return Err(BotError::ConfigError(format!("no market-data connector for venue {venue}"))),
+    })
 }
 
 /// Reconnect delay for failed attempt `attempt` (1-based).
@@ -455,6 +470,16 @@ pub(crate) fn requested(sub: &Subscription, supported: &[Stream]) -> HashSet<Str
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+
+    #[test]
+    fn should_build_the_connector_of_each_venue_and_refuse_others() {
+        for venue in ["binance_usdm", "bybit_linear", "okx_swap", "gate", "mexc"] {
+            let id = VenueId::new(venue).unwrap();
+            assert_eq!(build(&id, ConnectorConfig::default()).unwrap().venue(), &id);
+        }
+        let err = build(&VenueId::new("nowhere").unwrap(), ConnectorConfig::default()).err().unwrap();
+        assert!(err.to_string().contains("nowhere"), "{err}");
+    }
 
     #[test]
     fn should_double_backoff_up_to_the_cap() {
