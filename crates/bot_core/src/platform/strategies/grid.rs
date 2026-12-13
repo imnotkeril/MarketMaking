@@ -90,7 +90,7 @@ pub fn meta() -> StrategyMeta {
 pub fn build(cfg: &InstanceCfg, params: &Params) -> Result<Box<dyn Strategy>, FieldError> {
     let set = Settings::read(cfg, params)?;
     set.check(cfg)?;
-    Ok(Box::new(Grid { set, mem: Memory::default(), restored: false, outrun: false, sent: VecDeque::new() }))
+    Ok(Box::new(Grid { set, mem: Memory::default(), restored: false, outrun: false, drained: false, sent: VecDeque::new() }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,6 +312,8 @@ struct Grid {
     restored: bool,
     /// A fill is newer than the book: the market is not where the book says.
     outrun: bool,
+    /// The last closing order emptied the book: another one needs a newer book.
+    drained: bool,
     /// Orders of the last second, for the rate limit.
     sent: VecDeque<DateTime<Utc>>,
 }
@@ -400,8 +402,9 @@ impl Grid {
         let now = ctx.now();
         let qty = ctx.position_qty(&self.set.instrument);
         if flatten && !qty.is_zero() {
-            // At most once a second: a thin book needs time to refill.
-            if self.mem.closing.is_none() && self.mem.close_at.is_none_or(|at| at <= now) {
+            // At most once a second, and not into the book the last one emptied: that
+            // fills nothing and makes the next book wait for the rest of the second.
+            if self.mem.closing.is_none() && !self.drained && self.mem.close_at.is_none_or(|at| at <= now) {
                 self.mem.close_at = Some(now + Duration::seconds(1));
                 self.mem.closing = Some(ctx.submit(NewOrder {
                     instrument: self.set.instrument.clone(),
@@ -560,6 +563,9 @@ impl Grid {
                 self.pause(cell, ctx.now());
             }
         } else if self.mem.closing.as_ref() == Some(&e.client_id) {
+            if let ExecKind::Fill(f) = &e.kind {
+                self.drained = !f.remaining.is_zero();
+            }
             if finished {
                 self.mem.closing = None;
             }
@@ -660,6 +666,7 @@ impl Strategy for Grid {
             }
             Event::Market(e) if matches!(e.payload, MdPayload::Book(_)) => {
                 self.outrun = false;
+                self.drained = false;
                 self.work(ctx);
             }
             Event::Exec(e) => {
@@ -672,6 +679,8 @@ impl Strategy for Grid {
             Event::Stale(_) => {
                 self.mem.mids.clear();
                 self.mem.var = None;
+                // No newer book may come: closing goes on once a second without it.
+                self.drained = false;
             }
             _ => {}
         }
@@ -757,16 +766,16 @@ mod tests {
         core
     }
 
-    /// (side, price, remaining, reduce-only) of the open orders by price.
+    /// (side, price, remaining, reduce-only) of the open limit orders by price.
     fn open(core: &InstanceCore) -> Vec<(Side, Decimal, Decimal, bool)> {
         let mut all: Vec<_> = core
             .account()
             .exec()
             .open_orders()
             .into_iter()
-            .map(|o| {
-                let OrderKind::Limit { price } = o.req.kind else { panic!("{o:?}") };
-                (o.req.side, price, o.remaining(), o.req.reduce_only)
+            .filter_map(|o| {
+                let OrderKind::Limit { price } = o.req.kind else { return None };
+                Some((o.req.side, price, o.remaining(), o.req.reduce_only))
             })
             .collect();
         all.sort_by_key(|o| o.1);
@@ -775,6 +784,12 @@ mod tests {
 
     fn prices(core: &InstanceCore) -> Vec<Decimal> {
         open(core).iter().map(|o| o.1).collect()
+    }
+
+    /// Reduce-only flags of the market orders on their way; [`open`] leaves them out.
+    fn closing(core: &InstanceCore) -> Vec<bool> {
+        let all = core.account().exec().open_orders();
+        all.iter().filter(|o| o.req.kind == OrderKind::Market).map(|o| o.req.reduce_only).collect()
     }
 
     fn position(core: &InstanceCore) -> Decimal {
@@ -961,7 +976,7 @@ mod tests {
     fn should_flatten_when_the_trend_stop_is_hit_and_wait_before_a_new_grid() {
         for latency in [0, 50] {
             let mut core = long_six(latency, dec!(94));
-            assert_eq!((position(&core), open(&core).len()), (dec!(0), 0));
+            assert_eq!((position(&core), open(&core).len(), closing(&core).len()), (dec!(0), 0, 0));
             quote(&mut core, 59 * MIN, dec!(94));
             assert!(open(&core).is_empty(), "cooling down");
             quote(&mut core, 61 * MIN, dec!(94));
@@ -970,16 +985,18 @@ mod tests {
         }
     }
 
+    /// A book at 94, past the trend stop of [`long_six`], with only 2.5 units to sell into.
+    fn thin(ms: i64) -> Input {
+        let Input { at, kind } = book(ms, dec!(93.9), dec!(94.1));
+        let InputKind::Market(mut e) = kind else { unreachable!() };
+        let MdPayload::Book(b) = &mut e.payload else { unreachable!() };
+        b.bids[0].size = dec!(2.5);
+        Input { at, kind: InputKind::Market(e) }
+    }
+
     #[test]
     fn should_keep_closing_until_flat_when_the_book_is_thin() {
         let mut core = long_six(0, dec!(95));
-        let thin = |ms| {
-            let Input { at, kind } = book(ms, dec!(93.9), dec!(94.1));
-            let InputKind::Market(mut e) = kind else { unreachable!() };
-            let shared_core::market::MdPayload::Book(b) = &mut e.payload else { unreachable!() };
-            b.bids[0].size = dec!(2.5);
-            Input { at, kind: InputKind::Market(e) }
-        };
         let left: Vec<_> = (0..4)
             .map(|i| {
                 feed(&mut core, thin(10_000 + i * 1_500));
@@ -987,6 +1004,24 @@ mod tests {
             })
             .collect();
         assert_eq!(left, [dec!(3.5), dec!(1), dec!(0), dec!(0)]);
+    }
+
+    #[test]
+    fn should_not_close_into_an_emptied_book_unless_the_feed_is_dead() {
+        let mut core = long_six(0, dec!(95));
+        let mut sent = |input| feed(&mut core, input).intents.len();
+        assert_eq!(sent(thin(10_000)), 1);
+        assert_eq!(sent(input(11_500, InputKind::Tick)), 0, "nothing left to close against");
+        assert_eq!(sent(thin(11_600)), 1, "the new book is used at once");
+        assert_eq!(sent(thin(11_700)), 0, "still at most one per second");
+        assert_eq!(sent(thin(12_700)), 1);
+        assert_eq!(position(&core), dec!(0));
+
+        let mut core = long_six(0, dec!(95));
+        feed(&mut core, thin(10_000));
+        feed(&mut core, input(12_000, InputKind::Stale { instrument: btc(), reason: "test".into() }));
+        let out = feed(&mut core, input(13_100, InputKind::Tick));
+        assert!(out.intents.len() == 1 && out.intents[0].reduce_only, "{:?}", out.intents);
     }
 
     #[test]
@@ -1192,6 +1227,8 @@ mod tests {
                 let opening = |side| -> Decimal { orders.iter().filter(|o| o.0 == side && !o.3).map(|o| o.2).sum() };
                 let pos = position(&core);
                 assert_eq!(m.position, pos);
+                let market = closing(&core);
+                assert!(market.len() <= 1 && market.iter().all(|reduce_only| *reduce_only), "{market:?}");
                 let Some(l) = m.ladder else { continue };
                 assert!(l.cells.iter().all(|c| c.buy + c.sell == l.unit && c.buy >= dec!(0) && c.sell >= dec!(0)), "{l:?}");
                 assert!(pos.max(dec!(0)) + opening(Side::Buy) <= l.cap.max(pos), "{pos} {orders:?}");
