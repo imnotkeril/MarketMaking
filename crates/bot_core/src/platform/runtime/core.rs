@@ -42,13 +42,13 @@ use super::event::{Event, TimerId};
 use super::params::FieldError;
 use super::strategy::Strategy;
 use crate::platform::account::{Account, RiskCfg, RiskCode};
-use crate::platform::exec::{FeeBook, PaperConfig, PaperExecution};
+use crate::platform::exec::{FeeBook, PaperConfig, PaperExecution, VenueLatency};
 
 /// Events one input may cause before the instance is stopped: a strategy that
 /// answers every refusal with a new order would otherwise never finish.
 pub const MAX_EVENTS_PER_STEP: usize = 1_000;
 
-/// Terminal orders kept for lookups; the engine scans them on every event.
+/// Terminal orders kept for lookups.
 const RETAIN_TERMINAL: usize = 200;
 
 /// One host input at a runtime-clock time. An earlier `at` than the last one
@@ -177,43 +177,38 @@ impl Digest {
     }
 }
 
-/// One value for all venues, until the paper engine supports one per venue.
-fn single<'a, T: PartialEq>(field: &str, mut values: impl Iterator<Item = &'a T>) -> Result<&'a T, FieldError> {
-    let first = values.next().ok_or_else(|| FieldError::new(field, "no venue"))?;
-    if values.any(|v| v != first) {
-        return Err(FieldError::new(field, "must be equal for all venues until F3-08"));
-    }
-    Ok(first)
-}
-
 /// Paper account `st:<instance>` with every limit of `cfg`.
 ///
 /// # Errors
 /// The config field that cannot be honoured: an instrument missing from
-/// `catalog`, a venue without that fee tier, or settings the paper engine does
-/// not support yet (they are refused, not ignored).
+/// `catalog`, a venue without a fee tier or latency, or a tier its schedule
+/// does not have.
 pub fn build_account(
     cfg: &InstanceCfg,
     catalog: &[Instrument],
     schedules: BTreeMap<String, FeeSchedule>,
     now: DateTime<Utc>,
 ) -> Result<Account, FieldError> {
-    let latency = single("latency", cfg.latency.values())?;
-    if latency.market_data_ms != 0 {
-        return Err(FieldError::new("latency.market_data_ms", "not supported until F3-08"));
+    let (_, tier) = cfg.fee_tier.iter().next().ok_or_else(|| FieldError::new("fee_tier", "no venue"))?;
+    let fees = cfg.fee_tier.iter().fold(FeeBook::new(schedules, tier.clone()), |f, (venue, tier)| f.with_venue_tier(venue, tier.clone()));
+    let mut exec = PaperExecution::new(PaperConfig { retain_terminal: RETAIN_TERMINAL, ..PaperConfig::default() }, fees);
+    for (venue, l) in &cfg.latency {
+        let ms = |v: u32| Duration::milliseconds(v.into());
+        let latency = VenueLatency { order: ms(l.order_ms), cancel: ms(l.cancel_ms), market_data: ms(l.market_data_ms) };
+        exec = exec.with_venue_latency(venue.clone(), latency);
     }
-    let fees = FeeBook::new(schedules, single("fee_tier", cfg.fee_tier.values())?.clone());
-    let paper = PaperConfig {
-        order_latency: Duration::milliseconds(latency.order_ms.into()),
-        cancel_latency: Duration::milliseconds(latency.cancel_ms.into()),
-        retain_terminal: RETAIN_TERMINAL,
-    };
-    let mut exec = PaperExecution::new(paper, fees);
     for id in &cfg.instruments {
         let meta = catalog
             .iter()
             .find(|i| i.id == *id)
             .ok_or_else(|| FieldError::new("instruments", format!("{id} is not in the catalog")))?;
+        // Without its own entry a venue would silently run on the defaults above.
+        if !cfg.fee_tier.contains_key(&id.venue) {
+            return Err(FieldError::new(format!("fee_tier.{}", id.venue), "missing"));
+        }
+        if !cfg.latency.contains_key(&id.venue) {
+            return Err(FieldError::new(format!("latency.{}", id.venue), "missing"));
+        }
         if exec.fees().fee(id, Role::Taker, Decimal::ONE).is_none() {
             return Err(FieldError::new(format!("fee_tier.{}", id.venue), "no such fee schedule or tier"));
         }
@@ -1070,10 +1065,45 @@ mod tests {
         let mut c = cfg(0);
         assert!(build_account(&c, &meta, schedules(), t(0)).is_ok());
         assert_eq!(field(&c, &[]), "instruments");
-        c.latency.values_mut().for_each(|l| l.market_data_ms = 80);
-        assert_eq!(field(&c, &meta), "latency.market_data_ms");
+        c.latency.clear();
+        assert_eq!(field(&c, &meta), "latency.binance_usdm");
         let mut c = cfg(0);
         c.fee_tier.values_mut().for_each(|tier| *tier = "no_such_tier".into());
         assert_eq!(field(&c, &meta), "fee_tier.binance_usdm");
+        c.fee_tier.clear();
+        assert_eq!(field(&c, &meta), "fee_tier");
+    }
+
+    /// Two venues that differ in order, cancel and data latency and in tier.
+    #[test]
+    fn should_give_every_venue_its_own_latency_and_fee_tier() {
+        let c = InstanceCfg::from_yaml(
+            "id: two\nstrategy: mm\ninstruments: [\"binance_usdm:BTCUSDT:perp\", \"bybit_linear:BTCUSDT:perp\"]\n\
+             fee_tier: { binance_usdm: retail, bybit_linear: mm3 }\n\
+             latency:\n  binance_usdm: { order_ms: 10, cancel_ms: 20, market_data_ms: 5 }\n  \
+             bybit_linear: { order_ms: 100, cancel_ms: 200 }\n",
+        )
+        .unwrap();
+        let metas = c.instruments.iter().map(|id| Instrument { id: id.clone(), ..instrument() }).collect::<Vec<_>>();
+        let mut a = build_account(&c, &metas, schedules(), t(0)).unwrap();
+        let tiers = c.instruments.iter().map(|i| a.exec().fees().tier_of(&i.venue).to_owned()).collect::<Vec<_>>();
+        assert_eq!(tiers, ["retail", "mm3"]);
+
+        for id in &c.instruments {
+            let InputKind::Market(event) = book(0, dec!(100), dec!(100.1)).kind else { unreachable!() };
+            a.on_market(&MdEvent { instrument: id.clone(), ..event });
+            let NewOrder { side, qty, kind, tif, reduce_only, .. } = limit(Side::Buy, dec!(1), dec!(99.5));
+            a.place(OrderRequest { client_id: id.to_string(), instrument: id.clone(), side, qty, kind, tif, reduce_only }, t(0)).unwrap();
+        }
+        // Data delay is added to the way of the order and of the cancel.
+        let who = |events: Vec<ExecEvent>| events.into_iter().map(|e| e.instrument.venue.as_str().to_owned()).collect::<Vec<_>>();
+        assert!(a.tick(t(14)).is_empty());
+        assert_eq!(who(a.tick(t(15))), ["binance_usdm"]);
+        assert!(a.tick(t(99)).is_empty());
+        assert_eq!(who(a.tick(t(100))), ["bybit_linear"]);
+        assert!(a.cancel_all(None, t(1_000)).is_empty());
+        assert!(a.tick(t(1_024)).is_empty());
+        assert_eq!(who(a.tick(t(1_025))), ["binance_usdm"]);
+        assert_eq!(who(a.tick(t(1_200))), ["bybit_linear"]);
     }
 }
