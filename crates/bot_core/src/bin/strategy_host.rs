@@ -24,6 +24,7 @@ use bot_core::platform::connectors::{self, ConnectorConfig};
 use bot_core::platform::fees;
 use bot_core::platform::runtime::capture::{Caps, Capture, Header};
 use bot_core::platform::runtime::core::{build_account, InputKind, InstanceCore};
+use bot_core::platform::runtime::health::{missing_history, recorded, run_health, Health};
 use bot_core::platform::runtime::host::{
     admit, blocked, launch, load_instances, reset_leftovers, run_feed, subscriptions, tick_at, CaptureSection, Handle, HostCfg, HostClock,
     PgStorage, Planned, Runner, Spec, VenueFeed,
@@ -36,7 +37,7 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use dashboard_api::strategies::{serve, StApiDeps, StInstanceDto};
 use shared_core::fees::FeeSchedule;
-use shared_core::market::{Instrument, MarketData, Stream, VenueId};
+use shared_core::market::{Instrument, MarketData, MdEvent, Stream, Subscription, VenueId};
 use sqlx::{PgConnection, PgPool};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -45,6 +46,8 @@ use tracing::{error, info, warn};
 /// Postgres advisory lock of the one running host ("mm-strat" in ASCII).
 const HOST_LOCK: i64 = 0x6d6d_2d73_7472_6174;
 const ATTEMPTS: u32 = 5;
+/// Subscriptions until the clock of a venue could be measured.
+const CLOCK_ATTEMPTS: u32 = 3;
 /// Docker kills the container 10 s after SIGTERM.
 const STOP_TIMEOUT: Duration = Duration::from_secs(8);
 /// For the last kill states and alarms after that.
@@ -127,6 +130,23 @@ async fn open_venues(planned: &[Planned]) -> Result<Venues, String> {
     Ok(v)
 }
 
+/// Subscribes, again if the clock of the venue could not be measured: without
+/// it no instance would start there. After the last attempt that is what happens.
+async fn subscribe(source: &Arc<dyn MarketData>, sub: &Subscription) -> Result<mpsc::Receiver<MdEvent>, String> {
+    let venue = source.venue();
+    let mut attempt = 1;
+    loop {
+        let rx = retry(&format!("subscription of {venue}"), || source.subscribe(sub.clone())).await?;
+        if source.clock_offset_ms().is_some() || attempt == CLOCK_ATTEMPTS {
+            return Ok(rx);
+        }
+        warn!(%venue, attempt, "clock offset unknown, subscribing again");
+        drop(rx);
+        tokio::time::sleep(Duration::from_secs(2 * u64::from(attempt))).await;
+        attempt += 1;
+    }
+}
+
 /// Capture file of one start; trading never depends on it.
 fn open_capture(section: Option<&CaptureSection>, header: &Header) -> Option<Capture> {
     let section = section.filter(|s| s.instances.contains(&header.instance.id))?;
@@ -152,6 +172,7 @@ struct Host {
     clock: HostClock,
     portfolio: Portfolio,
     desk: Desk,
+    health: Health,
 }
 
 impl Host {
@@ -164,6 +185,13 @@ impl Host {
         // The kill file may be newer than what the database says.
         if let Some(reason) = self.desk.reason(&p.cfg.id) {
             return Ok(Some(reason));
+        }
+        if p.cfg.warmup_mins > 0 {
+            let from = now - chrono::Duration::minutes(p.cfg.warmup_mins.into());
+            let rows = recorded(&self.pool, &p.wants, from, now).await.map_err(|e| db(&e))?;
+            if let Some(reason) = missing_history(&p.wants, &rows) {
+                return Ok(Some(reason));
+            }
         }
         Ok(p.refusal(&self.venues.catalog, &self.venues.streams)
             .or_else(|| build_account(&p.cfg, &self.venues.catalog, self.fees.clone(), now).err().map(|e| e.to_string())))
@@ -191,6 +219,7 @@ impl Host {
             queue: self.cfg.queue,
             portfolio: self.portfolio.clone(),
             desk: self.desk.clone(),
+            health: self.health.clone(),
         }))
     }
 
@@ -255,7 +284,8 @@ async fn run() -> Result<(), String> {
     let venues = open_venues(&planned).await?;
     let desk = open_desk(&cfg, &planned, &pool).await?;
     let portfolio = Portfolio::new(cfg.risk.limits());
-    let host = Host { cfg, fees, venues, pool, clock: HostClock::new(Utc::now), portfolio, desk };
+    let health = Health::new(venues.sources.clone(), &venues.catalog, cfg.health.max_clock_offset_ms);
+    let host = Host { cfg, fees, venues, pool, clock: HostClock::new(Utc::now), portfolio, desk, health };
 
     let mut refusals = Vec::new();
     for p in &planned {
@@ -266,14 +296,17 @@ async fn run() -> Result<(), String> {
     let wants = planned.iter().zip(&refusals).filter(|(_, r)| r.is_none()).map(|(p, _)| &p.wants);
     for (venue, sub) in subscriptions(wants) {
         let source = Arc::clone(host.venues.sources.get(&venue).ok_or_else(|| format!("no connector for {venue}"))?);
-        let rx = retry(&format!("subscription of {venue}"), || source.subscribe(sub.clone())).await?;
-        if source.clock_offset_ms().is_none() {
-            warn!(%venue, "clock offset unknown, using the host clock");
-        }
+        let rx = subscribe(&source, &sub).await?;
         feeds.push(VenueFeed { source, rx });
     }
+    // Measured by the subscriptions just now.
+    for (p, refusal) in planned.iter().zip(&mut refusals) {
+        if refusal.is_none() {
+            *refusal = host.health.refusal(&p.cfg);
+        }
+    }
 
-    let now = tick_at(&host.clock, &feeds);
+    let now = tick_at(&host.clock, feeds.iter().map(|f| f.source.venue()), &host.health);
     let (mut status, mut routes, mut controls, mut runners) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (p, refusal) in planned.iter().zip(refusals) {
         if let Some(reason) = refusal {
@@ -292,9 +325,10 @@ async fn run() -> Result<(), String> {
     for runner in runners {
         tasks.spawn(runner.run());
     }
-    let feed = tokio::spawn(run_feed(feeds, routes, host.clock));
+    let feed = tokio::spawn(run_feed(feeds, routes, host.clock, host.health.clone()));
     let mut guards = JoinSet::new();
     guards.spawn(run_switch(host.desk.clone(), host.cfg.risk.kill_file.clone()));
+    guards.spawn(run_health(host.health.clone()));
     guards.spawn(run_ledger(host.desk.clone(), Box::new(PgLedger(host.pool.clone()))));
     let result = supervise(tasks, controls, feed, api, &mut guards).await;
     guards.shutdown().await;
@@ -319,8 +353,8 @@ async fn supervise(
         }
         venue = &mut feed => Err(venue.map_or_else(|e| format!("feed: {e}"), |v| format!("{v} closed its market data"))),
         r = api => Err(format!("api ended: {r:?}")),
-        // No trading without a kill switch.
-        Some(r) = guards.join_next() => Err(format!("kill switch task ended: {r:?}")),
+        // No trading without a kill switch or a look at the venues.
+        Some(r) = guards.join_next() => Err(format!("a guard task ended: {r:?}")),
         Some(r) = tasks.join_next() => Err(format!("an instance task ended by itself: {r:?}")),
     };
     for control in &controls {
