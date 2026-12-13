@@ -243,5 +243,6 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 - [x] LAT-03 (2026-12-13): criterion bench hot_path (parse, book, quote, risk, total) with p50 / p99 in LATENCY_PLAN.md; depth text to 2 checked orders p50 59 us, mostly parse + book; p90 / p99 need a quiet-PC repeat (f38167d).
 - [~] F3-09 (2026-12-13): kill switch and host limits written (4fd50c3, WIP, 8 of 86 runtime tests fail, 1 hangs); F3-09-handover.md; continuation session proposed, waits for the owner's start. Merge only after F3-V01, together with a rebuild of strategy-host (old binary refuses `risk:` in strategies.yaml).
 - [~] F3-19 (2026-12-13): cvd_div written, not compiled (f6066fa, WIP); F3-19-handover.md; continuation session proposed.
+- [~] F3-18 (2026-12-14): plugin grid + grid-sol written, 23 of 25 grid tests, 9efb096 wip; open: 2 tests, workspace tests, clippy; F3-18-handover.md; continuation session proposed.
 - [ ] OPEN DEFECT (2026-12-13): 4 tests of runtime/host.rs fail on merged develop (F3-06 x F3-07); F3-09 session fixes it first. No push / PR of develop before `cargo test --workspace --no-fail-fast` is green.
 - [ ] Next: QUEUE steps 5-7 and 12 in parallel (F3-V01, F3-09, F3-15, F3-18..20); in the background the S3-B04 finalists with the japan profile, LAT-03, S3-R close-out. LAT-02 check not before 2026-12-15 21:37Z (power loss 2026-12-12).
