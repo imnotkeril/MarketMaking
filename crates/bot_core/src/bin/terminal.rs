@@ -57,6 +57,24 @@ struct AccountSection {
     fee_tier: String,
 }
 
+/// Limits of the symbols streamed for the UI (S-04); each one costs REST weight
+/// of the host IP. Symbols with an open order or a position are never refused.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct WatchSection {
+    /// Symbols watched at the same time.
+    max_symbols: usize,
+    /// New symbols a minute.
+    new_per_min: usize,
+}
+
+impl Default for WatchSection {
+    fn default() -> Self {
+        let d = EngineCfg::default();
+        Self { max_symbols: d.max_watched, new_per_min: d.max_new_per_min }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TmConfig {
@@ -65,6 +83,8 @@ struct TmConfig {
     account: AccountSection,
     #[serde(default = "default_latency")]
     latency_ms: i64,
+    #[serde(default)]
+    watch: WatchSection,
     #[serde(default)]
     risk: RiskCfg,
     #[serde(default = "default_fees_dir")]
@@ -85,8 +105,12 @@ fn env(key: &str) -> Result<String, String> {
 
 fn load() -> Result<TmConfig, String> {
     let path = std::env::var("TM_CONFIG_PATH").unwrap_or_else(|_| "config/terminal.yaml".to_string());
+    parse(File::from(Path::new(&path)).required(true), &path)
+}
+
+fn parse<S: config::Source + Send + Sync + 'static>(source: S, path: &str) -> Result<TmConfig, String> {
     let cfg: TmConfig = Config::builder()
-        .add_source(File::from(Path::new(&path)).required(true))
+        .add_source(source)
         .build()
         .and_then(Config::try_deserialize)
         .map_err(|e| format!("{path}: {e}"))?;
@@ -95,6 +119,9 @@ fn load() -> Result<TmConfig, String> {
     }
     if cfg.account.deposit_usdt <= Decimal::ZERO {
         return Err("account.deposit_usdt must be > 0".into());
+    }
+    if cfg.watch.max_symbols == 0 || cfg.watch.new_per_min == 0 {
+        return Err("watch.max_symbols and watch.new_per_min must be > 0".into());
     }
     Ok(cfg)
 }
@@ -218,7 +245,7 @@ async fn run() -> Result<(), String> {
     let (cmd_tx, cmd_rx) = mpsc::channel(256);
     let src: Arc<dyn MarketData> = source;
     let mut engine = Engine::new(
-        EngineCfg::default(),
+        EngineCfg { max_watched: cfg.watch.max_symbols, max_new_per_min: cfg.watch.new_per_min, ..EngineCfg::default() },
         account,
         pool,
         venue.clone(),
@@ -294,4 +321,48 @@ fn api_deps(
         settings,
         journal,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use config::FileFormat;
+
+    use super::*;
+
+    const YAML: &str = "
+api: { host: 127.0.0.1, port: 8086, allowed_origins: [], allowed_hosts: [] }
+venue: binance_usdm
+account: { id: t, deposit_usdt: '1000', fee_tier: retail }
+";
+
+    fn with(extra: &str) -> Result<TmConfig, String> {
+        parse(File::from_str(&format!("{YAML}{extra}\n"), FileFormat::Yaml), "test")
+    }
+
+    #[test]
+    fn should_read_the_shipped_config() {
+        let yaml = include_str!("../../../../config/terminal.yaml");
+        assert!(parse(File::from_str(yaml, FileFormat::Yaml), "shipped").is_ok());
+    }
+
+    #[test]
+    fn should_limit_watches_by_default_when_the_key_is_absent() {
+        let w = with("").unwrap().watch;
+        assert_eq!((w.max_symbols, w.new_per_min), (20, 10));
+    }
+
+    #[test]
+    fn should_read_the_watch_limits() {
+        let w = with("watch: { max_symbols: 5 }").unwrap().watch;
+        assert_eq!((w.max_symbols, w.new_per_min), (5, 10));
+        let w = with("watch: { max_symbols: 30, new_per_min: 3 }").unwrap().watch;
+        assert_eq!((w.max_symbols, w.new_per_min), (30, 3));
+    }
+
+    #[test]
+    fn should_refuse_zero_limits_and_unknown_keys() {
+        assert!(with("watch: { max_symbols: 0 }").unwrap_err().contains("must be > 0"));
+        assert!(with("watch: { new_per_min: 0 }").unwrap_err().contains("must be > 0"));
+        assert!(with("watch: { max_symbol: 5 }").is_err());
+    }
 }
