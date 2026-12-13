@@ -11,7 +11,9 @@
 //! orders, never cancels.
 //!
 //! Limits over all instances ([`Portfolio`]) and the kill switch ([`Desk`])
-//! are checked before the write-ahead, so a refused order leaves no row.
+//! are checked before the write-ahead, so a refused order leaves no row. So is
+//! the [`Health`] of the venues: with a clock that cannot be trusted or an
+//! instrument that does not trade, orders may only reduce.
 //!
 //! PAPER ONLY: [`HostCfg::from_yaml`] refuses any other execution mode.
 
@@ -41,6 +43,7 @@ use tracing::{error, info, warn};
 use super::capture::{Capture, Frame};
 use super::config::InstanceCfg;
 use super::core::{Input, InputKind, InstanceCore, State, StepOut};
+use super::health::{not_trading, FundingWatch, Health, HealthSection, Trouble};
 use super::kill::{Desk, Enforcer, Halts};
 use super::params::FieldError;
 use super::portfolio::{HostLimits, Member, Portfolio};
@@ -142,6 +145,8 @@ pub struct HostCfg {
     #[serde(default)]
     pub risk: RiskSection,
     #[serde(default)]
+    pub health: HealthSection,
+    #[serde(default)]
     pub capture: Option<CaptureSection>,
 }
 
@@ -162,6 +167,9 @@ impl HostCfg {
         }
         if cfg.queue == 0 {
             return Err("queue must be > 0".into());
+        }
+        if cfg.health.max_clock_offset_ms == 0 {
+            return Err("health.max_clock_offset_ms must be > 0".into());
         }
         cfg.risk.validate()?;
         Ok(cfg)
@@ -202,8 +210,13 @@ impl Planned {
         if self.cfg.warmup_mins > 0 {
             return Some("warmup_mins is not supported by the live host yet (F3-11)".into());
         }
-        if let Some(id) = self.cfg.instruments.iter().find(|id| !catalog.iter().any(|i| i.id == **id)) {
-            return Some(format!("{id} is not listed by its venue"));
+        for id in &self.cfg.instruments {
+            let Some(listed) = catalog.iter().find(|i| i.id == *id) else {
+                return Some(format!("{id} is not listed by its venue"));
+            };
+            if let Some(trouble) = not_trading(listed.status) {
+                return Some(format!("{id}: {trouble}"));
+            }
         }
         self.wants.iter().find_map(|(id, streams)| {
             let has = supported.get(&id.venue).map_or(&[][..], Vec::as_slice);
@@ -329,24 +342,20 @@ pub struct VenueFeed {
     pub rx: mpsc::Receiver<MdEvent>,
 }
 
-fn offset(source: &dyn MarketData) -> Duration {
-    Duration::milliseconds(source.clock_offset_ms().unwrap_or(0))
-}
-
 /// Runtime clock of a tick: the wall clock corrected by the smallest venue
 /// offset, so a tick is never ahead of any venue's events.
 #[must_use]
-pub fn tick_at(clock: &HostClock, venues: &[VenueFeed]) -> DateTime<Utc> {
-    clock.wall() + venues.iter().map(|v| offset(v.source.as_ref())).min().unwrap_or_else(Duration::zero)
+pub fn tick_at<'a>(clock: &HostClock, venues: impl IntoIterator<Item = &'a VenueId>, health: &Health) -> DateTime<Utc> {
+    clock.wall() + venues.into_iter().map(|v| health.offset(v)).min().unwrap_or_else(Duration::zero)
 }
 
 /// Feeds every route until a venue closes its stream; returns that venue.
 /// Without venues (every instance blocked) it only ticks, forever.
-pub async fn run_feed(venues: Vec<VenueFeed>, routes: Vec<Route>, clock: HostClock) -> VenueId {
-    let mut sources = Vec::new();
+pub async fn run_feed(venues: Vec<VenueFeed>, routes: Vec<Route>, clock: HostClock, health: Health) -> VenueId {
+    let mut ids = Vec::new();
     let mut streams: Vec<BoxStream<'static, (usize, Option<MdEvent>)>> = Vec::new();
     for (i, VenueFeed { source, mut rx }) in venues.into_iter().enumerate() {
-        sources.push(source);
+        ids.push(source.venue().clone());
         // `select_all` forgets ended streams: mark the end.
         let events = stream::poll_fn(move |cx| rx.poll_recv(cx)).map(move |e| (i, Some(e)));
         streams.push(events.chain(stream::once(async move { (i, None) })).boxed());
@@ -358,13 +367,10 @@ pub async fn run_feed(venues: Vec<VenueFeed>, routes: Vec<Route>, clock: HostClo
     loop {
         let msg = tokio::select! {
             Some((i, event)) = events.next(), if live => {
-                let Some(event) = event else { return sources[i].venue().clone() };
-                Msg { at: event.ts_local + offset(sources[i].as_ref()), mono: clock.mono(), event: Some(Arc::new(event)) }
+                let Some(event) = event else { return ids[i].clone() };
+                Msg { at: event.ts_local + health.offset(&ids[i]), mono: clock.mono(), event: Some(Arc::new(event)) }
             }
-            _ = tick.tick() => {
-                let behind = sources.iter().map(|s| offset(s.as_ref())).min().unwrap_or_else(Duration::zero);
-                Msg { at: clock.wall() + behind, mono: clock.mono(), event: None }
-            }
+            _ = tick.tick() => Msg { at: tick_at(&clock, &ids, &health), mono: clock.mono(), event: None },
         };
         for route in &routes {
             route.send(&msg);
@@ -589,6 +595,7 @@ pub struct Spec {
     /// Shared by all instances.
     pub portfolio: Portfolio,
     pub desk: Desk,
+    pub health: Health,
 }
 
 /// The host's ends of one running instance.
@@ -618,6 +625,10 @@ pub struct Runner {
     portfolio: Member,
     desk: Desk,
     enforcer: Enforcer,
+    health: Health,
+    /// Instruments in trouble, as last written to the event log.
+    troubles: BTreeMap<InstrumentId, Trouble>,
+    funding: FundingWatch,
     /// The portfolio has not seen the account as it is now.
     unreported: bool,
     state: State,
@@ -648,7 +659,7 @@ pub fn blocked(cfg: &InstanceCfg, reason: String, now: DateTime<Utc>) -> StInsta
 /// Wires one instance; the caller spawns [`Runner::run`].
 #[must_use]
 pub fn launch(spec: Spec) -> (Runner, Handle) {
-    let Spec { planned: Planned { cfg, wants }, core, generation, storage, capture, clock, queue, portfolio, desk } = spec;
+    let Spec { planned: Planned { cfg, wants }, core, generation, storage, capture, clock, queue, portfolio, desk, health } = spec;
     let (tx, rx) = mpsc::channel(queue);
     let (control_tx, control) = mpsc::channel(16);
     let lagged = Arc::new(AtomicBool::new(false));
@@ -660,6 +671,9 @@ pub fn launch(spec: Spec) -> (Runner, Handle) {
         enforcer: Enforcer::new(&cfg.id, generation, cfg.on_kill),
         portfolio: portfolio.join(),
         desk,
+        health,
+        troubles: BTreeMap::new(),
+        funding: FundingWatch::default(),
         unreported: true,
         cfg,
         core,
@@ -766,12 +780,42 @@ impl Runner {
         }
         let kind = if let Some(event) = msg.event {
             self.watch.observe(&event, msg.mono);
+            self.funding.observe(&event);
             InputKind::Market(Arc::unwrap_or_clone(event))
         } else {
             self.unreported = true;
+            self.check_health();
             InputKind::Tick
         };
         self.input(msg.at, kind).await;
+    }
+
+    /// Writes trouble to the event log, one line per episode, and funding that
+    /// nobody could book. The orders are checked in [`Self::screen`].
+    fn check_health(&mut self) {
+        let at = self.core.now();
+        for id in self.cfg.instruments.clone() {
+            let (kind, trouble) = match (self.troubles.get(&id).copied(), self.health.trouble(&id)) {
+                (Some(old), Some(new)) if old.same_kind(new) => continue,
+                (_, Some(new)) => {
+                    self.troubles.insert(id.clone(), new);
+                    ("trouble", new)
+                }
+                (Some(old), None) => {
+                    self.troubles.remove(&id);
+                    ("trouble_over", old)
+                }
+                (None, None) => continue,
+            };
+            warn!(instance = %self.cfg.id, instrument = %id, kind, %trouble, "orders may only reduce while in trouble");
+            let detail = json!({ "instrument": id.to_string(), "why": trouble.to_string() });
+            self.queue(Write::Event { at, kind: kind.into(), detail });
+        }
+        for missed in self.funding.check(self.core.account(), at) {
+            warn!(instance = %self.cfg.id, instrument = %missed.instrument, qty = %missed.qty, "funding not booked: no predicted rate was seen");
+            let detail = json!({ "instrument": missed.instrument.to_string(), "settled_at": missed.at, "qty": missed.qty });
+            self.queue(Write::Event { at, kind: "funding_unknown".into(), detail });
+        }
     }
 
     /// Forgets the queue and distrusts every instrument until its next book.
@@ -871,10 +915,11 @@ impl Runner {
         }
     }
 
-    /// Kill switch and limits over all instances.
+    /// Kill switch, health of the venues and limits over all instances.
     fn screen(&self, orders: &[OrderRequest]) -> Result<(), String> {
         let account = self.core.account();
         self.enforcer.screen(orders, account, &self.desk)?;
+        self.health.screen(orders, account)?;
         self.portfolio.admit(account, orders)
     }
 
@@ -1155,6 +1200,13 @@ pub(super) mod tests {
         (Portfolio::new(limits), Desk::new(["probe".to_owned()].into(), Halts::default(), Notifier::default(), wall))
     }
 
+    /// [`FakeVenue`], where everything is fine.
+    fn healthy() -> Health {
+        let venue = btc().venue;
+        let source: Arc<dyn MarketData> = Arc::new(FakeVenue(venue.clone()));
+        Health::new(BTreeMap::from([(venue, source)]), &[instrument()], 30_000)
+    }
+
     fn wants() -> Wants {
         [(btc(), [Stream::Book, Stream::Trades].into())].into()
     }
@@ -1176,7 +1228,8 @@ pub(super) mod tests {
         let clock = HostClock::new(wall);
         let planned = Planned { cfg, wants: wants() };
         let storage = Box::new(db.clone());
-        let (runner, handle) = launch(Spec { planned, core, generation: 1, storage, capture, clock, queue, portfolio, desk });
+        let spec = Spec { planned, core, generation: 1, storage, capture, clock, queue, portfolio, desk, health: healthy() };
+        let (runner, handle) = launch(spec);
         Rig { handle, db, task: tokio::spawn(runner.run()), clock }
     }
 
@@ -1266,6 +1319,9 @@ pub(super) mod tests {
         };
         let risk = with("20000", "0.03", &file).unwrap().risk;
         assert_eq!(risk.limits(), HostLimits { max_gross_usd: dec!(20000), daily_loss_pct: dec!(0.03) });
+        let health = |ms| HostCfg::from_yaml(&format!("{HOST}{RISK}health: {{ max_clock_offset_ms: {ms} }}\n"));
+        assert_eq!(health(500).unwrap().health.max_clock_offset_ms, 500);
+        assert!(health(0).unwrap_err().contains("max_clock_offset_ms"));
         assert!(with("0", "0.03", &file).unwrap_err().contains("max_gross_usd"));
         for loss in ["0", "1.01", "-0.1"] {
             assert!(with("20000", loss, &file).unwrap_err().contains("daily_loss_pct"), "{loss}");
@@ -1337,7 +1393,7 @@ pub(super) mod tests {
         let b = rig(buys_at(dec!(100.1)), 64);
         let (tx, rx) = mpsc::channel(64);
         let venues = vec![VenueFeed { source: Arc::new(FakeVenue(btc().venue)), rx }];
-        let feed = tokio::spawn(run_feed(venues, vec![a.handle.route.clone(), b.handle.route.clone()], a.clock));
+        let feed = tokio::spawn(run_feed(venues, vec![a.handle.route.clone(), b.handle.route.clone()], a.clock, healthy()));
         for ms in [1, 60, 200, 350] {
             let InputKind::Market(event) = quotes(ms).kind else { unreachable!() };
             tx.send(event).await.unwrap();
@@ -1382,7 +1438,7 @@ pub(super) mod tests {
         let route = Route { wants: wants(), tx, lagged: Arc::default() };
         let (md, md_rx) = mpsc::channel(8);
         let venues = vec![VenueFeed { source: Arc::new(FakeVenue(btc().venue)), rx: md_rx }];
-        let feed = tokio::spawn(run_feed(venues, vec![route], HostClock::new(wall)));
+        let feed = tokio::spawn(run_feed(venues, vec![route], HostClock::new(wall), healthy()));
         let event = |payload| MdEvent { instrument: btc(), ts_exchange: t(10), ts_local: t(10), payload };
         let gap = |stream| event(MdPayload::Gap(StreamGap { stream, reason: "x".into() }));
         let bbo = Bbo { bid: dec!(1), bid_size: dec!(1), ask: dec!(2), ask_size: dec!(1) };
