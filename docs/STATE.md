@@ -239,7 +239,7 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 - [x] F3-14 (2026-12-13): LegacySpot feeds (binance_spot, coinbase_spot, kraken_spot), MdSource over md_* (public / golden), 2 fee yamls; 16 of 16 golden windows equal backtest counts; `replay --source md` not wired yet (needed before F3-17).
 - [x] BIG-02 (2026-12-13): fee x deposit scenarios in `replay --scenarios`, reachability per venue, 3 perp tables on `probe`; rerun on `mm` after F3-15.
 - [x] LAT-04 (2026-12-13): profile japan (one way order / data ms: Binance 4/4, Coinbase 92/106, Kraken 121/121), research/latency/profiles; baseline verify OK. Windows clock drifts ~1.1 ms/min, 35 ms behind at 22:10Z.
-- [~] S3-R (2026-12-13): second pass, P0 = P1 = 0, 2 P2 + 5 P3 new, 74ffe62; open: mutation run, PR with green CI.
+- [~] S3-R (2026-12-13): second pass, P0 = P1 = 0, 2 P2 + 5 P3 new, 74ffe62; mutation run 9 of 14 caught, 5 gaps in tests = S3R-26 (P3, into S3-F5), 67521eb; open: PR with green CI.
 - [x] LAT-03 (2026-12-13): criterion bench hot_path (parse, book, quote, risk, total) with p50 / p99 in LATENCY_PLAN.md; depth text to 2 checked orders p50 59 us, mostly parse + book; p90 / p99 need a quiet-PC repeat (f38167d).
 - [ ] OPEN DEFECT (2026-12-13): 4 tests of runtime/host.rs fail on merged develop (F3-06 x F3-07); F3-09 session fixes it first. No push / PR of develop before `cargo test --workspace --no-fail-fast` is green.
 - [ ] Next: QUEUE steps 5-7 and 12 in parallel (F3-V01, F3-09, F3-15, F3-18..20); in the background the S3-B04 finalists with the japan profile, LAT-03, S3-R close-out. LAT-02 check not before 2026-12-15 21:37Z (power loss 2026-12-12).

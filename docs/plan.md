@@ -23,7 +23,7 @@ a side branch. If a row conflicts with a `depends:` in a task, the dependency wi
 | 13 | Review, fixes, 24 h exit run, docs | F3-25, F3-26, F3-V04, F3-27 |
 | 14 | Order client without enabling trading, Tokyo server, tuning | LAT-06, LAT-07, LAT-08, LAT-09 |
 
-Added from the S3 review (2026-12-13, docs/review/s3-review.md): **S3-F5** = S3R-13, 15..19, 21..25, after F3-V03 (changes the F3-01
+Added from the S3 review (2026-12-13, docs/review/s3-review.md): **S3-F5** = S3R-13, 15..19, 21..26, after F3-V03 (S3R-26, tests only, needs no wait) (changes the F3-01
 hashes); **S3R-20** = compare the new paper model live with the backtest, after a paper restart; **F2-P2** = S-03, R-04, R-05, R-07..R-11,
 in step 11; **S-04** (no subscription limit, a Binance IP ban would also stop the recorder) goes before step 11.
 
