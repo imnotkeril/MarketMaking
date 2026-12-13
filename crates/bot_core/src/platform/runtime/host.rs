@@ -32,7 +32,7 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use shared_core::market::{
-    ExecEvent, ExecKind, Execution, Instrument, InstrumentId, MarketData, MdEvent, MdPayload, OrderRequest, OrderStatus, OrderView,
+    ExecEvent, ExecKind, Execution, Instrument, InstrumentId, MarketData, MdEvent, MdPayload, OrderRequest, OrderView,
     Position, Stream, Subscription, VenueId,
 };
 use shared_core::math::decimal::to_f64;
@@ -1011,9 +1011,9 @@ impl Runner {
 
     async fn finish(&mut self) {
         self.close_capture();
+        self.remember(true).await;
         let detail = json!({ "digest": self.core.digest(), "open_orders": self.open_orders() });
         self.queue(Write::Event { at: self.core.now(), kind: "stop".into(), detail });
-        self.remember(true).await;
         self.flush(true).await;
         if !self.backlog.is_empty() {
             error!(instance = %self.cfg.id, lost = self.backlog.len(), "results lost: the database did not take them before the stop");
@@ -1079,7 +1079,7 @@ pub(super) mod tests {
     use std::time::Duration as StdDuration;
 
     use rust_decimal_macros::dec;
-    use shared_core::market::{Bbo, StreamGap};
+    use shared_core::market::{Bbo, OrderStatus, StreamGap};
     use shared_core::types::{BotError, Side};
 
     use super::super::capture::{Caps, Header};
