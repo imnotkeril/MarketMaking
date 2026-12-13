@@ -1,19 +1,414 @@
-//! Multi-venue market making (port of the quoting engine).
+//! Multi-venue market making: the quoting engine of the `bot` as a plug-in.
 //!
-//! Not implemented yet: task F3-15 in docs/plan.md.
+//! Inside: the same [`QuotingCore`], signal engine, regime classifier and
+//! debouncer, built by the same functions from the same settings
+//! ([`settings`]). This file only translates: market events to books and
+//! prints, engine commands to orders, refusals to the engine's reject backoff.
+//! One net position over all venues, as in the `bot`.
 
-use crate::platform::runtime::{Category, FieldError, InstanceCfg, Params, Strategy, StrategyMeta};
+mod settings;
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Duration, Utc};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use shared_core::market::{BookSnapshot, ExecEvent, ExecKind, InstrumentId, MdEvent, MdPayload, OrderKind, Stream, Subscription, Tif};
+use shared_core::types::{OrderCmd, Orderbook, PlaceOrderCmd, Regime, RegimeState, RunMode, Side, SignalState, Trade, Venue};
+use uuid::Uuid;
+
+use crate::bus::PlaceReject;
+use crate::platform::connectors::legacy_spot::venue_name;
+use crate::platform::runtime::{Category, Ctx, Event, FieldError, InstanceCfg, NewOrder, Params, Strategy, StrategyMeta, TimerId};
+use crate::quoting::{QuoteAction, QuotingCore};
+use crate::regime::debounce::RegimeDebouncer;
+use crate::regime::features::SignalFeatures;
+use crate::regime::{build_classifier, Classifier};
+use crate::signals::SignalEngine;
+use crate::supervisor::build_quoting_core;
+use settings::Settings;
+
+/// At the same instant the lower id fires first: regime, then cycle (as in the `bot`).
+const REGIME: TimerId = 1;
+const CYCLE: TimerId = 2;
+/// As in `main.rs` of the `bot`.
+const REGIME_INTERVAL_MS: i64 = 1_000;
+const CUM_DELTA_NORMALIZATION: f64 = 10_000.0;
 
 /// Static description.
 #[must_use]
-pub const fn meta() -> StrategyMeta {
-    StrategyMeta { name: "mm", category: Category::MarketMaking, version: 0, description: "Multi-venue market making (port of the quoting engine).", params: Vec::new() }
+pub fn meta() -> StrategyMeta {
+    StrategyMeta {
+        name: "mm",
+        category: Category::MarketMaking,
+        version: 1,
+        description: "Multi-venue market making (port of the quoting engine).",
+        params: settings::specs(),
+    }
 }
 
 /// Builds the strategy from validated parameters.
 ///
 /// # Errors
-/// Always, until the plug-in is implemented.
-pub fn build(_cfg: &InstanceCfg, _params: &Params) -> Result<Box<dyn Strategy>, FieldError> {
-    Err(FieldError::new("strategy", "mm is not implemented yet"))
+/// Instruments that are not one pair on distinct spot venues, or settings that
+/// contradict each other.
+pub fn build(cfg: &InstanceCfg, params: &Params) -> Result<Box<dyn Strategy>, FieldError> {
+    Ok(Box::new(Mm::new(cfg, params)?))
+}
+
+/// The engine has one slot per venue and one net position: one pair, at most
+/// one instrument per venue.
+fn markets(ids: &[InstrumentId]) -> Result<Vec<(Venue, InstrumentId)>, FieldError> {
+    let fail = |message: String| Err(FieldError::new("instruments", message));
+    let pair = |id: &InstrumentId| id.symbol.replace(['-', '/'], "");
+    let mut out: Vec<(Venue, InstrumentId)> = Vec::new();
+    for id in ids {
+        let Some(venue) = Venue::ALL.into_iter().find(|v| id.venue.to_string() == venue_name(*v)) else {
+            return fail(format!("{id}: mm quotes binance_spot, coinbase_spot and kraken_spot"));
+        };
+        if out.iter().any(|(v, _)| *v == venue) {
+            return fail(format!("{id}: one instrument per venue"));
+        }
+        if out.first().is_some_and(|(_, first)| pair(first) != pair(id)) {
+            return fail(format!("{id}: all venues must quote the same pair"));
+        }
+        out.push((venue, id.clone()));
+    }
+    Ok(out)
+}
+
+/// The signal and regime task of the `bot`.
+struct Regimes {
+    signals: SignalEngine,
+    classifier: Box<dyn Classifier>,
+    debouncer: RegimeDebouncer,
+    latest: Option<SignalState>,
+}
+
+impl Regimes {
+    fn new(s: &Settings) -> Self {
+        let c = &s.signals;
+        Self {
+            signals: SignalEngine::new(
+                c.cum_delta_window_secs,
+                c.ofi_levels,
+                c.momentum_window_trades,
+                c.vol_window_size,
+                c.vol_sample_interval_secs,
+                c.large_print_threshold_eth,
+                c.large_print_tail_window_secs,
+                c.large_print_tail_threshold,
+            ),
+            // No model file: a plug-in does no I/O.
+            classifier: build_classifier(&s.regime, None),
+            debouncer: RegimeDebouncer::new(s.regime.confirm_ticks),
+            latest: None,
+        }
+    }
+
+    fn on_book(&mut self, book: &Orderbook, now: DateTime<Utc>) {
+        self.signals.on_orderbook(book);
+        self.latest = Some(self.signals.compute(book, now));
+    }
+
+    /// `None` before the first book.
+    fn tick(&mut self, now: DateTime<Utc>) -> Option<RegimeState> {
+        let features = SignalFeatures::from_signal_state(self.latest.as_ref()?, self.signals.realized_vol(), CUM_DELTA_NORMALIZATION);
+        let (mut state, _) = self.debouncer.update(self.classifier.classify(&features));
+        state.timestamp = now; // the classifier stamps the wall clock
+        Some(state)
+    }
+}
+
+/// An order that was sent and neither finished nor cancelled by us.
+struct Live {
+    /// Id the engine knows it by.
+    place: Uuid,
+    venue: Venue,
+    side: Side,
+    left: Decimal,
+}
+
+/// What the dashboard sees.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Shown {
+    regime: Option<Regime>,
+    net: Decimal,
+    /// Bid and ask by venue.
+    quotes: BTreeMap<String, (Decimal, Decimal)>,
+}
+
+struct Mm {
+    markets: Vec<(Venue, InstrumentId)>,
+    core: QuotingCore,
+    /// `None` when recorded regimes are fed.
+    regimes: Option<Regimes>,
+    cycle: Duration,
+    next_cycle: DateTime<Utc>,
+    next_regime: DateTime<Utc>,
+    max_position_usd: Decimal,
+    live: BTreeMap<String, Live>,
+    /// Actions of the engine, not carried out yet.
+    out: Vec<QuoteAction>,
+    shown: Shown,
+}
+
+/// Next point of the grid after `now`; missed points are skipped.
+fn next_point(mut at: DateTime<Utc>, step: Duration, now: DateTime<Utc>) -> DateTime<Utc> {
+    let missed = ((now - at).num_milliseconds().max(0) / step.num_milliseconds().max(1)).try_into().unwrap_or(i32::MAX);
+    at += step * missed;
+    while at <= now {
+        at += step;
+    }
+    at
+}
+
+impl Mm {
+    fn new(cfg: &InstanceCfg, params: &Params) -> Result<Self, FieldError> {
+        let s = Settings::new(cfg, params)?;
+        let mut id = 0_u128;
+        let next_id = move || {
+            id += 1;
+            Uuid::from_u128(id)
+        };
+        Ok(Self {
+            markets: markets(&cfg.instruments)?,
+            core: build_quoting_core(&s.inputs(), DateTime::UNIX_EPOCH, next_id),
+            regimes: (!s.recorded_regime).then(|| Regimes::new(&s)),
+            cycle: Duration::milliseconds(i64::try_from(s.quoting.cycle_interval_ms).unwrap_or(i64::MAX)),
+            next_cycle: DateTime::UNIX_EPOCH,
+            next_regime: DateTime::UNIX_EPOCH,
+            max_position_usd: cfg.limits.max_position_usd,
+            live: BTreeMap::new(),
+            out: Vec::new(),
+            shown: Shown::default(),
+        })
+    }
+
+    fn venue(&self, id: &InstrumentId) -> Option<Venue> {
+        self.markets.iter().find(|(_, i)| i == id).map(|(v, _)| *v)
+    }
+
+    fn instrument(&self, venue: Venue) -> Option<InstrumentId> {
+        self.markets.iter().find(|(v, _)| *v == venue).map(|(_, i)| i.clone())
+    }
+
+    fn mode(ctx: &Ctx<'_>) -> RunMode {
+        if ctx.locked() { RunMode::Paused } else { RunMode::Running }
+    }
+
+    fn update_net(&mut self, ctx: &Ctx<'_>) {
+        self.shown.net = self.markets.iter().map(|(_, id)| ctx.position_qty(id)).sum();
+        self.core.on_position(self.shown.net);
+    }
+
+    fn set_regime(&mut self, state: RegimeState, ctx: &mut Ctx<'_>) {
+        if self.shown.regime != Some(state.regime) {
+            ctx.log(format!("regime {}", state.regime));
+            self.shown.regime = Some(state.regime);
+        }
+        self.core.on_regime(state);
+    }
+
+    fn on_market(&mut self, ev: &MdEvent, ctx: &mut Ctx<'_>) {
+        let Some(venue) = self.venue(&ev.instrument) else { return };
+        let now = ctx.now();
+        match &ev.payload {
+            MdPayload::Book(b) => {
+                // Age is measured on the runtime clock, so is the stamp.
+                let book = Orderbook { venue, bids: b.bids.clone(), asks: b.asks.clone(), timestamp: now, sequence: b.sequence.unwrap_or(0) };
+                if let Some(r) = &mut self.regimes {
+                    r.on_book(&book, now);
+                }
+                self.core.on_orderbook(book);
+                let mode = Self::mode(ctx);
+                if self.core.has_pulls() {
+                    self.core.flush_pulls(mode, now, &mut self.out);
+                }
+                self.core.on_book_event(venue, mode, now, &mut self.out);
+                self.act(ctx);
+            }
+            MdPayload::Trade(t) => {
+                let trade = Trade {
+                    trade_id: t.trade_id.clone(),
+                    venue,
+                    side: t.aggressor,
+                    size: t.qty,
+                    price: t.price,
+                    timestamp: ev.ts_exchange,
+                    is_our_fill: false,
+                };
+                if let Some(r) = &mut self.regimes {
+                    r.signals.on_trade_at(&trade, now);
+                }
+                self.core.on_trade(&trade, now);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_exec(&mut self, e: &ExecEvent, ctx: &mut Ctx<'_>) {
+        match &e.kind {
+            ExecKind::Fill(f) => {
+                if f.remaining.is_zero() {
+                    self.live.remove(&e.client_id);
+                } else if let Some(o) = self.live.get_mut(&e.client_id) {
+                    o.left = f.remaining;
+                }
+                if let Some(venue) = self.venue(&e.instrument) {
+                    self.core.on_fill(venue, e.side, f.price, ctx.now());
+                }
+                self.update_net(ctx);
+            }
+            ExecKind::Reject { reason } | ExecKind::Cancelled { reason } => self.gone(&e.client_id, reason, ctx.now()),
+            ExecKind::Ack | ExecKind::Triggered { .. } => {}
+        }
+    }
+
+    /// An order ended without our cancel: the side backs off and is re-posted.
+    fn gone(&mut self, client_id: &str, reason: &str, now: DateTime<Utc>) {
+        if let Some(o) = self.live.remove(client_id) {
+            self.reject(o.place, o.venue, o.side, reason, now);
+        }
+    }
+
+    fn reject(&mut self, place: Uuid, venue: Venue, side: Side, reason: &str, now: DateTime<Utc>) {
+        self.core.on_place_reject_at(&PlaceReject { venue, side, client_order_id: place, reason: reason.to_owned() }, now);
+    }
+
+    /// Carries out what the engine asked for, in order.
+    fn act(&mut self, ctx: &mut Ctx<'_>) {
+        for action in std::mem::take(&mut self.out) {
+            match action {
+                QuoteAction::Order(OrderCmd::CancelAllVenue(venue)) => self.cancel(venue, ctx),
+                QuoteAction::Order(OrderCmd::Place(p)) => {
+                    if let Err(reason) = self.place(&p, ctx) {
+                        ctx.log(format!("{} {:?} not sent: {reason}", p.venue, p.side));
+                        self.reject(p.client_order_id, p.venue, p.side, &reason, ctx.now());
+                    }
+                }
+                QuoteAction::Order(OrderCmd::Cancel(_)) => {} // the engine cancels whole venues only
+                QuoteAction::Quote(q) => {
+                    self.shown.quotes.insert(q.venue.to_string(), (q.bid, q.ask));
+                }
+                QuoteAction::Alert(a) => ctx.log(a.message),
+            }
+        }
+    }
+
+    /// The engine repeats the cancel every cycle while a venue is paused: sent
+    /// only when something may still rest there.
+    fn cancel(&mut self, venue: Venue, ctx: &mut Ctx<'_>) {
+        let Some(id) = self.instrument(venue) else { return };
+        let before = self.live.len();
+        self.live.retain(|_, o| o.venue != venue);
+        self.shown.quotes.remove(venue.as_str());
+        if self.live.len() < before || ctx.open_orders().any(|o| o.req.instrument == id) {
+            ctx.cancel_all(Some(id));
+        }
+    }
+
+    fn place(&mut self, p: &PlaceOrderCmd, ctx: &mut Ctx<'_>) -> Result<(), String> {
+        let id = self.instrument(p.venue).ok_or("no instrument on this venue")?;
+        let meta = ctx.instrument(&id).ok_or("unknown instrument")?;
+        // The engine rounds to the steps it sees in the book; the catalog decides.
+        let price = match p.side {
+            Side::Buy => meta.floor_price(p.price),
+            Side::Sell => meta.ceil_price(p.price),
+        };
+        let qty = meta.floor_qty(p.size);
+        if qty <= Decimal::ZERO {
+            return Err("below one lot".to_owned());
+        }
+        let mid = ctx.book(&id).and_then(BookSnapshot::mid).filter(|m| *m > Decimal::ZERO).ok_or("no book")?;
+        self.check_net(p.side, qty, mid)?;
+        let client_id = ctx.submit(NewOrder { instrument: id, side: p.side, qty, kind: OrderKind::Limit { price }, tif: Tif::PostOnly, reduce_only: false });
+        self.live.insert(client_id, Live { place: p.client_order_id, venue: p.venue, side: p.side, left: qty });
+        Ok(())
+    }
+
+    /// Cap of the net position over all venues (`RiskLimits::check` of the
+    /// `bot`); the gate of the platform only knows single instruments.
+    fn check_net(&self, side: Side, qty: Decimal, mid: Decimal) -> Result<(), String> {
+        let open: Decimal = self.live.values().filter(|o| o.side == side).map(|o| o.left).sum();
+        let net = self.shown.net;
+        let after = net + (open + qty) * Decimal::from(side.sign());
+        let reduces = after.abs() < net.abs() && (after.is_zero() || after.is_sign_positive() == net.is_sign_positive());
+        if after.abs() * mid > self.max_position_usd && !reduces {
+            return Err(format!("net position would be {after} > max {} USD", self.max_position_usd));
+        }
+        Ok(())
+    }
+}
+
+impl Strategy for Mm {
+    fn meta(&self) -> StrategyMeta {
+        meta()
+    }
+
+    fn subscriptions(&self) -> Vec<Subscription> {
+        let instruments = self.markets.iter().map(|(_, id)| id.clone()).collect();
+        vec![Subscription { instruments, streams: vec![Stream::Book, Stream::Trades] }]
+    }
+
+    fn on_start(&mut self, ctx: &mut Ctx<'_>) {
+        self.update_net(ctx);
+        (self.next_regime, self.next_cycle) = (ctx.now(), ctx.now());
+        ctx.set_timer(REGIME, self.next_regime);
+        ctx.set_timer(CYCLE, self.next_cycle);
+    }
+
+    fn on_event(&mut self, ev: &Event, ctx: &mut Ctx<'_>) {
+        let now = ctx.now();
+        match ev {
+            Event::Market(e) => self.on_market(e, ctx),
+            Event::Exec(e) => self.on_exec(e, ctx),
+            Event::Refused { client_id, code, .. } if code == "warmup" => {
+                // Not a verdict on the order: forget the quotes without a
+                // backoff, so that the first cycle after the warmup quotes.
+                self.live.remove(client_id);
+                self.core.on_cycle(RunMode::Paused, now, &mut Vec::new());
+            }
+            Event::Refused { client_id, reason, .. } => self.gone(client_id, reason, now),
+            Event::Timer(REGIME) => {
+                self.next_regime = next_point(self.next_regime, Duration::milliseconds(REGIME_INTERVAL_MS), now);
+                ctx.set_timer(REGIME, self.next_regime);
+                if let Some(state) = self.regimes.as_mut().and_then(|r| r.tick(now)) {
+                    self.set_regime(state, ctx);
+                }
+            }
+            Event::Timer(CYCLE) => {
+                self.next_cycle = next_point(self.next_cycle, self.cycle, now);
+                ctx.set_timer(CYCLE, self.next_cycle);
+                self.core.on_cycle(Self::mode(ctx), now, &mut self.out);
+                self.act(ctx);
+            }
+            Event::Stale(id) => {
+                // The runtime pulls the orders; an empty book pauses the venue
+                // in the engine until the next real one.
+                if let Some(venue) = self.venue(id) {
+                    self.live.retain(|_, o| o.venue != venue);
+                    self.core.on_orderbook(Orderbook { venue, bids: Vec::new(), asks: Vec::new(), timestamp: now, sequence: 0 });
+                }
+            }
+            Event::Locked { .. } => {
+                self.core.on_cycle(RunMode::Paused, now, &mut self.out);
+                self.act(ctx);
+            }
+            Event::Timer(_) | Event::Fresh(_) | Event::Unlocked => {}
+        }
+    }
+
+    fn on_stop(&mut self, _ctx: &mut Ctx<'_>) {}
+
+    fn snapshot(&self) -> Value {
+        json!(self.shown)
+    }
+
+    /// Signals, regime and quotes are rebuilt from data, as after a restart of
+    /// the `bot`; the position comes from the account.
+    fn restore(&mut self, snapshot: &Value) -> Result<(), String> {
+        Shown::deserialize(snapshot).map(|_| ()).map_err(|e| e.to_string())
+    }
 }
