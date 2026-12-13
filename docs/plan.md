@@ -27,6 +27,11 @@ Added from the S3 review (2026-12-13, docs/review/s3-review.md): **S3-F5** = S3R
 hashes); **S3R-20** = compare the new paper model live with the backtest, after a paper restart; **F2-P2** = S-03, R-04, R-05, R-07..R-11,
 in step 11; **S-04** (no subscription limit, a Binance IP ban would also stop the recorder) goes before step 11.
 
+Found by F3-09 / F3-10 (2026-12-13), one task **F3-32** · BE · opus · tier A, after F3-15 is merged, before F3-V02 · owns runtime/{core,event,host}.rs:
+(a) refusals per order: today one refused order refuses the whole step, reducing orders included; (b) instrument status as a core input: an
+order in flight or resting can still fill in paper after a halt; (c) a step of the host wall clock can stop the instance clock for that long,
+so no cancel or closing order lands meanwhile, which also delays the kill switch. check: one failing test first for each; `replay_determinism` green.
+
 **Speed is never dropped (owner, 2026-12-12).** A test that shows no gain only covers the conditions it tested. LAT-05 therefore
 reports where speed pays and where it does not, and is run again when strategy, fees, venue or order size change. It decides the
 order of work, not whether the work exists. Money steps (server, keys) still need the owner's yes each time.
