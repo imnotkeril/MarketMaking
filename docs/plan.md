@@ -482,7 +482,7 @@ A/B rule for this sprint (from the S2 lesson): judge a variant against the A/A c
   check: replicate sd printed next to every delta; corrected reports
 
 ### Wave R
-- [ ] S3-R · REVIEW · Sprint S3 review (reviewer opus). Check adversarially:
+- [x] S3-R · REVIEW · Sprint S3 review (reviewer opus). Check adversarially:
   - the event-driven path: order budget, no requote storm on a reconnect burst;
   - the pull logic cannot leave both sides pulled forever;
   - the clock refactor keeps live behaviour;
