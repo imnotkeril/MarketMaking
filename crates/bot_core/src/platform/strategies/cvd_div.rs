@@ -682,13 +682,20 @@ mod tests {
     use crate::platform::runtime::core::{build_account, Input, InputKind, InstanceCore, State, StepOut};
     use crate::platform::runtime::testkit::{self, book, btc, drive, input, trade};
     use crate::platform::strategies::registry;
-    use shared_core::market::{Execution, OrderRequest, StreamGap};
+    use shared_core::market::{Execution, OrderRequest, OrderStatus, OrderView, StreamGap};
 
     /// Default parameters except for `params`, started at 0 ms.
-    fn started_with(latency_ms: u32, params: &[(&str, &str)]) -> InstanceCore {
-        let mut c = testkit::core(registry::build(&cfg(latency_ms, params)).unwrap(), latency_ms);
+    fn started_at(order_ms: u32, cancel_ms: u32, params: &[(&str, &str)]) -> InstanceCore {
+        let mut config = cfg(order_ms, params);
+        config.latency.values_mut().for_each(|l| l.cancel_ms = cancel_ms);
+        let account = build_account(&config, &[testkit::instrument()], testkit::schedules(), testkit::t(0)).unwrap();
+        let mut c = InstanceCore::new(&config, account, registry::build(&config).unwrap(), 1, testkit::t(0)).unwrap();
         drive(&mut c, input(0, InputKind::Start { warmup: false }));
         c
+    }
+
+    fn started_with(latency_ms: u32, params: &[(&str, &str)]) -> InstanceCore {
+        started_at(latency_ms, latency_ms, params)
     }
 
     fn started(latency_ms: u32) -> InstanceCore {
@@ -744,20 +751,26 @@ mod tests {
         outs.iter().flat_map(|o| o.intents.clone()).collect()
     }
 
+    fn signals(outs: &[StepOut]) -> usize {
+        outs.iter().flat_map(|o| &o.log).filter(|r| r.line.contains("cvd divergence")).count()
+    }
+
     fn position(core: &InstanceCore) -> Decimal {
         core.account().exec().position(&btc()).qty
     }
 
-    fn open_orders(core: &InstanceCore) -> Vec<OrderRequest> {
-        core.account().exec().open_orders().into_iter().map(|o| o.req).collect()
+    fn open_orders(core: &InstanceCore) -> Vec<OrderView> {
+        core.account().exec().open_orders()
     }
 
-    /// Triggers of the reduce-only stops that cover the position.
+    /// Triggers of the reduce-only stops that cover the position. A stop on its
+    /// way to the venue covers nothing.
     fn stops(core: &InstanceCore) -> Vec<Decimal> {
         let held = position(core);
         let covers = |r: &OrderRequest| r.reduce_only && r.qty >= held.abs() && (r.side == Side::Sell) == (held > Decimal::ZERO);
         let trigger = |r: &OrderRequest| if let OrderKind::StopMarket { trigger } = r.kind { Some(trigger) } else { None };
-        open_orders(core).iter().filter(|r| covers(r)).filter_map(trigger).collect()
+        let armed = open_orders(core).into_iter().filter(|o| o.status != OrderStatus::Pending).map(|o| o.req);
+        armed.filter(covers).filter_map(|r| trigger(&r)).collect()
     }
 
     #[test]
@@ -817,7 +830,7 @@ mod tests {
     fn should_stay_out_when_the_level_breaks_or_was_no_level() {
         let start = || Tape::new(false, dec!(10031)).to(dec!(10000), dec!(1));
         // Straight through the old low, then up again.
-        let broken = start().to(dec!(10040), dec!(0.9)).to(dec!(9985), dec!(2)).to(dec!(9995), dec!(0.1));
+        let broken = start().to(dec!(10040), dec!(0.9)).to(dec!(9985), dec!(2)).to(dec!(10015), dec!(0.1));
         // A bounce of 12 bps does not make a level.
         let shallow = start().to(dec!(10012), dec!(0.9)).to(dec!(10002), dec!(5)).to(dec!(10015), dec!(0.1));
         // Turns 5 bps above the old low.
@@ -828,19 +841,39 @@ mod tests {
     }
 
     #[test]
+    fn should_give_one_signal_per_level() {
+        // The stop is too far, so no trade hides a second signal.
+        let mut tape = setup(false, dec!(2)).to(dec!(10002), dec!(2)).to(dec!(10009), dec!(0.1));
+        assert_eq!(signals(&tape.feed(&mut started_with(0, &[("max_risk_bps", "11")]))), 1);
+    }
+
+    #[test]
+    fn should_keep_the_stop_at_least_the_minimum_risk_away() {
+        // 15 bps from the ask at 10009.1 and from the bid at 9990.9; the extremes are closer.
+        for (mirrored, trigger) in [(false, dec!(9994.0)), (true, dec!(10005.9))] {
+            let mut c = started_with(0, &[("min_risk_bps", "15")]);
+            setup(mirrored, dec!(2)).feed(&mut c);
+            assert_eq!(stops(&c), [trigger]);
+        }
+    }
+
+    #[test]
     fn should_always_hold_a_stop_after_the_entry() {
-        for (latency_ms, mirrored) in [(0, false), (50, false), (50, true), (250, true)] {
-            let mut c = started(latency_ms);
-            let mut held = 0;
+        // Cancels may be faster than orders: the old stop must wait for the new one.
+        for (order_ms, cancel_ms, mirrored) in [(0, 0, false), (50, 50, false), (50, 50, true), (250, 250, true), (250, 0, false)] {
+            let name = format!("{order_ms} {cancel_ms} {mirrored}");
+            let mut c = started_at(order_ms, cancel_ms, &[]);
+            let (mut covered, mut from) = (0, None);
             for i in setup(mirrored, dec!(2)).to(dec!(10060), dec!(0.1)).to(dec!(10020), dec!(1)).inputs {
                 drive(&mut c, i);
-                if !position(&c).is_zero() {
-                    held += 1;
-                    assert!(!stops(&c).is_empty(), "{latency_ms} {mirrored}: naked at {}", c.now());
+                // The venue takes no reduce-only stop before the fill, so the first one travels `order_ms`.
+                if !position(&c).is_zero() && c.now() >= *from.get_or_insert(c.now() + Duration::milliseconds(order_ms.into())) {
+                    covered += 1;
+                    assert!(!stops(&c).is_empty(), "{name}: naked at {}", c.now());
                 }
             }
-            assert!(held > 20, "{latency_ms} {mirrored}: {held}");
-            assert!(position(&c).is_zero() && open_orders(&c).is_empty(), "{latency_ms} {mirrored}");
+            assert!(covered > 20, "{name}: {covered}");
+            assert!(position(&c).is_zero() && open_orders(&c).is_empty(), "{name}");
             assert_eq!(*c.state(), State::Running);
         }
     }
@@ -872,6 +905,14 @@ mod tests {
         let p = c.account().exec().position(&btc());
         assert!(p.qty.is_zero() && p.realized > p.fees, "{p:?}");
         assert!(open_orders(&c).is_empty());
+    }
+
+    #[test]
+    fn should_not_trail_before_both_targets_are_filled() {
+        let mut c = started_with(0, &[("trail_r", "1")]);
+        setup(false, dec!(2)).to(dec!(10041), dec!(0.5)).feed(&mut c);
+        // 1 R = 11.1 behind 10041 would be 10029.9.
+        assert_eq!((position(&c), stops(&c)), (dec!(0.060), vec![dec!(10019.2)]));
     }
 
     #[test]
@@ -930,29 +971,44 @@ mod tests {
 
     #[test]
     fn should_close_at_market_when_the_stop_is_already_passed() {
-        // The price falls through the stop while entry and stop travel.
-        let mut c = started(250);
-        let mut tape = setup(false, dec!(2));
-        tape.feed(&mut c);
-        for (n, p) in [(1, dec!(10005)), (2, dec!(9997)), (3, dec!(9990)), (4, dec!(9985)), (5, dec!(9985)), (8, dec!(9985)), (12, dec!(9985))] {
-            let ms = tape.ms + n * 100;
-            drive(&mut c, book(ms, p - dec!(0.1), p + dec!(0.1)));
-            drive(&mut c, trade(ms, p, dec!(1), Side::Sell));
+        let passed_before_the_fill = [dec!(10005), dec!(9997), dec!(9990), dec!(9985), dec!(9985)];
+        let passed_while_the_stop_travels = [dec!(10005), dec!(10001), dec!(9999), dec!(9990), dec!(9985)];
+        // The second stop is refused by the venue: it would trigger at once.
+        for (prices, orders) in [(passed_before_the_fill, 2), (passed_while_the_stop_travels, 3)] {
+            let mut c = started(250);
+            let mut tape = setup(false, dec!(2));
+            let mut sent = intents(&tape.feed(&mut c));
+            for (ms, p) in (100..).step_by(100).zip(prices.into_iter().chain([dec!(9985); 8])) {
+                let at = tape.ms + ms;
+                for i in [book(at, p - dec!(0.1), p + dec!(0.1)), trade(at, p, dec!(1), Side::Sell)] {
+                    sent.extend(drive(&mut c, i).intents);
+                }
+            }
+            let p = c.account().exec().position(&btc());
+            assert!(p.qty.is_zero() && p.fees > Decimal::ZERO, "{p:?}");
+            assert!(open_orders(&c).is_empty());
+            let exit = sent.iter().position(|o| o.reduce_only && o.kind == OrderKind::Market);
+            assert_eq!(exit, Some(sent.len() - 1), "{sent:?}");
+            assert_eq!(sent.iter().filter(|o| !matches!(o.kind, OrderKind::Limit { .. })).count(), orders, "{sent:?}");
         }
-        let p = c.account().exec().position(&btc());
-        assert!(p.qty.is_zero() && p.fees > Decimal::ZERO, "{p:?}");
-        assert!(open_orders(&c).is_empty());
     }
 
     #[test]
     fn should_not_compare_extremes_across_a_gap() {
-        let mut tape = setup(false, dec!(2));
         let top = |i: &Input| matches!(&i.kind, InputKind::Market(MdEvent { payload: MdPayload::Trade(t), .. }) if t.price == dec!(10040));
-        let at = tape.inputs.iter().position(top).unwrap() + 1;
-        let gap = MdPayload::Gap(StreamGap { stream: Stream::Trades, reason: "test".into() });
-        let ms = (tape.inputs[at].at - testkit::t(0)).num_milliseconds();
-        tape.inputs.insert(at, testkit::market(ms, gap));
-        assert!(intents(&tape.feed(&mut started(0))).is_empty());
+        // Without a book the instrument is stale already and the runtime does not say so again.
+        for with_book in [true, false] {
+            let mut tape = setup(false, dec!(2));
+            let after = tape.inputs.split_off(tape.inputs.iter().position(top).unwrap() + 1);
+            tape.inputs.retain(|i| with_book || matches!(&i.kind, InputKind::Market(MdEvent { payload: MdPayload::Trade(_), .. })));
+            let ms = (after[0].at - testkit::t(0)).num_milliseconds();
+            for gap in [false, true] {
+                let mut tape = Tape { inputs: tape.inputs.clone(), ..Tape::new(false, tape.price) };
+                tape.inputs.extend(gap.then(|| testkit::market(ms, MdPayload::Gap(StreamGap { stream: Stream::Trades, reason: "test".into() }))));
+                tape.inputs.extend(after.clone());
+                assert_eq!(signals(&tape.feed(&mut started(0))), usize::from(!gap), "{with_book}");
+            }
+        }
     }
 
     #[test]
