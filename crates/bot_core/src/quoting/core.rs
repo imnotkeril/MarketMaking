@@ -1515,4 +1515,35 @@ mod tests {
         };
         assert_eq!(run(), run());
     }
+
+    /// S3R-05 (S3R-26): a second pull of the same venue inside `min_requote_ms`
+    /// waits, is not lost, and goes out as soon as the pause is over.
+    #[test]
+    fn should_hold_a_second_pull_until_min_requote_ms_has_passed() {
+        let mut c = core()
+            .with_event_requote(EventRequoteSettings { enabled: false, ..event_on() })
+            .with_lead(LeadSettings {
+                pull: LeadPullSettings { enabled: true, ..LeadPullSettings::default() },
+                ..LeadSettings::default()
+            });
+        let flush = |c: &mut QuotingCore, ms: i64| {
+            let mut out = Vec::new();
+            c.flush_pulls(RunMode::Running, at(ms), &mut out);
+            lines(&out)
+        };
+        c.on_orderbook(book(Venue::Binance, dec!(2000), t0()));
+        c.on_orderbook(book(Venue::Coinbase, dec!(2000), t0()));
+        cycle(&mut c, RunMode::Running, t0());
+
+        c.on_orderbook(book(Venue::Binance, dec!(2000.8), at(100))); // +4 bps: asks off
+        assert_eq!(flush(&mut c, 100)[..2], ["cancel Coinbase", "place Coinbase Buy 1999 #5"]);
+
+        c.on_orderbook(book(Venue::Binance, dec!(1999.2), at(150))); // -8 bps: bids off
+        for ms in [150, 199] {
+            assert!(flush(&mut c, ms).is_empty(), "{} ms after the last pull", ms - 100);
+            assert!(c.has_pulls(), "the pull waits, it is not dropped");
+        }
+        assert_eq!(flush(&mut c, 200)[..2], ["cancel Coinbase", "place Coinbase Sell 2001 #6"]);
+        assert!(!c.has_pulls());
+    }
 }

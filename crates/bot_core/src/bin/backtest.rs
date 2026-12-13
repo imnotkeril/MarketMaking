@@ -1186,6 +1186,65 @@ mod tests {
         assert!(csv.contains(&halted_at.to_rfc3339()), "{csv}");
     }
 
+    /// A print through every price we could quote on that side.
+    fn sweep(at: DateTime<Utc>, venue: Venue, side: Side) -> Timed {
+        let trade = Trade {
+            trade_id: format!("sweep-{at}-{venue}-{side:?}"),
+            venue,
+            side,
+            size: dec!(1000),
+            price: if side == Side::Sell { dec!(2000) } else { dec!(4000) },
+            timestamp: at,
+            is_our_fill: false,
+        };
+        Timed { at, event: Event::Trade(trade) }
+    }
+
+    /// S3R-12 (S3R-26): the halt takes the resting orders off every venue. In a
+    /// market that stands still one fill (its fee) breaks the loss limit, and the
+    /// next quoting cycle halts on its first Place: the other venues still hold
+    /// their quotes then. The random market above halts at a moment when nothing
+    /// rests, so it cannot show this.
+    #[test]
+    fn should_cancel_the_resting_orders_on_every_venue_when_the_replay_halts() {
+        let mut cfg = shipped_config();
+        cfg.risk.daily_loss_pct = dec!(0.00001); // 0.10 USD
+        let t0 = DateTime::parse_from_rfc3339("2026-11-26T10:00:00Z").unwrap().with_timezone(&Utc);
+        let ms = |n: i64| t0 + chrono::Duration::milliseconds(n);
+        let level = |px: Decimal| Level::new(px, dec!(0.5));
+        let (hit_at, sweep_at) = (ms(2_250), ms(3_250)); // between two quoting cycles
+        let mut market = Vec::new();
+        for i in 0..40 {
+            for venue in Venue::ALL {
+                let book = Orderbook {
+                    venue,
+                    bids: (0..20).map(|k| level(dec!(2999.95) - Decimal::from(k) / dec!(10))).collect(),
+                    asks: (0..20).map(|k| level(dec!(3000.05) + Decimal::from(k) / dec!(10))).collect(),
+                    timestamp: ms(i * 100),
+                    sequence: 0,
+                };
+                market.push(Timed { at: ms(i * 100), event: Event::Book(book) });
+            }
+        }
+        market.push(sweep(hit_at, Venue::Coinbase, Side::Sell));
+        for venue in Venue::ALL {
+            market.extend([Side::Sell, Side::Buy].map(|side| sweep(sweep_at, venue, side)));
+        }
+        market.sort_by_key(|t| t.at);
+        let swept = |c: &Collected| c.fills.iter().filter(|r| r.at >= sweep_at).map(|r| (r.fill.venue, r.fill.side)).collect::<Vec<_>>();
+
+        let mut args = args_at(t0, t0 + chrono::Duration::minutes(1));
+        let stopped = replay(&cfg, &args, &market);
+        let halted_at = stopped.halted_at.expect("halted");
+        // A cancel is one round trip of up to 160 ms: done before the sweep.
+        assert!(halted_at > hit_at && halted_at + chrono::Duration::milliseconds(400) < sweep_at, "{halted_at}");
+        assert_eq!(stopped.fills.len(), 1, "left resting after the halt: {:?}", swept(&stopped));
+
+        args.loss_halt = false;
+        let venues: HashSet<Venue> = swept(&replay(&cfg, &args, &market)).into_iter().map(|(v, _)| v).collect();
+        assert_eq!(venues.len(), 3, "without a halt the sweep finds our orders on every venue");
+    }
+
     #[test]
     fn should_mark_the_open_inventory_at_the_window_ends() {
         let t0 = DateTime::parse_from_rfc3339("2026-11-26T10:00:00Z").unwrap().with_timezone(&Utc);
