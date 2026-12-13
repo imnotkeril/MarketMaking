@@ -910,9 +910,9 @@ mod tests {
 
     #[test]
     fn should_not_trail_before_both_targets_are_filled() {
-        let mut c = started_with(0, &[("trail_r", "1")]);
-        setup(false, dec!(2)).to(dec!(10041), dec!(0.5)).feed(&mut c);
-        // 1 R = 11.1 behind 10041 would be 10029.9.
+        let mut c = started_with(0, &[("trail_r", "1"), ("tp2_r", "4")]);
+        setup(false, dec!(2)).to(dec!(10050), dec!(0.5)).feed(&mut c);
+        // The first target is done, the second waits at 10053.5. 1 R = 11.1 behind 10050 would be 10038.9.
         assert_eq!((position(&c), stops(&c)), (dec!(0.060), vec![dec!(10019.2)]));
     }
 
