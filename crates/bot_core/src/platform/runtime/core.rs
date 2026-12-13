@@ -34,7 +34,7 @@ use shared_core::fees::{FeeSchedule, Role};
 use shared_core::market::{
     BookSnapshot, ExecEvent, Execution, Instrument, InstrumentId, MdEvent, MdPayload, OrderKind, OrderRequest, Stream, Tif,
 };
-use shared_core::types::{Level, Side};
+use shared_core::types::{Level, Regime, Side};
 
 use super::config::InstanceCfg;
 use super::ctx::{Action, Ctx, MarketView, NewOrder, Outbox, World};
@@ -81,6 +81,9 @@ pub enum InputKind {
     Flatten,
     /// Clean stop.
     Stop,
+    /// A recorded regime (`md_*` replay). No live host sends it, so no capture
+    /// holds one and the capture format is unchanged.
+    Regime { regime: Regime, confidence: f64 },
 }
 
 /// Lifecycle of the instance.
@@ -545,6 +548,7 @@ impl InstanceCore {
                 self.executed(events);
             }
             InputKind::Flatten => self.flatten(),
+            InputKind::Regime { regime, confidence } => self.queue.push_back(Event::Regime { regime, confidence }),
             InputKind::Stop => {
                 if matches!(self.state, State::Warmup | State::Running) {
                     // The runtime cleans up; a last-second order would outlive its owner.
