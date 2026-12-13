@@ -7,6 +7,8 @@
 //! One net position over all venues, as in the `bot`.
 
 mod settings;
+#[cfg(test)]
+mod tests;
 
 use std::collections::BTreeMap;
 
@@ -19,6 +21,7 @@ use shared_core::types::{OrderCmd, Orderbook, PlaceOrderCmd, Regime, RegimeState
 use uuid::Uuid;
 
 use crate::bus::PlaceReject;
+use crate::config::RegimeMultipliers;
 use crate::platform::connectors::legacy_spot::venue_name;
 use crate::platform::runtime::{Category, Ctx, Event, FieldError, InstanceCfg, NewOrder, Params, Strategy, StrategyMeta, TimerId};
 use crate::quoting::{QuoteAction, QuotingCore};
@@ -144,6 +147,8 @@ struct Mm {
     core: QuotingCore,
     /// `None` when recorded regimes are fed.
     regimes: Option<Regimes>,
+    /// A recorded regime has no multipliers: they come from the parameters.
+    multipliers: RegimeMultipliers,
     cycle: Duration,
     next_cycle: DateTime<Utc>,
     next_regime: DateTime<Utc>,
@@ -176,6 +181,7 @@ impl Mm {
             markets: markets(&cfg.instruments)?,
             core: build_quoting_core(&s.inputs(), DateTime::UNIX_EPOCH, next_id),
             regimes: (!s.recorded_regime).then(|| Regimes::new(&s)),
+            multipliers: s.regime.multipliers.clone(),
             cycle: Duration::milliseconds(i64::try_from(s.quoting.cycle_interval_ms).unwrap_or(i64::MAX)),
             next_cycle: DateTime::UNIX_EPOCH,
             next_regime: DateTime::UNIX_EPOCH,
@@ -209,6 +215,20 @@ impl Mm {
             self.shown.regime = Some(state.regime);
         }
         self.core.on_regime(state);
+    }
+
+    /// Ignored while the plugin computes its own.
+    fn on_recorded_regime(&mut self, regime: Regime, confidence: f64, ctx: &mut Ctx<'_>) {
+        if self.regimes.is_some() {
+            return;
+        }
+        let m = match regime {
+            Regime::Ranging => &self.multipliers.ranging,
+            Regime::Trending => &self.multipliers.trending,
+            Regime::Chaotic => &self.multipliers.chaotic,
+        };
+        let state = RegimeState { regime, confidence, spread_mult: m.spread_mult, size_mult: m.size_mult, timestamp: ctx.now() };
+        self.set_regime(state, ctx);
     }
 
     fn on_market(&mut self, ev: &MdEvent, ctx: &mut Ctx<'_>) {
@@ -396,6 +416,7 @@ impl Strategy for Mm {
                 self.core.on_cycle(RunMode::Paused, now, &mut self.out);
                 self.act(ctx);
             }
+            Event::Regime { regime, confidence } => self.on_recorded_regime(*regime, *confidence, ctx),
             Event::Timer(_) | Event::Fresh(_) | Event::Unlocked => {}
         }
     }
