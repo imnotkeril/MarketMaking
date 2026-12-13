@@ -405,10 +405,11 @@ impl Strategy for Mm {
                 self.act(ctx);
             }
             Event::Stale(id) => {
-                // The runtime pulls the orders; an empty book pauses the venue
-                // in the engine until the next real one.
+                // An empty book pauses the venue in the engine until the next real
+                // one. The runtime pulls the orders; they stay known until their
+                // cancels arrive, because only those tell the engine that nothing
+                // rests any more if the book is back before the next cycle.
                 if let Some(venue) = self.venue(id) {
-                    self.live.retain(|_, o| o.venue != venue);
                     self.core.on_orderbook(Orderbook { venue, bids: Vec::new(), asks: Vec::new(), timestamp: now, sequence: 0 });
                 }
             }

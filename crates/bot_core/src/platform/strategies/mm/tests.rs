@@ -296,6 +296,8 @@ fn should_pull_a_venue_whose_book_stopped_once_and_come_back() {
     let others = [COINBASE, KRAKEN];
     let out = cycle(&mut c, 1_000, &others, dec!(2000.05));
     assert_eq!((cancels(&out), open(&c)), (1, 4));
+    let shown = c.snapshot().unwrap()["quotes"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(shown, ["coinbase", "kraken"], "a pulled quote is not shown");
     let out = cycle(&mut c, 1_500, &others, dec!(2000.05));
     assert_eq!((cancels(&out), out.intents.len()), (0, 0), "not repeated every cycle");
     let out = cycle(&mut c, 2_000, &ALL, dec!(2000.05));
@@ -315,7 +317,23 @@ fn should_pause_a_venue_the_runtime_calls_stale() {
         assert_eq!((cancels(&out), out.intents.len(), out.refused.len()), (0, 0, 0), "at {ms}");
     }
     let out = cycle(&mut c, 2_000, &ALL, dec!(2000.05));
-    assert_eq!(sent(&out), pairs(&[BINANCE]), "no backoff: the orders were not rejected");
+    assert_eq!(sent(&out), pairs(&[BINANCE]));
+}
+
+#[test]
+fn should_come_back_when_the_book_returns_before_the_next_cycle() {
+    for cancel_ms in [0, 80] {
+        let mut cfg = cfg(&ALL, 0, "");
+        cfg.latency.values_mut().for_each(|l| l.cancel_ms = cancel_ms);
+        let mut c = start(&cfg);
+        cycle(&mut c, 500, &ALL, dec!(2000.05));
+        books(&mut c, 890, &ALL, dec!(2000.05));
+        drive(&mut c, input(900, InputKind::Stale { instrument: id(BINANCE), reason: "gap".into() }));
+        // No cycle sees the empty book, so only the cancels tell the engine.
+        books(&mut c, 950, &[BINANCE], dec!(2000.05));
+        let again: Vec<_> = (1_000..=2_500).step_by(500).flat_map(|ms| sent(&cycle(&mut c, ms, &ALL, dec!(2000.05)))).collect();
+        assert_eq!((again, open(&c)), (pairs(&[BINANCE]), 6), "cancel latency {cancel_ms}");
+    }
 }
 
 #[test]
@@ -323,13 +341,85 @@ fn should_stop_quoting_while_locked() {
     let mut c = start(&cfg(&ALL, 0, ""));
     cycle(&mut c, 500, &ALL, dec!(2000.05));
     drive(&mut c, input(600, InputKind::Kill { on: true, reason: "test".into() }));
-    assert_eq!(open(&c), 0);
-    for ms in [1_000, 1_500] {
+    assert_eq!((open(&c), &c.snapshot().unwrap()["quotes"]), (0, &json!({})));
+    // Longer than the backoff after the cancels, which would hide a missing pause.
+    for ms in (1_000..=4_000).step_by(500) {
         let out = cycle(&mut c, ms, &ALL, dec!(2000.05));
         assert_eq!((cancels(&out), out.intents.len()), (0, 0), "at {ms}");
     }
-    drive(&mut c, input(1_600, InputKind::Kill { on: false, reason: String::new() }));
-    assert_eq!(sent(&cycle(&mut c, 2_000, &ALL, dec!(2000.05))), pairs(&ALL));
+    drive(&mut c, input(4_100, InputKind::Kill { on: false, reason: String::new() }));
+    assert_eq!(sent(&cycle(&mut c, 4_500, &ALL, dec!(2000.05))), pairs(&ALL));
+}
+
+#[test]
+fn should_not_count_replaced_or_filled_size_against_the_cap() {
+    // Room for one quote a side: the old one must be off the books first.
+    let mut c = start(&cfg(&[BINANCE], 0, "limits: { max_position_usd: 600 }\nparams: { regime_source: recorded }\n"));
+    cycle(&mut c, 500, &[BINANCE], dec!(2000.05));
+    assert_eq!(sent(&cycle(&mut c, 1_000, &[BINANCE], dec!(2000.85))), pairs(&[BINANCE]));
+
+    // Room for two: 0.1 filled and 0.1499 resting on Coinbase leave it for Binance.
+    let on = [BINANCE, COINBASE];
+    let mut c = start(&cfg(&on, 0, "limits: { max_position_usd: 1000 }\nparams: { regime_source: recorded }\n"));
+    cycle(&mut c, 500, &on, dec!(2000.05));
+    let small = TradePrint { price: dec!(1995), qty: dec!(0.1), aggressor: Side::Sell, trade_id: "1".into() };
+    drive(&mut c, event(600, COINBASE, MdPayload::Trade(small)));
+    assert_eq!(c.snapshot().unwrap()["net"], json!("0.1"));
+    books(&mut c, 990, &[COINBASE], dec!(2000.05));
+    let out = cycle(&mut c, 1_000, &[BINANCE], dec!(1999.25));
+    assert!(sent(&out).contains(&(BINANCE.into(), Side::Buy)), "{:?}", sent(&out));
+}
+
+#[test]
+fn should_measure_the_age_of_a_book_on_its_own_clock() {
+    let mut c = start(&cfg(&[BINANCE], 0, ""));
+    let Input { at, kind: InputKind::Market(mut e) } = book(490, BINANCE, dec!(2000.05)) else { unreachable!() };
+    e.ts_exchange = t(-10_000);
+    drive(&mut c, Input { at, kind: InputKind::Market(e) });
+    assert_eq!(sent(&tick(&mut c, 500)), pairs(&[BINANCE]));
+
+    // The classifier stamps the wall clock; that must not get out.
+    let cfg = cfg(&[BINANCE], 0, "");
+    let mut r = Regimes::new(&Settings::new(&cfg, &Params::validate(&meta_params(), &cfg.params).unwrap()).unwrap());
+    assert!(r.tick(t(0)).is_none(), "nothing before the first book");
+    let side = |price| vec![Level::new(price, dec!(1))];
+    r.on_book(&Orderbook { venue: Venue::Binance, bids: side(dec!(2000)), asks: side(dec!(2001)), timestamp: t(0), sequence: 0 }, t(0));
+    assert_eq!(r.tick(t(7)).unwrap().timestamp, t(7));
+}
+
+/// Eight seconds of an unchanged book, with or without prints that only buy.
+fn one_sided(params: &str, prints: bool) -> InstanceCore {
+    let mut c = start(&cfg(&[BINANCE], 0, params));
+    for i in 0..160 {
+        let ms = 500 + i * 50;
+        if i % 5 == 0 {
+            drive(&mut c, book(ms, BINANCE, dec!(2000.05)));
+        }
+        if prints {
+            drive(&mut c, print(ms + 10, BINANCE, dec!(2000.05), Side::Buy));
+        }
+    }
+    assert_eq!(c.account().exec().positions().len(), 0, "the prints are inside our quotes");
+    c
+}
+
+#[test]
+fn should_feed_prints_to_the_regime_and_to_the_engine() {
+    let regime = |prints| one_sided("", prints).snapshot().unwrap()["regime"].clone();
+    assert_eq!((regime(false), regime(true)), (json!(Regime::Ranging), json!(Regime::Trending)));
+    let quotes = |prints| one_sided("params: { regime_source: recorded, toxicity_enabled: true }\n", prints).snapshot().unwrap()["quotes"].clone();
+    assert_eq!(quotes(false), json!({ "binance": ["1999.04", "2001.06"] }));
+    assert_ne!(quotes(true), quotes(false), "toxic flow widens");
+}
+
+#[test]
+fn should_pull_the_lagging_venues_at_once_when_the_lead_moves() {
+    for (params, want) in [("", 0), ("params: { regime_source: recorded, lead_pull_enabled: true }\n", 2)] {
+        let mut c = start(&cfg(&ALL, 0, params));
+        cycle(&mut c, 500, &ALL, dec!(2000.05));
+        let out = drive(&mut c, book(700, BINANCE, dec!(2000.85)));
+        assert_eq!(cancels(&out), want, "4 bps up, before the next cycle: {params:?}");
+    }
 }
 
 #[test]
@@ -357,6 +447,18 @@ fn should_use_recorded_regimes_with_its_own_multipliers() {
     // Nothing else changes it: the plugin computes none of its own.
     cycle(&mut c, 2_000, &[BINANCE], dec!(2000.05));
     assert_eq!(c.snapshot().unwrap()["regime"], json!(Regime::Chaotic));
+}
+
+#[test]
+fn should_use_the_multipliers_of_the_recorded_regime() {
+    let params = "params: { regime_source: recorded, multipliers_ranging_size_mult: \"0.4\", \
+                  multipliers_trending_size_mult: \"0.6\", multipliers_chaotic_size_mult: \"0.2\" }\n";
+    for (regime, qty) in [(Regime::Ranging, dec!(0.0999)), (Regime::Trending, dec!(0.1499)), (Regime::Chaotic, dec!(0.0499))] {
+        let mut c = start(&cfg(&[BINANCE], 0, params));
+        drive(&mut c, recorded(400, regime));
+        let out = cycle(&mut c, 500, &[BINANCE], dec!(2000.05));
+        assert_eq!(out.intents.iter().map(|o| o.qty).collect::<Vec<_>>(), [qty, qty], "{regime:?}");
+    }
 }
 
 #[test]
