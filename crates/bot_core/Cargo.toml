@@ -66,3 +66,9 @@ pyo3 = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
+# Hot-path latency baseline (LAT-03): `cargo bench -p bot_core --bench hot_path`.
+[[bench]]
+name = "hot_path"
+harness = false
