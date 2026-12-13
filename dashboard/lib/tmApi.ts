@@ -486,8 +486,15 @@ export function onTrades(fn: TradeListener): () => void {
   };
 }
 
+/**
+ * The selected symbol while the server refuses to stream it (S-04). Without live prints every footprint / profile
+ * poll would walk the venue's REST history again, so the polls wait until the watch is accepted.
+ */
+let noFeed: string | null = null;
+
 /** Footprint bars (F2-08 API): `bar` 1m/5m/15m/30m/1h, tN, rN; `step` ticks (0 = auto). */
 export async function loadFootprint(symbol: string, bar: string, step: number, q: { minutes?: number; from?: number }): Promise<TmFootprint | null> {
+  if (symbol === noFeed) return null;
   const win = q.from !== undefined ? `from=${q.from}` : `minutes=${q.minutes ?? 60}`;
   const r = await call<TmFootprint>("GET", `/api/tm/footprint?symbol=${encodeURIComponent(symbol)}&bar=${bar}&step=${step}&${win}`);
   return r.status === 200 ? r.data : null;
@@ -507,6 +514,7 @@ export async function searchClusters(p: { bar: string; days: number; metric: str
 
 /** Volume profile over the last `minutes` at `step` ticks (0 = auto). */
 export async function loadProfile(symbol: string, step: number, minutes: number): Promise<TmProfile | null> {
+  if (symbol === noFeed) return null;
   const r = await call<TmProfile>("GET", `/api/tm/profile?symbol=${encodeURIComponent(symbol)}&step=${step}&minutes=${minutes}`);
   return r.status === 200 ? r.data : null;
 }
@@ -615,10 +623,29 @@ export function useTmFeed(): void {
   useEffect(() => {
     if (!jwt) return;
     const density = { mode: densCfg.mode, big: densCfg.big, huge: densCfg.huge, ice_mult: densCfg.iceMult, ice_min: densCfg.iceMin };
-    const watch = () => void call("POST", "/api/tm/watch", { symbol, step: stepMult, density });
+    let alive = true;
+    // A refused symbol (too many watched, S-04) has no feed: say why, else the page waits for a book forever.
+    let refused: string | null = null;
+    const settle = () => {
+      if (refused !== null && useTmStore.getState().message?.text === refused) useTmStore.setState({ message: null });
+      refused = null;
+      noFeed = null;
+    };
+    const watch = () =>
+      void call<{ ok: boolean; reason?: string }>("POST", "/api/tm/watch", { symbol, step: stepMult, density }).then((r) => {
+        if (!alive || !r.data) return;
+        if (r.data.ok) return settle();
+        noFeed = symbol;
+        refused = `No feed for ${symbol}: ${r.data.reason ?? `HTTP ${r.status}`}`;
+        useTmStore.getState().say(refused, "err");
+      });
     watch();
     const t = window.setInterval(watch, WATCH_EVERY_MS);
-    return () => window.clearInterval(t);
+    return () => {
+      alive = false;
+      settle();
+      window.clearInterval(t);
+    };
   }, [jwt, symbol, stepMult, densCfg]);
 
   // Session volume-at-price: last 6 h profile at the ladder step, then live prints.
