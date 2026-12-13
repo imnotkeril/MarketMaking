@@ -1,0 +1,16 @@
+# Latency profile "japan": the owner's PC in Japan, measured 2026-12-12 21:59-22:10Z (measured.json, README.md).
+# Same keys as config/config.yaml, which keeps its EU values; run.sh puts these over them.
+# All values are ONE WAY, p50, whole ms:
+#   *_placement_ms, *_cancel_ms  half of the REST round trip (the live clients send orders over REST)
+#   *_market_data_ms             age of a book message when it arrives
+paper:
+  latency:
+    binance_placement_ms: 4
+    binance_cancel_ms: 4
+    coinbase_placement_ms: 92
+    coinbase_cancel_ms: 92
+    kraken_placement_ms: 121
+    kraken_cancel_ms: 121
+    binance_market_data_ms: 4
+    coinbase_market_data_ms: 106
+    kraken_market_data_ms: 121
