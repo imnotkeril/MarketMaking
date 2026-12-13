@@ -849,8 +849,9 @@ mod tests {
 
     #[test]
     fn should_keep_the_stop_at_least_the_minimum_risk_away() {
-        // 15 bps from the ask at 10009.1 and from the bid at 9990.9; the extremes are closer.
-        for (mirrored, trigger) in [(false, dec!(9994.0)), (true, dec!(10005.9))] {
+        // 15 bps from the ask at 10009.1 and from the bid at 9991.9; the extremes are closer.
+        // (Under 10000 a range bar is 4.9 high, so the short signal comes one print earlier.)
+        for (mirrored, trigger) in [(false, dec!(9994.0)), (true, dec!(10006.9))] {
             let mut c = started_with(0, &[("min_risk_bps", "15")]);
             setup(mirrored, dec!(2)).feed(&mut c);
             assert_eq!(stops(&c), [trigger]);
@@ -973,23 +974,24 @@ mod tests {
     fn should_close_at_market_when_the_stop_is_already_passed() {
         let passed_before_the_fill = [dec!(10005), dec!(9997), dec!(9990), dec!(9985), dec!(9985)];
         let passed_while_the_stop_travels = [dec!(10005), dec!(10001), dec!(9999), dec!(9990), dec!(9985)];
-        // The second stop is refused by the venue: it would trigger at once.
-        for (prices, orders) in [(passed_before_the_fill, 2), (passed_while_the_stop_travels, 3)] {
+        // The entry fills at 300 ms. Filled beyond the stop: out at once; else when
+        // the venue refuses the stop because it would trigger immediately.
+        for (prices, exit_ms) in [(passed_before_the_fill, 300), (passed_while_the_stop_travels, 600)] {
             let mut c = started(250);
             let mut tape = setup(false, dec!(2));
-            let mut sent = intents(&tape.feed(&mut c));
+            tape.feed(&mut c);
+            let mut exits = Vec::new();
             for (ms, p) in (100..).step_by(100).zip(prices.into_iter().chain([dec!(9985); 8])) {
                 let at = tape.ms + ms;
                 for i in [book(at, p - dec!(0.1), p + dec!(0.1)), trade(at, p, dec!(1), Side::Sell)] {
-                    sent.extend(drive(&mut c, i).intents);
+                    let sent = drive(&mut c, i).intents;
+                    exits.extend(sent.iter().filter(|o| o.reduce_only && o.kind == OrderKind::Market).map(|_| ms));
                 }
             }
             let p = c.account().exec().position(&btc());
             assert!(p.qty.is_zero() && p.fees > Decimal::ZERO, "{p:?}");
             assert!(open_orders(&c).is_empty());
-            let exit = sent.iter().position(|o| o.reduce_only && o.kind == OrderKind::Market);
-            assert_eq!(exit, Some(sent.len() - 1), "{sent:?}");
-            assert_eq!(sent.iter().filter(|o| !matches!(o.kind, OrderKind::Limit { .. })).count(), orders, "{sent:?}");
+            assert_eq!(exits, [exit_ms]);
         }
     }
 
