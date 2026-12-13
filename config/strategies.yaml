@@ -17,6 +17,17 @@ fees_dir: config/fees
 # Messages an instance may fall behind the feed; then it goes stale and resyncs.
 queue: 8192
 
+# Limits over all instances together, on top of each instance's own `limits`.
+risk:
+  # Positions plus resting orders, the worse side per instrument. Keep it above the sum of the instances'
+  # position caps: a step that contains one order too many is refused as a whole, its reducing orders included.
+  max_gross_usd: 20000
+  # Of the summed day-start equity. Halts every instance (`on_kill`: flatten or hold) until the next UTC midnight.
+  daily_loss_pct: 0.03
+  # Kills every instance within a second while it exists; the first line is the reason. From the repository root:
+  # `echo reason > config/KILL`. Removing the file does not clear the kill.
+  kill_file: config/KILL
+
 # Inputs of these instances, for a bit-exact replay (`replay` binary). One file per start, ends at either cap.
 capture:
   instances: [probe-a, probe-b]
