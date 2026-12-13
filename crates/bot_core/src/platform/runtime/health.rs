@@ -27,7 +27,7 @@ use super::config::InstanceCfg;
 use super::host::Wants;
 use crate::platform::account::Account;
 
-const CATALOG_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+const CATALOG_EVERY: std::time::Duration = std::time::Duration::from_mins(1);
 const CATALOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 /// Venues report the settlement time to the millisecond, not always the same one.
 const FUNDING_SLACK_SECS: i64 = 60;
