@@ -2,7 +2,7 @@
 
 ## Second pass, 2026-12-13 (after S3-F1..F4 and S3-B04, code at e2d6335)
 
-**Verdict: P0 = 0, P1 = 0, P2 = 2 new, P3 = 5 new.** The four P1 of the first pass are fixed. "Nothing adopted" (wave A, AS, tuning)
+**Verdict: P0 = 0, P1 = 0, P2 = 2 new, P3 = 6 new.** The four P1 of the first pass are fixed. "Nothing adopted" (wave A, AS, tuning)
 is supported by the data. Nothing here blocks QUEUE row 5. The S3 PR may be opened; CI still has to confirm it.
 
 ### First-pass findings
@@ -34,6 +34,16 @@ is supported by the data. Nothing here blocks QUEUE row 5. The S3 PR may be open
   Before fees the pull gives +0.06 to +0.42, median +0.25.
 - **S3R-24 | P3 | `README.md:198`, `config.yaml:8-11`, `docs/S4_SUMMARY.md:12`** | Still describe front-of-queue paper or the voided -16.0 / -15.0 bps.
 - **S3R-25 | P3 | `routing/router.rs:252-256`** | On a kill, Places waiting for a cancel are dropped without a REJECT event: CREATED stays open in the log.
+- **S3R-26 | P3 | test gaps, the code itself is correct** | Mutation run of the S3-F fixes: 14 mutants, 9 caught, **5 survive** all `bot_core` tests,
+  the integration tests included. A later change could break these fixes unnoticed (lines at `develop` after F3-13):
+  1. `routing/router.rs:414`: a cancel sweep also forgets orders sent after it, so risk stops counting an order in flight against the position limit.
+  2. `quoting/core.rs:726`: pulls are no longer spaced by `min_requote_ms` (S3R-05). The order budget still caps the Places, and that is tested.
+  3. `routing/router.rs:224`: random instead of fixed `select!` order in the router (S3R-02).
+  4. `routing/router.rs:144`: the router ignores the injected clock and uses the wall clock in a replay (S3R-02).
+  5. `bin/backtest.rs:646`: no cancel on the venues after a halt in the backtest (S3R-12).
+  Whether the F3-01 golden hashes catch 3 and 4 was not tried; that comparison is started by hand, CI does not run it.
+  Fix task: one test per gap. `owns:` test modules of `routing/router.rs`, `quoting/core.rs`, `bin/backtest.rs`.
+  `check:` each of the five mutations makes at least one test fail.
 
 ### Questions of the task
 1. **Order budget, reconnect burst.** Probe through engine, router and paper venues (lead +-4 bps every 150 ms; 800 books in 400 ms after a
@@ -50,7 +60,11 @@ is supported by the data. Nothing here blocks QUEUE row 5. The S3 PR may be open
 `rust:1-bookworm`, clean `git archive` of e2d6335: `bot_core` lib 736 passed, backtest 8, platform 2, replay 2, fault injection 8, replay determinism 7,
 `shared_core` 82; 0 failed, TEST_EXIT 0. Clippy `-D warnings --all-targets` for both crates: CLIPPY_EXIT 0.
 A pattern scan of the 12,190 lines added since `origin/main` found no secrets; the dashboard is unchanged since `origin/main`.
-**Not done:** `dashboard_api` tests (CI runs them), the mutation run of the S3-F tests (started, stopped without results), the Japan latencies (LAT-04).
+Mutation run (finished after the first version of this section), same commit: each mutant rebuilt, unmutated baseline clean. Caught: unknown queue
+counted as empty, late prints, duplicate prints, paper not pipelined, orders in flight not counted, no deferral, cancel needing budget, unlimited
+pull budget, random `select!` in the engine. The five survivors were run again with `--bins --tests`. Not covered: S3R-01 and S3R-08..11.
+F3-13 later moved the quoting logic: `quoting/engine.rs:169` of S3R-19 is `quoting/core.rs:175` on `develop`.
+**Not done:** `dashboard_api` tests (CI runs them), a repeat of the numbers with the Japan latencies.
 
 ---
 
