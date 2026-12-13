@@ -1,5 +1,5 @@
 # Handoff - orchestrator
-status: active
+status: consumed
 date: 2026-12-13
 from-chat: local_220e228c-170f-43d8-8450-eace6407cb2d (341k tokens)
 
