@@ -1599,4 +1599,94 @@ mod tests {
             assert!(router.sent.is_empty(), "gap {gap_ms}");
         }
     }
+
+    // ---- S3R-26: guards for fixes no other test would miss ----
+
+    /// S3-F3: a cancel sweep covers only the orders sent before it. One sent
+    /// after it, still unanswered, keeps counting against the limit (2.0 base).
+    #[tokio::test(start_paused = true)]
+    async fn should_keep_counting_an_order_sent_after_the_sweep_that_just_finished() {
+        let mut router = slow_router(&[Venue::Binance, Venue::Kraken]);
+        router.handle_cmd(place_cmd(Venue::Binance, Side::Buy, dec!(1999), dec!(0.1))).await;
+        router.start_cmd(OrderCmd::CancelAllVenue(Venue::Binance)).await;
+        run_for(&mut router, 50).await;
+        router.start_cmd(place_cmd(Venue::Binance, Side::Buy, dec!(1998), dec!(1.5))).await;
+        run_for(&mut router, 120).await; // the sweep is answered at 160 ms, the Place at 210 ms
+        assert_eq!(router.cancelling[&Venue::Binance], 0, "the sweep is done");
+
+        let tracked: Vec<String> = router.risk.open_order_ids(Venue::Binance).into_iter().collect();
+        assert!(tracked.len() == 1 && tracked[0].starts_with(PENDING_PREFIX), "only the one on its way: {tracked:?}");
+        router.start_cmd(place_cmd(Venue::Kraken, Side::Buy, dec!(1998), dec!(1.5))).await;
+        run_for(&mut router, 400).await;
+        assert_eq!(open_prices(&router, Venue::Binance).await, vec![dec!(1998)]);
+        assert_eq!(open_count(&router, Venue::Kraken).await, 0, "1.5 + 1.5 would pass the limit");
+    }
+
+    fn sim_clock() -> SharedClock {
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-01-05T10:00:00Z").unwrap().with_timezone(&Utc);
+        Arc::new(crate::clock::TokioClock::starting_at(t0))
+    }
+
+    fn binance_book(clock: &SharedClock) -> Orderbook {
+        Orderbook {
+            venue: Venue::Binance,
+            bids: vec![shared_core::types::Level::new(dec!(2000), dec!(1))],
+            asks: vec![shared_core::types::Level::new(dec!(2001), dec!(1))],
+            timestamp: clock.now(),
+            sequence: 1,
+        }
+    }
+
+    /// S3R-02: a fill and a Place that are ready at the same moment are always
+    /// taken in that order, so the Place is checked against the new position.
+    /// A random `select!` order passes one round in two: 32 rounds in a row
+    /// cannot pass by luck.
+    #[tokio::test(start_paused = true)]
+    async fn should_always_apply_a_fill_before_a_command_that_is_ready_with_it() {
+        for round in 0..32 {
+            let clock = sim_clock();
+            let (bus, order_cmd_rx, _fill_persist_rx) = Bus::new();
+            let client: Arc<dyn VenueClient> =
+                Arc::new(PaperVenueClient::new(Venue::Binance, &bus.subscribe_orderbook(), bus.subscribe_trades()));
+            let clients = HashMap::from([(Venue::Binance, Arc::clone(&client))]);
+            let mut rejects = bus.subscribe_place_rejects();
+            let handle = tokio::spawn(make_router(bus.clone(), order_cmd_rx, clients).with_clock(Arc::clone(&clock)).run());
+            tokio::time::sleep(Duration::from_millis(1)).await; // subscribed, parked in select
+
+            // No await in between: the router wakes up with everything ready.
+            bus.orderbook_tx.send(binance_book(&clock)).expect("router listens");
+            bus.fill_tx.send(Fill { size: dec!(1.8), ..sample_fill() }).expect("router listens");
+            bus.order_cmd_tx.try_send(place_cmd(Venue::Binance, Side::Buy, dec!(1999), dec!(0.5))).expect("queue");
+            tokio::time::sleep(Duration::from_millis(400)).await;
+
+            let reason = rejects.try_recv().map(|r| r.reason).unwrap_or_default();
+            assert!(reason.contains("max_position_pct"), "round {round}: 1.8 + 0.5 is over 2.0, got {reason:?}");
+            assert!(client.get_open_orders().await.unwrap().is_empty(), "round {round}");
+            handle.abort();
+        }
+    }
+
+    /// S3R-02: in a replay the age of a book and the time of an alert follow
+    /// the injected clock. Here 600 ms pass on it and almost none on the wall.
+    #[tokio::test(start_paused = true)]
+    async fn should_age_books_and_stamp_alerts_on_the_injected_clock() {
+        let clock = sim_clock();
+        let (bus, order_cmd_rx, _fill_persist_rx) = Bus::new();
+        let mut alerts = bus.subscribe_alerts();
+        let mut book_rx = bus.subscribe_orderbook();
+        let client: Arc<dyn VenueClient> =
+            Arc::new(PaperVenueClient::new(Venue::Binance, &bus.subscribe_orderbook(), bus.subscribe_trades()));
+        let clients = HashMap::from([(Venue::Binance, client)]);
+        let mut router = make_router(bus.clone(), order_cmd_rx, clients).with_clock(Arc::clone(&clock));
+
+        bus.orderbook_tx.send(binance_book(&clock)).expect("router listens");
+        router.drain_books(&mut book_rx);
+        router.handle_cmd(place_cmd(Venue::Binance, Side::Buy, dec!(1999), dec!(0.1))).await;
+        assert_eq!(open_count(&router, Venue::Binance).await, 1, "fresh book");
+
+        tokio::time::sleep(Duration::from_millis(600)).await; // stale after 500
+        router.handle_cmd(place_cmd(Venue::Binance, Side::Buy, dec!(1998), dec!(0.1))).await;
+        assert_eq!(open_count(&router, Venue::Binance).await, 1, "a stale book takes no order");
+        assert_eq!(alerts.try_recv().expect("reject alert").timestamp, clock.now());
+    }
 }
