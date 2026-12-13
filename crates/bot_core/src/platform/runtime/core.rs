@@ -224,6 +224,8 @@ pub fn build_account(
         max_order_usd: Some(cfg.limits.max_order_usd),
         band_bps: Some(cfg.limits.collar_bps),
         max_open_orders: Some(cfg.limits.max_open_orders),
+        max_venue_orders: cfg.limits.max_venue_orders,
+        order_window: cfg.limits.order_window,
         max_drawdown_pct: Some(cfg.limits.max_drawdown_pct),
         ..RiskCfg::default()
     };
@@ -667,6 +669,7 @@ fn panic_text(panic: &(dyn Any + Send)) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::account::OrderWindow;
     use crate::platform::runtime::config::LimitsCfg;
     use crate::platform::runtime::testkit::{
         book, btc, cfg, core, drive, input, instrument, limit, market, schedules, t, trade, Scripted,
@@ -766,7 +769,13 @@ mod tests {
             (d(), vec![bid(dec!(1), dec!(99.1)), bid(dec!(1), dec!(99))], "collar"),
             (d(), vec![bid(dec!(1), dec!(101)), bid(dec!(1), dec!(101.1))], "collar"),
             (LimitsCfg { max_open_orders: 2, ..d() }, vec![bid(dec!(1), dec!(99.5)); 3], "max_open_orders"),
+            (LimitsCfg { max_venue_orders: Some(2), ..d() }, vec![bid(dec!(1), dec!(99.5)); 3], "max_venue_orders"),
             (LimitsCfg { max_orders_per_sec: 2, ..d() }, vec![bid(dec!(1), dec!(99.5)); 3], "order_rate"),
+            (
+                LimitsCfg { order_window: Some(OrderWindow { max_orders: 2, secs: 10 }), ..d() },
+                vec![bid(dec!(1), dec!(99.5)); 3],
+                "order_window",
+            ),
             (LimitsCfg { max_position_usd: dec!(1500), ..d() }, vec![bid(dec!(7), dec!(99.5)); 3], "max_position"),
         ] {
             let passing = orders.len() - 1;
