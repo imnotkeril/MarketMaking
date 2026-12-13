@@ -23,6 +23,10 @@ a side branch. If a row conflicts with a `depends:` in a task, the dependency wi
 | 13 | Review, fixes, 24 h exit run, docs | F3-25, F3-26, F3-V04, F3-27 |
 | 14 | Order client without enabling trading, Tokyo server, tuning | LAT-06, LAT-07, LAT-08, LAT-09 |
 
+Added from the S3 review (2026-12-13, docs/review/s3-review.md): **S3-F5** = S3R-13, 15..19, 21..25, after F3-V03 (changes the F3-01
+hashes); **S3R-20** = compare the new paper model live with the backtest, after a paper restart; **F2-P2** = S-03, R-04, R-05, R-07..R-11,
+in step 11; **S-04** (no subscription limit, a Binance IP ban would also stop the recorder) goes before step 11.
+
 **Speed is never dropped (owner, 2026-12-12).** A test that shows no gain only covers the conditions it tested. LAT-05 therefore
 reports where speed pays and where it does not, and is run again when strategy, fees, venue or order size change. It decides the
 order of work, not whether the work exists. Money steps (server, keys) still need the owner's yes each time.
@@ -1097,7 +1101,7 @@ Owner questions (nothing is blocked from starting; defaults apply until answered
   check: `bash research/f3_parity/v01_check.sh` exits 0 (A/A, live digest == replay digest, write-ahead order, container start times)
 
 ### Slice B - risk, kill, failures, restore (before any real plugin trades)
-- [ ] F3-07 [P g3] · BE · Generalise risk (ADR-P5). Move `RiskGate` + `Account` to `platform::account`, `terminal` re-exports them and
+- [x] F3-07 [P g3] · BE · Generalise risk (ADR-P5). Move `RiskGate` + `Account` to `platform::account`, `terminal` re-exports them and
   its behaviour does not change (its tests pass unedited). New optional limits, off for the terminal: max order notional, max
   open orders per venue / total, orders per window, two-sided collar (bps from reference), instrument whitelist, max drawdown
   -> kill. Position check keeps counting resting orders. Every refusal has a stable code the strategy receives.
@@ -1179,7 +1183,7 @@ Failure table covered by F3-10 / F3-11:
   uses: skill:test-driven-development, stack:rust, research/f3_parity/README.md
   check: `cargo test -p bot_core --lib quoting && bash research/f3_parity/baseline.sh check` (existing engine tests unedited; L1: all
   16 hashes equal to F3-01)
-- [ ] F3-14 [P g4] · BE · Spot feeds for the port: `MarketData` adapter over the existing Binance / Coinbase / Kraken spot
+- [x] F3-14 [P g4] · BE · Spot feeds for the port: `MarketData` adapter over the existing Binance / Coinbase / Kraken spot
   connectors (private bus) -> `MdEvent` with venues `binance_spot`, `coinbase_spot`, `kraken_spot`; tick / lot / min notional from
   public endpoints; fee yamls `coinbase_spot` (25 bps maker) and `kraken_spot` (40 bps) with source and date, Binance uses
   the existing `retail_bnb` (7.5). Replay source for `md_book` / `md_trades` / `signals` (same arrival rules as
@@ -1383,7 +1387,7 @@ alone (0.2-1 bps, docs/platform/FEES.md) does not fix it. Paper only. Every repo
   state 2026-12-12: hour 09:07-10:07Z passed live, 100 levels, 0 gaps, 19 GB / 30 d vs 166 GB free. OPEN: the last part. `mm` has
   not quoted since 2026-12-07 14:41Z, so only a proxy exists (old quote distances vs that hour's books): unknown queue
   20 levels 84 / 76 % (BTC / ETH), 100 levels 65 / 26 %, 1000 levels 0 %. The paper model does not read the recorder files yet.
-- [ ] BIG-02 · BE · Fee and size scenarios in the replay: deposit $10k / $100k / $1M x tier retail / VIP / MM program per venue
+- [x] BIG-02 · BE · Fee and size scenarios in the replay: deposit $10k / $100k / $1M x tier retail / VIP / MM program per venue
   (FEES.md is the source), limits scaled with the deposit. The volume or maker share each tier requires is checked against the
   volume the run really makes; a tier it would not earn is marked "not reachable".
   owner: backend-dev · model: sonnet · depends: F3-04
@@ -1423,7 +1427,7 @@ file they own; stage 1 is F3 Slice G; stages 2-3 come after F3. Paper only; item
 - [ ] LAT-03 · BE · `criterion` benches of parse, book update, quote decision and risk check; results = baseline.
   owner: backend-dev · model: sonnet · depends: F3-13 (the pure `QuotingCore`) · owns: crates/bot_core/benches/**, bench entries in Cargo.toml
   check: `cargo bench -p bot_core` runs; p50 / p99 written to docs/LATENCY_PLAN.md
-- [ ] LAT-04 · QUANT · Latencies measured from Japan (Binance ~2-5 ms one way, Coinbase ~95, Kraken ~125) as a named profile passed by
+- [x] LAT-04 · QUANT · Latencies measured from Japan (Binance ~2-5 ms one way, Coinbase ~95, Kraken ~125) as a named profile passed by
   override. The committed EU values stay, otherwise the parity hashes change.
   owner: quant-research · model: sonnet · owns: research/latency/profiles/**
   check: `bash research/f3_parity/baseline.sh verify` still OK; one window run with both profiles
