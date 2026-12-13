@@ -1092,7 +1092,7 @@ Owner questions (nothing is blocked from starting; defaults apply until answered
   uses: skill:test-driven-development, stack:rust, stack:docker-compose, rule:api, module:error-monitoring#build
   check: `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && docker compose config -q` (router test 401
   without JWT; test "non-paper mode refuses to start")
-- [ ] F3-V01 · QA · Slice A acceptance: two `probe` instances with identical params run >= 1 h on BTCUSDT perp. A/A: both have the
+- [x] F3-V01 · QA · Slice A acceptance: two `probe` instances with identical params run >= 1 h on BTCUSDT perp. A/A: both have the
   same fills. Capture of that hour replayed: digest equals the live digest. Every order has a `tm_orders` row created before its
   first event. `platform`, `bot`, `bot-btc` start times unchanged.
   owner: qa-tester · model: sonnet · depends: F3-06
@@ -1137,7 +1137,7 @@ Owner questions (nothing is blocked from starting; defaults apply until answered
   owns: crates/bot_core/src/platform/runtime/{health,host}.rs, crates/bot_core/tests/strategy_host_faults.rs
   uses: skill:test-driven-development, rule:tests, BLUEPRINT failure-mode table
   check: `cargo test -p bot_core --test strategy_host_faults` (one test per row of the failure table below)
-- [ ] F3-11 · BE · Restore: on start load positions, open orders, risk day, kill state and the last snapshot; run the warmup from
+- [ ] F3-11 · BE · (also fix, found by F3-V01: `tm_risk_days.start_equity` stays from the first start after a same-day restart) Restore: on start load positions, open orders, risk day, kill state and the last snapshot; run the warmup from
   `pf_*` history with intents muted; then `restore(snapshot)`; reconcile local state against stored fills (mismatch -> instance
   stays stopped + alert, no silent repair); only then trade, with a new generation. Snapshot saved every 10 s and on stop.
   owner: backend-dev · model: opus · tier A · depends: F3-10
