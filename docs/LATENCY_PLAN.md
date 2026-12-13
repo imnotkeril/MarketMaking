@@ -23,6 +23,46 @@ Paper only: nothing here enables live trading. Steps that need keys, money or a 
 `ping` does not reach the matching engine. Real order-to-ack time is unknown until a keyed test.
 The PC clock is about 1.7 s behind Binance, so one-way times cannot be measured yet.
 
+### Our own code: baseline of the hot path (LAT-03, 2026-12-13)
+
+`cargo bench -p bot_core --bench hot_path` (add `-- <filter>` for one case). Microseconds per call: median of five runs, then
+(lowest-highest run). Each run times 100,000 single calls per case. These are the numbers F3-28..31 and LAT-09 compare with.
+
+| Case | What is timed | p50 us | p90 us | p99 us |
+|---|---|---|---|---|
+| `control/clock` | cost of the timer itself, included in every row | 0.02 (0.02-0.02) | 0.03 (0.02-0.03) | 0.03 (0.03-0.03) |
+| `parse/spot_trade` | `@trade` text -> `Trade` | 0.80 (0.79-1.50) | 1.35 (0.83-1.68) | 1.68 (1.66-2.31) |
+| `parse/spot_depth_20` | depth diff, 20 levels per side, current spot feed (JSON value, then struct) | 5.53 (5.40-7.78) | 9.26 (8.78-9.75) | 21.2 (15.7-30.4) |
+| `parse/spot_depth_100` | same, 100 levels per side | 24.3 (24.0-24.7) | 38.2 (37.6-40.1) | 55.6 (52.6-65.7) |
+| `parse/platform_depth_20` | `binance_depth::parse_diff` (one step, prices to decimals included) | 2.96 (2.89-4.82) | 5.58 (4.07-5.73) | 6.44 (5.95-20.5) |
+| `parse/platform_depth_100` | same, 100 levels per side | 12.5 (12.3-19.7) | 21.8 (21.5-23.9) | 35.7 (29.0-46.9) |
+| `book/apply_20` | diff into the 1000-level book, prices to decimals included | 3.38 (3.34-3.44) | 5.86 (5.08-6.38) | 7.32 (6.86-10.1) |
+| `book/apply_100` | same, 100 levels per side | 19.4 (19.1-35.5) | 34.0 (30.8-40.7) | 55.6 (42.5-84.7) |
+| `book/publish_200` | 200 levels per side built for the bus | 0.81 (0.79-1.39) | 0.84 (0.80-1.55) | 1.53 (1.47-1.81) |
+| `book/clone_200` | copy of that book, paid by each subscriber | 0.15 (0.14-0.23) | 0.16 (0.15-0.26) | 0.25 (0.23-0.38) |
+| `quote/event_hold` | `on_orderbook` + `on_book_event`, quotes stay | 1.26 (1.25-1.29) | 2.19 (1.86-2.44) | 2.75 (2.62-3.23) |
+| `quote/event_requote` | same, cancel + bid + ask | 1.83 (1.80-2.71) | 3.10 (2.67-3.33) | 3.92 (3.43-15.2) |
+| `quote/cycle_requote_3_venues` | `on_orderbook` + `on_cycle`, all three venues replaced | 5.10 (5.03-5.26) | 8.43 (5.18-9.01) | 10.4 (10.1-24.5) |
+| `risk/check_place` | `check_order_with_book`, accepted Place | 0.47 (0.46-0.62) | 0.71 (0.47-0.77) | 0.86 (0.72-1.11) |
+| `total/depth_100_to_2_orders` | depth text -> parse, apply, publish, 1 copy, decision, 2 risk checks | 58.7 (58.3-65.7) | 105.8 (93.5-117.0) | 150.9 (139.7-231.8) |
+
+Conditions: Ryzen 7 5800X, Docker `rust:1-bookworm` on Windows (WSL2), rustc 1.96.0, default bench profile (no LTO), no CPU pinning.
+**The PC was not quiet**: load average 15-23 during run 1, falling to about 5 in runs 3-5, with the bots and the recorder running.
+- **Usable now:** p50. Over the last four runs it stays within 4 % for most cases; `parse/*_depth_20` (44 % and 67 %),
+  `book/clone_200` (14 %) and `total` (13 %) move more, so repeat those.
+- **Repeat on a quiet machine before comparing:** every p90 and p99. They include other processes taking the core, so a
+  change smaller than about 2x at p99 cannot be judged from this table.
+
+What it says:
+- Parsing and applying a large diff is most of the total; decision plus two risk checks is about 3 us of about 59.
+- The one-step platform parser takes about half the time of the spot feed's two-step one, and its output already holds decimals.
+- All of it is about 0.06 ms at p50, against 0-500 ms of timer (B1) and 0-100 ms of batching (B2). Software speed matters after those.
+
+Limits: synthetic frames (ETH-like, every 0.01 tick filled, 20 and 100 changed levels per side; real diff sizes were not measured).
+Settings are `config/config.yaml`, with the event path switched on. Not covered: socket and TLS, task wake-ups and channels, the order insert
+(B3), sending. The parts add up to about 47 us, not 59: single cases probably run with warmer caches (not checked). The spot parser and book are private
+in `market_data/binance.rs`; the bench runs a copy and stops if the original changes.
+
 ### What slows one requote today
 
 | # | Where | Cost | Evidence |

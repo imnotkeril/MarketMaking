@@ -33,6 +33,9 @@ message it to continue; if it does not answer, the new worker first looks at the
 
 ## Limits
 Check `get_usage` before each start. 5-hour limit above 85 %: start nothing, wait for the reset. Weekly above 90 %: tell the owner.
+Hourly check: a recurring `CronCreate` job with the loop text, never one-shot `ScheduleWakeup` (a wakeup that fails on the usage limit is
+not re-armed; 8 hours were lost on 2026-12-13). The job dies with the app, so check `CronList` after a restart. After a reset send
+"continue" to the stopped workers. Eight xhigh workers emptied a 5-hour window within an hour: run 3-4, critical path first, add more only when usage allows.
 Own context above 300k: write /handoff for yourself and ask the owner to open a new orchestrator with the same prompt.
 
 ## Bans (for you and every worker)
@@ -56,3 +59,6 @@ question, with your recommendation. Meanwhile take the next task that does not d
 - Standing permission (owner, 2026-12-13, until this work ends): restart and rebuild `bot`, `bot-btc`, `platform` in paper mode; push
   `develop` and open PRs in this repository. Only the orchestrator decides when; a worker needs it named in its brief. Still ask every time:
   merge to `main`, money and servers, exchange keys, live, deleting data. The PIN is entered by the owner only.
+- Own context near 350k: the owner (2026-12-13) wants you to start the next orchestrator chat yourself: write `docs/HANDOFF.md`, start a fresh
+  session in this folder with the same /loop text and the list of running worker ids, then stop your own loop. Notes of older workers
+  reach only the chat that started them, so the new one checks them with `list_sessions` / `list_events`.

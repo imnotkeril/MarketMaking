@@ -50,6 +50,24 @@ Chosen -$60 on $65k notional, base -$552 on $460k. Better in both windows, and 7
 of notional per run pair, so +8.78 is weak evidence. In h08 both warmups start at the same first record (03:18Z) and are the same run:
 sd 0.00 there is not a measure of stability.
 
+## Hold-out with the latencies from Japan (2026-12-14, QUEUE step 4)
+Same 2 configs, windows, pairs and warmups (16 runs), `PROFILE=japan` (Binance 160 -> 8 ms, Coinbase 100 -> 198, Kraken 120 -> 242, reaction to
+order). Net bps = total PnL / total notional of the `summary.txt` files; the same sum over the EU runs gives the table above within 0.02 bps.
+
+| window | chosen EU | chosen Japan | base EU | base Japan |
+|---|---:|---:|---:|---:|
+| h08 | -9.67 | -9.58 | -11.66 | -11.63 |
+| h12 (cut) | -4.39 | -8.14 | -13.19 | -13.69 |
+| both | **-9.10** | **-9.40** | **-11.98** | **-12.08** |
+
+Verdict unchanged: nothing is adopted, the chosen config stays ahead by 2.7 bps and both lose. **This does not show that speed has no value:**
+recorded books are 250 ms apart, so a Binance leg of 8 ms is below what this data resolves, and the slower Coinbase / Kraken legs are mixed in.
+Not repeated: the training windows. Speed itself is measured by LAT-05 on the LAT-02 recording. h12 of the chosen config is only ~$8k of
+notional per warmup, so its -3.8 bps is weak evidence.
+
+Reproduce: the job lines of `sweep.sh` (`hon_<cfg>|MM_PAPER_PROFILE=honest ..|pair|from|to|warmup|label`) through
+`PROFILE=japan BT_SCHEMA=public OUT_ROOT=research/s3_backtest/out/tune_holdout_japan xargs -P 3 -d '\n' -n1 bash research/latency/profiles/run.sh`.
+
 ## Where the gain comes from
 
 | | fee paid, bps | net before fees, bps | notional on Coinbase + Kraken |

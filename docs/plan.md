@@ -23,7 +23,7 @@ a side branch. If a row conflicts with a `depends:` in a task, the dependency wi
 | 13 | Review, fixes, 24 h exit run, docs | F3-25, F3-26, F3-V04, F3-27 |
 | 14 | Order client without enabling trading, Tokyo server, tuning | LAT-06, LAT-07, LAT-08, LAT-09 |
 
-Added from the S3 review (2026-12-13, docs/review/s3-review.md): **S3-F5** = S3R-13, 15..19, 21..25, after F3-V03 (changes the F3-01
+Added from the S3 review (2026-12-13, docs/review/s3-review.md): **S3-F5** = S3R-13, 15..19, 21..26, after F3-V03 (S3R-26, tests only, needs no wait) (changes the F3-01
 hashes); **S3R-20** = compare the new paper model live with the backtest, after a paper restart; **F2-P2** = S-03, R-04, R-05, R-07..R-11,
 in step 11; **S-04** (no subscription limit, a Binance IP ban would also stop the recorder) goes before step 11.
 
@@ -1092,7 +1092,7 @@ Owner questions (nothing is blocked from starting; defaults apply until answered
   uses: skill:test-driven-development, stack:rust, stack:docker-compose, rule:api, module:error-monitoring#build
   check: `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && docker compose config -q` (router test 401
   without JWT; test "non-paper mode refuses to start")
-- [ ] F3-V01 · QA · Slice A acceptance: two `probe` instances with identical params run >= 1 h on BTCUSDT perp. A/A: both have the
+- [x] F3-V01 · QA · Slice A acceptance: two `probe` instances with identical params run >= 1 h on BTCUSDT perp. A/A: both have the
   same fills. Capture of that hour replayed: digest equals the live digest. Every order has a `tm_orders` row created before its
   first event. `platform`, `bot`, `bot-btc` start times unchanged.
   owner: qa-tester · model: sonnet · depends: F3-06
@@ -1137,7 +1137,7 @@ Owner questions (nothing is blocked from starting; defaults apply until answered
   owns: crates/bot_core/src/platform/runtime/{health,host}.rs, crates/bot_core/tests/strategy_host_faults.rs
   uses: skill:test-driven-development, rule:tests, BLUEPRINT failure-mode table
   check: `cargo test -p bot_core --test strategy_host_faults` (one test per row of the failure table below)
-- [ ] F3-11 · BE · Restore: on start load positions, open orders, risk day, kill state and the last snapshot; run the warmup from
+- [ ] F3-11 · BE · (also fix, found by F3-V01: `tm_risk_days.start_equity` stays from the first start after a same-day restart) Restore: on start load positions, open orders, risk day, kill state and the last snapshot; run the warmup from
   `pf_*` history with intents muted; then `restore(snapshot)`; reconcile local state against stored fills (mismatch -> instance
   stays stopped + alert, no silent repair); only then trade, with a new generation. Snapshot saved every 10 s and on stop.
   owner: backend-dev · model: opus · tier A · depends: F3-10
@@ -1424,7 +1424,7 @@ file they own; stage 1 is F3 Slice G; stages 2-3 come after F3. Paper only; item
   check: 3 days without unexplained gaps in update ids; reconnects listed; size per day and free disk noted
   state 2026-12-12: recording since 09:03:59Z (research/latency/record, README there); run the check not before
   2026-12-15 09:04Z: `python research/latency/record/check.py`
-- [ ] LAT-03 · BE · `criterion` benches of parse, book update, quote decision and risk check; results = baseline.
+- [x] LAT-03 · BE · `criterion` benches of parse, book update, quote decision and risk check; results = baseline.
   owner: backend-dev · model: sonnet · depends: F3-13 (the pure `QuotingCore`) · owns: crates/bot_core/benches/**, bench entries in Cargo.toml
   check: `cargo bench -p bot_core` runs; p50 / p99 written to docs/LATENCY_PLAN.md
 - [x] LAT-04 · QUANT · Latencies measured from Japan (Binance ~2-5 ms one way, Coinbase ~95, Kraken ~125) as a named profile passed by
