@@ -33,6 +33,9 @@ message it to continue; if it does not answer, the new worker first looks at the
 
 ## Limits
 Check `get_usage` before each start. 5-hour limit above 85 %: start nothing, wait for the reset. Weekly above 90 %: tell the owner.
+Hourly check: a recurring `CronCreate` job with the loop text, never one-shot `ScheduleWakeup` (a wakeup that fails on the usage limit is
+not re-armed; 8 hours were lost on 2026-12-13). The job dies with the app, so check `CronList` after a restart. After a reset send
+"continue" to the stopped workers. Eight xhigh workers emptied a 5-hour window within an hour: run 3-4, critical path first, add more only when usage allows.
 Own context above 300k: write /handoff for yourself and ask the owner to open a new orchestrator with the same prompt.
 
 ## Bans (for you and every worker)
