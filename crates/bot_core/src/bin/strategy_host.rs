@@ -5,7 +5,9 @@
 //!
 //! Config: `$ST_CONFIG_PATH` (default `config/strategies.yaml`) plus one file
 //! per instance. Environment: `DATABASE_URL` (required: orders are stored
-//! before they execute), `JWT_SECRET`, `CONTROL_PIN`, optional `GIT_SHA`.
+//! before they execute), `JWT_SECRET`, `CONTROL_PIN`, optional `GIT_SHA` and
+//! `ST_NOTIFY_CMD` (run as `<cmd> <SEVERITY> <name> <message>` on every kill,
+//! lock and panic; default off).
 //!
 //! Anything wrong with the host as a whole ends the process before a
 //! generation is used up. Trouble with one instance only blocks that one; the
@@ -26,9 +28,12 @@ use bot_core::platform::runtime::host::{
     admit, blocked, launch, load_instances, reset_leftovers, run_feed, subscriptions, tick_at, CaptureSection, Handle, HostCfg, HostClock,
     PgStorage, Planned, Runner, Spec, VenueFeed,
 };
+use bot_core::platform::runtime::kill::{run_ledger, run_switch, Desk, Halts, Notifier, PgLedger};
+use bot_core::platform::runtime::portfolio::Portfolio;
 use bot_core::platform::runtime::store;
 use bot_core::platform::strategies::registry;
 use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
 use dashboard_api::strategies::{serve, StApiDeps, StInstanceDto};
 use shared_core::fees::FeeSchedule;
 use shared_core::market::{Instrument, MarketData, Stream, VenueId};
@@ -42,6 +47,8 @@ const HOST_LOCK: i64 = 0x6d6d_2d73_7472_6174;
 const ATTEMPTS: u32 = 5;
 /// Docker kills the container 10 s after SIGTERM.
 const STOP_TIMEOUT: Duration = Duration::from_secs(8);
+/// For the last kill states and alarms after that.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[tokio::main]
 async fn main() {
@@ -143,6 +150,8 @@ struct Host {
     venues: Venues,
     pool: PgPool,
     clock: HostClock,
+    portfolio: Portfolio,
+    desk: Desk,
 }
 
 impl Host {
@@ -150,6 +159,10 @@ impl Host {
     async fn refusal(&self, p: &Planned) -> Result<Option<String>, String> {
         let now = self.clock.wall();
         if let Some(reason) = admit(&self.pool, &p.cfg, now).await.map_err(|e| db(&e))? {
+            return Ok(Some(reason));
+        }
+        // The kill file may be newer than what the database says.
+        if let Some(reason) = self.desk.reason(&p.cfg.id) {
             return Ok(Some(reason));
         }
         Ok(p.refusal(&self.venues.catalog, &self.venues.streams)
@@ -176,6 +189,8 @@ impl Host {
             capture: open_capture(self.cfg.capture.as_ref(), &header),
             clock: self.clock,
             queue: self.cfg.queue,
+            portfolio: self.portfolio.clone(),
+            desk: self.desk.clone(),
         }))
     }
 
@@ -212,6 +227,19 @@ fn load_config() -> Result<(HostCfg, Vec<Planned>), String> {
     Ok((cfg, planned))
 }
 
+/// The kill switch as stored, with the kill file already looked at.
+async fn open_desk(cfg: &HostCfg, planned: &[Planned], pool: &PgPool) -> Result<Desk, String> {
+    let halts = Halts::load(pool, Utc::now()).await.map_err(|e| db(&e))?;
+    let notifier = Notifier::new(&std::env::var("ST_NOTIFY_CMD").unwrap_or_default());
+    let desk = Desk::new(planned.iter().map(|p| p.cfg.id.clone()).collect(), halts, notifier, Utc::now);
+    desk.check_file(&cfg.risk.kill_file).await;
+    let caps: Decimal = planned.iter().map(|p| p.cfg.limits.max_position_usd * Decimal::from(p.cfg.instruments.len())).sum();
+    if caps > cfg.risk.max_gross_usd {
+        warn!(%caps, max_gross_usd = %cfg.risk.max_gross_usd, "the position caps of the instances add up to more than the host allows");
+    }
+    Ok(desk)
+}
+
 async fn run() -> Result<(), String> {
     let (cfg, planned) = load_config()?;
     let jwt_secret = env("JWT_SECRET")?;
@@ -225,7 +253,9 @@ async fn run() -> Result<(), String> {
     let fees = fees::load_dir(Path::new(&cfg.fees_dir)).map_err(|e| e.to_string())?;
     let (pool, _lock) = open_db(&env("DATABASE_URL")?).await?;
     let venues = open_venues(&planned).await?;
-    let host = Host { cfg, fees, venues, pool, clock: HostClock::new(Utc::now) };
+    let desk = open_desk(&cfg, &planned, &pool).await?;
+    let portfolio = Portfolio::new(cfg.risk.limits());
+    let host = Host { cfg, fees, venues, pool, clock: HostClock::new(Utc::now), portfolio, desk };
 
     let mut refusals = Vec::new();
     for p in &planned {
@@ -263,7 +293,15 @@ async fn run() -> Result<(), String> {
         tasks.spawn(runner.run());
     }
     let feed = tokio::spawn(run_feed(feeds, routes, host.clock));
-    supervise(tasks, controls, feed, api).await
+    let mut guards = JoinSet::new();
+    guards.spawn(run_switch(host.desk.clone(), host.cfg.risk.kill_file.clone()));
+    guards.spawn(run_ledger(host.desk.clone(), Box::new(PgLedger(host.pool.clone()))));
+    let result = supervise(tasks, controls, feed, api, &mut guards).await;
+    guards.shutdown().await;
+    if !tokio::time::timeout(FLUSH_TIMEOUT, host.desk.flush(&mut PgLedger(host.pool.clone()))).await.unwrap_or(false) {
+        error!("the last kill states or alarms are not stored");
+    }
+    result
 }
 
 /// Waits for a reason to end, then lets every instance stop cleanly.
@@ -272,6 +310,7 @@ async fn supervise(
     controls: Vec<mpsc::Sender<InputKind>>,
     mut feed: tokio::task::JoinHandle<VenueId>,
     api: tokio::task::JoinHandle<std::io::Result<()>>,
+    guards: &mut JoinSet<()>,
 ) -> Result<(), String> {
     let result = tokio::select! {
         () = shutdown_signal() => {
@@ -280,6 +319,8 @@ async fn supervise(
         }
         venue = &mut feed => Err(venue.map_or_else(|e| format!("feed: {e}"), |v| format!("{v} closed its market data"))),
         r = api => Err(format!("api ended: {r:?}")),
+        // No trading without a kill switch.
+        Some(r) = guards.join_next() => Err(format!("kill switch task ended: {r:?}")),
         Some(r) = tasks.join_next() => Err(format!("an instance task ended by itself: {r:?}")),
     };
     for control in &controls {
