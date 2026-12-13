@@ -1,0 +1,5 @@
+# BIG-02 tier slots; rates live in ../hyperliquid.yaml, source docs/platform/FEES.md (read 2026-12-07).
+venue: hyperliquid
+retail: { tier: retail }
+vip: { tier: tier6, volume_usd: "7000000000", volume_days: 14 }
+mm: { unavailable: "maker rebate tiers exist, rates not read" }

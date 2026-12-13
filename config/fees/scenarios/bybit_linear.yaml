@@ -1,0 +1,8 @@
+# BIG-02 tier slots; rates live in ../bybit_linear.yaml, source docs/platform/FEES.md (read 2026-12-07).
+venue: bybit_linear
+# Weighted maker share: altcoins count 8x.
+share_weight: { group1: "1", default: "8" }
+retail: { tier: retail }
+# Pro1 also asks for API volume > 20 %: met, every order here is an API order.
+vip: { tier: pro1, volume_usd: "100000000" }
+mm: { tier: mm1, maker_share_pct: "0.03" }

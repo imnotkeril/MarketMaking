@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod connectors;
 pub mod dq;
 pub mod exec;
+pub mod fee_scenarios;
 pub mod fees;
 pub mod indicators;
 pub mod recorder;

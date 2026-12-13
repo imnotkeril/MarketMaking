@@ -1,0 +1,5 @@
+# BIG-02 tier slots; rates live in ../binance_usdm.yaml, source docs/platform/FEES.md (read 2026-12-07).
+venue: binance_usdm
+retail: { tier: retail }
+vip: { tier: vip3, volume_usd: "50000000", also: "100 BNB held" }
+mm: { unavailable: "Futures LP program exists, rates not read" }
