@@ -4,6 +4,7 @@
 //! replay --capture FILE --out DIR [--instance FILE]
 //! replay --instance FILE --from 2026-12-11T23:00:00Z --to 2026-12-12T00:00:00Z --out DIR \
 //!        [--warmup-mins N] [--source pf] [--chunk-mins 10] [--db-url URL] [--fees config/fees]
+//! replay --instance FILE --from T --to T --out DIR --source md [--md-schema public|golden] [--chunk-mins 30]
 //! replay --instance FILE --from T --to T --out DIR --scenarios config/fees/scenarios
 //!        [--deposits 10000,100000,1000000] [--scale-params order_usd]
 //! ```
@@ -13,6 +14,11 @@
 //! `pf_*` tables (`--db-url` or `DATABASE_URL`, read-only connection). Paper only:
 //! nothing here can reach a venue.
 //!
+//! `--source md` replays what the `bot` recorded (`md_book`, `md_trades`) on the
+//! three spot venues; ticks and lots come from their public REST endpoints. A
+//! strategy with the parameter `regime_source` gets the recorded regimes unless
+//! its file says otherwise.
+//!
 //! `--scenarios` runs the same window once per deposit and fee tier and writes
 //! `scenarios.md` / `scenarios.json` into `--out` (BIG-02).
 
@@ -20,21 +26,26 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, ensure, Context};
+use bot_core::platform::connectors::{self, ConnectorConfig};
 use bot_core::platform::fee_scenarios::{self, Plan, Runner};
 use bot_core::platform::fees;
 use bot_core::platform::runtime::replay::{replay_capture, HistoryHost, Summary, Window};
-use bot_core::platform::runtime::source_pf::{connect_read_only, load_instruments, PfSource};
+use bot_core::platform::runtime::source_md::{MdRow, MdSource, BACKTEST_CHUNK_MINS};
+use bot_core::platform::runtime::source_pf::{connect_read_only, load_instruments, PfSource, Timed};
 use bot_core::platform::runtime::InstanceCfg;
 use bot_core::platform::strategies::registry;
 use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
 use shared_core::fees::FeeSchedule;
-use shared_core::market::Instrument;
+use shared_core::market::{Instrument, InstrumentId, Stream, Subscription};
 
-const OPTIONS: [&str; 13] = [
+const OPTIONS: [&str; 14] = [
     "instance", "capture", "from", "to", "warmup-mins", "out", "source", "chunk-mins", "db-url", "fees", "scenarios",
-    "deposits", "scale-params",
+    "deposits", "scale-params", "md-schema",
 ];
+
+/// Parameter that chooses between computed and recorded regimes.
+const REGIME_SOURCE: &str = "regime_source";
 
 /// Values of `--key value` options.
 struct Args(BTreeMap<String, String>);
@@ -49,7 +60,7 @@ impl Args {
             ensure!(map.insert(key.to_owned(), value).is_none(), "--{key} given twice");
         }
         let history =
-            ["from", "to", "warmup-mins", "source", "chunk-mins", "db-url", "fees", "scenarios", "deposits", "scale-params"];
+            ["from", "to", "warmup-mins", "source", "chunk-mins", "db-url", "fees", "scenarios", "deposits", "scale-params", "md-schema"];
         if map.contains_key("capture") {
             if let Some(k) = history.iter().find(|k| map.contains_key(**k)) {
                 bail!("--{k} does not apply to --capture");
@@ -59,6 +70,9 @@ impl Args {
             if let Some(k) = ["deposits", "scale-params"].iter().find(|k| map.contains_key(**k)) {
                 bail!("--{k} needs --scenarios");
             }
+        }
+        if map.contains_key("md-schema") && map.get("source").is_none_or(|s| s != "md") {
+            bail!("--md-schema needs --source md");
         }
         Ok(Self(map))
     }
@@ -107,36 +121,108 @@ impl Args {
     }
 }
 
+/// Where the rows come from.
+enum Source {
+    Pf(PfSource),
+    Md(MdSource),
+}
+
+/// Rows of one chunk.
+enum Rows {
+    Pf(Vec<Timed>),
+    Md(Vec<MdRow>),
+}
+
+impl Source {
+    async fn next_chunk(&mut self) -> anyhow::Result<Option<Rows>> {
+        Ok(match self {
+            Self::Pf(s) => s.next_chunk().await?.map(Rows::Pf),
+            Self::Md(s) => s.next_chunk().await?.map(Rows::Md),
+        })
+    }
+}
+
 /// A recorded window, opened for reading.
 struct Recorded {
     cfg: InstanceCfg,
     window: Window,
     schedules: BTreeMap<String, FeeSchedule>,
     catalog: Vec<Instrument>,
-    source: PfSource,
+    source: Source,
 }
 
 async fn open(args: &Args) -> anyhow::Result<Recorded> {
-    match args.get("source").unwrap_or("pf") {
-        "pf" => {}
-        "md" => bail!("--source md is not implemented yet (task F3-14)"),
-        other => bail!("--source must be pf or md, got {other:?}"),
-    }
-    let cfg = args.instance()?.ok_or_else(|| anyhow!("--instance is required"))?;
+    let kind = args.get("source").unwrap_or("pf");
+    ensure!(matches!(kind, "pf" | "md"), "--source must be pf or md, got {kind:?}");
+    let mut cfg = args.instance()?.ok_or_else(|| anyhow!("--instance is required"))?;
     let window = Window { from: args.time("from")?, to: args.time("to")?, warmup: args.minutes("warmup-mins", cfg.warmup_mins)? };
     let schedules = fees::load_dir(Path::new(args.get("fees").unwrap_or("config/fees")))?;
+    let span = (window.start(), window.to);
     let subscriptions = registry::build(&cfg)?.subscriptions();
 
+    if kind == "md" {
+        check_streams(&subscriptions)?;
+        let schema = args.get("md-schema").unwrap_or("public").parse()?;
+        let regimes = recorded_regimes(&mut cfg, args.get("scenarios").is_some());
+        let catalog = venue_catalog(&cfg.instruments).await?;
+        let chunk = args.minutes("chunk-mins", u32::try_from(BACKTEST_CHUNK_MINS)?)?;
+        let conn = connect_read_only(&args.db_url()?).await?;
+        let source = Source::Md(MdSource::new(conn, schema, &pair(&catalog)?, cfg.instruments.clone(), regimes, span, chunk));
+        return Ok(Recorded { cfg, window, schedules, catalog, source });
+    }
     let mut conn = connect_read_only(&args.db_url()?).await?;
     let catalog = load_instruments(&mut conn, &cfg.instruments).await?;
-    let source = PfSource::new(conn, &subscriptions, (window.start(), window.to), args.minutes("chunk-mins", 10)?).await?;
+    let source = PfSource::new(conn, &subscriptions, span, args.minutes("chunk-mins", 10)?).await?;
     for venue in source.venues_without_clock() {
         eprintln!("warning: no clock offset recorded for {venue}; its receive times are used as they are");
     }
-    Ok(Recorded { cfg, window, schedules, catalog, source })
+    Ok(Recorded { cfg, window, schedules, catalog, source: Source::Pf(source) })
 }
 
-fn check_rows(source: &PfSource) -> anyhow::Result<()> {
+/// The `bot` recorded books and prints of its three spot venues, nothing else.
+fn check_streams(subscriptions: &[Subscription]) -> anyhow::Result<()> {
+    for sub in subscriptions {
+        if let Some(id) = sub.instruments.iter().find(|i| !matches!(i.venue.as_str(), "binance_spot" | "coinbase_spot" | "kraken_spot")) {
+            bail!("--source md has no recording of {id}");
+        }
+        if let Some(s) = sub.streams.iter().find(|s| !matches!(s, Stream::Book | Stream::Trades)) {
+            bail!("--source md has no stream {s}");
+        }
+    }
+    Ok(())
+}
+
+/// Switches a strategy that has the choice to recorded regimes, unless its file
+/// decides. Returns whether they are needed. A scenario run takes market rows
+/// only, so there the choice stays with the file and its default.
+fn recorded_regimes(cfg: &mut InstanceCfg, scenarios: bool) -> bool {
+    let has_choice = registry::find(&cfg.strategy).is_some_and(|e| (e.meta)().params.iter().any(|p| p.name == REGIME_SOURCE));
+    if has_choice && !scenarios && !cfg.params.contains_key(REGIME_SOURCE) {
+        cfg.params.insert(REGIME_SOURCE.into(), "recorded".into());
+    }
+    has_choice && cfg.params.get(REGIME_SOURCE).is_some_and(|v| v == "recorded")
+}
+
+/// Today's metadata of `ids` from the venues themselves.
+async fn venue_catalog(ids: &[InstrumentId]) -> anyhow::Result<Vec<Instrument>> {
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let listed = connectors::build(&id.venue, ConnectorConfig::default())?.instruments().await?;
+        out.push(listed.into_iter().find(|i| i.id == *id).ok_or_else(|| anyhow!("{id} is not listed by its venue"))?);
+    }
+    Ok(out)
+}
+
+/// The one pair of the catalog in the spelling of the recording, e.g. `ETH/USDT`.
+fn pair(catalog: &[Instrument]) -> anyhow::Result<String> {
+    let mut pairs = catalog.iter().map(|i| format!("{}/{}", i.base, i.quote));
+    let first = pairs.next().context("no instruments")?;
+    ensure!(pairs.all(|p| p == first), "--source md replays one pair");
+    Ok(first)
+}
+
+fn check_rows(source: &Source) -> anyhow::Result<()> {
+    let Source::Pf(source) = source else { return Ok(()) };
     if source.bad_rows() > 0 {
         eprintln!("warning: {} unusable rows skipped", source.bad_rows());
     }
@@ -148,7 +234,10 @@ async fn history(args: &Args, out: &Path) -> anyhow::Result<Summary> {
     let Recorded { cfg, window, schedules, catalog, mut source } = open(args).await?;
     let mut host = HistoryHost::new(&cfg, &catalog, schedules, &window, out)?;
     while let Some(rows) = source.next_chunk().await? {
-        host.feed(rows)?;
+        match rows {
+            Rows::Pf(rows) => host.feed(rows)?,
+            Rows::Md(rows) => host.feed_rows(rows)?,
+        }
     }
     let summary = host.finish()?;
     check_rows(&source)?;
@@ -165,9 +254,15 @@ async fn scenarios(args: &Args, dir: &Path, out: &Path) -> anyhow::Result<String
         money_params: args.list("scale-params"),
         day_volumes: fee_scenarios::load_day_volumes(&mut connect_read_only(&args.db_url()?).await?, &venues).await?,
     };
+    if let Some(v) = cfg.params.get(REGIME_SOURCE) {
+        ensure!(v != "recorded", "--scenarios feeds market rows only: {REGIME_SOURCE} must be computed");
+    }
     let mut runner = Runner::new(&cfg, &catalog, schedules, &plan, &window, out)?;
     while let Some(rows) = source.next_chunk().await? {
-        runner.feed(&rows)?;
+        match rows {
+            Rows::Pf(rows) => runner.feed(&rows)?,
+            Rows::Md(rows) => runner.feed(&rows.into_iter().filter_map(MdRow::into_timed).collect::<Vec<_>>())?,
+        }
     }
     let results = runner.finish()?;
     check_rows(&source)?;
@@ -215,6 +310,9 @@ mod tests {
             (&["--capture", "a", "--from", "b"][..], "does not apply"),
             (&["--capture", "a", "--scenarios", "b"][..], "does not apply"),
             (&["--deposits", "1"][..], "needs --scenarios"),
+            (&["--md-schema", "golden"][..], "needs --source md"),
+            (&["--md-schema", "golden", "--source", "pf"][..], "needs --source md"),
+            (&["--capture", "a", "--source", "md", "--md-schema", "golden"][..], "does not apply"),
         ] {
             let err = parse(args).err().expect("refused").to_string();
             assert!(err.contains(hint), "{err}");
@@ -236,5 +334,45 @@ mod tests {
         assert_eq!(deposits(&["--scenarios", "d"]).unwrap(), [10_000, 100_000, 1_000_000].map(Decimal::from));
         assert_eq!(deposits(&["--scenarios", "d", "--deposits", "5, 7"]).unwrap(), [5, 7].map(Decimal::from));
         assert!(deposits(&["--scenarios", "d", "--deposits", "5,x"]).is_err());
+    }
+
+    fn instance(file: &str) -> InstanceCfg {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/strategies").join(file);
+        InstanceCfg::from_yaml(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn should_replay_recorded_regimes_unless_the_file_decides() {
+        let choice = |cfg: &InstanceCfg| cfg.params.get(REGIME_SOURCE).cloned();
+        let mut mm = instance("mm-eth.yaml");
+        assert!(!recorded_regimes(&mut mm, true), "a scenario run computes them");
+        assert_eq!(choice(&mm), None);
+        assert!(recorded_regimes(&mut mm, false));
+        assert_eq!(choice(&mm), Some("recorded".into()));
+        assert!(registry::build(&mm).is_ok());
+        mm.params.insert(REGIME_SOURCE.into(), "computed".into());
+        assert!(!recorded_regimes(&mut mm, false));
+        assert_eq!(choice(&mm), Some("computed".into()));
+        let mut probe = instance("probe-a.yaml");
+        assert!(!recorded_regimes(&mut probe, false));
+        assert!(probe.params.is_empty(), "a strategy without the choice is left alone");
+    }
+
+    #[test]
+    fn should_refuse_what_the_md_recording_does_not_have() {
+        let subscriptions = |file| registry::build(&instance(file)).unwrap().subscriptions();
+        assert!(check_streams(&subscriptions("mm-btc.yaml")).is_ok());
+        assert!(check_streams(&subscriptions("probe-a.yaml")).unwrap_err().to_string().contains("binance_usdm"));
+        let mut marks = subscriptions("mm-eth.yaml");
+        marks[0].streams.push(Stream::Mark);
+        assert!(check_streams(&marks).unwrap_err().to_string().contains("no stream"));
+    }
+
+    #[test]
+    fn should_name_the_pair_as_the_recording_does() {
+        let coin = |base: &str| Instrument { base: base.into(), ..bot_core::platform::runtime::testkit::instrument() };
+        assert_eq!(pair(&[coin("ETH"), coin("ETH")]).unwrap(), "ETH/USDT");
+        assert!(pair(&[coin("ETH"), coin("BTC")]).is_err());
+        assert!(pair(&[]).is_err());
     }
 }

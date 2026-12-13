@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 use shared_core::market::{InstrumentId, VenueId};
 
 use super::params::FieldError;
+use crate::platform::account::OrderWindow;
 
 /// Simulated latency towards one venue, milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,7 +32,13 @@ pub struct LimitsCfg {
     pub max_position_usd: Decimal,
     pub max_order_usd: Decimal,
     pub max_open_orders: usize,
+    /// Open orders on one venue; not set = only `max_open_orders` counts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_venue_orders: Option<usize>,
     pub max_orders_per_sec: usize,
+    /// A second, longer order-rate limit over the whole instance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order_window: Option<OrderWindow>,
     /// Furthest a limit price may be from the reference, bps.
     pub collar_bps: Decimal,
     /// Fraction of day-start equity; locks until the next UTC midnight.
@@ -46,7 +53,9 @@ impl Default for LimitsCfg {
             max_position_usd: Decimal::from(5_000),
             max_order_usd: Decimal::from(1_000),
             max_open_orders: 50,
+            max_venue_orders: None,
             max_orders_per_sec: 10,
+            order_window: None,
             collar_bps: Decimal::from(100),
             daily_loss_pct: Decimal::new(3, 2),
             max_drawdown_pct: Decimal::new(20, 2),
@@ -175,11 +184,15 @@ fn same_venues(field: &str, used: &BTreeSet<&VenueId>, given: &BTreeSet<&VenueId
 impl LimitsCfg {
     fn validate(&self) -> Result<(), FieldError> {
         let fail = |name: &str, message: &str| Err(FieldError::new(format!("limits.{name}"), message));
+        let window = self.order_window.unwrap_or(OrderWindow { max_orders: 1, secs: 1 });
         for (name, v) in [
             ("max_position_usd", self.max_position_usd),
             ("max_order_usd", self.max_order_usd),
             ("max_open_orders", self.max_open_orders.into()),
+            ("max_venue_orders", self.max_venue_orders.unwrap_or(1).into()),
             ("max_orders_per_sec", self.max_orders_per_sec.into()),
+            ("order_window.max_orders", window.max_orders.into()),
+            ("order_window.secs", window.secs.into()),
             ("collar_bps", self.collar_bps),
             ("daily_loss_pct", self.daily_loss_pct),
             ("max_drawdown_pct", self.max_drawdown_pct),
@@ -226,9 +239,22 @@ limits: { max_order_usd: "500" }
 
     #[test]
     fn should_round_trip_through_json_for_storage() {
-        let c = InstanceCfg::from_yaml(GOOD).unwrap();
-        let back: InstanceCfg = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
-        assert_eq!(back, c);
+        let caps = "limits: { max_venue_orders: 6, order_window: { max_orders: 45, secs: 10 },";
+        for text in [GOOD.to_owned(), GOOD.replace("limits: {", caps)] {
+            let c = InstanceCfg::from_yaml(&text).unwrap();
+            let json = serde_json::to_string(&c).unwrap();
+            assert_eq!(serde_json::from_str::<InstanceCfg>(&json).unwrap(), c);
+            assert_eq!(json.contains("max_venue_orders"), text != GOOD, "an unset cap leaves the stored config as it was");
+        }
+    }
+
+    #[test]
+    fn should_read_the_optional_order_caps() {
+        let limits = InstanceCfg::from_yaml(&GOOD.replace("limits: {", "limits: { max_venue_orders: 6, order_window: { max_orders: 45, secs: 10 },")).unwrap().limits;
+        assert_eq!(limits.max_venue_orders, Some(6));
+        assert_eq!(limits.order_window, Some(OrderWindow { max_orders: 45, secs: 10 }));
+        let none = InstanceCfg::from_yaml(GOOD).unwrap().limits;
+        assert_eq!((none.max_venue_orders, none.order_window), (None, None));
     }
 
     #[test]
@@ -244,6 +270,9 @@ limits: { max_order_usd: "500" }
             ("max_order_usd: \"500\"", "max_order_usd: \"0\"", "limits.max_order_usd"),
             ("max_order_usd: \"500\"", "daily_loss_pct: \"3\"", "limits.daily_loss_pct"),
             ("max_order_usd: \"500\"", "max_open_orders: 0", "limits.max_open_orders"),
+            ("max_order_usd: \"500\"", "max_venue_orders: 0", "limits.max_venue_orders"),
+            ("max_order_usd: \"500\"", "order_window: { max_orders: 0, secs: 10 }", "limits.order_window.max_orders"),
+            ("max_order_usd: \"500\"", "order_window: { max_orders: 5, secs: 0 }", "limits.order_window.secs"),
         ] {
             let text = GOOD.replace(from, to);
             assert_ne!(text, GOOD, "pattern {from:?} not found");

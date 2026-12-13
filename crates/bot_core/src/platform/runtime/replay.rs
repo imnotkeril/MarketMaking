@@ -26,6 +26,7 @@ use shared_core::types::Side;
 use super::capture::{self, Frame};
 use super::config::InstanceCfg;
 use super::core::{build_account, Input, InputKind, InstanceCore, RecordKind, State, StepOut};
+use super::source_md::{Item, MdRow};
 use super::source_pf::Timed;
 use crate::platform::strategies::registry;
 
@@ -339,14 +340,36 @@ impl HistoryHost {
     /// A file error.
     pub fn feed(&mut self, rows: Vec<Timed>) -> anyhow::Result<()> {
         for row in rows {
-            if row.at < self.window.start() || row.at >= self.window.to {
-                continue;
-            }
-            self.advance(row.at)?;
-            self.watch.observe(&row.event, row.at);
-            self.step(row.at, InputKind::Market(row.event))?;
+            self.row(row.at, InputKind::Market(row.event))?;
         }
         Ok(())
+    }
+
+    /// Like [`Self::feed`], for rows of [`super::source_md::MdSource`]:
+    /// recorded regimes reach the strategy as [`super::Event::Regime`].
+    ///
+    /// # Errors
+    /// A file error.
+    pub fn feed_rows(&mut self, rows: Vec<MdRow>) -> anyhow::Result<()> {
+        for row in rows {
+            let kind = match row.item {
+                Item::Market(event) => InputKind::Market(event),
+                Item::Regime { regime, confidence } => InputKind::Regime { regime, confidence },
+            };
+            self.row(row.at, kind)?;
+        }
+        Ok(())
+    }
+
+    fn row(&mut self, at: DateTime<Utc>, kind: InputKind) -> anyhow::Result<()> {
+        if at < self.window.start() || at >= self.window.to {
+            return Ok(());
+        }
+        self.advance(at)?;
+        if let InputKind::Market(event) = &kind {
+            self.watch.observe(event, at);
+        }
+        self.step(at, kind)
     }
 
     /// Runs to the end of the window, stops the strategy and writes the summary.
@@ -387,9 +410,10 @@ impl HistoryHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::runtime::testkit::{btc, t};
+    use crate::platform::runtime::testkit::{btc, cfg, instrument, schedules, t};
     use rust_decimal_macros::dec;
     use shared_core::market::{Bbo, BookSnapshot};
+    use shared_core::types::Regime;
 
     fn event(payload: MdPayload) -> MdEvent {
         MdEvent { instrument: btc(), ts_exchange: t(0), ts_local: t(0), payload }
@@ -417,5 +441,35 @@ mod tests {
         w.observe(&event(MdPayload::Book(BookSnapshot { bids: vec![], asks: vec![], sequence: None })), t(0));
         w.observe(&bbo(), t(4_000));
         assert_eq!(w.check(t(5_100)), [btc()]);
+    }
+
+    /// Summary and decision log of one minute fed by `feed`.
+    fn replayed(name: &str, feed: impl FnOnce(&mut HistoryHost)) -> (Summary, String) {
+        let window = Window { from: t(0), to: t(60_000), warmup: Duration::zero() };
+        let out = std::env::temp_dir().join(format!("mm-replay-{}-{name}", std::process::id()));
+        let mut host = HistoryHost::new(&cfg(0), &[instrument()], schedules(), &window, &out).unwrap();
+        feed(&mut host);
+        let summary = host.finish().unwrap();
+        let log = fs::read_to_string(out.join("decisions.log")).unwrap();
+        fs::remove_dir_all(out).unwrap();
+        (summary, log)
+    }
+
+    /// The only difference is the recorded regime, and a strategy that does not
+    /// use regimes decides the same with it.
+    #[test]
+    fn should_replay_md_rows_like_timed_rows_and_deliver_regimes() {
+        let at = |i: i64| t(i * 1_000);
+        let quotes = || (0..70).map(|i| (at(i), bbo()));
+        let rows = || quotes().map(|(at, event)| MdRow { at, item: Item::Market(event) });
+        let regime = |i| MdRow { at: at(i), item: Item::Regime { regime: Regime::Chaotic, confidence: 0.5 } };
+
+        let timed = replayed("timed", |h| h.feed(quotes().map(|(at, event)| Timed { at, event }).collect()).unwrap());
+        let outside = replayed("rows", |h| h.feed_rows([regime(-1)].into_iter().chain(rows()).chain([regime(60)]).collect()).unwrap());
+        assert_eq!(outside, timed, "regimes outside the window are dropped");
+
+        let (with, log) = replayed("regime", |h| h.feed_rows([regime(0)].into_iter().chain(rows()).collect()).unwrap());
+        assert_eq!((with.inputs, &log), (timed.0.inputs + 1, &timed.1));
+        assert_ne!(with.digest, timed.0.digest, "it is an input like any other");
     }
 }

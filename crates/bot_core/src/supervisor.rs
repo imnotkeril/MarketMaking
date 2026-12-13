@@ -18,17 +18,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use dashboard_api::halt::{HaltInfo, HaltState, GENERIC_REASON};
+use rust_decimal::Decimal;
 use shared_core::types::{Alert, AlertKind, AlertSeverity, RunMode, Venue};
 use shared_core::venues::VenueClient;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::bus::{Bus, OrderCmdReceiver};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, QuotingConfig, RiskConfig, SignalsConfig};
 use crate::persistence::order_events::OrderEventSink;
-use crate::quoting::{EventRequoteSettings, QuotingEngine, QuotingEngineConfig, ToxicitySettings};
+use crate::quoting::{EventRequoteSettings, QuotingCore, QuotingEngine, QuotingEngineConfig, ToxicitySettings};
 use crate::restore::{self, RestoredState};
 use crate::risk::{cancel_until_flat, CancelPolicy, FlatOutcome, KillSwitch, RiskLimitsConfig, RiskManager};
 use crate::routing::reconciler::startup_reconcile;
@@ -134,38 +135,88 @@ pub struct AppTradingFactory {
     pub halt: HaltState,
 }
 
+/// The parts of a config the quoting settings come from: the `bot`'s
+/// `config.yaml`, or the parameters of an `mm` strategy instance (F3-15).
+#[derive(Debug, Clone, Copy)]
+pub struct QuotingInputs<'a> {
+    pub quoting: &'a QuotingConfig,
+    pub signals: &'a SignalsConfig,
+    pub risk: &'a RiskConfig,
+    /// `market_data.stale_threshold_ms`.
+    pub stale_threshold_ms: u64,
+    /// `market_data.max_venue_divergence_bps`.
+    pub max_venue_divergence_bps: Decimal,
+}
+
+impl<'a> From<&'a AppConfig> for QuotingInputs<'a> {
+    fn from(cfg: &'a AppConfig) -> Self {
+        Self {
+            quoting: &cfg.quoting,
+            signals: &cfg.signals,
+            risk: &cfg.risk,
+            stale_threshold_ms: cfg.market_data.stale_threshold_ms,
+            max_venue_divergence_bps: cfg.market_data.max_venue_divergence_bps,
+        }
+    }
+}
+
+impl QuotingInputs<'_> {
+    fn engine_config(&self) -> QuotingEngineConfig {
+        QuotingEngineConfig {
+            quoting: self.quoting.into(),
+            capital_usd: self.risk.capital_usd,
+            max_position_pct: self.risk.max_position_pct,
+            stale_threshold_ms: self.stale_threshold_ms,
+        }
+    }
+}
+
+/// Applies every setting of a [`QuotingInputs`] to a [`QuotingEngine`] or a
+/// [`QuotingCore`] (same builder methods). One list for both, so the `bot` and
+/// the strategy plugin cannot drift apart.
+macro_rules! with_quoting_settings {
+    ($target:expr, $inputs:expr) => {{
+        let QuotingInputs { quoting: q, signals, risk, max_venue_divergence_bps, .. } = $inputs;
+        $target
+            .with_touch_margin_ticks(q.touch_margin_ticks)
+            .with_inventory_age(q.inventory_age_secs, q.inventory_age_min_frac)
+            .with_venue_spread_offsets(q.venue_spread_offset_bps.clone())
+            .with_event_requote(EventRequoteSettings {
+                enabled: q.event_driven,
+                min_requote_ms: q.min_requote_ms,
+                max_orders_per_window: risk.max_orders_per_window,
+                window_ms: i64::try_from(risk.order_rate_window_secs.saturating_mul(1_000)).unwrap_or(i64::MAX),
+            })
+            .with_price_collar_bps(risk.price_collar_bps)
+            .with_max_venue_divergence_bps(max_venue_divergence_bps)
+            .with_lead(lead_settings(q))
+            .with_avellaneda(q.as_settings())
+            .with_fair_value(q.into())
+            .with_toxicity(ToxicitySettings::from_config(&q.toxicity, signals))
+    }};
+}
+
 /// The quoting engine (§5.4) as configured by `cfg`; the live path and the
 /// backtest (S3-B01) build it here so they cannot drift apart.
 #[must_use]
 pub fn build_quoting_engine(cfg: &AppConfig, bus: &Bus) -> QuotingEngine {
-    QuotingEngine::new(
-        bus.clone(),
-        QuotingEngineConfig {
-            quoting: (&cfg.quoting).into(),
-            capital_usd: cfg.risk.capital_usd,
-            max_position_pct: cfg.risk.max_position_pct,
-            stale_threshold_ms: cfg.market_data.stale_threshold_ms,
-        },
-    )
-    .with_touch_margin_ticks(cfg.quoting.touch_margin_ticks)
-    .with_inventory_age(cfg.quoting.inventory_age_secs, cfg.quoting.inventory_age_min_frac)
-    .with_venue_spread_offsets(cfg.quoting.venue_spread_offset_bps.clone())
-    .with_event_requote(EventRequoteSettings {
-        enabled: cfg.quoting.event_driven,
-        min_requote_ms: cfg.quoting.min_requote_ms,
-        max_orders_per_window: cfg.risk.max_orders_per_window,
-        window_ms: i64::try_from(cfg.risk.order_rate_window_secs.saturating_mul(1_000)).unwrap_or(i64::MAX),
-    })
-    .with_price_collar_bps(cfg.risk.price_collar_bps)
-    .with_max_venue_divergence_bps(cfg.market_data.max_venue_divergence_bps)
-    .with_lead(lead_settings(&cfg.quoting))
-    .with_avellaneda(cfg.quoting.as_settings())
-    .with_fair_value((&cfg.quoting).into())
-    .with_toxicity(ToxicitySettings::from_config(&cfg.quoting.toxicity, &cfg.signals))
+    let inputs = QuotingInputs::from(cfg);
+    with_quoting_settings!(QuotingEngine::new(bus.clone(), inputs.engine_config()), inputs)
+}
+
+/// The synchronous core of [`build_quoting_engine`], for hosts without a bus
+/// (F3-15). `now` and `next_id` as in [`QuotingCore::new`].
+#[must_use]
+pub fn build_quoting_core(
+    inputs: &QuotingInputs<'_>,
+    now: DateTime<Utc>,
+    next_id: impl FnMut() -> uuid::Uuid + Send + 'static,
+) -> QuotingCore {
+    with_quoting_settings!(QuotingCore::new(inputs.engine_config(), now, next_id), *inputs)
 }
 
 /// `quoting.lead_*` as engine settings (S3-E02 / S3-E03).
-fn lead_settings(q: &crate::config::QuotingConfig) -> crate::quoting::LeadSettings {
+fn lead_settings(q: &QuotingConfig) -> crate::quoting::LeadSettings {
     let p = &q.lead_pull;
     crate::quoting::LeadSettings {
         fair_value: q.lead_fair_value,
@@ -491,6 +542,51 @@ mod tests {
                 }
             })])
         }
+    }
+
+    /// F3-15: the strategy plugin builds the core straight from config sections.
+    #[test]
+    fn should_build_a_core_that_quotes_with_the_configured_size_and_limits() {
+        use crate::quoting::QuoteAction;
+        use shared_core::types::{Level, Orderbook};
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/config.yaml");
+        let file = config::Config::builder().add_source(config::File::from(path)).build().unwrap();
+        let (quoting, signals, risk): (QuotingConfig, SignalsConfig, RiskConfig) =
+            (file.get("quoting").unwrap(), file.get("signals").unwrap(), file.get("risk").unwrap());
+        let now = DateTime::UNIX_EPOCH + chrono::Duration::days(20_000);
+        let orders = |risk: &RiskConfig, net: Decimal| {
+            let mut id = 0_u128;
+            let inputs = QuotingInputs { quoting: &quoting, signals: &signals, risk, stale_threshold_ms: 500, max_venue_divergence_bps: dec!(25) };
+            let mut core = build_quoting_core(&inputs, now, move || {
+                id += 1;
+                Uuid::from_u128(id)
+            });
+            core.on_orderbook(Orderbook {
+                venue: Venue::Binance,
+                bids: vec![Level::new(dec!(1999.99), dec!(1.0001))],
+                asks: vec![Level::new(dec!(2000.01), dec!(1))],
+                timestamp: now,
+                sequence: 1,
+            });
+            core.on_position(net);
+            let mut out = Vec::new();
+            core.on_cycle(RunMode::Running, now, &mut out);
+            out.into_iter()
+                .filter_map(|a| match a {
+                    QuoteAction::Order(OrderCmd::Place(p)) => Some((p.client_order_id, p.side, p.price, p.size)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // 10 bps spread around 2000, 5 % of 10k = 0.25 base per side.
+        let flat = [(1, Side::Buy, dec!(1999), dec!(0.25)), (2, Side::Sell, dec!(2001), dec!(0.25))];
+        assert_eq!(orders(&risk, dec!(0)), flat.map(|(id, side, px, size)| (Uuid::from_u128(id), side, px, size)));
+        // The capital of the inputs counts, not the one of the file.
+        let big = RiskConfig { capital_usd: dec!(100000), ..risk.clone() };
+        assert_eq!(orders(&big, dec!(0))[0].3, dec!(2.5));
+        // Long at half of the max position: both quotes move down.
+        assert!(orders(&risk, dec!(1.25))[0].2 < dec!(1999));
     }
 
     struct MemLoader;
