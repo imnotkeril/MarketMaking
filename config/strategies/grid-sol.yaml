@@ -1,0 +1,30 @@
+# Symmetric grid on SOLUSDT (F3-18). PAPER ONLY. Parameters were fixed before the first replay, no tuning.
+#
+# 6 levels of 30 bps on each side = +-1.8 %, rebuild 0.5 % outside. One round trip earns 30 - 2 x 2 = 26 bps.
+# All six levels of one side = 3000 USD + price drift, so the cap of 3300 leaves the first grid whole.
+id: grid-sol
+strategy: grid
+instruments: ["binance_usdm:SOLUSDT:perp"]
+fee_tier: { binance_usdm: retail }
+latency: { binance_usdm: { order_ms: 50, cancel_ms: 50 } }
+params:
+  levels: 6
+  spacing: uniform
+  spacing_bps: "30"
+  order_usd: "500"
+  max_inventory_usd: "3300"
+  # Must equal maker_bps of the tier above in config/fees/binance_usdm.yaml (a unit test compares them).
+  maker_fee_bps: "2.0"
+  exit_bps: "50"
+  max_inactive_mins: 240
+  vol_window_mins: 60
+  vol_change: "0.5"
+  # A full side (average entry 1.05 % from the centre) is stopped 3.5 % from the centre, after the first rebuild.
+  trend_stop_bps: "250"
+  cooldown_mins: 60
+limits:
+  max_position_usd: "3500"
+  max_order_usd: "600"
+  max_open_orders: 40
+  # Wider than the default 100: from the mid, all six levels of a side must be allowed to rest.
+  collar_bps: "250"
