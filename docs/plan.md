@@ -1424,7 +1424,7 @@ file they own; stage 1 is F3 Slice G; stages 2-3 come after F3. Paper only; item
   check: 3 days without unexplained gaps in update ids; reconnects listed; size per day and free disk noted
   state 2026-12-12: recording since 09:03:59Z (research/latency/record, README there); run the check not before
   2026-12-15 09:04Z: `python research/latency/record/check.py`
-- [ ] LAT-03 · BE · `criterion` benches of parse, book update, quote decision and risk check; results = baseline.
+- [x] LAT-03 · BE · `criterion` benches of parse, book update, quote decision and risk check; results = baseline.
   owner: backend-dev · model: sonnet · depends: F3-13 (the pure `QuotingCore`) · owns: crates/bot_core/benches/**, bench entries in Cargo.toml
   check: `cargo bench -p bot_core` runs; p50 / p99 written to docs/LATENCY_PLAN.md
 - [x] LAT-04 · QUANT · Latencies measured from Japan (Binance ~2-5 ms one way, Coinbase ~95, Kraken ~125) as a named profile passed by

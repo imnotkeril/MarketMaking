@@ -56,3 +56,6 @@ question, with your recommendation. Meanwhile take the next task that does not d
 - Standing permission (owner, 2026-12-13, until this work ends): restart and rebuild `bot`, `bot-btc`, `platform` in paper mode; push
   `develop` and open PRs in this repository. Only the orchestrator decides when; a worker needs it named in its brief. Still ask every time:
   merge to `main`, money and servers, exchange keys, live, deleting data. The PIN is entered by the owner only.
+- Own context near 350k: the owner (2026-12-13) wants you to start the next orchestrator chat yourself: write `docs/HANDOFF.md`, start a fresh
+  session in this folder with the same /loop text and the list of running worker ids, then stop your own loop. Notes of older workers
+  reach only the chat that started them, so the new one checks them with `list_sessions` / `list_events`.
