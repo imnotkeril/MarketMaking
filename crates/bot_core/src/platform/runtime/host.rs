@@ -1269,7 +1269,7 @@ mod tests {
         // Tries to trade on every print.
         let strategy = Scripted::new(|ev, ctx: &mut Ctx<'_>| {
             if is_trade(ev) {
-                ctx.submit(limit(Side::Buy, dec!(0.1), dec!(99.0)));
+                ctx.submit(limit(Side::Buy, dec!(0.1), dec!(99.5)));
             }
         });
         let rig = rig(strategy, 4);
@@ -1305,7 +1305,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_hole_in_the_quotes_makes_the_instrument_stale() {
-        let rig = rig(buys_at(dec!(90.0)), 64);
+        let rig = rig(buys_at(dec!(99.5)), 64);
         rig.feed(quotes(1)).await;
         tokio::time::sleep(StdDuration::from_millis(5_100)).await;
         rig.feed(tick(5_101)).await;
@@ -1321,10 +1321,10 @@ mod tests {
             if is_book(ev) {
                 books += 1;
                 if books == 1 {
-                    id = ctx.submit(limit(Side::Buy, dec!(1), dec!(99.0)));
+                    id = ctx.submit(limit(Side::Buy, dec!(1), dec!(99.5)));
                 } else if books == 3 {
                     ctx.cancel(id.clone());
-                    ctx.submit(limit(Side::Buy, dec!(1), dec!(98.0)));
+                    ctx.submit(limit(Side::Buy, dec!(1), dec!(99.4)));
                 }
             }
         })
@@ -1386,12 +1386,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_reused_client_id_does_not_touch_the_old_order() {
-        let first = rig(buys_at(dec!(99.0)), 64);
+        let first = rig(buys_at(dec!(99.5)), 64);
         first.feed(quotes(1)).await;
         let (_, db) = first.stop().await;
         let saved = db.db().saved.len();
         // Same generation again: must never happen, but then nothing may break.
-        let again = rig_with(buys_at(dec!(99.0)), 64, None, db.clone());
+        let again = rig_with(buys_at(dec!(99.5)), 64, None, db.clone());
         again.feed(quotes(1)).await;
         assert_eq!(again.stop().await.0.refused, 1);
         let later = db.db().saved.split_off(saved);
@@ -1400,7 +1400,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stop_waits_for_cancels_and_a_dead_feed_stops_too() {
-        let rig = rig(buys_at(dec!(99.0)), 64);
+        let rig = rig(buys_at(dec!(99.5)), 64);
         rig.feed(quotes(1)).await;
         rig.feed(quotes(100)).await;
         let (status, db) = rig.stop().await;
@@ -1408,7 +1408,7 @@ mod tests {
         assert_eq!(db.last_status(), Some(OrderStatus::Cancelled));
         assert!(matches!(db.db().saved.last(), Some(Write::Event { kind, .. }) if kind == "stop"));
 
-        let Rig { handle: Handle { route, control, status }, task, .. } = self::rig(buys_at(dec!(99.0)), 64);
+        let Rig { handle: Handle { route, control, status }, task, .. } = self::rig(buys_at(dec!(99.5)), 64);
         drop(route);
         task.await.unwrap();
         assert_eq!(status.borrow().state, "stopped");
@@ -1467,7 +1467,7 @@ mod tests {
         let built = super::super::core::build_account(&cfg, &[instrument()], schedules(), t(0)).unwrap();
         let script = Scripted::new(|ev, ctx: &mut Ctx<'_>| {
             if is_book(ev) && ctx.open_orders().next().is_none() {
-                ctx.submit(limit(Side::Buy, dec!(1), dec!(99.0)));
+                ctx.submit(limit(Side::Buy, dec!(1), dec!(99.5)));
                 ctx.submit(limit(Side::Buy, dec!(1), dec!(100.1)));
             }
         });
