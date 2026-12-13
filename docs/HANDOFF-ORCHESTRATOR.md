@@ -64,3 +64,6 @@ Idle and finished, do not give them new work: all other linked sessions.
 ## Verify
 - `git log --oneline -5` contains 135b846
 - `docker ps` shows strategy-host, platform, bot, bot-btc, mm-record-recorder-1
+
+## 2026-12-13 17:25Z
+The owner wants the first chat as orchestrator: role back at `local_220e228c-170f-43d8-8450-eace6407cb2d`; `local_37a17737-efe1-439a-83e3-cc155211a9d8` stopped.
