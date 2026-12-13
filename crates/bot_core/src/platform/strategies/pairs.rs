@@ -939,6 +939,14 @@ mod tests {
         }
         sim.at_z(-3.0);
         assert!(sim.orders.is_empty() && sim.last_log().contains("funding rate not known"), "{}", sim.last_log());
+
+        // An absurd rate: the long trade would pay far more than its edge, the short one receives.
+        for (z, orders) in [(-3.0, 0), (3.0, 2)] {
+            let mut sim = Sim::warmed(&[], 0.5);
+            sim.rate = Some(dec!(2));
+            sim.at_z(z);
+            assert_eq!(sim.orders.len(), orders, "{}", sim.last_log());
+        }
     }
 
     /// Both markets fresh at 100 / 100.02.
@@ -1018,12 +1026,12 @@ mod tests {
     #[test]
     fn should_cancel_the_late_leg_and_close_the_other_at_the_timeout() {
         let mut p = plugin(&[]);
-        let [a, b] = legs();
+        let [eth, btc] = legs();
         p.state.phase =
             Phase::Opening(Trade { model: model(dec!(1), dec!(10)), target: [dec!(2), dec!(-2)], time_stop: t(600_000) });
         p.state.live = [None, Some("late".into())];
         let mut w = world();
-        w.positions.insert(a.clone(), Position { qty: dec!(2), ..Position::flat(a.clone(), dec!(1)) });
+        w.positions.insert(eth.clone(), Position { qty: dec!(2), ..Position::flat(eth.clone(), dec!(1)) });
         let mut out = Outbox::new("pairs", 1);
         p.on_event(&Event::Timer(LEG_TIMEOUT), &mut Ctx::new(&w, &mut out));
         let actions = out.drain();
@@ -1035,14 +1043,14 @@ mod tests {
             };
             actions.iter().filter_map(order).collect()
         };
-        assert_eq!(submitted(&actions), [(a.clone(), Side::Sell, dec!(2), true)]);
+        assert_eq!(submitted(&actions), [(eth.clone(), Side::Sell, dec!(2), true)]);
 
         // The late leg was filled before the cancel: it is closed at the next retry.
-        w.positions.insert(a.clone(), Position::flat(a, dec!(1)));
-        w.positions.insert(b.clone(), Position { qty: dec!(-2), ..Position::flat(b.clone(), dec!(1)) });
+        w.positions.insert(eth.clone(), Position::flat(eth, dec!(1)));
+        w.positions.insert(btc.clone(), Position { qty: dec!(-2), ..Position::flat(btc.clone(), dec!(1)) });
         p.state.live = [None, None];
         p.on_event(&Event::Timer(RETRY), &mut Ctx::new(&w, &mut out));
-        assert_eq!(submitted(&out.drain()), [(b, Side::Buy, dec!(2), true)]);
+        assert_eq!(submitted(&out.drain()), [(btc, Side::Buy, dec!(2), true)]);
     }
 
     #[test]
