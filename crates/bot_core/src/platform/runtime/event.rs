@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use shared_core::market::{ExecEvent, InstrumentId, MdEvent};
+use shared_core::types::Regime;
 
 /// Strategy-chosen timer id; setting the same id again replaces the timer.
 pub type TimerId = u32;
@@ -26,6 +27,9 @@ pub enum Event {
     /// Only orders that reduce a position pass from now on.
     Locked { reason: String },
     Unlocked,
+    /// The regime the `bot` published at this time, from its recording. Only a
+    /// replay over `md_*` sends it.
+    Regime { regime: Regime, confidence: f64 },
 }
 
 #[cfg(test)]
@@ -42,6 +46,7 @@ mod tests {
             Event::Refused { client_id: "a-1-1".into(), code: "collar".into(), reason: "too far".into() },
             Event::Locked { reason: "daily loss".into() },
             Event::Unlocked,
+            Event::Regime { regime: Regime::Chaotic, confidence: 0.75 },
         ] {
             let json: Event = serde_json::from_str(&serde_json::to_string(&ev).unwrap()).unwrap();
             assert_eq!(json, ev);

@@ -8,11 +8,11 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use shared_core::market::{
     BookSnapshot, ExecEvent, ExecKind, Execution, Instrument, InstrumentId, InstrumentStatus, Mark, MdEvent, MdPayload, OrderKind,
-    OrderRequest, OrderView, Tif, TradePrint,
+    OrderRequest, OrderStatus, OrderView, Position, Tif, TradePrint,
 };
 use shared_core::types::{Level, Side};
 
-use super::{Account, OrderWindow, RiskCfg, RiskCode};
+use super::{Account, LockInfo, OrderWindow, RiskCfg, RiskCode, RiskDay};
 use crate::platform::exec::{FeeBook, PaperConfig, PaperExecution};
 
 fn t(ms: i64) -> DateTime<Utc> {
@@ -161,6 +161,123 @@ fn should_restore_the_peak_after_a_restart() {
     let mut b = account(dec!(10000), RiskCfg { max_drawdown_pct: Some(dec!(0.05)), ..RiskCfg::default() }, 0);
     b.restore_peak(dec!(8000));
     assert_eq!(b.peak_equity(), dec!(8000));
+}
+
+/// What the store keeps of an account: positions, last prices, open orders.
+type Stored = (Vec<Position>, BTreeMap<String, Decimal>, Vec<OrderView>);
+
+fn stored(a: &Account) -> Stored {
+    let marks = [btc(), bybit()].into_iter().filter_map(|id| Some((id.to_string(), a.exec().reference_price(&id)?))).collect();
+    (a.exec().positions(), marks, a.exec().open_orders())
+}
+
+fn fresh() -> Account {
+    account(dec!(10000), RiskCfg { daily_loss_pct: dec!(0.9), ..RiskCfg::default() }, 50)
+}
+
+/// Everything a refused restore must leave alone.
+fn state(a: &Account) -> (Stored, Decimal, Decimal, bool) {
+    (stored(a), a.equity(), a.peak_equity(), a.locked())
+}
+
+#[test]
+fn should_have_the_equity_positions_and_orders_of_before_the_stop() {
+    let mut before = long(None);
+    before.on_market(&book(&bybit(), 4, dec!(2000), dec!(2000.2), dec!(50)));
+    let short = OrderRequest { instrument: bybit(), ..order("short", Side::Sell, dec!(3), OrderKind::Market) };
+    before.submit(short, t(5)).unwrap();
+    before.on_market(&mid(6, dec!(1200.1)));
+    before.on_market(&book(&bybit(), 7, dec!(2100), dec!(2100.2), dec!(50)));
+    let (positions, marks, orders) = stored(&before);
+    assert_eq!((positions.len(), orders.len()), (2, 2));
+
+    let mut after = fresh();
+    after.restore(&positions, &marks, &orders, t(10_000)).unwrap();
+    assert_eq!(after.equity(), before.equity(), "without one quote");
+    assert_eq!(after.exec().positions(), positions);
+    let ids = |orders: &[OrderView]| orders.iter().map(|o| (o.req.clone(), o.filled_qty)).collect::<Vec<_>>();
+    assert_eq!(ids(&after.exec().open_orders()), ids(&orders), "same orders, same priority");
+
+    // The first quote replaces the stored price.
+    after.on_market(&mid(10_001, dec!(1300.1)));
+    assert_eq!(after.equity(), before.equity() + dec!(100));
+}
+
+#[test]
+fn should_not_send_fill_or_unlock_anything_while_restoring() {
+    let mut before = long(None);
+    // The last price went through the bid, as on an outage in a fast market.
+    let (positions, mut marks, orders) = stored(&before);
+    marks.insert(btc().to_string(), dec!(400));
+
+    let mut after = fresh();
+    after.set_killed(true, t(9_000));
+    after.restore(&positions, &marks, &orders, t(10_000)).unwrap();
+    assert!(after.locked() && after.snapshot().killed, "still killed");
+    assert_eq!(after.exec().positions(), positions, "no fill");
+    assert_eq!(after.exec().open_orders().len(), 2, "no order ended");
+    let more = order("more", Side::Buy, dec!(1), limit(dec!(300)));
+    assert_eq!(after.place(more, t(10_001)).unwrap_err().code, RiskCode::Locked);
+
+    // A daily lock is not lifted either.
+    let until = t(24 * 3_600_000);
+    let lock = LockInfo { at: t(1), reason: "daily loss".into(), until };
+    let mut after = fresh();
+    after.restore_day(RiskDay { day: t(0).date_naive(), start_equity: dec!(10000), lock: Some(lock.clone()) });
+    after.restore(&positions, &marks, &orders, t(10_000)).unwrap();
+    assert_eq!(after.risk_day().lock, Some(lock));
+
+    // The client ids are taken: the same order cannot be sent twice.
+    before = fresh();
+    before.restore(&positions, &marks, &orders, t(10_000)).unwrap();
+    before.submit(order("bid", Side::Buy, dec!(1), limit(dec!(300))), t(10_001)).unwrap();
+    assert_eq!(before.exec().open_orders().len(), 2);
+}
+
+#[test]
+fn should_refuse_to_restore_over_an_account_in_use() {
+    let (positions, marks, orders) = stored(&long(None));
+    // Each of these left another kind of trace.
+    let rejected = |a: &mut Account| drop(a.submit(order("bad", Side::Buy, dec!(0.0015), limit(dec!(500))), t(1)));
+    let resting = |a: &mut Account| drop(a.submit(order("x", Side::Buy, dec!(1), limit(dec!(500))), t(1)));
+    let restored = |a: &mut Account| a.restore(&positions, &marks, &[], t(1)).unwrap();
+    let uses: [&dyn Fn(&mut Account); 3] = [&rejected, &resting, &restored];
+    for (n, used) in uses.into_iter().enumerate() {
+        let mut a = fresh();
+        a.on_market(&mid(0, dec!(1000.05)));
+        used(&mut a);
+        let before = state(&a);
+        let refusal = a.restore(&positions, &marks, &orders, t(2)).unwrap_err();
+        assert!(refusal.contains("in use"), "{n}: {refusal}");
+        assert_eq!(state(&a), before, "{n}");
+    }
+}
+
+#[test]
+fn should_refuse_a_stored_state_no_account_can_have() {
+    let (positions, marks, orders) = stored(&long(None));
+    let twice = |o: &[OrderView]| vec![o[0].clone(), o[0].clone()];
+    let with = |f: &dyn Fn(&mut OrderView)| {
+        let mut o = orders.clone();
+        f(&mut o[1]);
+        o
+    };
+    let unknown = "binance_usdm:ETHUSDT:perp".parse::<InstrumentId>().unwrap();
+    let cases = [
+        ("twice", vec![positions[0].clone(), positions[0].clone()], orders.clone()),
+        ("twice", positions.clone(), twice(&orders)),
+        ("not resting", positions.clone(), with(&|o| o.status = OrderStatus::Filled)),
+        ("not resting", positions.clone(), with(&|o| o.req.kind = OrderKind::Market)),
+        ("unknown instrument", positions.clone(), with(&|o| o.req.instrument = unknown.clone())),
+    ];
+    for (n, (why, positions, orders)) in cases.into_iter().enumerate() {
+        let mut a = fresh();
+        let before = state(&a);
+        let refusal = a.restore(&positions, &marks, &orders, t(2)).unwrap_err();
+        assert!(refusal.contains(why), "{n}: {refusal}");
+        assert_eq!(state(&a), before, "{n}");
+        assert!(a.exec().is_untouched(), "{n}");
+    }
 }
 
 #[test]
