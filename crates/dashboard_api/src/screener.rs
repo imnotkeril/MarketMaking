@@ -25,6 +25,7 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::serializers::{ScrCoinDto, ScrListingDto, ScrPointDto, ScrRankingDto, ScrRowDto, ScrStatusDto};
+use crate::storage::Storage;
 use crate::{auth, check_host_origin, cors_layer, rest_handlers, ApiConfig};
 
 /// Aggregate of `scr_samples` rows (one coin) with the `scr_daily` column
@@ -51,6 +52,8 @@ const COIN: &str = "c.base, c.listed_at, c.vol_24h_usd AS c_vol, c.change_24h_pc
 
 pub struct ScrApiDeps {
     pub cfg: ApiConfig,
+    /// Database state; `/api/health` answers 503 while it is missing (OPS-01).
+    pub storage: Storage,
     pub db: Option<sqlx::PgPool>,
     pub run_id: String,
     pub state: watch::Receiver<Arc<ScrStatusDto>>,
@@ -75,8 +78,8 @@ fn db_err(err: &sqlx::Error) -> StatusCode {
     StatusCode::SERVICE_UNAVAILABLE
 }
 
-async fn health(State(deps): State<Arc<ScrApiDeps>>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "status": "ok", "service": "screener", "public_data_only": true, "run_id": deps.run_id, "db": deps.db.is_some() }))
+async fn health(State(deps): State<Arc<ScrApiDeps>>) -> (StatusCode, Json<serde_json::Value>) {
+    deps.storage.health(serde_json::json!({ "service": "screener", "public_data_only": true, "run_id": deps.run_id, "db": deps.db.is_some() }))
 }
 
 async fn status(State(deps): State<Arc<ScrApiDeps>>, headers: HeaderMap) -> Result<Json<ScrStatusDto>, StatusCode> {
@@ -364,7 +367,7 @@ mod tests {
 
     fn deps() -> Arc<ScrApiDeps> {
         let (_, rx) = watch::channel(Arc::new(ScrStatusDto { run_id: "r1".into(), window_s: 600, ..ScrStatusDto::default() }));
-        Arc::new(ScrApiDeps { cfg: cfg(), db: None, run_id: "r1".into(), state: rx })
+        Arc::new(ScrApiDeps { cfg: cfg(), db: None, run_id: "r1".into(), storage: Storage::disabled(), state: rx })
     }
 
     fn get_req(uri: &str, token: Option<&str>) -> Request<Body> {
@@ -405,6 +408,19 @@ mod tests {
             let resp = router(deps()).oneshot(get_req(uri, Some(&token))).await.expect("infallible");
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn health_is_503_while_the_database_is_missing() {
+        let mut d = Arc::into_inner(deps()).expect("only handle");
+        d.storage = Storage::missing();
+        let storage = d.storage.clone();
+        let app = router(Arc::new(d));
+        let resp = app.clone().oneshot(get_req("/api/health", None)).await.expect("infallible");
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        storage.set_up(true);
+        let resp = app.oneshot(get_req("/api/health", None)).await.expect("infallible");
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]

@@ -20,7 +20,7 @@ struct Inner {
     used: AtomicU64,
 }
 
-/// Serves `/fapi/v1/aggTrades` and `/fapi/v1/klines` until the runtime ends.
+/// Serves `/fapi/v1/aggTrades`, `klines`, `depth` and `openInterest` until the runtime ends.
 #[derive(Debug)]
 pub struct MockVenue {
     pub base: String,
@@ -96,6 +96,10 @@ async fn answer(mut s: TcpStream, v: Arc<Inner>) {
         (status, r#"{"code":-1003,"msg":"Too many requests"}"#.to_string())
     } else if path.ends_with("/klines") {
         (200, r#"[[60000,"1","2","0.5","1.5","10",119999,"15",3,"5","7","0"]]"#.to_string())
+    } else if path.ends_with("/depth") {
+        (200, r#"{"lastUpdateId":102,"T":1,"bids":[["100","1"]],"asks":[["101","1"]]}"#.to_string())
+    } else if path.ends_with("/openInterest") {
+        (200, r#"{"openInterest":"5","symbol":"BTCUSDT","time":1}"#.to_string())
     } else {
         (200, trades(&v, from_id, param("limit").and_then(|x| x.parse().ok()).unwrap_or(500)))
     };

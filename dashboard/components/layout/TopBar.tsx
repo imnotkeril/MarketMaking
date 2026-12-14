@@ -5,7 +5,8 @@
  * Fills: 847 | Net PnL: +$110.52 | Position: -0.847 ETH (42%) |
  * Hedge Δ: -0.21                          [PAUSE]  [KILL]
  *
- * Status dot: green=RUNNING, yellow=PAUSED, red=HALTED. A full-width banner
+ * Status dot: green=RUNNING, yellow=PAUSED, red=HALTED, grey=UNKNOWN (the bot
+ * does not report its mode). A full-width banner
  * under the bar (role=alert, aria-live assertive) states the halt/pause with
  * its reason, UTC time and the Clear kill / Resume control.
  * PnL: green if >0, red if <0. Position bar color per ProgressBar thresholds.
@@ -15,7 +16,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { useHalt, useUiStore } from "@/stores/uiStore";
+import { useHalt, useUiStore, type HaltView } from "@/stores/uiStore";
 import { useRegimeStore } from "@/stores/regimeStore";
 import { usePnlStore } from "@/stores/pnlStore";
 import { usePositionStore } from "@/stores/positionStore";
@@ -40,11 +41,18 @@ const REGIME_LABEL_CLASS: Record<string, string> = {
   Chaotic: "text-regime-chaotic",
 };
 
-const MODE_STATUS: Record<RunMode, StatusKind> = {
+const MODE_STATUS: Record<HaltView["mode"], StatusKind> = {
   Running: "ok",
   Paused: "warn",
   Killed: "down",
+  Unknown: "neutral",
 };
+
+/** Run mode in an /api/health body; null if it has none (the bot still waits for its database). */
+function reportedMode(body: { mode?: string; halted?: boolean }): RunMode | null {
+  if (body.halted === true || body.mode === "Killed") return "Killed";
+  return body.mode === "Paused" || body.mode === "Running" ? body.mode : null;
+}
 
 const PAPER_MODE = true; // SPEC §1: paper trading only in MVP
 
@@ -103,7 +111,9 @@ export function TopBar() {
   const base = useBaseAsset();
 
   // The WS stream carries no run mode, so a pause made elsewhere (or before a page
-  // reload) would show RUNNING. Poll the public /api/health mode every 5 s.
+  // reload) would show RUNNING. Poll the public /api/health mode every 5 s. A bot
+  // that lost its database answers 503 with the same body, so the status code does
+  // not matter here; without a readable mode the state is unknown (OPS-02).
   const apiUrl = selectedPair.api;
   useEffect(() => {
     if ((process.env.NEXT_PUBLIC_DATA_MODE ?? "mock") === "mock") return;
@@ -112,15 +122,18 @@ export function TopBar() {
     // abort the request and re-check `alive` after every await.
     let alive = true;
     const ctrl = new AbortController();
+    const { setMode, setModeUnknown } = useUiStore.getState();
+    setModeUnknown();
     const poll = async () => {
       try {
         const res = await fetch(`${apiUrl}/api/health`, { cache: "no-store", signal: ctrl.signal });
-        if (!res.ok || !alive) return;
-        const h = (await res.json()) as { mode?: string };
+        const reported = reportedMode(await res.json());
         if (!alive) return;
-        if (h.mode === "Paused" || h.mode === "Running") useUiStore.getState().setMode(h.mode);
+        if (reported) setMode(reported);
+        else setModeUnknown();
       } catch {
-        /* offline: keep the last known mode */
+        // Offline, or no JSON. Waiting for the database looks the same: that answer has no CORS headers.
+        if (alive) setModeUnknown();
       }
     };
     void poll();
@@ -165,7 +178,7 @@ export function TopBar() {
   return (
     <>
       <header className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-1 min-h-9 bg-bg-secondary border-b border-bg-border font-data text-sm shrink-0">
-        <StatusDot status={MODE_STATUS[mode]} pulse={mode !== "Running"} label={halted ? "HALTED" : mode.toUpperCase()} />
+        <StatusDot status={MODE_STATUS[mode]} pulse={mode !== "Running" && mode !== "Unknown"} label={halted ? "HALTED" : mode.toUpperCase()} />
         {PAPER_MODE && (
           <span className="font-ui text-xs uppercase tracking-wide text-info border border-info/40 bg-info/10 rounded-sm px-1.5 py-0.5">
             PAPER

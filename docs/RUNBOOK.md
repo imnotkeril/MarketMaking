@@ -187,6 +187,7 @@ To recover the real stack from a dump: stop the bots (`docker compose stop bot b
 |---|---|
 | `docker compose up` says `set POSTGRES_PASSWORD in .env` (or another name) | Required variable empty; fill `.env` (section 1) |
 | Bot container restarts, log says `JWT_SECRET is weak` / `CONTROL_PIN is weak` | Use real values, or for local paper dev only `MM_DEV_INSECURE=1` |
+| A service is `unhealthy`, log says `database not ready; waiting` | `timescaledb` is down or still starting; the service continues by itself when it answers (section 14) |
 | Login fails (401) right after setting the hash | The hash was not single-quoted in `.env`; `$` parts were eaten |
 | Dashboard loads, API calls fail with 403 | Host or origin not in `dashboard.allowed_hosts` / `allowed_origins` |
 | Changed `POSTGRES_PASSWORD`, bots cannot connect | Volume kept the old password; run the `ALTER USER` step (section 7) |
@@ -255,14 +256,18 @@ Walked on the running paper stack without killing or restarting anything:
 | Alerts | `SELECT ... FROM alerts ORDER BY ts DESC` | rows present (regime changes, stale-data warnings) |
 | Kill, pause, clear-kill, restart, password rotation | not run here | state-changing; run on paper on 2026-11-22 in the QA drills (`docs/QA.md` section 5: kill, restart still halted, wrong PIN refused, clear-kill, trades again; BTC restart restores state) |
 
-## 14. Health checks and the watchdog (S2-O07)
+## 14. Health checks and the watchdog (S2-O07, OPS-01)
 
-Two layers notice a dead bot. A killed or halted bot still answers `/api/health` with 200 (healthy by design; the halt shows in the JSON). Only a dead process, a hung runtime or a dead host fails these checks.
+Two layers notice a dead bot or a service without storage. A killed or halted bot still answers `/api/health` with 200 (healthy by design; the halt shows in the JSON).
+
+**No service records without its database (OPS-01).** `bot`, `bot-btc`, `platform`, `terminal`, `screener`, `arb-bot` and `pm-bot` wait for the database at startup for as long as it takes (one attempt every ~4 s, one ERROR log line a minute) and start by themselves when it answers. While they wait, and whenever a running service loses its database, `/api/health` answers **503** with `"storage":"missing"`. A run without a database needs the explicit setting `MM_NO_DATABASE=1` (tests, local runs; compose does not pass it on): `"storage":"disabled"`, nothing is stored, the bot stays halted. For the bots the wait includes loading their fills (OPS-02): if that query fails they retry and never start from zero position; the ERROR line names the cause (`loading the fills: ...`).
+
+**Kill switch.** Nothing is quoted while the bot waits. A stored kill always wins. With no stored kill, a database that was unreachable (or fills that could not be loaded) for more than 10 s at start still means halted (`kill store or fills were unreachable at start`); this halt is stored like any other and needs clear-kill with the PIN. Data is recorded meanwhile.
 
 | Layer | What | Where |
 |---|---|---|
 | Docker `healthcheck` | `bot`, `bot-btc`: bash `/dev/tcp` GET `/api/health` must return 200 (the image has no curl/wget; `Host: localhost:8080` is on `allowed_hosts`). `dashboard`: busybox `wget` of `/` (the dashboard has no `/api/health` route). Interval 15 s, 3 retries. `restart: unless-stopped` stays: Docker restarts a crashed container, a hung-but-running one is shown `unhealthy` (Docker does not restart it; the watchdog alerts instead). | `docker compose ps` shows `(healthy)` |
-| `watchdog` service | `scripts/watchdog.sh` polls both bots from inside the compose network every 15 s. Unreachable for >= 180 s -> ONE `CRITICAL` row (`kind=System`) per outage in `alerts`; when the bot answers again -> ONE `INFO` row. Rows are written under the dead bot's symbol AND mirrored under the other bot's symbol, because the dashboard shows alerts of the bot it talks to (a dead bot cannot show its own outage). | `docker compose logs watchdog` |
+| `watchdog` service | `scripts/watchdog.sh`, every 15 s from inside the compose network: the database answers; `/api/health` of both bots, `pm-bot`, `arb-bot`, `screener`, `platform` is 200; each of them still stores rows. Not answering for >= 180 s, or no row younger than 5 min (seen for 60 s) -> ONE `CRITICAL` row (`kind=System`) per outage in `alerts`; when it is over -> ONE `INFO` row. The screener stores one row per 600 s window, so its limit is 1500 s. Rows are written under both bot symbols, because the dashboard shows alerts of the bot it talks to (a dead bot cannot show its own outage). | `docker compose logs watchdog` |
 
 Check it:
 
@@ -274,8 +279,8 @@ docker compose exec -T timescaledb psql -U mm_bot -d mm_bot -c \
 docker compose start bot-btc           # INFO recovery row follows within ~15 s
 ```
 
-Tunables (`.env`, optional): `MM_WATCHDOG_THRESHOLD_S` (180), `MM_WATCHDOG_INTERVAL_S` (15), `MM_WATCHDOG_NOTIFY_CMD`. Targets are `WATCHDOG_TARGETS` in `scripts/watchdog.sh` (`name|base-url|Host-header|symbol`, default ETH + BTC); add a third bot there.
+Tunables (`.env`, optional): `MM_WATCHDOG_THRESHOLD_S` (180), `MM_WATCHDOG_INTERVAL_S` (15), `MM_WATCHDOG_NOTIFY_CMD`. Health targets are `WATCHDOG_TARGETS` (`name|base-url|Host-header|symbol`), row checks `WATCHDOG_ROWS` (`name|table|symbol|max-age-s`), both in `scripts/watchdog.sh` (`-` = no symbol); add a new service there. Test: `sh scripts/tests/watchdog_test.sh` (Linux shell, no network or database).
 
-Notifier hook (Telegram later, F-01): set `MM_WATCHDOG_NOTIFY_CMD` to a script mounted into the `watchdog` service. It is called as `<cmd> <SEVERITY> <name> <message>` after the DB write; the default is log-only. Put the bot token in `.env` and read it inside that script; the watchdog itself never handles tokens.
+Notifier hook (Telegram later, F-01): set `MM_WATCHDOG_NOTIFY_CMD` to a script mounted into the `watchdog` service. It is called as `<cmd> <SEVERITY> <name> <message>` before the DB write; the default is log-only. Put the bot token in `.env` and read it inside that script; the watchdog itself never handles tokens.
 
-Limits: outage state is in memory (`/tmp`), so restarting the watchdog during an outage restarts the 3-minute count and may alert once more. If the DB itself is down, the alert insert fails (logged as WARN, the notifier still runs). A dead host also kills the watchdog; an off-host heartbeat (healthchecks-style URL) is the remaining part of O-07 and needs the owner's choice of service.
+Limits: outage state is in memory (`/tmp`), so restarting the watchdog during an outage restarts the 3-minute count and may alert once more. If the DB itself is down, the notifier runs at once and the `CRITICAL` row is written when the DB is back. A dead host also kills the watchdog; an off-host heartbeat (healthchecks-style URL) is the remaining part of O-07 and needs the owner's choice of service.

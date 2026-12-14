@@ -10,7 +10,7 @@ pub mod flow;
 pub mod journal;
 pub mod klines;
 #[cfg(test)]
-mod mock_venue;
+pub(crate) mod mock_venue;
 pub mod rest_budget;
 pub mod store;
 

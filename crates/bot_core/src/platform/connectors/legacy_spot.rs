@@ -123,7 +123,8 @@ impl MarketData for LegacySpot {
     async fn instruments(&self) -> Result<Vec<Instrument>, BotError> {
         let i = &self.inner;
         let url = match i.spot {
-            Venue::Binance => format!("{BINANCE_REST}/exchangeInfo"),
+            // The permission sets are most of its 18 MB and nobody reads them.
+            Venue::Binance => format!("{BINANCE_REST}/exchangeInfo?showPermissionSets=false"),
             Venue::Coinbase => format!("{COINBASE_REST}/market/products?product_type=SPOT"),
             Venue::Kraken => format!("{KRAKEN_REST}/AssetPairs"),
         };
@@ -656,6 +657,19 @@ mod tests {
         for (venue, symbol) in [(Venue::Binance, "ETHUSDT"), (Venue::Coinbase, "BTC-USD"), (Venue::Kraken, "BTC/USD")] {
             let md = LegacySpot::new(venue, ConnectorConfig::default()).unwrap();
             super::super::smoke::run(&md, &[symbol], 60, true).await;
+        }
+    }
+
+    /// The whole catalog of each venue inside the default timeout.
+    #[tokio::test]
+    #[ignore = "live network"]
+    async fn live_catalogs_load_inside_the_timeout() {
+        for (venue, symbol) in [(Venue::Binance, "ETHUSDT"), (Venue::Coinbase, "ETH-USD"), (Venue::Kraken, "ETH/USD")] {
+            let md = LegacySpot::new(venue, ConnectorConfig::default()).unwrap();
+            let t = std::time::Instant::now();
+            let list = md.instruments().await;
+            println!("{venue:?}: {:?}, {:?} instruments", t.elapsed(), list.as_ref().map(Vec::len));
+            assert!(list.unwrap().iter().any(|i| i.id.symbol == symbol && i.status == InstrumentStatus::Trading), "{symbol}");
         }
     }
 }

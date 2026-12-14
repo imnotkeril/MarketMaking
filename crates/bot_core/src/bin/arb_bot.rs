@@ -7,7 +7,7 @@
 //! Config: `$ARB_CONFIG_PATH` (default `config/arbitrage.yaml`). Secrets from
 //! the environment like `mm_bot`: `JWT_SECRET` (shared with `mm_bot` so one
 //! dashboard login works), `CONTROL_PIN` (strength check only),
-//! `DATABASE_URL` (optional: without it the monitor runs memory-only).
+//! `DATABASE_URL` (the service waits for it; `MM_NO_DATABASE=1` runs memory-only).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -17,7 +17,7 @@ use bot_core::arb::engine::{funding_loop, spawn_feeds, BookBoard, Engine, Engine
 use bot_core::arb::funding::FundingClient;
 use bot_core::arb::store;
 use bot_core::config::{check_secrets, ExecutionMode, ReconnectConfig};
-use bot_core::persistence::connect;
+use bot_core::persistence::db;
 use chrono::Utc;
 use config::{Config, File};
 use dashboard_api::arbitrage::{serve, ArbApiDeps, ArbHistory};
@@ -72,30 +72,6 @@ async fn main() {
     }
 }
 
-async fn open_db() -> Option<sqlx::PgPool> {
-    let Ok(url) = std::env::var("DATABASE_URL") else {
-        warn!("DATABASE_URL not set; running memory-only");
-        return None;
-    };
-    match tokio::time::timeout(Duration::from_secs(15), connect(&url)).await {
-        Ok(Ok(pool)) => match store::ensure_schema(&pool).await {
-            Ok(()) => Some(pool),
-            Err(e) => {
-                error!(error = %e, "arb schema failed; running without storage");
-                None
-            }
-        },
-        Ok(Err(e)) => {
-            warn!(error = %e, "database unreachable; running without storage");
-            None
-        }
-        Err(_) => {
-            warn!("database connect timed out; running without storage");
-            None
-        }
-    }
-}
-
 async fn run() -> Result<(), String> {
     let cfg = load()?;
     let jwt_secret = env("JWT_SECRET")?;
@@ -107,8 +83,11 @@ async fn run() -> Result<(), String> {
     let run_id = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
     info!(%run_id, "arb_bot starting (PAPER ONLY: public data, hypothetical trades)");
 
-    let pool = open_db().await;
-    let (store_tx, writer) = match pool {
+    let url = std::env::var("DATABASE_URL").ok();
+    let db = db::open("arb_bot", url.as_deref(), (&cfg.api.host, cfg.api.port), |p| async move { store::ensure_schema(&p).await })
+        .await
+        .map_err(|e| e.to_string())?;
+    let (store_tx, writer) = match db.pool {
         Some(p) => {
             let (tx, rx) = mpsc::channel(100_000);
             (Some(tx), Some(tokio::spawn(store::run_writer(p, run_id.clone(), rx))))
@@ -141,7 +120,7 @@ async fn run() -> Result<(), String> {
         allowed_origins: cfg.api.allowed_origins.clone(),
         allowed_hosts: cfg.api.allowed_hosts.clone(),
     };
-    let deps = Arc::new(ArbApiDeps { cfg: api_cfg, run_id, state: state_rx, history, out_tx });
+    let deps = Arc::new(ArbApiDeps { cfg: api_cfg, storage: db.storage, run_id, state: state_rx, history, out_tx });
     tokio::spawn(async move {
         if let Err(e) = serve(deps).await {
             error!(error = %e, "arb api stopped");

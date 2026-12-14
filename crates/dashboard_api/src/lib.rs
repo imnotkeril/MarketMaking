@@ -17,6 +17,7 @@ pub mod strategies;
 pub mod rest_handlers;
 pub mod serializers;
 pub mod state;
+pub mod storage;
 pub mod ws_handler;
 
 use std::collections::HashMap;
@@ -109,8 +110,8 @@ pub struct ApiDeps {
     /// Why/when the kill switch halted trading (H-B12), surfaced to the UI.
     pub halt: halt::HaltState,
     pub mode: Arc<RwLock<RunMode>>,
-    /// Set by the persistence writer; surfaced on the Health page.
-    pub db_connected: Arc<AtomicBool>,
+    /// Database state: Health page, and 503 from `/api/health` while missing.
+    pub storage: storage::Storage,
     /// Read-only pool for historical backfill endpoints. `None` if the DB was
     /// unreachable at startup (history endpoints then return empty).
     pub db: Option<sqlx::PgPool>,
@@ -273,7 +274,7 @@ pub(crate) mod test_support {
             kill_switch: Arc::new(AtomicBool::new(false)),
             halt,
             mode: Arc::new(RwLock::new(RunMode::Running)),
-            db_connected: Arc::new(AtomicBool::new(false)),
+            storage: storage::Storage::disabled(),
             db: None,
             out_tx: ApiDeps::out_channel(),
             cfg: cfg(),
@@ -400,6 +401,16 @@ mod tests {
         }
         let resp = send(req(Method::GET, "/api/health", "localhost:9999", None)).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN, "unlisted port");
+    }
+
+    /// OPS-01: the bot that lost its database must not look healthy.
+    #[tokio::test]
+    async fn health_is_503_while_the_database_is_missing() {
+        let mut d = Arc::into_inner(deps_with(halt::HaltState::new())).expect("only handle");
+        d.storage = storage::Storage::missing();
+        let app = router(Arc::new(d));
+        let resp = app.oneshot(req(Method::GET, "/api/health", "localhost:8080", None)).await.expect("infallible");
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]

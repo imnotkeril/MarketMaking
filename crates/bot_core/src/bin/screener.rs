@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bot_core::config::{check_secrets, ExecutionMode};
-use bot_core::persistence::connect;
+use bot_core::persistence::db;
 use bot_core::screener::collector::{run_venue, CollectorCfg};
 use bot_core::screener::store;
 use bot_core::screener::venues::Venue;
@@ -79,23 +79,11 @@ async fn run() -> Result<(), String> {
     let run_id = started.format("%Y%m%dT%H%M%SZ").to_string();
     info!(%run_id, "screener starting (public market data only)");
 
-    let pool = match tokio::time::timeout(Duration::from_secs(15), connect(&env("DATABASE_URL")?)).await {
-        Ok(Ok(pool)) => match store::ensure_schema(&pool).await {
-            Ok(()) => Some(pool),
-            Err(e) => {
-                error!(error = %e, "screener schema failed; running without storage");
-                None
-            }
-        },
-        Ok(Err(e)) => {
-            warn!(error = %e, "database unreachable; running without storage");
-            None
-        }
-        Err(_) => {
-            warn!("database connect timed out; running without storage");
-            None
-        }
-    };
+    let url = std::env::var("DATABASE_URL").ok();
+    let db = db::open("screener", url.as_deref(), (&cfg.api.host, cfg.api.port), |p| async move { store::ensure_schema(&p).await })
+        .await
+        .map_err(|e| e.to_string())?;
+    let pool = db.pool;
 
     let collector = Arc::new(cfg.collector);
     let (state_tx, state_rx) = watch::channel(Arc::new(ScrStatusDto::default()));
@@ -113,7 +101,7 @@ async fn run() -> Result<(), String> {
         allowed_origins: cfg.api.allowed_origins.clone(),
         allowed_hosts: cfg.api.allowed_hosts.clone(),
     };
-    let deps = Arc::new(ScrApiDeps { cfg: api_cfg, db: pool.clone(), run_id: run_id.clone(), state: state_rx });
+    let deps = Arc::new(ScrApiDeps { cfg: api_cfg, storage: db.storage, db: pool.clone(), run_id: run_id.clone(), state: state_rx });
     tokio::spawn(async move {
         if let Err(e) = serve(deps).await {
             error!(error = %e, "screener api stopped");

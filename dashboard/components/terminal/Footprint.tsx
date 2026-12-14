@@ -7,15 +7,18 @@
  * found by the cluster search (F2-11, same bar size) get a cyan mark.
  *
  * Time bars refresh incrementally every 2 s (from the last bar's open), tick
- * and range bars reload the window every 5 s. Wheel pans price, shift + wheel
- * scrolls bars, ctrl + wheel zooms rows, double click returns to the live edge
- * and the auto fit (the visible bars' price range fills the price pane). The
- * price area is clipped: cells, wicks and POC boxes never draw over the
- * delta / volume rows or the CVD and OI panes.
+ * and range bars reload the window every 5 s. A history that came back partial
+ * is asked again by `HistoryPacer` until it is complete (S-04c).
+ *
+ * Wheel pans price, shift + wheel scrolls bars, ctrl + wheel zooms rows, double
+ * click returns to the live edge and the auto fit (the visible bars' price
+ * range fills the price pane). The price area is clipped: cells, wicks and POC
+ * boxes never draw over the delta / volume rows or the CVD and OI panes.
  */
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { HistoryPacer, sourceName, type HistoryState } from "@/lib/history";
 import { decimalsOf, loadFootprint, loadProfile, useTmStore } from "@/lib/tmApi";
 import type { TmFpBar, TmFpCell, TmProfile } from "@/types";
 
@@ -37,6 +40,8 @@ const ROWS_H = 28;
 const CVD_H = 64;
 const OI_H = 46;
 const TIME_H = 14;
+/** Window of live prints alone; a longer one asks the server for history. */
+const LIVE_MS = 55_000;
 
 const C = {
   bg: "#070a0f",
@@ -109,6 +114,7 @@ export function Footprint() {
   const [minutes, setMinutes] = useState(60);
   const [stepTicks, setStepTicks] = useState(0);
   const [info, setInfo] = useState("");
+  const [history, setHistory] = useState<HistoryState>("complete");
   const data = useRef<{ bars: TmFpBar[]; step: number; profile: TmProfile | null; key: string }>({ bars: [], step: 0, profile: null, key: "" });
   /** center / rowH null: auto fit; `fit` is what the last frame drew (wheel starts from it). */
   const view = useRef<{ center: number | null; rowH: number | null; k: number | null; off: number; fit: { center: number; rowH: number; k: number } | null }>({
@@ -138,21 +144,30 @@ export function Footprint() {
     let busy = false;
     const timeBars = /^\d+[mh]$/.test(bar);
     const tick = inst ? Number(inst.tick) : 0;
+    const pacer = new HistoryPacer();
+    setHistory("complete");
     const full = async () => {
-      const fp = await loadFootprint(symbol, bar, stepTicks, { minutes });
-      if (!alive || !fp || data.current.key !== key) return;
+      // A manual zoom counts in steps: keep the step while the history grows.
+      const held = view.current.k !== null && tick > 0 ? Math.max(1, Math.round(data.current.step / tick)) : stepTicks;
+      const fp = await loadFootprint(symbol, bar, held, { minutes });
+      if (!alive || data.current.key !== key) return;
+      pacer.answer(fp?.source ?? null, fp?.bars.length ? -fp.bars[0].t : -Infinity, Date.now());
+      setHistory(pacer.state);
+      if (!fp) return;
       data.current.bars = fp.bars;
       data.current.step = fp.step;
-      setInfo(`${fp.prints.toLocaleString()} prints · ${fp.source} · step ${fp.step}`);
+      setInfo(`${fp.prints.toLocaleString()} prints · ${sourceName(fp.source)} · step ${fp.step}`);
       redraw.current();
     };
     const tail = async () => {
       const d = data.current;
       const last = d.bars[d.bars.length - 1];
-      if (!last) return full();
-      const st = tick > 0 ? Math.max(1, Math.round(d.step / tick)) : stepTicks;
-      const fp = await loadFootprint(symbol, bar, st, { from: last.t });
+      // No bars while the history is on hold: show the live prints of the last minute meanwhile.
+      if (!last && pacer.state === "complete") return full();
+      const st = last && tick > 0 ? Math.max(1, Math.round(d.step / tick)) : stepTicks;
+      const fp = await loadFootprint(symbol, bar, st, { from: last ? last.t : Date.now() - LIVE_MS });
       if (!alive || !fp || data.current.key !== key) return;
+      if (!last) d.step = fp.step;
       const cut = Date.now() - minutes * 60_000;
       d.bars = merge(d.bars, fp.bars).filter((b) => b.t >= cut);
       redraw.current();
@@ -165,6 +180,17 @@ export function Footprint() {
       d.profile = pf;
       redraw.current();
     };
+    const reload = async () => {
+      await full();
+      await profile();
+    };
+    // While the rest of the history is missing, the window is asked for it at the pacer's pace and not by a hidden tab.
+    const bars = () => {
+      if (pacer.due(Date.now(), document.hidden)) return reload();
+      if (timeBars) return tail();
+      return pacer.state === "loading" && document.hidden ? Promise.resolve() : full();
+    };
+    const refreshProfile = () => (pacer.state === "loading" ? Promise.resolve() : profile());
     const run = async (fn: () => Promise<void>) => {
       if (busy) return;
       busy = true;
@@ -174,12 +200,9 @@ export function Footprint() {
         busy = false;
       }
     };
-    void run(async () => {
-      await full();
-      await profile();
-    });
-    const t1 = window.setInterval(() => void run(timeBars ? tail : full), timeBars ? 2_000 : 5_000);
-    const t2 = window.setInterval(() => void run(profile), 10_000);
+    void run(reload);
+    const t1 = window.setInterval(() => void run(bars), timeBars ? 2_000 : 5_000);
+    const t2 = window.setInterval(() => void run(refreshProfile), 10_000);
     return () => {
       alive = false;
       window.clearInterval(t1);
@@ -562,7 +585,20 @@ export function Footprint() {
           <option value="m">medium</option>
           <option value="l">wide</option>
         </select>
-        <span className="ml-auto min-w-0 truncate" title={`${info} · wheel: pan, shift+wheel: bars, ctrl+wheel: zoom, double click: fit`}>
+        {history !== "complete" && (
+          <span
+            role="status"
+            className={`ml-auto shrink-0 ${history === "loading" ? "text-warn" : ""}`}
+            title={
+              history === "loading"
+                ? "Older trades are still loading: the venue's request budget lets them in part by part"
+                : "Older trades of this window are missing: the venue gives no more of them"
+            }
+          >
+            {history === "loading" ? "history loading..." : "history incomplete"}
+          </span>
+        )}
+        <span className={`${history === "complete" ? "ml-auto " : ""}min-w-0 truncate`} title={`${info} · wheel: pan, shift+wheel: bars, ctrl+wheel: zoom, double click: fit`}>
           {info}
         </span>
       </div>

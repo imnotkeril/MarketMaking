@@ -37,11 +37,11 @@ the aggTrades history walk of an unrecorded symbol costs up to 1200 of the venue
 measured), with no shared budget and no back-off. Do: one REST budget for the terminal, back-off on 429 / 418, reuse of a recent walk.
 check: tests with a mock venue: two symbols at once stay inside the budget, 429 stops the walk until Retry-After.
 
-Left by S-04b (2026-12-14), small, before step 11: **S-04c** · FE + BE · (a) the dashboard reloads footprint and volume profile while
+Left by S-04b (2026-12-14), small, before step 11: **S-04c** (DONE 2026-12-14, 40c30f8) · FE + BE · (a) the dashboard reloads footprint and volume profile while
 `source` ends in ` (partial)`, today a partial answer stays until the symbol changes; (b) depth snapshots and open-interest polls in
 `platform/connectors` stop on 429 / 418 too. A common budget with recorder, platform and bots stays open. check: tsc + lint, mock venue test.
 
-Found by the orchestrator (2026-12-14), **OPS-01** · BE · opus · tier A, next free slot: after a PC restart the services start before the
+Found by the orchestrator (2026-12-14), **OPS-01** (DONE 2026-12-14, e7b081a, not deployed) · BE · opus · tier A, next free slot: after a PC restart the services start before the
 database, give up after 4 attempts (~8 s) and run WITHOUT storage for good, still `healthy`. It cost ~9 h of md_* / pf_* / scr_* / arb_* / pm_*.
 Do: `bot`, `platform`, `screener`, `arb_bot`, `pm_bot` keep retrying the database (or exit so Docker restarts them), health answers
 unhealthy while storage is missing, an alert when the newest row is older than 5 min. A kill store that is unreachable at start still
@@ -52,6 +52,19 @@ drop remembered order ids that are not open in `on_start` (else silent for good 
 (b) start state in `capture::Header`, so a capture of a restored run replays to the same digest (`v01_check.sh`); (c) an instance killed while it
 holds a position stays blocked with it after a restart: decide and document the way out; (d) `pairs` / `grid` must not put an older price history
 over the warmed-up one. check: a failing restart test first for each.
+
+Left by OPS-01 (2026-12-14), small: **OPS-02** (DONE 2026-12-14, a900811) · BE + FE · (a) `bin/terminal.rs` has the same give-up code and would run without persistence;
+(b) `TopBar.tsx` ignores a non-200 health answer, so a paused bot can show RUNNING; (c) `main.rs`: a failed load of the fills after connecting
+starts the bot from zero position. After S-04c. check: a failing test first for (a) and (c), the page against a mock API for (b).
+
+Found by F3-12 (2026-12-14), first point of the F3-32 session (call it F3-32 (0)): the live captures probe-a-g1 and probe-a-g4 no longer replay to
+their live digest, with or without F3-12 (g4: 14663dcc47137b13, live cf419f09aeede1cf). Find the commit and say whether the change is intended
+(then captures are evidence only with the build that wrote them, written down and checked by `v01_check.sh`) or a defect.
+
+Found by F3-17 (2026-12-14), **F3-34** · BE · opus · tier A, after the F3-17 report, before F3-V03 · position cap of `mm`: the platform gate caps each
+venue at `max_position_usd` (5,000), the old bot caps only the net position over the venues. Up to -28 % resting orders on ETH, -19 % on BTC in windows with
+refusals; the runs without a refusal agree within 0.21 %. Decide from the F3-17 report: a separate net cap of the instance, or the difference stays and is documented.
+A larger gross exposure than today is the owner's decision.
 
 **Speed is never dropped (owner, 2026-12-12).** A test that shows no gain only covers the conditions it tested. LAT-05 therefore
 reports where speed pays and where it does not, and is run again when strategy, fees, venue or order size change. It decides the
@@ -1145,7 +1158,7 @@ Owner questions (nothing is blocked from starting; defaults apply until answered
   uses: skill:test-driven-development, rule:tests, research/s4_honest_paper/REPORT.md
   check: `cargo test -p bot_core --lib platform::exec` (existing tests unedited + per-venue latency and fee cases + a 100k-event run
   with 2,000 retained orders inside a fixed time budget)
-- [ ] F3-09 · BE · Host-level risk: gross exposure and daily loss over all instances, checked before each opening intent;
+- [x] F3-09 · BE · Host-level risk: gross exposure and daily loss over all instances, checked before each opening intent;
   per-instance and global kill: cancel opening orders, then flatten or hold per instance config. Three ways in: automatic
   breach, API with PIN (F3-22), kill file checked every second (works with the API down). Kill persists across restarts until
   cleared. Kills, locks and panics write one row to `st_events` and to `alerts` (symbol = instance id), no repeats per episode, and
@@ -1155,7 +1168,7 @@ Owner questions (nothing is blocked from starting; defaults apply until answered
   uses: skill:test-driven-development, module:notifications#build, router trading-live G1 + G2
   check: `cargo test -p bot_core --lib platform::runtime::portfolio && cargo test -p bot_core --lib platform::runtime::kill` (killed
   instance cannot re-submit on the next tick; still killed after restart; one alert per episode)
-- [ ] F3-10 · BE · Failure modes (BLUEPRINT table): staleness watchdog on the monotonic clock -> Stale + cancel -> Fresh only after a
+- [x] F3-10 · BE · Failure modes (BLUEPRINT table): staleness watchdog on the monotonic clock -> Stale + cancel -> Fresh only after a
   new book; `Gap` handling; panic -> instance stopped, event row, flatten / hold; DQ gate at start (unknown or too large clock
   offset, no rows in the warmup window, instrument not trading -> refuse with reason); database down -> no new orders, cancels
   still work; slow instance does not delay others. Fault-injection harness with a fake venue and a fake store.
@@ -1163,7 +1176,7 @@ Owner questions (nothing is blocked from starting; defaults apply until answered
   owns: crates/bot_core/src/platform/runtime/{health,host}.rs, crates/bot_core/tests/strategy_host_faults.rs
   uses: skill:test-driven-development, rule:tests, BLUEPRINT failure-mode table
   check: `cargo test -p bot_core --test strategy_host_faults` (one test per row of the failure table below)
-- [ ] F3-11 · BE · (also fix, found by F3-V01: `tm_risk_days.start_equity` stays from the first start after a same-day restart) Restore: on start load positions, open orders, risk day, kill state and the last snapshot; run the warmup from
+- [x] F3-11 · BE · (also fix, found by F3-V01: `tm_risk_days.start_equity` stays from the first start after a same-day restart) Restore: on start load positions, open orders, risk day, kill state and the last snapshot; run the warmup from
   `pf_*` history with intents muted; then `restore(snapshot)`; reconcile local state against stored fills (mismatch -> instance
   stays stopped + alert, no silent repair); only then trade, with a new generation. Snapshot saved every 10 s and on stop.
   owner: backend-dev · model: opus · tier A · depends: F3-10
@@ -1171,7 +1184,7 @@ Owner questions (nothing is blocked from starting; defaults apply until answered
   uses: skill:test-driven-development, stack:postgres, router trading-live G3 + G5
   check: `ST_TEST_DATABASE_URL=<scratch db> cargo test -p bot_core --test strategy_restore -- --include-ignored` (stop after the
   write-ahead, after the fill, and during warmup: one order per client id, position == sum of fills, no order sent in warmup)
-- [ ] F3-12 · BE · Stats shared by live and replay: equity curve, P&L split (spread capture, inventory, fees, funding; the sum
+- [x] F3-12 · BE · Stats shared by live and replay: equity curve, P&L split (spread capture, inventory, fees, funding; the sum
   must equal equity change), markouts 5 / 30 s per passive fill, **two fee results: chosen tier and retail tier** (ADR-P4),
   fills / orders / refusals per hour, max drawdown. Host writes `st_equity` + `st_markouts`; `replay` puts them in `summary.json`.
   owner: backend-dev · model: sonnet · tier A (P&L) · depends: F3-11
@@ -1220,7 +1233,7 @@ Failure table covered by F3-10 / F3-11:
   uses: skill:test-driven-development, mcp:context7, known-traps (trade side per venue, snapshot trades)
   check: `cargo test -p bot_core --lib platform::connectors::legacy_spot && cargo test -p bot_core --lib platform::runtime::source_md &&
   cargo test -p bot_core --lib platform::fees` (aggressor side per venue; book + trade counts of one window == `backtest` counts)
-- [ ] F3-15 · BE · Plugin `mm`: `QuotingCore` + signal engine + regime classifier + debouncer inside the plugin, 500 ms timer,
+- [x] F3-15 · BE · Plugin `mm`: `QuotingCore` + signal engine + regime classifier + debouncer inside the plugin, 500 ms timer,
   `CancelAllVenue` -> cancel per instrument, `Place` -> post-only limit floored to the real lot, refusals -> the engine's reject
   backoff, limits equal to `config.yaml` `risk` (F3-07). Regime source: computed live, recorded in `md_*` replay. Instances
   `mm-eth`, `mm-btc`.
@@ -1228,7 +1241,7 @@ Failure table covered by F3-10 / F3-11:
   owns: crates/bot_core/src/platform/strategies/mm/*, config/strategies/mm-*.yaml
   uses: skill:test-driven-development, rule:tests, crates/bot_core/src/supervisor.rs (`build_quoting_engine`)
   check: `cargo test -p bot_core --lib platform::strategies::mm` (incl. params built from `config.yaml` equal the live engine settings)
-- [ ] F3-16 · QUANT · L2 decision parity: `mm_parity` feeds the same golden events and the same scripted fills to the old async
+- [x] F3-16 · QUANT · L2 decision parity: `mm_parity` feeds the same golden events and the same scripted fills to the old async
   engine and to the plugin, logs both command streams (before lot rounding) and diffs them; mismatches are grouped by cause.
   The effect of lot rounding is reported separately.
   owner: quant-research · model: opus · tier A · depends: F3-15
@@ -1253,7 +1266,7 @@ Failure table covered by F3-10 / F3-11:
 ### Slice D - three plugins (parallel, one file each; `probe` stays as the smoke test)
 All three: Binance USD-M perps, retail tier, parameters fixed in the config before the first replay, snapshot + restore,
 test "same fixture twice = same digest" and test "truncating the future does not change past decisions".
-- [ ] F3-18 [P g5] · BE · Plugin `grid` (GR-1 / GR-2, logic from GridBot `core/grid.py`; its `config.yaml` is never opened): uniform or
+- [x] F3-18 [P g5] · BE · Plugin `grid` (GR-1 / GR-2, logic from GridBot `core/grid.py`; its `config.yaml` is never opened): uniform or
   log levels around a centre, a fill re-arms the opposite level, rebuild on range exit / inactivity / volatility change, inventory
   cap, trend stop -> flatten. Refuses params with spacing below 2 x maker fee. Instance `grid-sol` (SOLUSDT).
   owner: backend-dev · model: sonnet · tier A · depends: F3-07, F3-08
@@ -1261,7 +1274,7 @@ test "same fixture twice = same digest" and test "truncating the future does not
   uses: skill:test-driven-development, docs/platform/knowledge/grid.md, docs/platform/inventory/code-projects.md 3.6
   check: `cargo test -p bot_core --lib platform::strategies::grid` (levels known-answer; a trend never exceeds the cap; partial fill re-arms
   only the filled size; restore does not duplicate levels)
-- [ ] F3-19 [P g5] · BE · Plugin `cvd_div` (OF-1, owner setup archive.md D8) on range bars + `Cvd` from `platform::indicators`:
+- [x] F3-19 [P g5] · BE · Plugin `cvd_div` (OF-1, owner setup archive.md D8) on range bars + `Cvd` from `platform::indicators`:
   second approach to an extreme while CVD is beyond its own value at that extreme -> fade; entry on the next event, stop beyond the
   extreme, break-even after fees, take profit 1/3 at +0.3 %, 1/3 at 3R, rest trailed. Uses CVD change between the two extremes, not
   a z-score of the running total. "10-range" is ambiguous in the source: bar range is a parameter in bps, default 5. Instance `cvd-btc`.
@@ -1270,7 +1283,7 @@ test "same fixture twice = same digest" and test "truncating the future does not
   uses: skill:test-driven-development, docs/platform/knowledge/order-flow.md, docs/platform/inventory/archive.md D8
   check: `cargo test -p bot_core --lib platform::strategies::cvd_div` (synthetic long, mirrored short, no signal without divergence, stop
   always present after entry, thirds sum to the position after lot rounding)
-- [ ] F3-20 [P g5] · BE · Plugin `pairs` (SA-1), two perp legs: 1 min closes from trades, hedge ratio (OLS) and half-life on a
+- [x] F3-20 [P g5] · BE · Plugin `pairs` (SA-1), two perp legs: 1 min closes from trades, hedge ratio (OLS) and half-life on a
   trailing window that ends before the signal bar, z-score entry / exit / stop with separate exit level (bug F6), time stop, entry
   only if expected edge > 4 x (taker fee + slippage) + funding over the half-life. Leg control: second leg within a timeout, else
   unwind; legs sized by hedge ratio and lot. Static hedge only, Kalman is F4. Instance `pairs-eth-btc`.

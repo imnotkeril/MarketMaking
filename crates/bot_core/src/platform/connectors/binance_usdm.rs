@@ -4,7 +4,8 @@
 //! `@depth20@100ms` and `@bookTicker`, `/market` serves `@aggTrade`,
 //! `@markPrice@1s` (mark + index + predicted funding) and `@forceOrder`; the
 //! legacy root URL silently drops the `/market` streams (seen 2026-12-07).
-//! Open interest has no WS stream and is polled from REST.
+//! Open interest has no WS stream and is polled from REST. Every REST call
+//! stops on 429 / 418 / 403 until the pause of the process is over.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -21,11 +22,13 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use super::{
-    chunk, de_dec, de_dec_opt, de_i64_opt, event, get_json, http_client, levels, measure_clock, perp_symbols, requested,
-    run_ws, spawn_clock_task, stale_for, ClockOffset, ConnectorConfig, TimeSource, Wanted, WsParser, WsSpec,
+    chunk, de_dec, de_dec_opt, de_i64_opt, event, get_json_paused, http_client, levels, measure_clock, perp_symbols, requested, run_ws,
+    spawn_clock_task, stale_for, venue_err, ClockOffset, ConnectorConfig, TimeSource, Wanted, WsParser, WsSpec,
 };
 
-const REST: &str = "https://fapi.binance.com";
+use crate::platform::terminal::rest_budget::{usdm_pause, VenuePause};
+
+pub(crate) const REST: &str = "https://fapi.binance.com";
 const WS_PUBLIC: &str = "wss://fstream.binance.com/public/stream?streams=";
 const WS_MARKET: &str = "wss://fstream.binance.com/market/stream?streams=";
 const DEFAULT_FUNDING_H: u32 = 8;
@@ -42,22 +45,35 @@ struct Inner {
     http: reqwest::Client,
     clock: Arc<ClockOffset>,
     cfg: ConnectorConfig,
+    rest: String,
+    pause: Arc<VenuePause>,
+}
+
+impl Inner {
+    fn at(rest: &str, pause: Arc<VenuePause>, cfg: ConnectorConfig) -> Result<Self, BotError> {
+        let clock = Arc::new(ClockOffset::new());
+        Ok(Self { venue: VenueId::new("binance_usdm")?, http: http_client(&cfg)?, clock, cfg, rest: rest.to_string(), pause })
+    }
+
+    /// GET + JSON decode of `/fapi/v1/<path>`; nothing is sent while the venue has us on hold.
+    async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, BotError> {
+        get_json_paused(&self.http, &self.venue, &format!("{}/fapi/v1/{path}", self.rest), &self.pause).await
+    }
 }
 
 impl BinanceUsdm {
     /// # Errors
     /// HTTP client construction failure.
     pub fn new(cfg: ConnectorConfig) -> Result<Self, BotError> {
-        let inner = Inner { venue: VenueId::new("binance_usdm")?, http: http_client(&cfg)?, clock: Arc::new(ClockOffset::new()), cfg };
-        Ok(Self { inner: Arc::new(inner) })
+        Ok(Self { inner: Arc::new(Inner::at(REST, usdm_pause(), cfg)?) })
     }
 }
 
 #[async_trait]
 impl TimeSource for Inner {
     async fn fetch_server_time(&self) -> Result<DateTime<Utc>, BotError> {
-        let t: ServerTime = get_json(&self.http, &self.venue, &format!("{REST}/fapi/v1/time")).await?;
-        DateTime::from_timestamp_millis(t.server_time).ok_or_else(|| super::venue_err(&self.venue, "bad serverTime"))
+        let t: ServerTime = self.get("time").await?;
+        DateTime::from_timestamp_millis(t.server_time).ok_or_else(|| venue_err(&self.venue, "bad serverTime"))
     }
     fn clock(&self) -> &ClockOffset {
         &self.clock
@@ -79,9 +95,9 @@ impl MarketData for BinanceUsdm {
 
     async fn instruments(&self) -> Result<Vec<Instrument>, BotError> {
         let i = &self.inner;
-        let info: ExchangeInfo = get_json(&i.http, &i.venue, &format!("{REST}/fapi/v1/exchangeInfo")).await?;
+        let info: ExchangeInfo = i.get("exchangeInfo").await?;
         // Only symbols with a non-default interval are listed; best effort.
-        let intervals: Vec<FundingInfo> = match get_json(&i.http, &i.venue, &format!("{REST}/fapi/v1/fundingInfo")).await {
+        let intervals: Vec<FundingInfo> = match i.get("fundingInfo").await {
             Ok(v) => v,
             Err(e) => {
                 warn!(venue = %i.venue, error = %e, "fundingInfo unavailable, assuming 8h");
@@ -166,9 +182,10 @@ fn ws_specs(ids: &[InstrumentId], streams: &HashSet<Stream>, cfg: &ConnectorConf
     out
 }
 
-/// Polls `/fapi/v1/openInterest` for one symbol until the channel closes.
+/// Polls `/fapi/v1/openInterest` for one symbol until the channel closes; a
+/// poll that falls into a pause is left out.
 async fn poll_open_interest(inner: Arc<Inner>, id: InstrumentId, tx: mpsc::Sender<MdEvent>) {
-    let url = format!("{REST}/fapi/v1/openInterest?symbol={}", id.symbol);
+    let path = format!("openInterest?symbol={}", id.symbol);
     let mut tick = tokio::time::interval(inner.cfg.poll_every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -176,7 +193,10 @@ async fn poll_open_interest(inner: Arc<Inner>, id: InstrumentId, tx: mpsc::Sende
             () = tx.closed() => return,
             _ = tick.tick() => {}
         }
-        match get_json::<RawOpenInterest>(&inner.http, &inner.venue, &url).await {
+        if inner.pause.check().is_err() {
+            continue;
+        }
+        match inner.get::<RawOpenInterest>(&path).await {
             Ok(raw) => {
                 let ev = event(&id, Some(raw.time), Utc::now(), &inner.clock, MdPayload::OpenInterest(OpenInterest { qty: raw.open_interest, notional: None }));
                 if tx.send(ev).await.is_err() {
@@ -434,6 +454,9 @@ mod tests {
     use super::*;
     use rust_decimal_macros::dec;
     use shared_core::types::Level;
+    use std::time::Duration;
+
+    use crate::platform::terminal::mock_venue::MockVenue;
 
     // Recorded 2026-12-07 from fstream.binance.com (/public and /market).
     const DEPTH: &str = r#"{"stream":"btcusdt@depth20@100ms","data":{"e":"depthUpdate","E":1796597495869,"T":1796597495868,"s":"BTCUSDT","ps":"BTCUSDT","U":12363075112587,"u":12363075124847,"pu":12363075112570,"b":[["45672.50","0.393"],["45672.40","0.002"]],"a":[["45672.60","1.516"],["45672.70","0.006"]]}}"#;
@@ -532,6 +555,28 @@ mod tests {
         assert_eq!(v[0].funding_interval_h, Some(8));
         assert_eq!(v[0].listed_at.unwrap().timestamp_millis(), 1_567_965_300_000);
         assert_eq!((v[1].status, v[1].funding_interval_h), (InstrumentStatus::Halted, Some(4)));
+    }
+
+    #[tokio::test]
+    async fn should_stop_every_poll_until_retry_after_and_then_go_on() {
+        let v = MockVenue::start(1, 1).await;
+        let pause = Arc::new(VenuePause::default());
+        let cfg = ConnectorConfig { poll_every: Duration::from_millis(20), ..ConnectorConfig::default() };
+        let inner = Arc::new(Inner::at(&v.base, pause.clone(), cfg).unwrap());
+        let (tx, mut rx) = mpsc::channel(64);
+        v.refuse_after(0, 429, Some("1"));
+        for s in ["BTCUSDT", "ETHUSDT", "SOLUSDT"] {
+            tokio::spawn(poll_open_interest(inner.clone(), format!("binance_usdm:{s}:perp").parse().unwrap(), tx.clone()));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let n = v.requests();
+        assert!((1..=3).contains(&n), "one refusal at most per poll, then silence: {n}");
+        assert!(pause.check().is_err());
+        assert!(inner.fetch_server_time().await.unwrap_err().to_string().contains("on hold"));
+        assert_eq!(v.requests(), n, "the clock waits too");
+        v.recover();
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(ev.payload, MdPayload::OpenInterest(OpenInterest { qty, .. }) if qty == dec!(5)), "{ev:?}");
     }
 
     #[tokio::test]

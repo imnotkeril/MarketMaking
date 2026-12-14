@@ -16,22 +16,28 @@ export const LARGE_PRINT_USD_OPTIONS = [10_000, 50_000, 100_000, 250_000, 1_000_
 export const DEFAULT_LARGE_PRINT_USD = 50_000;
 
 interface UiState {
+  /** Last known mode; only meaningful while `modeKnown`. */
   mode: RunMode;
+  /** The bot confirmed `mode` (always true on mock data). Never show RUNNING without it (OPS-02). */
+  modeKnown: boolean;
   setMode: (m: RunMode) => void;
+  setModeUnknown: () => void;
   largePrintUsd: number;
   setLargePrintUsd: (usd: number) => void;
 }
 
 export const useUiStore = create<UiState>((set) => ({
   mode: "Running",
-  setMode: (m) => set({ mode: m }),
+  modeKnown: (process.env.NEXT_PUBLIC_DATA_MODE ?? "mock") === "mock",
+  setMode: (m) => set({ mode: m, modeKnown: true }),
+  setModeUnknown: () => set({ modeKnown: false }),
   largePrintUsd: DEFAULT_LARGE_PRINT_USD,
   setLargePrintUsd: (usd) => set({ largePrintUsd: usd }),
 }));
 
 export interface HaltView {
-  /** Effective mode: "Killed" whenever the bot reports a halt, else the local mode. */
-  mode: RunMode;
+  /** Effective mode: "Killed" whenever the bot reports a halt, "Unknown" until it confirms one. */
+  mode: RunMode | "Unknown";
   halted: boolean;
   reason: string | null;
   at: string | null;
@@ -39,11 +45,11 @@ export interface HaltView {
 
 /**
  * Effective run state. The bot's halt (risk-triggered or manual kill) arrives
- * on the position message; the local `mode` only reflects control clicks made
- * in this browser, so a risk kill would otherwise show RUNNING (H-B12).
+ * on the position message with its reason (H-B12); `mode` follows /api/health
+ * (polled by TopBar) and the control clicks made in this browser.
  */
 export function useHalt(): HaltView {
-  const mode = useUiStore((s) => s.mode);
+  const mode = useUiStore((s) => (s.modeKnown ? s.mode : "Unknown"));
   const position = usePositionStore((s) => s.current);
   const halted = position?.halted === true || mode === "Killed";
   return {

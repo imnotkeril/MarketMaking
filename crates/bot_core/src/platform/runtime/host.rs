@@ -10,10 +10,16 @@
 //! marked stale and resynced by the next book. A database that fails stops new
 //! orders, never cancels.
 //!
+//! Limits over all instances ([`Portfolio`]) and the kill switch ([`Desk`])
+//! are checked before the write-ahead, so a refused order leaves no row. So is
+//! the [`Health`] of the venues: with a clock that cannot be trusted or an
+//! instrument that does not trade, orders may only reduce.
+//!
 //! PAPER ONLY: [`HostCfg::from_yaml`] refuses any other execution mode.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::Path;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -22,10 +28,11 @@ use chrono::{DateTime, Duration, Utc};
 use config::{Config, File, FileFormat};
 use dashboard_api::strategies::{StInstanceDto, StPositionDto};
 use futures_util::stream::{self, BoxStream, StreamExt};
+use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use shared_core::market::{
-    ExecEvent, ExecKind, Execution, Instrument, InstrumentId, MarketData, MdEvent, MdPayload, OrderRequest, OrderStatus, OrderView,
+    ExecEvent, ExecKind, Execution, Instrument, InstrumentId, MarketData, MdEvent, MdPayload, OrderRequest, OrderView,
     Position, Stream, Subscription, VenueId,
 };
 use shared_core::math::decimal::to_f64;
@@ -37,9 +44,14 @@ use tracing::{error, info, warn};
 use super::capture::{Capture, Frame};
 use super::config::InstanceCfg;
 use super::core::{Input, InputKind, InstanceCore, State, StepOut};
+use super::health::{not_trading, FundingWatch, Health, HealthSection, Trouble};
+use super::kill::{Desk, Enforcer, Halts};
 use super::params::FieldError;
+use super::portfolio::{HostLimits, Member, Portfolio};
 use super::replay::{StaleWatch, TICK_MS};
-use super::store::{self, DesiredState, EventRow, IntentError, Lifecycle};
+use super::restore::Saved;
+use super::stats::{Stats, Totals};
+use super::store::{self, DesiredState, EquityPoint, EventRow, IntentError, Lifecycle, Markout, Snapshot};
 use crate::config::ExecutionMode;
 use crate::platform::strategies::registry;
 use crate::platform::terminal::{store as tm, RiskDay};
@@ -51,6 +63,8 @@ const RETRY_EVERY_MS: i64 = 1_000;
 /// How long a stopping instance waits for its cancels to land.
 const STOP_WAIT_MS: i64 = 3_000;
 const PUBLISH_EVERY_MS: i64 = 1_000;
+/// State for a restart; also stored after every execution and at the end.
+const SNAPSHOT_EVERY_MS: i64 = 10_000;
 
 // ---------------------------------------------------------------- config
 
@@ -81,6 +95,47 @@ pub struct CaptureSection {
     pub max_mins: u32,
 }
 
+/// Limits over all instances and the kill file. The defaults are deliberately
+/// small.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RiskSection {
+    /// Positions plus resting orders, the worse side, quote units.
+    pub max_gross_usd: Decimal,
+    /// Fraction of the summed day-start equity; halts until the next UTC midnight.
+    pub daily_loss_pct: Decimal,
+    /// Kills every instance while it exists.
+    pub kill_file: PathBuf,
+}
+
+impl Default for RiskSection {
+    fn default() -> Self {
+        Self { max_gross_usd: Decimal::from(10_000), daily_loss_pct: Decimal::new(3, 2), kill_file: "config/KILL".into() }
+    }
+}
+
+impl RiskSection {
+    #[must_use]
+    pub const fn limits(&self) -> HostLimits {
+        HostLimits { max_gross_usd: self.max_gross_usd, daily_loss_pct: self.daily_loss_pct }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.max_gross_usd <= Decimal::ZERO {
+            return Err("risk.max_gross_usd must be > 0".into());
+        }
+        if self.daily_loss_pct <= Decimal::ZERO || self.daily_loss_pct > Decimal::ONE {
+            return Err("risk.daily_loss_pct must be in (0, 1]".into());
+        }
+        // Else a wrong path would look like "no kill file" forever.
+        let dir = self.kill_file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        if self.kill_file.file_name().is_none() || !dir.is_dir() {
+            return Err(format!("risk.kill_file: {} is not a directory", dir.display()));
+        }
+        Ok(())
+    }
+}
+
 /// `config/strategies.yaml`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -93,6 +148,10 @@ pub struct HostCfg {
     /// Messages an instance may fall behind before it is resynced.
     pub queue: usize,
     #[serde(default)]
+    pub risk: RiskSection,
+    #[serde(default)]
+    pub health: HealthSection,
+    #[serde(default)]
     pub capture: Option<CaptureSection>,
 }
 
@@ -100,8 +159,8 @@ impl HostCfg {
     /// Parses the host file.
     ///
     /// # Errors
-    /// Bad YAML, an unknown or missing field, or an execution mode other than
-    /// paper.
+    /// Bad YAML, an unknown or missing field, a limit that limits nothing, or an
+    /// execution mode other than paper.
     pub fn from_yaml(text: &str) -> Result<Self, String> {
         let cfg: Self = Config::builder()
             .add_source(File::from_str(text, FileFormat::Yaml))
@@ -114,6 +173,10 @@ impl HostCfg {
         if cfg.queue == 0 {
             return Err("queue must be > 0".into());
         }
+        if cfg.health.max_clock_offset_ms == 0 {
+            return Err("health.max_clock_offset_ms must be > 0".into());
+        }
+        cfg.risk.validate()?;
         Ok(cfg)
     }
 }
@@ -149,11 +212,13 @@ impl Planned {
     /// Why this instance cannot run with the venues as they are now, if so.
     #[must_use]
     pub fn refusal(&self, catalog: &[Instrument], supported: &BTreeMap<VenueId, Vec<Stream>>) -> Option<String> {
-        if self.cfg.warmup_mins > 0 {
-            return Some("warmup_mins is not supported by the live host yet (F3-11)".into());
-        }
-        if let Some(id) = self.cfg.instruments.iter().find(|id| !catalog.iter().any(|i| i.id == **id)) {
-            return Some(format!("{id} is not listed by its venue"));
+        for id in &self.cfg.instruments {
+            let Some(listed) = catalog.iter().find(|i| i.id == *id) else {
+                return Some(format!("{id} is not listed by its venue"));
+            };
+            if let Some(trouble) = not_trading(listed.status) {
+                return Some(format!("{id}: {trouble}"));
+            }
         }
         self.wants.iter().find_map(|(id, streams)| {
             let has = supported.get(&id.venue).map_or(&[][..], Vec::as_slice);
@@ -279,24 +344,20 @@ pub struct VenueFeed {
     pub rx: mpsc::Receiver<MdEvent>,
 }
 
-fn offset(source: &dyn MarketData) -> Duration {
-    Duration::milliseconds(source.clock_offset_ms().unwrap_or(0))
-}
-
 /// Runtime clock of a tick: the wall clock corrected by the smallest venue
 /// offset, so a tick is never ahead of any venue's events.
 #[must_use]
-pub fn tick_at(clock: &HostClock, venues: &[VenueFeed]) -> DateTime<Utc> {
-    clock.wall() + venues.iter().map(|v| offset(v.source.as_ref())).min().unwrap_or_else(Duration::zero)
+pub fn tick_at<'a>(clock: &HostClock, venues: impl IntoIterator<Item = &'a VenueId>, health: &Health) -> DateTime<Utc> {
+    clock.wall() + venues.into_iter().map(|v| health.offset(v)).min().unwrap_or_else(Duration::zero)
 }
 
 /// Feeds every route until a venue closes its stream; returns that venue.
 /// Without venues (every instance blocked) it only ticks, forever.
-pub async fn run_feed(venues: Vec<VenueFeed>, routes: Vec<Route>, clock: HostClock) -> VenueId {
-    let mut sources = Vec::new();
+pub async fn run_feed(venues: Vec<VenueFeed>, routes: Vec<Route>, clock: HostClock, health: Health) -> VenueId {
+    let mut ids = Vec::new();
     let mut streams: Vec<BoxStream<'static, (usize, Option<MdEvent>)>> = Vec::new();
     for (i, VenueFeed { source, mut rx }) in venues.into_iter().enumerate() {
-        sources.push(source);
+        ids.push(source.venue().clone());
         // `select_all` forgets ended streams: mark the end.
         let events = stream::poll_fn(move |cx| rx.poll_recv(cx)).map(move |e| (i, Some(e)));
         streams.push(events.chain(stream::once(async move { (i, None) })).boxed());
@@ -308,13 +369,10 @@ pub async fn run_feed(venues: Vec<VenueFeed>, routes: Vec<Route>, clock: HostClo
     loop {
         let msg = tokio::select! {
             Some((i, event)) = events.next(), if live => {
-                let Some(event) = event else { return sources[i].venue().clone() };
-                Msg { at: event.ts_local + offset(sources[i].as_ref()), mono: clock.mono(), event: Some(Arc::new(event)) }
+                let Some(event) = event else { return ids[i].clone() };
+                Msg { at: event.ts_local + health.offset(&ids[i]), mono: clock.mono(), event: Some(Arc::new(event)) }
             }
-            _ = tick.tick() => {
-                let behind = sources.iter().map(|s| offset(s.as_ref())).min().unwrap_or_else(Duration::zero);
-                Msg { at: clock.wall() + behind, mono: clock.mono(), event: None }
-            }
+            _ = tick.tick() => Msg { at: tick_at(&clock, &ids, &health), mono: clock.mono(), event: None },
         };
         for route in &routes {
             route.send(&msg);
@@ -333,6 +391,11 @@ pub enum Write {
     /// A written-ahead order that never reached the paper engine.
     Reject { client_id: String, reason: String, at: DateTime<Utc> },
     RiskDay(RiskDay),
+    /// State the next start goes on from ([`Saved`]).
+    Snapshot { at: DateTime<Utc>, data: Value },
+    /// One minute of the equity curve.
+    Equity(EquityPoint),
+    Markouts(Vec<Markout>),
     /// Line of the instance's event log.
     Event { at: DateTime<Utc>, kind: String, detail: Value },
 }
@@ -398,7 +461,21 @@ impl PgStorage {
                 }
                 tm::record_reject(&self.pool, &self.account, client_id, reason, *at).await
             }
-            Write::RiskDay(day) => tm::upsert_risk_day(&self.pool, &self.account, day).await,
+            Write::RiskDay(day) => store::save_risk_day(&self.pool, &self.account, day).await,
+            Write::Snapshot { at, data } => {
+                let snapshot = Snapshot { generation: self.generation, ts: *at, data: data.clone() };
+                if !store::save_snapshot(&self.pool, &self.instance, &snapshot).await? {
+                    error!(instance = %self.instance, generation = self.generation, "snapshot not stored: a newer run owns this instance");
+                }
+                Ok(())
+            }
+            Write::Equity(point) => store::save_equity(&self.pool, &self.instance, point).await,
+            Write::Markouts(all) => {
+                for m in all {
+                    store::save_markout(&self.pool, &self.instance, m).await?;
+                }
+                Ok(())
+            }
             Write::Event { at, kind, detail } => {
                 let row = EventRow {
                     instance: Some(self.instance.clone()),
@@ -439,11 +516,8 @@ pub async fn admit(pool: &PgPool, cfg: &InstanceCfg, now: DateTime<Utc>) -> Resu
         store::set_desired(pool, &cfg.id, DesiredState::Running, now).await?;
     }
     let row = store::instance(pool, &cfg.id).await?.ok_or(sqlx::Error::RowNotFound)?;
-    if let Some(reason) = store::host_kill(pool).await? {
-        return Ok(Some(format!("host kill switch: {reason}")));
-    }
-    if let Some(reason) = row.kill {
-        return Ok(Some(format!("kill switch: {reason}")));
+    if let Some(reason) = Halts::load(pool, now).await?.reason(&cfg.id) {
+        return Ok(Some(reason));
     }
     if row.lifecycle != Lifecycle::Paper {
         return Ok(Some(format!("lifecycle is {:?}", row.lifecycle).to_lowercase()));
@@ -453,43 +527,6 @@ pub async fn admit(pool: &PgPool, cfg: &InstanceCfg, now: DateTime<Utc>) -> Resu
     }
     let day = tm::load(pool, &store::account_id(&cfg.id), now.date_naive()).await?.day;
     Ok(day.and_then(|d| d.lock).map(|l| format!("locked until {}: {}", l.until.format("%F %H:%M UTC"), l.reason)))
-}
-
-/// Closes what an earlier run left behind, because until F3-11 every start is a
-/// fresh account. The old values go to `st_events` first. Returns whether there
-/// was anything.
-///
-/// # Errors
-/// On any database error.
-pub async fn reset_leftovers(pool: &PgPool, instance: &str, generation: u64, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
-    let account = store::account_id(instance);
-    let old = tm::load(pool, &account, now.date_naive()).await?;
-    let flat: Vec<Position> = old.positions.iter().map(|p| Position::flat(p.instrument.clone(), p.contract_size)).collect();
-    if old.open_orders.is_empty() && flat == old.positions {
-        return Ok(false);
-    }
-    let detail = json!({ "why": "no restore yet (F3-11)", "positions": old.positions, "open_orders": old.open_orders });
-    let row = EventRow { instance: Some(instance.to_owned()), generation: Some(generation), ts: now, kind: "reset".into(), detail };
-    store::log_event(pool, &row).await?;
-    if old.open_orders.is_empty() {
-        tm::save_positions(pool, &account, &flat, now).await?;
-        return Ok(true);
-    }
-    let events: Vec<ExecEvent> = old
-        .open_orders
-        .iter()
-        .map(|o| ExecEvent {
-            ts: now,
-            client_id: o.req.client_id.clone(),
-            instrument: o.req.instrument.clone(),
-            side: o.req.side,
-            kind: ExecKind::Cancelled { reason: "host restart".into() },
-        })
-        .collect();
-    let views: Vec<OrderView> =
-        old.open_orders.into_iter().map(|o| OrderView { status: OrderStatus::Cancelled, updated_at: now, ..o }).collect();
-    tm::record(pool, &account, &events, &views, &flat).await?;
-    Ok(true)
 }
 
 // ---------------------------------------------------------------- runner
@@ -534,11 +571,17 @@ pub struct Spec {
     /// Just created, not started.
     pub core: InstanceCore,
     pub generation: u64,
+    /// Stats of the earlier runs, see [`super::restore::Start`].
+    pub stats: Option<Totals>,
     pub storage: Box<dyn Storage>,
     pub capture: Option<Capture>,
     pub clock: HostClock,
     /// Capacity of the input queue.
     pub queue: usize,
+    /// Shared by all instances.
+    pub portfolio: Portfolio,
+    pub desk: Desk,
+    pub health: Health,
 }
 
 /// The host's ends of one running instance.
@@ -565,6 +608,23 @@ pub struct Runner {
     /// Monotonic time of the last failed write of an outage.
     failed_at: Option<DateTime<Utc>>,
     risk_day: Option<RiskDay>,
+    /// Version of the strategy, part of its snapshots.
+    version: u32,
+    /// Last snapshot of the strategy: it outlives the strategy itself.
+    memory: Option<Value>,
+    remembered: Option<DateTime<Utc>>,
+    /// Executions since the last snapshot.
+    executed: bool,
+    portfolio: Member,
+    desk: Desk,
+    enforcer: Enforcer,
+    health: Health,
+    /// Instruments in trouble, as last written to the event log.
+    troubles: BTreeMap<InstrumentId, Trouble>,
+    funding: FundingWatch,
+    stats: Stats,
+    /// The portfolio has not seen the account as it is now.
+    unreported: bool,
     state: State,
     count: Counters,
     /// Fields that never change are filled once.
@@ -593,7 +653,7 @@ pub fn blocked(cfg: &InstanceCfg, reason: String, now: DateTime<Utc>) -> StInsta
 /// Wires one instance; the caller spawns [`Runner::run`].
 #[must_use]
 pub fn launch(spec: Spec) -> (Runner, Handle) {
-    let Spec { planned: Planned { cfg, wants }, core, generation, storage, capture, clock, queue } = spec;
+    let Spec { planned: Planned { cfg, wants }, core, generation, stats, storage, capture, clock, queue, portfolio, desk, health } = spec;
     let (tx, rx) = mpsc::channel(queue);
     let (control_tx, control) = mpsc::channel(16);
     let lagged = Arc::new(AtomicBool::new(false));
@@ -602,6 +662,16 @@ pub fn launch(spec: Spec) -> (Runner, Handle) {
     let stale_after = Duration::milliseconds(cfg.stale_ms.into());
     let runner = Runner {
         state: core.state().clone(),
+        // The config was built once already, see [`Planned::new`].
+        version: registry::build(&cfg).map_or(0, |s| s.meta().version),
+        enforcer: Enforcer::new(&cfg.id, generation, cfg.on_kill),
+        portfolio: portfolio.join(),
+        desk,
+        health,
+        troubles: BTreeMap::new(),
+        funding: FundingWatch::default(),
+        stats: Stats::new(&cfg, &core, stats),
+        unreported: true,
         cfg,
         core,
         storage,
@@ -615,6 +685,9 @@ pub fn launch(spec: Spec) -> (Runner, Handle) {
         backlog: VecDeque::new(),
         failed_at: None,
         risk_day: None,
+        memory: None,
+        remembered: None,
+        executed: false,
         count: Counters::default(),
         status,
         published: None,
@@ -627,12 +700,16 @@ impl Runner {
     /// Runs until [`InputKind::Stop`] arrives or the feed ends, then closes the
     /// capture and the event log.
     pub async fn run(mut self) {
+        let mut halts = self.desk.subscribe();
+        self.enforce().await;
         self.input(self.core.now(), InputKind::Start { warmup: false }).await;
+        self.enforce().await;
+        self.remember(false).await;
         self.publish(true);
         let mut controlled = true;
         let mut stop_by: Option<DateTime<Utc>> = None;
         loop {
-            if stop_by.is_some_and(|t| self.open_orders() == 0 || self.clock.mono() >= t) {
+            if stop_by.is_some_and(|t| self.settled() || self.clock.mono() >= t) {
                 break;
             }
             if self.lagged.load(Ordering::SeqCst) {
@@ -644,23 +721,77 @@ impl Runner {
                     Some(kind) => {
                         if kind == InputKind::Stop {
                             stop_by = Some(self.clock.mono() + Duration::milliseconds(STOP_WAIT_MS));
+                            self.memorize();
                         }
                         self.input(self.core.now(), kind).await;
                     }
                     None => controlled = false,
                 },
+                // `self.desk` keeps the sender alive.
+                _ = halts.changed() => {}
                 msg = self.rx.recv() => if let Some(msg) = msg {
                     self.message(msg).await;
                 } else {
                     if stop_by.is_none() {
+                        self.memorize();
                         self.input(self.core.now(), InputKind::Stop).await;
                     }
                     break;
                 },
             }
+            self.enforce().await;
+            self.remember(false).await;
             self.publish(false);
         }
         self.finish().await;
+    }
+
+    /// Takes the state of the strategy while there is one.
+    fn memorize(&mut self) {
+        match catch_unwind(AssertUnwindSafe(|| self.core.snapshot())) {
+            Ok(Some(state)) => self.memory = Some(state),
+            Ok(None) => {}
+            Err(_) => error!(instance = %self.cfg.id, "the strategy panicked in its snapshot; the last one is kept"),
+        }
+    }
+
+    /// Stores what a restart needs, behind the results it belongs to: every 10 s
+    /// and right after an execution.
+    async fn remember(&mut self, force: bool) {
+        let now = self.clock.mono();
+        let due = self.remembered.is_none_or(|t| now - t >= Duration::milliseconds(SNAPSHOT_EVERY_MS));
+        if !(force || due || self.executed) {
+            return;
+        }
+        self.remembered = Some(now);
+        self.executed = false;
+        self.memorize();
+        let saved = Saved::new(&self.cfg, self.version, self.memory.clone(), self.core.account(), self.stats.totals());
+        // Only the latest counts: an outage must not pile them up.
+        self.backlog.retain(|p| !matches!(p.write, Write::Snapshot { .. }));
+        self.queue(Write::Snapshot { at: self.core.now(), data: json!(saved) });
+        self.flush(false).await;
+    }
+
+    /// Nothing is left to wait for before the end.
+    fn settled(&self) -> bool {
+        self.open_orders() == 0 && !self.enforcer.is_closing(self.core.account())
+    }
+
+    /// Reports the account, then does what the kill switch asks for.
+    async fn enforce(&mut self) {
+        loop {
+            if std::mem::take(&mut self.unreported) {
+                if let Some(day) = self.portfolio.report(self.core.account(), self.core.now()) {
+                    self.desk.lock_day(day);
+                }
+            }
+            self.enforcer.observe(&self.core, &self.desk);
+            let Some(kind) = self.enforcer.next(&self.core, &self.desk, self.clock.mono()) else { return };
+            info!(instance = %self.cfg.id, input = ?kind, "kill switch");
+            self.input(self.core.now(), kind).await;
+            self.publish(true);
+        }
     }
 
     fn open_orders(&self) -> usize {
@@ -678,14 +809,44 @@ impl Runner {
             let reason = format!("no quotes for {} ms", self.cfg.stale_ms);
             self.input(msg.at, InputKind::Stale { instrument, reason }).await;
         }
-        let kind = match msg.event {
-            Some(event) => {
-                self.watch.observe(&event, msg.mono);
-                InputKind::Market(Arc::unwrap_or_clone(event))
-            }
-            None => InputKind::Tick,
+        let kind = if let Some(event) = msg.event {
+            self.watch.observe(&event, msg.mono);
+            self.funding.observe(&event);
+            InputKind::Market(Arc::unwrap_or_clone(event))
+        } else {
+            self.unreported = true;
+            self.check_health();
+            InputKind::Tick
         };
         self.input(msg.at, kind).await;
+    }
+
+    /// Writes trouble to the event log, one line per episode, and funding that
+    /// nobody could book. The orders are checked in [`Self::screen`].
+    fn check_health(&mut self) {
+        let at = self.core.now();
+        for id in self.cfg.instruments.clone() {
+            let (kind, trouble) = match (self.troubles.get(&id).copied(), self.health.trouble(&id)) {
+                (Some(old), Some(new)) if old.same_kind(new) => continue,
+                (_, Some(new)) => {
+                    self.troubles.insert(id.clone(), new);
+                    ("trouble", new)
+                }
+                (Some(old), None) => {
+                    self.troubles.remove(&id);
+                    ("trouble_over", old)
+                }
+                (None, None) => continue,
+            };
+            warn!(instance = %self.cfg.id, instrument = %id, kind, %trouble, "orders may only reduce while in trouble");
+            let detail = json!({ "instrument": id.to_string(), "why": trouble.to_string() });
+            self.queue(Write::Event { at, kind: kind.into(), detail });
+        }
+        for missed in self.funding.check(self.core.account(), at) {
+            warn!(instance = %self.cfg.id, instrument = %missed.instrument, qty = %missed.qty, "funding not booked: no predicted rate was seen");
+            let detail = json!({ "instrument": missed.instrument.to_string(), "settled_at": missed.at, "qty": missed.qty });
+            self.queue(Write::Event { at, kind: "funding_unknown".into(), detail });
+        }
     }
 
     /// Forgets the queue and distrusts every instrument until its next book.
@@ -715,6 +876,7 @@ impl Runner {
         if matches!(self.capture, CaptureState::On(_)) {
             self.capture(&Frame::Input(input.clone()));
         }
+        self.stats.before(&input, &self.core);
         let mut step = self.core.step(input);
         let mut rejects = false;
         loop {
@@ -725,13 +887,18 @@ impl Runner {
                     break;
                 }
             };
+            self.stats.after(&out, &self.core);
             self.collect(&out, rejects);
             self.flush(false).await;
             if out.intents.is_empty() {
                 break;
             }
             let stored;
-            (stored, rejects) = self.write_ahead(&out.intents).await;
+            (stored, rejects) = match self.screen(&out.intents) {
+                Ok(()) => self.write_ahead(&out.intents).await,
+                // Not written yet: no row to close.
+                Err(reason) => (Err(reason), false),
+            };
             self.capture(&Frame::Storage(stored.clone().err()));
             step = self.core.resume(stored);
         }
@@ -740,6 +907,13 @@ impl Runner {
             let day = account.risk_day().clone();
             self.risk_day = Some(day.clone());
             self.queue(Write::RiskDay(day));
+        }
+        for point in self.stats.take_points() {
+            self.queue(Write::Equity(point));
+        }
+        let markouts = self.stats.take_markouts();
+        if !markouts.is_empty() {
+            self.queue(Write::Markouts(markouts));
         }
         if *self.core.state() != self.state {
             self.state = self.core.state().clone();
@@ -754,10 +928,12 @@ impl Runner {
     /// may have left its order row behind.
     fn collect(&mut self, out: &StepOut, rejects: bool) {
         let at = self.core.now();
+        self.unreported |= !out.intents.is_empty() || !out.executions.is_empty();
         self.count.orders += out.intents.len() as u64;
         self.count.refused += out.refused.len() as u64;
         self.count.fills += out.executions.iter().filter(|e| matches!(e.kind, ExecKind::Fill(_))).count() as u64;
         if !out.executions.is_empty() {
+            self.executed = true;
             let exec = self.core.account().exec();
             let touched: BTreeSet<&str> = out.executions.iter().map(|e| e.client_id.as_str()).collect();
             let write = Write::Exec {
@@ -778,6 +954,14 @@ impl Runner {
                 self.queue(Write::Reject { client_id: r.client_id.clone(), reason, at });
             }
         }
+    }
+
+    /// Kill switch, health of the venues and limits over all instances.
+    fn screen(&self, orders: &[OrderRequest]) -> Result<(), String> {
+        let account = self.core.account();
+        self.enforcer.screen(orders, account, &self.desk)?;
+        self.health.screen(orders, account)?;
+        self.portfolio.admit(account, orders)
     }
 
     /// Stores the orders of a step. The flag says whether rows may exist
@@ -851,6 +1035,8 @@ impl Runner {
 
     async fn finish(&mut self) {
         self.close_capture();
+        self.queue(Write::Equity(self.stats.point(self.core.account())));
+        self.remember(true).await;
         let detail = json!({ "digest": self.core.digest(), "open_orders": self.open_orders() });
         self.queue(Write::Event { at: self.core.now(), kind: "stop".into(), detail });
         self.flush(true).await;
@@ -887,7 +1073,11 @@ impl Runner {
             state: state.into(),
             reason,
             locked: account.locked(),
-            lock_reason: account.risk_day().lock.as_ref().map(|l| l.reason.clone()),
+            lock_reason: self
+                .enforcer
+                .killed()
+                .map(str::to_owned)
+                .or_else(|| account.risk_day().lock.as_ref().map(|l| l.reason.clone())),
             equity: to_f64(account.equity()),
             unrealized: to_f64(account.unrealized()),
             positions: exec.positions().iter().map(position).collect(),
@@ -909,17 +1099,18 @@ impl Runner {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Mutex;
     use std::time::Duration as StdDuration;
 
     use rust_decimal_macros::dec;
-    use shared_core::market::{Bbo, StreamGap};
+    use shared_core::market::{Bbo, OrderStatus, StreamGap};
     use shared_core::types::{BotError, Side};
 
     use super::super::capture::{Caps, Header};
     use super::super::ctx::Ctx;
     use super::super::event::Event;
+    use super::super::kill::Notifier;
     use super::super::replay::replay_capture;
     use super::super::strategy::Strategy;
     use super::super::testkit::{self, book, btc, instrument, limit, schedules, t, Scripted};
@@ -927,12 +1118,14 @@ mod tests {
 
     const HOST: &str = "execution: { mode: paper }\napi: { host: 0.0.0.0, port: 1, allowed_origins: [], allowed_hosts: [] }\n\
                         instances_dir: a\nfees_dir: b\nqueue: 8\n";
+    /// The default kill file is relative to the repository root, tests run in the crate.
+    const RISK: &str = "risk: { max_gross_usd: 1, daily_loss_pct: 0.1, kill_file: KILL }\n";
 
     fn wall() -> DateTime<Utc> {
         t(0)
     }
 
-    fn is_book(ev: Option<&Event>) -> bool {
+    pub(crate) fn is_book(ev: Option<&Event>) -> bool {
         matches!(ev, Some(Event::Market(MdEvent { payload: MdPayload::Book(_), .. })))
     }
 
@@ -941,10 +1134,10 @@ mod tests {
     }
 
     /// Own directory, removed at the end.
-    struct TempDir(std::path::PathBuf);
+    pub(crate) struct TempDir(pub(crate) PathBuf);
 
     impl TempDir {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let name = format!("mm-host-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst));
             let dir = std::env::temp_dir().join(name);
@@ -961,26 +1154,26 @@ mod tests {
 
     /// Database double: what it stored, in order.
     #[derive(Default)]
-    struct Db {
-        rows: BTreeSet<String>,
+    pub(crate) struct Db {
+        pub(crate) rows: BTreeSet<String>,
         saved: Vec<Write>,
         /// `intent <id>` / event kinds, in order of arrival.
         log: Vec<String>,
-        down: bool,
+        pub(crate) down: bool,
         /// Commits, then reports an error, this many times.
         lose_answer: u32,
         tries: u32,
     }
 
     #[derive(Clone, Default)]
-    struct Fake(Arc<Mutex<Db>>);
+    pub(crate) struct Fake(Arc<Mutex<Db>>);
 
     impl Fake {
-        fn db(&self) -> std::sync::MutexGuard<'_, Db> {
+        pub(crate) fn db(&self) -> std::sync::MutexGuard<'_, Db> {
             self.0.lock().unwrap()
         }
 
-        fn fills(&self) -> usize {
+        pub(crate) fn fills(&self) -> usize {
             let fills = |w: &Write| match w {
                 Write::Exec { events, .. } => events.iter().filter(|e| matches!(e.kind, ExecKind::Fill(_))).count(),
                 _ => 0,
@@ -1037,11 +1230,24 @@ mod tests {
         }
     }
 
-    struct Rig {
-        handle: Handle,
-        db: Fake,
+    pub(crate) struct Rig {
+        pub(crate) handle: Handle,
+        pub(crate) db: Fake,
         task: tokio::task::JoinHandle<()>,
         clock: HostClock,
+    }
+
+    /// Limits nobody reaches, nothing killed.
+    fn free() -> (Portfolio, Desk) {
+        let limits = HostLimits { max_gross_usd: dec!(1_000_000), daily_loss_pct: dec!(1) };
+        (Portfolio::new(limits), Desk::new(["probe".to_owned()].into(), Halts::default(), Notifier::default(), wall))
+    }
+
+    /// [`FakeVenue`], where everything is fine.
+    fn healthy() -> Health {
+        let venue = btc().venue;
+        let source: Arc<dyn MarketData> = Arc::new(FakeVenue(venue.clone()));
+        Health::new(BTreeMap::from([(venue, source)]), &[instrument()], 30_000)
     }
 
     fn wants() -> Wants {
@@ -1049,16 +1255,24 @@ mod tests {
     }
 
     fn rig_with(strategy: impl Strategy + 'static, queue: usize, capture: Option<Capture>, db: Fake) -> Rig {
+        let core = testkit::core(Box::new(strategy), 50);
+        start(testkit::cfg(50), core, queue, capture, db, free())
+    }
+
+    /// Runner of `core`, which must have been built from `cfg`.
+    pub(crate) fn start(
+        cfg: InstanceCfg,
+        core: InstanceCore,
+        queue: usize,
+        capture: Option<Capture>,
+        db: Fake,
+        (portfolio, desk): (Portfolio, Desk),
+    ) -> Rig {
         let clock = HostClock::new(wall);
-        let (runner, handle) = launch(Spec {
-            planned: Planned { cfg: testkit::cfg(50), wants: wants() },
-            core: testkit::core(Box::new(strategy), 50),
-            generation: 1,
-            storage: Box::new(db.clone()),
-            capture,
-            clock,
-            queue,
-        });
+        let planned = Planned { cfg, wants: wants() };
+        let storage = Box::new(db.clone());
+        let spec = Spec { planned, core, generation: 1, stats: None, storage, capture, clock, queue, portfolio, desk, health: healthy() };
+        let (runner, handle) = launch(spec);
         Rig { handle, db, task: tokio::spawn(runner.run()), clock }
     }
 
@@ -1073,21 +1287,21 @@ mod tests {
         }
 
         /// Sends without letting the runner work.
-        fn push(&self, input: Input) {
+        pub(crate) fn push(&self, input: Input) {
             self.handle.route.send(&self.msg(input));
         }
 
         /// Sends and waits until the runner is idle again.
-        async fn feed(&self, input: Input) {
+        pub(crate) async fn feed(&self, input: Input) {
             self.push(input);
             settle().await;
         }
 
-        fn status(&self) -> Arc<StInstanceDto> {
+        pub(crate) fn status(&self) -> Arc<StInstanceDto> {
             Arc::clone(&self.handle.status.borrow())
         }
 
-        async fn stop(self) -> (Arc<StInstanceDto>, Fake) {
+        pub(crate) async fn stop(self) -> (Arc<StInstanceDto>, Fake) {
             self.handle.control.send(InputKind::Stop).await.unwrap();
             for i in 0..50 {
                 if self.task.is_finished() {
@@ -1102,17 +1316,17 @@ mod tests {
         }
     }
 
-    async fn settle() {
+    pub(crate) async fn settle() {
         for _ in 0..50 {
             tokio::task::yield_now().await;
         }
     }
 
-    fn tick(ms: i64) -> Input {
+    pub(crate) fn tick(ms: i64) -> Input {
         testkit::input(ms, InputKind::Tick)
     }
 
-    fn quotes(ms: i64) -> Input {
+    pub(crate) fn quotes(ms: i64) -> Input {
         book(ms, dec!(100.0), dec!(100.1))
     }
 
@@ -1129,13 +1343,33 @@ mod tests {
 
     #[test]
     fn non_paper_mode_refuses_to_start() {
-        HostCfg::from_yaml(HOST).unwrap();
-        let live = HostCfg::from_yaml(&HOST.replace("mode: paper", "mode: live")).unwrap_err();
+        let paper = format!("{HOST}{RISK}");
+        HostCfg::from_yaml(&paper).unwrap();
+        let live = HostCfg::from_yaml(&paper.replace("mode: paper", "mode: live")).unwrap_err();
         assert!(live.contains("must be paper"), "{live}");
         for bad in ["mode: shadow", ""] {
-            HostCfg::from_yaml(&HOST.replace("mode: paper", bad)).unwrap_err();
+            HostCfg::from_yaml(&paper.replace("mode: paper", bad)).unwrap_err();
         }
-        HostCfg::from_yaml(&HOST.replace("execution: { mode: paper }\n", "")).unwrap_err();
+        HostCfg::from_yaml(&paper.replace("execution: { mode: paper }\n", "")).unwrap_err();
+    }
+
+    #[test]
+    fn host_limits_must_limit_and_the_kill_file_needs_its_directory() {
+        let dir = TempDir::new();
+        let file = dir.0.join("KILL").display().to_string().replace('\\', "/");
+        let with = |gross: &str, loss: &str, file: &str| {
+            HostCfg::from_yaml(&format!("{HOST}risk: {{ max_gross_usd: {gross}, daily_loss_pct: {loss}, kill_file: \"{file}\" }}\n"))
+        };
+        let risk = with("20000", "0.03", &file).unwrap().risk;
+        assert_eq!(risk.limits(), HostLimits { max_gross_usd: dec!(20000), daily_loss_pct: dec!(0.03) });
+        let health = |ms| HostCfg::from_yaml(&format!("{HOST}{RISK}health: {{ max_clock_offset_ms: {ms} }}\n"));
+        assert_eq!(health(500).unwrap().health.max_clock_offset_ms, 500);
+        assert!(health(0).unwrap_err().contains("max_clock_offset_ms"));
+        assert!(with("0", "0.03", &file).unwrap_err().contains("max_gross_usd"));
+        for loss in ["0", "1.01", "-0.1"] {
+            assert!(with("20000", loss, &file).unwrap_err().contains("daily_loss_pct"), "{loss}");
+        }
+        assert!(with("20000", "0.03", &format!("{file}/no/KILL")).unwrap_err().contains("kill_file"));
     }
 
     #[test]
@@ -1165,7 +1399,7 @@ mod tests {
         let books = BTreeMap::from([(venue, vec![Stream::Book])]);
         assert!(planned.refusal(&[instrument()], &books).unwrap().contains("trades"));
         let warm = Planned { cfg: InstanceCfg { warmup_mins: 5, ..planned.cfg.clone() }, ..planned };
-        assert!(warm.refusal(&[instrument()], &both).unwrap().contains("warmup"));
+        assert_eq!(warm.refusal(&[instrument()], &both), None);
     }
 
     #[test]
@@ -1202,7 +1436,7 @@ mod tests {
         let b = rig(buys_at(dec!(100.1)), 64);
         let (tx, rx) = mpsc::channel(64);
         let venues = vec![VenueFeed { source: Arc::new(FakeVenue(btc().venue)), rx }];
-        let feed = tokio::spawn(run_feed(venues, vec![a.handle.route.clone(), b.handle.route.clone()], a.clock));
+        let feed = tokio::spawn(run_feed(venues, vec![a.handle.route.clone(), b.handle.route.clone()], a.clock, healthy()));
         for ms in [1, 60, 200, 350] {
             let InputKind::Market(event) = quotes(ms).kind else { unreachable!() };
             tx.send(event).await.unwrap();
@@ -1215,6 +1449,36 @@ mod tests {
         assert_eq!(a.digest, b.digest);
         // Offset of the fake venue: 7 ms.
         assert!(a.clock.unwrap() > t(350));
+    }
+
+    /// Bought 1 at 99.5 after 1.5 s, the mid stays at 100.05.
+    #[tokio::test(start_paused = true)]
+    async fn equity_and_markouts_reach_the_storage() {
+        let rig = rig(buys_at(dec!(99.5)), 64);
+        rig.feed(quotes(1)).await;
+        rig.feed(quotes(1_000)).await;
+        rig.feed(testkit::trade(1_500, dec!(99.4), dec!(5), Side::Sell)).await;
+        rig.feed(quotes(7_000)).await;
+        rig.db.db().down = true;
+        rig.feed(quotes(59_000)).await;
+        rig.feed(quotes(61_000)).await;
+        rig.db.db().down = false;
+        tokio::time::sleep(StdDuration::from_millis(1_100)).await;
+        rig.feed(tick(62_000)).await;
+        let (status, db) = rig.stop().await;
+        assert_eq!((status.fills, status.unsaved_writes), (1, 0));
+
+        let db = db.db();
+        let points: Vec<&EquityPoint> = db.saved.iter().filter_map(|w| if let Write::Equity(p) = w { Some(p) } else { None }).collect();
+        assert_eq!(points.iter().map(|p| p.ts).collect::<Vec<_>>(), [t(0), t(60_000)], "the first minute and the stop");
+        let last = points[1];
+        assert!((last.equity - Decimal::from(10_000)).abs() < Decimal::ONE && last.equity_retail == Some(last.equity), "{last:?}");
+        assert_eq!(last.detail["unattributed"], json!("0"), "{last:?}");
+        let markouts = db.saved.iter().filter_map(|w| if let Write::Markouts(m) = w { Some(m) } else { None }).flatten();
+        let got: Vec<_> = markouts.map(|m| (m.horizon_s, m.fill_no, m.price, m.mid, m.fill_ts)).collect();
+        assert_eq!(got, [5, 30].map(|h| (h, 0, dec!(99.5), dec!(100.05), t(1_500))), "each once, the outage loses none");
+        let state = db.saved.iter().rev().find_map(|w| if let Write::Snapshot { data, .. } = w { Some(data) } else { None }).unwrap();
+        assert_eq!((&state["stats"]["fills"], &state["stats"]["maker_fills"]), (&json!(1), &json!(1)));
     }
 
     struct FakeVenue(VenueId);
@@ -1247,7 +1511,7 @@ mod tests {
         let route = Route { wants: wants(), tx, lagged: Arc::default() };
         let (md, md_rx) = mpsc::channel(8);
         let venues = vec![VenueFeed { source: Arc::new(FakeVenue(btc().venue)), rx: md_rx }];
-        let feed = tokio::spawn(run_feed(venues, vec![route], HostClock::new(wall)));
+        let feed = tokio::spawn(run_feed(venues, vec![route], HostClock::new(wall), healthy()));
         let event = |payload| MdEvent { instrument: btc(), ts_exchange: t(10), ts_local: t(10), payload };
         let gap = |stream| event(MdPayload::Gap(StreamGap { stream, reason: "x".into() }));
         let bbo = Bbo { bid: dec!(1), bid_size: dec!(1), ask: dec!(2), ask_size: dec!(1) };
@@ -1425,13 +1689,16 @@ mod tests {
         let capture = Capture::create(&path, &header, caps).unwrap();
         let strategy = registry::build(&cfg).unwrap();
         let core = testkit::core(strategy, 50);
-        let (clock, db) = (HostClock::new(wall), Fake::default());
-        let planned = Planned::new(cfg.clone()).unwrap();
-        let storage = Box::new(db.clone());
-        let (runner, handle) = launch(Spec { planned, core, generation: 1, storage, capture: Some(capture), clock, queue: 64 });
-        let rig = Rig { handle, db, task: tokio::spawn(runner.run()), clock };
+        let (portfolio, desk) = free();
+        let rig = start(cfg.clone(), core, 64, Some(capture), Fake::default(), (portfolio, desk.clone()));
         for s in 0..180_i64 {
             rig.db.db().down = (70..75).contains(&s);
+            // A kill with its closing orders and refusals must replay as well.
+            if s == 130 {
+                desk.kill("probe", "drill").unwrap();
+            } else if s == 150 {
+                desk.clear("probe").unwrap();
+            }
             rig.feed(quotes(s * 1_000)).await;
             tokio::time::sleep(StdDuration::from_secs(1)).await;
         }
@@ -1446,7 +1713,7 @@ mod tests {
     /// Scratch database only, like the tests of `store`.
     #[tokio::test]
     #[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
-    async fn postgres_start_trade_retry_and_reset() {
+    async fn postgres_start_trade_and_retry() {
         let pool = PgPool::connect(&std::env::var("ST_TEST_DATABASE_URL").expect("ST_TEST_DATABASE_URL")).await.unwrap();
         store::ensure_schema(&pool).await.unwrap();
         let now = Utc::now();
@@ -1461,7 +1728,6 @@ mod tests {
         store::set_desired(&pool, &id, DesiredState::Stopped, now).await.unwrap();
         assert!(admit(&pool, &cfg, now).await.unwrap().unwrap().contains("owner"));
         let generation = store::bump_generation(&pool, &id, now).await.unwrap();
-        assert!(!reset_leftovers(&pool, &id, generation, now).await.unwrap());
 
         // One resting and one filled order, results sent twice as after a lost answer.
         let built = super::super::core::build_account(&cfg, &[instrument()], schedules(), t(0)).unwrap();
@@ -1497,13 +1763,5 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rejects, 1);
-
-        assert!(reset_leftovers(&pool, &id, generation + 1, now).await.unwrap());
-        let after = tm::load(&pool, &account, now.date_naive()).await.unwrap();
-        assert!(after.open_orders.is_empty() && after.positions.iter().all(|p| p.qty.is_zero()));
-        let log = store::events(&pool, Some(&id), 10).await.unwrap();
-        assert_eq!(log[0].kind, "reset");
-        assert_eq!(log[0].detail["open_orders"].as_array().map(Vec::len), Some(1));
-        assert!(!reset_leftovers(&pool, &id, generation + 2, now).await.unwrap());
     }
 }
