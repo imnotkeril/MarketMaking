@@ -23,10 +23,7 @@ use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use shared_core::market::{
-    ExecEvent, ExecKind, Execution, InstrumentId, MdEvent, MdPayload, OrderStatus, OrderView, Position, Subscription, TradePrint,
-};
-use shared_core::types::Side;
+use shared_core::market::{ExecEvent, ExecKind, InstrumentId, OrderStatus, OrderView, Position, Subscription};
 use sqlx::{PgPool, Row};
 use tracing::{error, info, warn};
 
@@ -107,22 +104,7 @@ impl StartState {
     /// # Errors
     /// The strategy refuses its snapshot.
     pub fn apply(&self, account: &mut Account, strategy: &mut dyn Strategy, now: DateTime<Utc>) -> Result<(), String> {
-        let exec = account.exec_mut();
-        for p in &self.positions {
-            exec.restore_position(p.clone());
-            let Some(price) = self.marks.get(&p.instrument.to_string()).copied() else { continue };
-            // As a trade: the first quote replaces it. A mark would stay.
-            let print = TradePrint { price, qty: Decimal::ZERO, aggressor: Side::Buy, trade_id: "restore".into() };
-            exec.on_market(&MdEvent {
-                instrument: p.instrument.clone(),
-                ts_exchange: now,
-                ts_local: now,
-                payload: MdPayload::Trade(print),
-            });
-        }
-        for o in &self.open_orders {
-            exec.restore_order(o.clone(), now);
-        }
+        account.restore(&self.positions, &self.marks, &self.open_orders, now)?;
         let equity = self.equity.unwrap_or_else(|| account.equity());
         account.restore_day(self.day.clone().unwrap_or(RiskDay { day: now.date_naive(), start_equity: equity, lock: None }));
         account.restore_peak(self.peak_equity.unwrap_or(equity));
