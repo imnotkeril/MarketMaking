@@ -5,6 +5,7 @@
 
 pub mod capture;
 pub mod config;
+pub mod control;
 pub mod core;
 pub mod ctx;
 pub mod event;
@@ -13,6 +14,7 @@ pub mod host;
 pub mod kill;
 pub mod params;
 pub mod portfolio;
+pub mod records;
 pub mod replay;
 pub mod restore;
 pub mod source_md;
