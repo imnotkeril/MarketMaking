@@ -26,7 +26,7 @@ export function HostPanel({ host, instances }: { host: StHost; instances: StInst
   return (
     <section className="panel h-auto" aria-label="All instances together">
       <div className="panel-header">
-        <h2 className="panel-title">Host exposure</h2>
+        <h2 className="panel-title">Host limits</h2>
       </div>
       {(host.killed || host.day_lock_reason !== null) && (
         <div className="mx-2 mb-1 flex flex-col gap-1 border-l-2 border-sell bg-sell/10 px-2 py-1.5 font-ui text-sm text-text-primary" role="alert">

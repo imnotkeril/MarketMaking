@@ -5,7 +5,6 @@
 "use client";
 
 import { Badge } from "@/components/ui/Badge";
-import { EmptyState } from "@/components/ui/EmptyState";
 import { ProgressBar } from "@/components/ui/ProgressBar";
 import {
   ACTION_LABEL,
@@ -61,7 +60,11 @@ function State({ i }: { i: StInstance }) {
           {r}
         </div>
       ))}
-      {!i.alive && <div className="mt-1 font-ui text-xs text-text-secondary">{i.desired_state === "stopped" ? "Stopped by the owner." : "Not running in this host."}</div>}
+      {!i.alive && (
+        <div className="mt-1 font-ui text-xs text-text-secondary">
+          {i.desired_state === "stopped" ? "Stopped by the owner." : "Not running. Unless it only waits for its venue, it comes back with the next start of the host."}
+        </div>
+      )}
     </>
   );
 }
@@ -135,7 +138,7 @@ const TONE: Partial<Record<StAction, string>> = {
 
 function Actions({ i, fresh, onCommand }: { i: StInstance; fresh: boolean; onCommand: (c: Command) => void }) {
   return (
-    <div className="flex flex-wrap justify-end gap-1.5">
+    <div className="flex justify-end gap-1.5">
       {rowActions(i, fresh).map((action) => (
         <button
           key={action}
@@ -171,67 +174,73 @@ const COLUMNS: Column[] = [
 
 export function InstanceList({ state, fresh, onCommand }: { state: StState; fresh: boolean; onCommand: (c: Command) => void }) {
   const now = state.host.updated_at;
+  // Old figures fade, the commands never do: they must not look disabled.
+  const faded = !fresh && "opacity-60";
   if (state.instances.length === 0) {
     return (
-      <section className="panel h-auto">
-        <EmptyState label="No strategy instance is configured. Add one file per instance in config/strategies and restart the strategy host." className="py-8 px-4 text-sm text-center" />
+      <section className="panel h-auto shrink-0">
+        <p className="py-8 px-4 text-center font-ui text-sm text-text-secondary">
+          No strategy instance is configured. Add one file per instance in config/strategies and restart the strategy host.
+        </p>
       </section>
     );
   }
   return (
-    <section className="panel h-auto" aria-label="Strategy instances">
+    <section className="panel h-auto shrink-0" aria-label="Strategy instances">
       <div className="panel-header">
         <h2 className="panel-title">Instances</h2>
       </div>
-      <table className="hidden xl:table w-full font-data text-sm border-collapse">
-        <thead className="text-left text-text-secondary font-ui text-xs">
-          <tr>
-            <th className="font-normal px-2 py-1">Instance</th>
-            <th className="font-normal px-2 py-1">State</th>
-            {COLUMNS.map((c) => (
-              <th key={c.label} title={c.title} className={cn("font-normal px-2 py-1", c.right && "text-right")}>
-                {c.label}
-              </th>
-            ))}
-            <th className="px-2 py-1">
-              <span className="sr-only">Commands</span>
-            </th>
-          </tr>
-        </thead>
-        <tbody>
-          {state.instances.map((i) => (
-            <tr key={i.id} className="border-t border-bg-border align-top">
-              <td className="px-2 py-2">
-                <Name i={i} />
-              </td>
-              <td className="px-2 py-2 max-w-[220px]">
-                <State i={i} />
-              </td>
+      <div className="hidden xl:block overflow-x-auto">
+        <table className="w-full font-data text-sm border-collapse">
+          <thead className="text-left text-text-secondary font-ui text-xs">
+            <tr>
+              <th className="font-normal px-2 py-1">Instance</th>
+              <th className="font-normal px-2 py-1">State</th>
               {COLUMNS.map((c) => (
-                <td key={c.label} className={cn("px-2 py-2", c.right && "text-right")}>
-                  {c.cell(i, now)}
-                </td>
+                <th key={c.label} title={c.title} className={cn("font-normal px-2 py-1", c.right && "text-right")}>
+                  {c.label}
+                </th>
               ))}
-              <td className="px-2 py-2">
-                <Actions i={i} fresh={fresh} onCommand={onCommand} />
-              </td>
+              <th className="px-2 py-1">
+                <span className="sr-only">Commands</span>
+              </th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {state.instances.map((i) => (
+              <tr key={i.id} className="border-t border-bg-border align-top">
+                <td className={cn("px-2 py-2", faded)}>
+                  <Name i={i} />
+                </td>
+                <td className={cn("px-2 py-2 max-w-[220px]", faded)}>
+                  <State i={i} />
+                </td>
+                {COLUMNS.map((c) => (
+                  <td key={c.label} className={cn("px-2 py-2", c.right && "text-right whitespace-nowrap", faded)}>
+                    {c.cell(i, now)}
+                  </td>
+                ))}
+                <td className="px-2 py-2">
+                  <Actions i={i} fresh={fresh} onCommand={onCommand} />
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
       <ul className="xl:hidden">
         {state.instances.map((i) => (
           <li key={i.id} className="border-t border-bg-border p-2.5 font-data text-sm">
             <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
-              <div>
+              <div className={cn(faded)}>
                 <Name i={i} />
               </div>
-              <div className="flex-1 min-w-[180px]">
+              <div className={cn("flex-1 min-w-[180px]", faded)}>
                 <State i={i} />
               </div>
               <Actions i={i} fresh={fresh} onCommand={onCommand} />
             </div>
-            <dl className="mt-2.5 grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-2.5">
+            <dl className={cn("mt-2.5 grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-2.5", faded)}>
               {COLUMNS.map((c) => (
                 <div key={c.label} title={c.title}>
                   <dt className="font-ui text-xs text-text-secondary">{c.label}</dt>

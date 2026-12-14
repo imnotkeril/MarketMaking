@@ -3,7 +3,6 @@
 
 import { useEffect, useState } from "react";
 import { Badge } from "@/components/ui/Badge";
-import { EmptyState } from "@/components/ui/EmptyState";
 import { StatusDot, type StatusKind } from "@/components/ui/StatusDot";
 import { useStFeed, useStStore } from "@/lib/stApi";
 import { feedStatus, resultText, uptime, type StFeed } from "@/lib/stFormat";
@@ -85,7 +84,7 @@ export function StrategiesView() {
             onClick={() => setCommand({ action: "kill_all", id: null })}
             className="font-ui text-sm font-semibold px-3 py-1.5 rounded-sm border border-sell bg-sell/20 text-sell hover:bg-sell/30 transition-colors"
           >
-            Kill all
+            Kill all instances
           </button>
         </div>
       </header>
@@ -101,12 +100,14 @@ export function StrategiesView() {
       )}
 
       {state ? (
-        <div className={cn("flex flex-col gap-2", !fresh && "opacity-60")}>
-          <HostPanel host={state.host} instances={state.instances} />
+        <>
+          <div className={cn(!fresh && "opacity-60")}>
+            <HostPanel host={state.host} instances={state.instances} />
+          </div>
           <InstanceList state={state} fresh={fresh} onCommand={setCommand} />
-        </div>
+        </>
       ) : (
-        feed === "connecting" && <EmptyState label="Waiting for the strategy host on :8087" className="h-auto py-16 text-sm" />
+        feed === "connecting" && <p className="py-16 text-center font-ui text-sm text-text-secondary">Waiting for the strategy host on :8087</p>
       )}
 
       <footer className="mt-auto px-0.5 py-1 font-ui text-sm text-text-secondary">
