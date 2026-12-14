@@ -131,6 +131,14 @@ def new_fills(path: Path, decided: pd.Series, mids: Mids) -> pd.DataFrame:
     })
 
 
+def shadow_fills(path: Path, mids: Mids) -> pd.DataFrame:
+    f = pd.read_csv(path)
+    return pd.DataFrame({
+        "at": us(f["ts"]), "venue": f["venue"], "sign": np.where(f["side"] == "Buy", 1.0, -1.0), "price": f["price"], "size": f["size"],
+        "fee": f["fee"], "quote_mid": mids.at(us(f["decided"])),
+    })
+
+
 def measure(fills: pd.DataFrame, orders: float, mids: Mids, span: Span) -> dict[str, float]:
     signed = fills["sign"] * fills["size"]
     before = float(signed[fills["at"] < span.begin].sum())
@@ -179,11 +187,12 @@ def load(runs: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
         decided, acks, turned_down = new_orders(d / "new" / "orders.log.gz")
         new = measure(new_fills(d / "new" / "fills.csv", decided, mids), acks, mids, span)
         rows += [{**name, "side": "old", **old}, {**name, "side": "new", **new, **turned_down}]
-        for control in ("shadow", "closed"):
-            c = d / control
-            if (c / "fills.csv").is_file():
-                orders = int((c / "orders.txt").read_text()) if (c / "orders.txt").is_file() else resting(c / "summary.txt")
-                rows.append({**name, "side": control, **measure(old_fills(c / "fills.csv"), orders, mids, span)})
+        if (d / "shadow" / "done").is_file():
+            orders = int(pd.read_csv(d / "shadow" / "shadow_orders.csv")["orders"].sum())
+            rows.append({**name, "side": "shadow", **measure(shadow_fills(d / "shadow" / "shadow_fills.csv", mids), orders, mids, span)})
+        if (d / "closed" / "done").is_file():
+            fills = old_fills(d / "closed" / "fills.csv")
+            rows.append({**name, "side": "closed", **measure(fills, resting(d / "closed" / "summary.txt"), mids, span)})
 
         said = pd.read_csv(d / "old" / "attribution.csv").iloc[0]
         checks.append({**name, "fills": old["fills"] - said["fills"], "edge": old["edge"] - said["edge_bps"],

@@ -6,7 +6,8 @@
 //! backtest --from 2026-11-26T10:00:00Z --to 2026-11-26T16:00:00Z \
 //!          [--config config/config.yaml] [--out DIR] [--warmup-mins 30] \
 //!          [--gap-secs 5] [--chunk-mins 30] [--db-url URL] [--regime recorded|computed] \
-//!          [--loss-halt on|off]
+//!          [--loss-halt on|off] \
+//!          [--control shadow|closed --instance FILE [--fees DIR] [--catalog FILE]]
 //! ```
 //!
 //! The config is loaded exactly like a bot instance (file + `MM_*` env
@@ -36,24 +37,39 @@
 //! * `run.csv` marks the inventory at both ends of the window, so a position
 //!   left open is not hidden.
 //!
+//! * `--control` (F3-17) puts the matching engine of the strategy platform
+//!   ([`PaperExecution`], set up from `--instance` as `replay` does) beside or in
+//!   the place of the paper venues, to tell the fill model from the port.
+//!   `shadow`: the replay is unchanged, its commands also go to the engine, whose
+//!   fills nobody sees (`shadow_fills.csv`). `closed`: the bot trades against the
+//!   engine. `--catalog` keeps the ticks and lots of the venues in a file.
+//!
 //! The replay starts `--warmup-mins` before `--from` so the inventory and the
 //! regime are warm when the measured window opens (live had been running).
 //! Paper only: a config with `execution.mode: live` is refused.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context};
+use anyhow::{anyhow, bail, ensure, Context};
+use async_trait::async_trait;
 use bot_core::bus::{Bus, FillPersistReceiver};
 use bot_core::clock::{self, SharedClock, TokioClock};
 use bot_core::config::{AppConfig, ExecutionMode, RegimeMultipliers};
 use bot_core::market_data::FreshMids;
 use bot_core::markout::{due_markouts, MarkoutRow, MidHistory, PendingFill, SAMPLE_EVERY_MS};
+use bot_core::platform::account::Account;
+use bot_core::platform::connectors::legacy_spot::venue_name;
+use bot_core::platform::connectors::{self, ConnectorConfig};
+use bot_core::platform::exec::PaperExecution;
+use bot_core::platform::fees;
+use bot_core::platform::runtime::core::build_account;
+use bot_core::platform::runtime::InstanceCfg;
 use bot_core::regime::build_classifier;
 use bot_core::regime::debounce::RegimeDebouncer;
 use bot_core::regime::features::SignalFeatures;
@@ -64,11 +80,17 @@ use bot_core::signals::SignalEngine;
 use bot_core::supervisor::{build_quoting_engine, build_risk_manager};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
+use shared_core::fees::{FeeSchedule, Role};
+use shared_core::market::{
+    BookSnapshot, ExecEvent, ExecKind, Execution, Instrument, MdEvent, MdPayload, OrderKind, OrderRequest, OrderStatus, Tif, TradePrint,
+};
 use shared_core::math::markout::HORIZONS_S;
-use shared_core::types::{Fill, Level, Orderbook, Regime, RegimeState, RunMode, Side, Trade, Venue};
+use shared_core::types::{BotError, Fill, Level, OpenOrder, Orderbook, Regime, RegimeState, RunMode, Side, Trade, Venue};
 use shared_core::venues::{PaperVenueClient, QueueStats, VenueClient};
 use sqlx::{Connection, Row};
+use tokio::sync::broadcast;
 use tracing::info;
+use uuid::Uuid;
 
 /// Same constants as the live signal / regime task in `main.rs`.
 const CUM_DELTA_NORMALIZATION: f64 = 10_000.0;
@@ -95,6 +117,22 @@ struct Args {
     regime: RegimeSource,
     /// Whether a daily-loss / drawdown breach stops the replay (live: yes).
     loss_halt: bool,
+    control: Control,
+    /// Instance file of the strategy platform, for the control.
+    instance: Option<PathBuf>,
+    fees: PathBuf,
+    /// Ticks and lots of the venues; asked from the venues if the file is missing.
+    catalog: Option<PathBuf>,
+}
+
+/// Where the matching engine of the strategy platform takes part (F3-17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Off,
+    /// Gets the commands of the unchanged replay; nobody sees its fills.
+    Shadow,
+    /// Takes the place of the paper venues.
+    Closed,
 }
 
 /// Where the regime (spread / size multipliers) comes from.
@@ -147,9 +185,23 @@ fn parse_args(raw: &[String]) -> anyhow::Result<Args> {
             "off" => false,
             other => bail!("--loss-halt must be on or off, got {other:?}"),
         },
+        control: match kv.get("control").copied().unwrap_or("off") {
+            "off" => Control::Off,
+            "shadow" => Control::Shadow,
+            "closed" => Control::Closed,
+            other => bail!("--control must be off, shadow or closed, got {other:?}"),
+        },
+        instance: kv.get("instance").map(PathBuf::from),
+        fees: PathBuf::from(kv.get("fees").copied().unwrap_or("config/fees")),
+        catalog: kv.get("catalog").map(PathBuf::from),
     };
+    ensure!((args.control == Control::Off) == args.instance.is_none(), "--control shadow|closed and --instance belong together");
     if let Some(k) = kv.keys().find(|k| {
-        !["from", "to", "config", "out", "warmup-mins", "gap-secs", "chunk-mins", "db-url", "regime", "loss-halt"].contains(k)
+        ![
+            "from", "to", "config", "out", "warmup-mins", "gap-secs", "chunk-mins", "db-url", "regime", "loss-halt", "control", "instance",
+            "fees", "catalog",
+        ]
+        .contains(k)
     }) {
         bail!("unknown option --{k}");
     }
@@ -388,6 +440,263 @@ fn build_paper_clients(cfg: &AppConfig, bus: &Bus, clock: &SharedClock) -> Paper
         .unzip()
 }
 
+/// How the matching engine of the platform is set up: the instance file, fees
+/// and instruments that `replay` uses.
+#[derive(Debug, Clone)]
+struct PlatformSetup {
+    cfg: InstanceCfg,
+    schedules: BTreeMap<String, FeeSchedule>,
+    catalog: Vec<Instrument>,
+}
+
+impl PlatformSetup {
+    fn load(path: &Path, args: &Args, symbol: &str) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let cfg = InstanceCfg::from_yaml(&text).with_context(|| path.display().to_string())?;
+        let catalog: Vec<Instrument> = match &args.catalog {
+            Some(file) if file.is_file() => serde_json::from_str(&std::fs::read_to_string(file)?).context("--catalog")?,
+            file => {
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+                let listed = rt.block_on(ask_venues(&cfg))?;
+                if let Some(file) = file {
+                    std::fs::write(file, serde_json::to_string_pretty(&listed)?).with_context(|| format!("write {}", file.display()))?;
+                }
+                listed
+            }
+        };
+        ensure!(catalog.iter().all(|i| format!("{}/{}", i.base, i.quote) == symbol), "--instance does not trade {symbol}");
+        Ok(Self { cfg, schedules: fees::load_dir(&args.fees)?, catalog })
+    }
+
+    fn account(&self, now: DateTime<Utc>) -> anyhow::Result<Account> {
+        Ok(build_account(&self.cfg, &self.catalog, self.schedules.clone(), now)?)
+    }
+
+    /// One engine per venue, each built by the function `replay` uses.
+    fn venues(&self, bus: &Bus, clock: &SharedClock, now: DateTime<Utc>) -> anyhow::Result<Vec<Arc<PlatformVenue>>> {
+        Venue::ALL
+            .into_iter()
+            .map(|venue| {
+                let name = venue_name(venue);
+                let meta = self.catalog.iter().find(|i| i.id.venue.as_str() == name).with_context(|| format!("no instrument on {name}"))?;
+                let latency = self.cfg.latency.get(&meta.id.venue).with_context(|| format!("no latency of {name}"))?;
+                Ok(Arc::new(PlatformVenue {
+                    venue,
+                    meta: meta.clone(),
+                    account: Mutex::new(self.account(now)?),
+                    order_delay: Duration::from_millis((latency.order_ms + latency.market_data_ms).into()),
+                    cancel_delay: Duration::from_millis((latency.cancel_ms + latency.market_data_ms).into()),
+                    clock: Arc::clone(clock),
+                    bus: bus.clone(),
+                    next_id: AtomicU64::new(1),
+                    decided: Mutex::default(),
+                    rejected: Mutex::default(),
+                    stats: Arc::default(),
+                    fills: Mutex::default(),
+                    fill_tx: broadcast::channel(1024).0,
+                }))
+            })
+            .collect()
+    }
+
+    /// The settings in the words of the `paper:` line.
+    fn describe(&self) -> anyhow::Result<String> {
+        let account = self.account(DateTime::UNIX_EPOCH)?;
+        let mut out = String::from("PaperExecution:");
+        for i in &self.catalog {
+            let fee = account.exec().fees().fee(&i.id, Role::Maker, Decimal::from(10_000)).context("no maker fee")?;
+            let l = self.cfg.latency.get(&i.id.venue).context("no latency")?;
+            let _ = write!(
+                out,
+                " {} maker {} bps, order {}/{} ms + md {} ms, tick {} lot {} |",
+                i.id.venue,
+                fee.normalize(),
+                l.order_ms,
+                l.cancel_ms,
+                l.market_data_ms,
+                i.tick_size.normalize(),
+                i.lot_size.normalize()
+            );
+        }
+        Ok(out)
+    }
+}
+
+/// Today's instruments of `cfg` from the venues, as `replay` gets them.
+async fn ask_venues(cfg: &InstanceCfg) -> anyhow::Result<Vec<Instrument>> {
+    let mut out = Vec::with_capacity(cfg.instruments.len());
+    for id in &cfg.instruments {
+        let listed = connectors::build(&id.venue, ConnectorConfig::default())?.instruments().await?;
+        out.push(listed.into_iter().find(|i| i.id == *id).ok_or_else(|| anyhow!("{id} is not listed by its venue"))?);
+    }
+    Ok(out)
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A fill of the shadow control.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShadowFill {
+    at: DateTime<Utc>,
+    /// When the order was sent.
+    decided: DateTime<Utc>,
+    venue: Venue,
+    side: Side,
+    price: Decimal,
+    size: Decimal,
+    fee: Decimal,
+}
+
+/// The matching engine of the platform behind the interface of a venue. Orders
+/// go straight to the engine: its risk gate is a part of the port, not of the
+/// fill model.
+struct PlatformVenue {
+    venue: Venue,
+    meta: Instrument,
+    account: Mutex<Account>,
+    order_delay: Duration,
+    cancel_delay: Duration,
+    clock: SharedClock,
+    bus: Bus,
+    next_id: AtomicU64,
+    /// Send time of every order that can still fill.
+    decided: Mutex<HashMap<String, DateTime<Utc>>>,
+    /// Reasons of refused orders until their sender has read them.
+    rejected: Mutex<HashMap<String, String>>,
+    stats: Arc<QueueStats>,
+    fills: Mutex<Vec<ShadowFill>>,
+    fill_tx: broadcast::Sender<Fill>,
+}
+
+impl PlatformVenue {
+    fn error(&self, message: impl Into<String>) -> BotError {
+        BotError::VenueError { venue: self.venue, message: message.into() }
+    }
+
+    fn step(&self, _act: impl FnOnce(&mut PaperExecution, DateTime<Utc>) -> Vec<ExecEvent>) {}
+
+    fn on_row(&self, _event: &Event) {}
+
+    fn submit(&self, _side: Side, _size: Decimal, _price: Decimal) -> Result<String, BotError> {
+        Err(self.error("stub"))
+    }
+
+    fn cancel_everything(&self) {}
+}
+
+#[async_trait]
+impl VenueClient for PlatformVenue {
+    async fn place_limit_order(&self, _: Uuid, side: Side, size: Decimal, price: Decimal, _: bool) -> Result<String, BotError> {
+        let id = self.submit(side, size, price)?;
+        tokio::time::sleep(self.order_delay).await;
+        self.step(PaperExecution::advance);
+        match lock(&self.rejected).remove(&id) {
+            Some(reason) => Err(self.error(reason)),
+            None => Ok(id),
+        }
+    }
+
+    async fn cancel_order(&self, order_id: &str) -> Result<(), BotError> {
+        self.step(|engine, now| engine.cancel(order_id, now));
+        tokio::time::sleep(self.cancel_delay).await;
+        self.step(PaperExecution::advance);
+        Ok(())
+    }
+
+    async fn cancel_all(&self) -> Result<usize, BotError> {
+        let open = lock(&self.account).exec().open_orders().len();
+        if open > 0 {
+            self.cancel_everything();
+            tokio::time::sleep(self.cancel_delay).await;
+            self.step(PaperExecution::advance);
+        }
+        Ok(open)
+    }
+
+    async fn get_open_orders(&self) -> Result<Vec<OpenOrder>, BotError> {
+        Err(self.error("not needed by a replay"))
+    }
+
+    fn subscribe_orderbook(&self) -> broadcast::Receiver<Orderbook> {
+        self.bus.subscribe_orderbook()
+    }
+
+    fn subscribe_trades(&self) -> broadcast::Receiver<Trade> {
+        self.bus.subscribe_trades()
+    }
+
+    fn subscribe_fills(&self) -> broadcast::Receiver<Fill> {
+        self.fill_tx.subscribe()
+    }
+
+    fn name(&self) -> Venue {
+        self.venue
+    }
+
+    fn pipelined(&self) -> bool {
+        true
+    }
+
+    fn latency_p50_ms(&self) -> f64 {
+        self.order_delay.as_secs_f64() * 1e3
+    }
+}
+
+/// A paper venue whose commands also go to the engine of the platform.
+struct Tee {
+    old: Arc<dyn VenueClient>,
+    shadow: Arc<PlatformVenue>,
+}
+
+#[async_trait]
+impl VenueClient for Tee {
+    async fn place_limit_order(&self, id: Uuid, side: Side, size: Decimal, price: Decimal, post_only: bool) -> Result<String, BotError> {
+        // A refusal shows in the number of orders; the bot must not hear of it.
+        let _ = self.shadow.submit(side, size, price);
+        self.old.place_limit_order(id, side, size, price, post_only).await
+    }
+
+    async fn cancel_order(&self, _: &str) -> Result<(), BotError> {
+        // The engine of the bot cancels whole venues only.
+        Err(self.shadow.error("the shadow control cannot cancel a single order"))
+    }
+
+    async fn cancel_all(&self) -> Result<usize, BotError> {
+        self.shadow.cancel_everything();
+        self.old.cancel_all().await
+    }
+
+    async fn get_open_orders(&self) -> Result<Vec<OpenOrder>, BotError> {
+        self.old.get_open_orders().await
+    }
+
+    fn subscribe_orderbook(&self) -> broadcast::Receiver<Orderbook> {
+        self.old.subscribe_orderbook()
+    }
+
+    fn subscribe_trades(&self) -> broadcast::Receiver<Trade> {
+        self.old.subscribe_trades()
+    }
+
+    fn subscribe_fills(&self) -> broadcast::Receiver<Fill> {
+        self.old.subscribe_fills()
+    }
+
+    fn name(&self) -> Venue {
+        self.old.name()
+    }
+
+    fn pipelined(&self) -> bool {
+        self.old.pipelined()
+    }
+
+    fn latency_p50_ms(&self) -> f64 {
+        self.old.latency_p50_ms()
+    }
+}
+
 /// The live signal + regime task (`main.rs`), on the simulated clock.
 fn spawn_signal_and_regime(cfg: &AppConfig, bus: &Bus, clock: &SharedClock) {
     let s = &cfg.signals;
@@ -473,6 +782,9 @@ struct Collected {
     /// Orders that came to rest, and those of them deeper than the shown book
     /// (queue unknown, S3R-04), per venue, warmup included.
     queue: Vec<(Venue, u64, u64)>,
+    /// Fills of a shadow control and the orders that came to rest there.
+    shadow: Vec<ShadowFill>,
+    shadow_orders: Vec<(Venue, u64)>,
 }
 
 /// Records fills and computes their markouts on the simulated clock (the
@@ -569,7 +881,13 @@ async fn bridge_gap(bus: &Bus, clock: &TokioClock, last: DateTime<Utc>, next: Da
 
 /// Emits every loaded event on the bus at its simulated time. Blocking on the
 /// loader channel freezes the paused clock, so loading never moves time.
-async fn feed(bus: &Bus, clock: &TokioClock, chunks: &Receiver<anyhow::Result<Vec<Timed>>>, gap: chrono::Duration) -> anyhow::Result<FeedStats> {
+async fn feed(
+    bus: &Bus,
+    clock: &TokioClock,
+    chunks: &Receiver<anyhow::Result<Vec<Timed>>>,
+    gap: chrono::Duration,
+    platform: &[Arc<PlatformVenue>],
+) -> anyhow::Result<FeedStats> {
     let mut stats = FeedStats::default();
     let mut last: Option<DateTime<Utc>> = None;
     while let Ok(chunk) = chunks.recv() {
@@ -582,6 +900,10 @@ async fn feed(bus: &Bus, clock: &TokioClock, chunks: &Receiver<anyhow::Result<Ve
                 }
             }
             sleep_until_sim(clock, t.at).await;
+            // Before the bot sees it, as in the runtime of the platform.
+            for venue in platform {
+                venue.on_row(&t.event);
+            }
             match t.event {
                 Event::Book(b) => {
                     stats.books += 1;
@@ -603,7 +925,12 @@ async fn feed(bus: &Bus, clock: &TokioClock, chunks: &Receiver<anyhow::Result<Ve
 }
 
 /// Runs the replay inside the paused runtime.
-async fn run_sim(cfg: &AppConfig, args: &Args, chunks: Receiver<anyhow::Result<Vec<Timed>>>) -> anyhow::Result<(FeedStats, Collected)> {
+async fn run_sim(
+    cfg: &AppConfig,
+    args: &Args,
+    chunks: Receiver<anyhow::Result<Vec<Timed>>>,
+    setup: Option<&PlatformSetup>,
+) -> anyhow::Result<(FeedStats, Collected)> {
     let mut cfg = cfg.clone();
     if !args.loss_halt {
         // The whole capital: out of reach for any sane window. Live never gets here.
@@ -616,7 +943,25 @@ async fn run_sim(cfg: &AppConfig, args: &Args, chunks: Receiver<anyhow::Result<V
     let stale_ms = cfg.market_data.stale_threshold_ms;
     let (bus, order_cmd_rx, fill_persist_rx) = Bus::new();
 
-    let (clients, queue_stats) = build_paper_clients(cfg, &bus, &clock);
+    let (mut clients, mut queue_stats) = build_paper_clients(cfg, &bus, &clock);
+    let platform = match setup {
+        Some(s) => s.venues(&bus, &clock, args.from - args.warmup)?,
+        None => Vec::new(),
+    };
+    match args.control {
+        Control::Off => {}
+        Control::Shadow => {
+            for shadow in &platform {
+                if let Some(old) = clients.remove(&shadow.venue) {
+                    clients.insert(shadow.venue, Arc::new(Tee { old, shadow: Arc::clone(shadow) }));
+                }
+            }
+        }
+        Control::Closed => {
+            clients = platform.iter().map(|v| (v.venue, Arc::clone(v) as Arc<dyn VenueClient>)).collect();
+            queue_stats = platform.iter().map(|v| (v.venue, Arc::clone(&v.stats))).collect();
+        }
+    }
     // One forwarder per venue in a fixed order (the map's order is random):
     // same-instant fills on two venues then always reach the FIFO the same way.
     let pnl = Arc::new(FillPnlTracker::new());
@@ -648,7 +993,7 @@ async fn run_sim(cfg: &AppConfig, args: &Args, chunks: Receiver<anyhow::Result<V
         }
     });
 
-    let stats = feed(&bus, &tclock, &chunks, args.gap).await?;
+    let stats = feed(&bus, &tclock, &chunks, args.gap, &platform).await?;
     tokio::time::sleep(Duration::from_secs(DRAIN_SECS)).await;
     let halted_at = halted.get().copied();
     bus.trigger_kill_switch();
@@ -659,6 +1004,13 @@ async fn run_sim(cfg: &AppConfig, args: &Args, chunks: Receiver<anyhow::Result<V
         .iter()
         .map(|(v, q)| (*v, q.orders.load(Ordering::Relaxed), q.unknown_depth.load(Ordering::Relaxed)))
         .collect();
+    if args.control == Control::Shadow {
+        for v in &platform {
+            collected.shadow.append(&mut lock(&v.fills));
+            collected.shadow_orders.push((v.venue, v.stats.orders.load(Ordering::Relaxed)));
+        }
+        collected.shadow.sort_by_key(|f| f.at);
+    }
     Ok((stats, collected))
 }
 
@@ -838,6 +1190,16 @@ fn write_outputs(dir: &Path, c: &Collected, rows: &[(String, Attr)], run: &str, 
         let _ = writeln!(mk, "{},{},{},{:?},{},{},{},{}", m.fill_id, m.ts.to_rfc3339(), m.venue, m.side, m.horizon_s, m.mid, m.markout_bps, m.markout_usd);
     }
     std::fs::write(dir.join("markouts.csv"), mk)?;
+    if !c.shadow_orders.is_empty() {
+        let mut shadow = String::from("ts,decided,venue,side,price,size,fee\n");
+        for f in &c.shadow {
+            let (at, decided) = (f.at.to_rfc3339(), f.decided.to_rfc3339());
+            let _ = writeln!(shadow, "{at},{decided},{},{:?},{},{},{}", f.venue, f.side, f.price, f.size, f.fee);
+        }
+        std::fs::write(dir.join("shadow_fills.csv"), shadow)?;
+        let orders: String = c.shadow_orders.iter().map(|(v, n)| format!("{v},{n}\n")).collect();
+        std::fs::write(dir.join("shadow_orders.csv"), format!("venue,orders\n{orders}"))?;
+    }
     let mut csv = ATTR_HEADER.join(",") + "\n";
     for (name, a) in rows {
         let _ = writeln!(csv, "{name},{}", a.cells().join(","));
@@ -874,9 +1236,13 @@ fn main() -> anyhow::Result<()> {
         symbol: symbol.clone(),
         regime: (args.regime == RegimeSource::Recorded).then(|| cfg.regime.multipliers.clone()),
     };
+    let setup = match &args.instance {
+        Some(path) => Some(PlatformSetup::load(path, &args, &symbol)?),
+        None => None,
+    };
     let chunks = spawn_loader(database_url(&args, &cfg)?, spec, (args.from - args.warmup, args.to), args.chunk);
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build()?;
-    let (stats, collected) = rt.block_on(run_sim(&cfg, &args, chunks))?;
+    let (stats, collected) = rt.block_on(run_sim(&cfg, &args, chunks, setup.as_ref()))?;
     let elapsed = wall.elapsed();
 
     let rows = attribution(&symbol, &collected, args.from, args.to);
@@ -938,6 +1304,9 @@ fn main() -> anyhow::Result<()> {
         );
     }
     summary.push('\n');
+    if let Some(s) = &setup {
+        let _ = writeln!(summary, "control {:?} | {}", args.control, s.describe()?);
+    }
     summary.push('\n');
     summary.push_str(&attribution_table(&rows));
     print!("{summary}");
@@ -1116,11 +1485,15 @@ mod tests {
     }
 
     fn replay(cfg: &AppConfig, args: &Args, market: &[Timed]) -> Collected {
+        replay_with(cfg, args, market, None)
+    }
+
+    fn replay_with(cfg: &AppConfig, args: &Args, market: &[Timed], setup: Option<&PlatformSetup>) -> Collected {
         let (tx, rx) = sync_channel(1);
         tx.send(Ok(market.to_vec())).unwrap();
         drop(tx);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
-        rt.block_on(run_sim(cfg, args, rx)).unwrap().1
+        rt.block_on(run_sim(cfg, args, rx, setup)).unwrap().1
     }
 
     fn args_at(from: DateTime<Utc>, to: DateTime<Utc>) -> Args {
@@ -1262,5 +1635,177 @@ mod tests {
         let m = mark_window(&c, t0, t0 + chrono::Duration::hours(1));
         // -100 - 0.5 fee + 2 x 95 - 1 x 101 = -11.5
         assert_eq!(m, Mark { inventory_start: dec!(1), inventory_end: dec!(2), notional: dec!(100), net_usd: dec!(-11.5) });
+    }
+
+    // ---- control with the matching engine of the platform (F3-17) ----------
+
+    /// `mm-eth.yaml` with the steps of 2026-12-14, without asking the venues.
+    fn platform_setup() -> PlatformSetup {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let text = std::fs::read_to_string(root.join("config/strategies/mm-eth.yaml")).unwrap();
+        let cfg = InstanceCfg::from_yaml(&text).unwrap();
+        let instrument = |id: &shared_core::market::InstrumentId| Instrument {
+            id: id.clone(),
+            base: "ETH".into(),
+            quote: "USDT".into(),
+            settle: "USDT".into(),
+            tick_size: dec!(0.01),
+            lot_size: if id.venue.as_str() == "binance_spot" { dec!(0.0001) } else { dec!(0.00000001) },
+            min_notional: None,
+            contract_size: Decimal::ONE,
+            funding_interval_h: None,
+            status: shared_core::market::InstrumentStatus::Trading,
+            listed_at: None,
+        };
+        let catalog = cfg.instruments.iter().map(instrument).collect();
+        PlatformSetup { cfg, schedules: fees::load_dir(&root.join("config/fees")).unwrap(), catalog }
+    }
+
+    fn controlled(control: Control, t0: DateTime<Utc>) -> Args {
+        Args { control, ..args_at(t0, t0 + chrono::Duration::minutes(5)) }
+    }
+
+    /// The Binance engine on a paused clock, with a book around 100.
+    fn one_venue() -> (Arc<PlatformVenue>, DateTime<Utc>) {
+        let t0 = parse_ts("2026-11-26T10:00:00Z").unwrap();
+        let clock: SharedClock = Arc::new(TokioClock::starting_at(t0));
+        let (bus, _, _) = Bus::new();
+        let venue = platform_setup().venues(&bus, &clock, t0).unwrap().remove(0);
+        assert_eq!(venue.venue, Venue::Binance);
+        let side = |from: Decimal, step: Decimal| (0..5).map(|k| Level::new(from + step * Decimal::from(k), dec!(2))).collect();
+        let book = Orderbook {
+            venue: Venue::Binance,
+            bids: side(dec!(100), dec!(-0.01)),
+            asks: side(dec!(100.1), dec!(0.01)),
+            timestamp: t0,
+            sequence: 0,
+        };
+        venue.on_row(&Event::Book(book));
+        (venue, t0)
+    }
+
+    fn sell_print(venue: Venue, price: Decimal, size: Decimal, at: DateTime<Utc>) -> Event {
+        Event::Trade(Trade { trade_id: String::new(), venue, side: Side::Sell, size, price, timestamp: at, is_our_fill: false })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn should_fill_at_most_the_print_size_when_a_print_goes_through_the_order() {
+        let (venue, t0) = one_venue();
+        let sent = tokio::spawn({
+            let venue = Arc::clone(&venue);
+            async move { venue.place_limit_order(Uuid::new_v4(), Side::Buy, dec!(1), dec!(99.99), true).await }
+        });
+        // Order 80 ms + market data 80 ms: nothing rests before that.
+        tokio::time::sleep(Duration::from_millis(159)).await;
+        venue.on_row(&sell_print(Venue::Binance, dec!(99), dec!(0.3), t0));
+        assert!(lock(&venue.fills).is_empty(), "filled on the way to the venue");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        assert!(sent.await.unwrap().is_ok());
+        venue.on_row(&sell_print(Venue::Binance, dec!(99), dec!(0.3), t0));
+        venue.on_row(&sell_print(Venue::Kraken, dec!(99), dec!(0.3), t0));
+        let fills = lock(&venue.fills).clone();
+        assert_eq!(fills.len(), 1);
+        assert_eq!((fills[0].size, fills[0].price, fills[0].side), (dec!(0.3), dec!(99.99), Side::Buy));
+        assert_eq!(fills[0].decided, t0, "the time the order was sent");
+        assert_eq!(fills[0].at, t0 + chrono::Duration::milliseconds(161));
+        assert_eq!(fills[0].fee, dec!(0.3) * dec!(99.99) * dec!(0.00075), "7.5 bps");
+        assert_eq!(venue.stats.orders.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn should_cancel_after_the_latency_and_keep_filling_until_then() {
+        let (venue, t0) = one_venue();
+        venue.place_limit_order(Uuid::new_v4(), Side::Buy, dec!(1), dec!(99.99), true).await.unwrap();
+        let cancel = tokio::spawn({
+            let venue = Arc::clone(&venue);
+            async move { venue.cancel_all().await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        venue.on_row(&sell_print(Venue::Binance, dec!(99), dec!(0.2), t0));
+        assert_eq!(cancel.await.unwrap().unwrap(), 1);
+        venue.on_row(&sell_print(Venue::Binance, dec!(99), dec!(0.2), t0));
+        assert_eq!(lock(&venue.fills).iter().map(|f| f.size).collect::<Vec<_>>(), [dec!(0.2)]);
+        assert_eq!(venue.cancel_all().await.unwrap(), 0, "nothing left");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn should_round_to_the_steps_of_the_venue_and_refuse_what_cannot_rest() {
+        let (venue, t0) = one_venue();
+        venue.place_limit_order(Uuid::new_v4(), Side::Buy, dec!(0.123456), dec!(99.9999), true).await.unwrap();
+        venue.on_row(&sell_print(Venue::Binance, dec!(99), dec!(5), t0));
+        let fill = lock(&venue.fills)[0].clone();
+        assert_eq!((fill.price, fill.size), (dec!(99.99), dec!(0.1234)));
+        assert!(venue.place_limit_order(Uuid::new_v4(), Side::Buy, dec!(0.00001), dec!(99), true).await.is_err(), "below one lot");
+        let before = tokio::time::Instant::now();
+        let crossing = venue.place_limit_order(Uuid::new_v4(), Side::Buy, dec!(1), dec!(101), true).await.unwrap_err();
+        assert!(crossing.to_string().contains("cross"), "{crossing}");
+        assert_eq!(before.elapsed(), Duration::from_millis(160), "the venue answers after the latency");
+        assert_eq!(venue.stats.orders.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn should_not_change_the_replay_when_the_platform_engine_only_listens() {
+        let (cfg, setup) = (shipped_config(), platform_setup());
+        let t0 = parse_ts("2026-11-26T10:00:00Z").unwrap();
+        let market = synthetic_market(t0, 3_000);
+        let plain = replay(&cfg, &controlled(Control::Off, t0), &market);
+        assert!(plain.shadow.is_empty() && plain.shadow_orders.is_empty());
+        let shadow = replay_with(&cfg, &controlled(Control::Shadow, t0), &market, Some(&setup));
+        assert_eq!(fill_lines(&plain), fill_lines(&shadow));
+        assert_eq!(plain.queue, shadow.queue);
+        assert!(shadow.shadow.len() > 20, "only {} fills of the engine", shadow.shadow.len());
+        assert!(shadow.shadow.iter().all(|f| f.decided < f.at && f.size <= dec!(2)), "a fill is larger than its print");
+        // The same commands: the same orders rest, but for a crossing on arrival.
+        for ((v, rested, _), (w, in_shadow)) in shadow.queue.iter().zip(&shadow.shadow_orders) {
+            assert_eq!(v, w);
+            assert!(rested.abs_diff(*in_shadow) * 20 <= *rested, "{v}: {rested} rested, {in_shadow} in the shadow");
+        }
+        let again = replay_with(&cfg, &controlled(Control::Shadow, t0), &market, Some(&setup));
+        assert_eq!(shadow.shadow, again.shadow, "the control is deterministic");
+    }
+
+    #[test]
+    fn should_trade_against_the_platform_engine_when_the_loop_is_closed() {
+        let (cfg, setup) = (shipped_config(), platform_setup());
+        let t0 = parse_ts("2026-11-26T10:00:00Z").unwrap();
+        let market = synthetic_market(t0, 3_000);
+        let plain = replay(&cfg, &controlled(Control::Off, t0), &market);
+        let closed = replay_with(&cfg, &controlled(Control::Closed, t0), &market, Some(&setup));
+        assert!(closed.fills.len() > 20, "only {} fills", closed.fills.len());
+        assert!(closed.fills.iter().all(|r| r.fill.size <= dec!(2) && r.fill.mid_at_quote.is_some()));
+        assert_ne!(fill_lines(&plain), fill_lines(&closed));
+        assert!(closed.queue.iter().all(|(_, orders, _)| *orders > 0), "{:?}", closed.queue);
+        assert!(closed.shadow.is_empty());
+        let again = replay_with(&cfg, &controlled(Control::Closed, t0), &market, Some(&setup));
+        assert_eq!(fill_lines(&closed), fill_lines(&again), "the control is deterministic");
+    }
+
+    #[test]
+    fn should_ask_for_the_instance_file_of_a_control() {
+        let parse = |more: &[&str]| {
+            let span = ["--from", "2026-11-26T10:00:00Z", "--to", "2026-11-26T16:00:00Z"];
+            parse_args(&span.iter().chain(more).map(ToString::to_string).collect::<Vec<_>>())
+        };
+        assert_eq!(parse(&[]).unwrap().control, Control::Off);
+        assert_eq!(parse(&["--control", "shadow", "--instance", "x"]).unwrap().control, Control::Shadow);
+        assert_eq!(parse(&["--control", "closed", "--instance", "x"]).unwrap().control, Control::Closed);
+        for bad in [&["--control", "shadow"][..], &["--instance", "x"], &["--control", "open", "--instance", "x"]] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn should_run_the_control_with_the_latencies_and_fees_of_the_paper_venues() {
+        let (cfg, setup) = (shipped_config(), platform_setup());
+        for i in &setup.catalog {
+            let venue = Venue::ALL.into_iter().find(|v| venue_name(*v) == i.id.venue.as_str()).unwrap();
+            let (latency, fee) = cfg.paper.venue_params(venue);
+            let l = setup.cfg.latency[&i.id.venue];
+            assert_eq!((latency.placement_ms, latency.cancel_ms), (l.order_ms.into(), l.cancel_ms.into()), "{venue}");
+            assert_eq!(latency.market_data_ms, u64::from(l.market_data_ms), "{venue}");
+            let account = setup.account(DateTime::UNIX_EPOCH).unwrap();
+            assert_eq!(account.exec().fees().fee(&i.id, Role::Maker, dec!(10000)).unwrap(), fee.maker_fee_bps, "{venue}");
+        }
+        assert!(setup.describe().unwrap().contains("binance_spot maker 7.5 bps, order 80/80 ms + md 80 ms, tick 0.01 lot 0.0001"));
     }
 }
