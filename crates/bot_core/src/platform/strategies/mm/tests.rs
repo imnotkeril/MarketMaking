@@ -519,6 +519,31 @@ fn should_accept_its_own_snapshot_only() {
     assert!(c.restore_strategy(&json!([1])).is_err());
 }
 
+/// After a crash the engine starts without a memory of its orders: it must quote
+/// again whether they are gone or still rest, and leave none of them behind.
+#[test]
+fn should_quote_again_after_a_crash_and_replace_what_survived() {
+    let c = cfg(&ALL, 0, "");
+    let mut old = start(&c);
+    cycle(&mut old, 500, &ALL, dec!(2000.05));
+    let left = old.account().exec().open_orders();
+    assert_eq!(left.len(), 6);
+    for survive in [false, true] {
+        let catalog: Vec<_> = ALL.iter().map(|i| meta(i)).collect();
+        let mut account = build_account(&c, &catalog, schedules(), t(1_000)).unwrap();
+        let orders = if survive { left.clone() } else { Vec::new() };
+        account.restore(&[], &BTreeMap::new(), &orders, t(1_000)).unwrap();
+        let mut new = InstanceCore::new(&c, account, registry::build(&c).unwrap(), 2, t(1_000)).unwrap();
+        new.restore_strategy(&old.snapshot().unwrap()).unwrap();
+        drive(&mut new, input(1_000, InputKind::Start { warmup: false }));
+        // The market moved: what rests at the old prices must not stay.
+        let out = cycle(&mut new, 1_500, &ALL, dec!(2001.65));
+        assert_eq!(sent(&out), pairs(&ALL), "survived: {survive}");
+        let ids: Vec<_> = new.account().exec().open_orders().into_iter().map(|o| o.req.client_id).collect();
+        assert!(ids.len() == 6 && ids.iter().all(|i| i.starts_with("mm-t-2-")), "survived: {survive}, open: {ids:?}");
+    }
+}
+
 /// `config/strategies/mm-*.yaml` is the `bot` of `config/config.yaml`: limits,
 /// latency, fees and pair, with the engine parameters left at their defaults
 /// (those are compared in `settings`).

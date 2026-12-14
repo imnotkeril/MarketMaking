@@ -88,7 +88,7 @@ impl Saved {
 }
 
 /// Everything a restored core starts with. It goes into the event log of the
-/// start: a capture of a restored run can only be replayed from here.
+/// start and into the header of a capture, whose replay starts from it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartState {
     pub positions: Vec<Position>,
@@ -288,8 +288,8 @@ async fn close(pool: &PgPool, account: &str, closed: Closed, now: DateTime<Utc>)
 pub struct Start {
     pub core: InstanceCore,
     pub generation: u64,
-    /// What the stats go on from.
-    pub stats: Option<Totals>,
+    /// What it went on from, for the stats and a capture.
+    pub state: StartState,
 }
 
 /// Turns a fresh account and a (warmed up) strategy into the core of a new
@@ -353,7 +353,7 @@ pub async fn begin(
     }
     close(pool, &store::account_id(&cfg.id), closed, now).await?;
     Ok(InstanceCore::new(cfg, account, strategy, generation, now)
-        .map(|core| Start { core, generation, stats: state.stats })
+        .map(|core| Start { core, generation, state })
         .map_err(|e: FieldError| e.to_string()))
 }
 

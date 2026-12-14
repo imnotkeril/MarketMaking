@@ -13,7 +13,8 @@
 //! Limits over all instances ([`Portfolio`]) and the kill switch ([`Desk`])
 //! are checked before the write-ahead, so a refused order leaves no row. So is
 //! the [`Health`] of the venues: with a clock that cannot be trusted or an
-//! instrument that does not trade, orders may only reduce.
+//! instrument that does not trade, orders may only reduce. Each order is judged
+//! alone: the closing order of a step passes although its opening one does not.
 //!
 //! PAPER ONLY: [`HostCfg::from_yaml`] refuses any other execution mode.
 
@@ -32,8 +33,8 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use shared_core::market::{
-    ExecEvent, ExecKind, Execution, Instrument, InstrumentId, MarketData, MdEvent, MdPayload, OrderRequest, OrderView,
-    Position, Stream, Subscription, VenueId,
+    ExecEvent, ExecKind, Execution, Instrument, InstrumentId, InstrumentStatus, MarketData, MdEvent, MdPayload, OrderRequest,
+    OrderView, Position, Stream, Subscription, VenueId,
 };
 use shared_core::math::decimal::to_f64;
 use sqlx::PgPool;
@@ -43,7 +44,7 @@ use tracing::{error, info, warn};
 
 use super::capture::{Capture, Frame};
 use super::config::InstanceCfg;
-use super::core::{Input, InputKind, InstanceCore, State, StepOut};
+use super::core::{Denial, Denials, Input, InputKind, InstanceCore, State, StepOut};
 use super::health::{not_trading, FundingWatch, Health, HealthSection, Trouble};
 use super::kill::{Desk, Enforcer, Halts};
 use super::params::FieldError;
@@ -65,6 +66,16 @@ const STOP_WAIT_MS: i64 = 3_000;
 const PUBLISH_EVERY_MS: i64 = 1_000;
 /// State for a restart; also stored after every execution and at the end.
 const SNAPSHOT_EVERY_MS: i64 = 10_000;
+
+/// A larger step of the wall clock is worth a warning.
+const CLOCK_STEP_WARN_MS: i64 = 1_000;
+
+/// Codes of the orders the host turns down itself ([`Denial`]). None of them was
+/// stored, so none has a row to close.
+const KILLED: &str = "killed";
+const HALTED: &str = "halted";
+const CLOCK: &str = "clock";
+const HOST_GROSS: &str = "host_gross";
 
 // ---------------------------------------------------------------- config
 
@@ -296,6 +307,89 @@ impl HostClock {
     }
 }
 
+/// Stamps of one source of inputs (a venue, or the ticks). The clock of an
+/// instance never goes back, so after a step back of the wall clock every input
+/// would be "now" for as long as the step was, and neither an order nor a
+/// cancel nor the closing order of a kill would arrive. Instead the stamps go on
+/// at half the speed of the monotonic clock until the wall clock is reached
+/// again: never back, never stopped. A step forward is followed at once.
+///
+/// One per source: venues whose clocks differ must not push each other.
+#[derive(Debug, Default)]
+struct Stamps {
+    /// Last time asked for, last time given, and when.
+    last: Option<(DateTime<Utc>, DateTime<Utc>, DateTime<Utc>)>,
+}
+
+impl Stamps {
+    /// Stamp for an input at wall clock time `raw`, and how far `raw` stepped
+    /// against the monotonic clock since the last call.
+    fn next(&mut self, raw: DateTime<Utc>, mono: DateTime<Utc>) -> (DateTime<Utc>, Duration) {
+        let (at, step) = self.last.map_or((raw, Duration::zero()), |(last_raw, last_at, last_mono)| {
+            let passed = mono - last_mono;
+            (raw.max(last_at + passed / 2), raw - last_raw - passed)
+        });
+        self.last = Some((raw, at, mono));
+        (at, step)
+    }
+}
+
+/// `step` is seen between two ticks; a smaller one than a tick stops nothing.
+fn log_step(step: Duration) {
+    let step_ms = step.num_milliseconds();
+    let what = if step_ms < 0 { "stepped back: instances run at half speed until it is reached again" } else { "stepped forward" };
+    if step_ms.abs() > CLOCK_STEP_WARN_MS {
+        warn!(step_ms, "runtime clock {what}");
+    } else if step_ms.abs() >= TICK_MS {
+        info!(step_ms, "runtime clock {what}");
+    }
+}
+
+// ---------------------------------------------------------------- late data
+
+/// Late data of one instrument is one episode until it was in time for so long.
+const LATE_EPISODE: Duration = Duration::minutes(1);
+
+/// Finds market data that comes too late to trade on. A connection that does
+/// not keep up delivers everything, at the usual rate and ever later: judged by
+/// its arrival a book is fresh, and shows the market of half a minute ago. Data
+/// from the future is no better: then our clock or its offset is wrong, and
+/// nobody knows how late the data is.
+#[derive(Debug, Default)]
+struct Late {
+    /// Last late print per instrument. The spot feeds stamp a book with its
+    /// arrival; what they know of the delay is the venue time of the prints on
+    /// the same socket.
+    prints: BTreeMap<InstrumentId, (DateTime<Utc>, Duration)>,
+    last: BTreeMap<InstrumentId, DateTime<Utc>>,
+}
+
+impl Late {
+    /// How far `event`, received at venue time `now`, is behind (or ahead, below
+    /// zero), if by more than `limit`; with `true` for the first one of an episode. A late print stands
+    /// for `limit` or until the next one in time.
+    fn check(&mut self, event: &MdEvent, now: DateTime<Utc>, limit: Duration) -> Option<(Duration, bool)> {
+        let id = &event.instrument;
+        let own = Some(now - event.ts_exchange).filter(|behind| behind.abs() > limit);
+        let behind = match event.payload {
+            MdPayload::Trade(_) => {
+                if let Some(behind) = own {
+                    self.prints.insert(id.clone(), (now, behind));
+                } else {
+                    self.prints.remove(id);
+                }
+                own
+            }
+            MdPayload::Book(_) | MdPayload::Bbo(_) => {
+                own.or_else(|| self.prints.get(id).filter(|(at, _)| now - *at <= limit).map(|(_, behind)| *behind))
+            }
+            _ => None,
+        }?;
+        let first = self.last.insert(id.clone(), now).is_none_or(|last| now - last > LATE_EPISODE);
+        Some((behind, first))
+    }
+}
+
 // ---------------------------------------------------------------- feed
 
 /// One host input, stamped once for all instances.
@@ -366,13 +460,22 @@ pub async fn run_feed(venues: Vec<VenueFeed>, routes: Vec<Route>, clock: HostClo
     let mut events = stream::select_all(streams);
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(TICK_MS.unsigned_abs()));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut ticks = Stamps::default();
+    let mut venues: Vec<Stamps> = ids.iter().map(|_| Stamps::default()).collect();
     loop {
         let msg = tokio::select! {
             Some((i, event)) = events.next(), if live => {
                 let Some(event) = event else { return ids[i].clone() };
-                Msg { at: event.ts_local + health.offset(&ids[i]), mono: clock.mono(), event: Some(Arc::new(event)) }
+                let mono = clock.mono();
+                let (at, _) = venues[i].next(event.ts_local + health.offset(&ids[i]), mono);
+                Msg { at, mono, event: Some(Arc::new(event)) }
             }
-            _ = tick.tick() => Msg { at: tick_at(&clock, &ids, &health), mono: clock.mono(), event: None },
+            _ = tick.tick() => {
+                let mono = clock.mono();
+                let (at, step) = ticks.next(tick_at(&clock, &ids, &health), mono);
+                log_step(step);
+                Msg { at, mono, event: None }
+            }
         };
         for route in &routes {
             route.send(&msg);
@@ -603,6 +706,7 @@ pub struct Runner {
     clock: HostClock,
     stale_after: Duration,
     watch: StaleWatch,
+    late: Late,
     capture: CaptureState,
     backlog: VecDeque<Pending>,
     /// Monotonic time of the last failed write of an outage.
@@ -681,6 +785,7 @@ pub fn launch(spec: Spec) -> (Runner, Handle) {
         clock,
         stale_after,
         watch: StaleWatch::new(stale_after),
+        late: Late::default(),
         capture: capture.map_or(CaptureState::Off, CaptureState::On),
         backlog: VecDeque::new(),
         failed_at: None,
@@ -809,6 +914,13 @@ impl Runner {
             let reason = format!("no quotes for {} ms", self.cfg.stale_ms);
             self.input(msg.at, InputKind::Stale { instrument, reason }).await;
         }
+        // Before any print or book that follows the change.
+        for (instrument, status) in self.status_changes() {
+            self.input(msg.at, InputKind::Status { instrument, status }).await;
+        }
+        if msg.event.as_ref().is_some_and(|event| self.too_late(event)) {
+            return;
+        }
         let kind = if let Some(event) = msg.event {
             self.watch.observe(&event, msg.mono);
             self.funding.observe(&event);
@@ -819,6 +931,25 @@ impl Runner {
             InputKind::Tick
         };
         self.input(msg.at, kind).await;
+    }
+
+    /// Quotes and prints older than `stale_ms` at their arrival are dropped as if
+    /// they had not come; without any in time the instrument goes stale. The
+    /// time of arrival is the one of the event, not the message's: after a step
+    /// back of the wall clock that one runs ahead for a while ([`Stamps`]).
+    fn too_late(&mut self, event: &MdEvent) -> bool {
+        let received = event.ts_local + self.health.offset(&event.instrument.venue);
+        let Some((behind, first)) = self.late.check(event, received, self.stale_after) else { return false };
+        if first {
+            let (ms, id) = (behind.num_milliseconds(), &event.instrument);
+            let why = if ms > 0 {
+                format!("{id}: market data comes {ms} ms late and is not used")
+            } else {
+                format!("{id}: market data is {} ms ahead of our clock, whose offset must be wrong; it is not used", -ms)
+            };
+            self.desk.late(&self.cfg.id, self.status.generation, &why);
+        }
+        true
     }
 
     /// Writes trouble to the event log, one line per episode, and funding that
@@ -847,6 +978,16 @@ impl Runner {
             let detail = json!({ "instrument": missed.instrument.to_string(), "settled_at": missed.at, "qty": missed.qty });
             self.queue(Write::Event { at, kind: "funding_unknown".into(), detail });
         }
+    }
+
+    /// Instruments whose status at the venue is not the one the core knows.
+    fn status_changes(&self) -> Vec<(InstrumentId, InstrumentStatus)> {
+        let exec = self.core.account().exec();
+        let changed = |id: &InstrumentId| {
+            let now = if let Some(Trouble::NotTrading(s)) = self.health.trouble(id) { s } else { InstrumentStatus::Trading };
+            (exec.instrument(id)?.status != now).then(|| (id.clone(), now))
+        };
+        self.cfg.instruments.iter().filter_map(changed).collect()
     }
 
     /// Forgets the queue and distrusts every instrument until its next book.
@@ -893,14 +1034,12 @@ impl Runner {
             if out.intents.is_empty() {
                 break;
             }
+            let (passed, refused) = self.screen(out.intents);
             let stored;
-            (stored, rejects) = match self.screen(&out.intents) {
-                Ok(()) => self.write_ahead(&out.intents).await,
-                // Not written yet: no row to close.
-                Err(reason) => (Err(reason), false),
-            };
-            self.capture(&Frame::Storage(stored.clone().err()));
-            step = self.core.resume(stored);
+            (stored, rejects) = if passed.is_empty() { (Ok(()), false) } else { self.write_ahead(&passed).await };
+            let error = stored.clone().err();
+            self.capture(&if refused.is_empty() { Frame::Storage(error) } else { Frame::Screened { refused: refused.clone(), error } });
+            step = self.core.resume_screened(&refused, stored);
         }
         let account = self.core.account();
         if self.risk_day.as_ref() != Some(account.risk_day()) {
@@ -945,7 +1084,7 @@ impl Runner {
         }
         for r in &out.refused {
             let has_row = match r.code.as_str() {
-                "warmup" | "stopped" => false,
+                "warmup" | "stopped" | KILLED | HALTED | CLOCK | HOST_GROSS => false,
                 "storage" => rejects,
                 _ => true,
             };
@@ -956,12 +1095,39 @@ impl Runner {
         }
     }
 
-    /// Kill switch, health of the venues and limits over all instances.
-    fn screen(&self, orders: &[OrderRequest]) -> Result<(), String> {
+    /// Kill switch, health of the venues and limits over all instances, order by
+    /// order: what may be stored, and why the others may not.
+    fn screen(&self, orders: Vec<OrderRequest>) -> (Vec<OrderRequest>, Denials) {
+        let (mut passed, mut refused) = (Vec::with_capacity(orders.len()), Denials::new());
+        for order in orders {
+            if let Some((code, reason)) = self.denial(&order, &passed) {
+                refused.insert(order.client_id, Denial { code: code.into(), reason });
+            } else {
+                passed.push(order);
+            }
+        }
+        (passed, refused)
+    }
+
+    /// Code and reason if `order` must not follow the orders of its step that
+    /// `passed`.
+    fn denial(&self, order: &OrderRequest, passed: &[OrderRequest]) -> Option<(&'static str, String)> {
         let account = self.core.account();
-        self.enforcer.screen(orders, account, &self.desk)?;
-        self.health.screen(orders, account)?;
-        self.portfolio.admit(account, orders)
+        let one = std::slice::from_ref(order);
+        if let Err(reason) = self.enforcer.screen(one, account, &self.desk) {
+            return Some((KILLED, reason));
+        }
+        if let Err(reason) = self.health.screen(one, account) {
+            let halted = matches!(self.health.trouble(&order.instrument), Some(Trouble::NotTrading(_)));
+            return Some((if halted { HALTED } else { CLOCK }, reason));
+        }
+        // The exposure of a step is that of its orders together. What reduces
+        // passes whatever the others do; the gate looks at their sum again.
+        if account.reduces(order) {
+            return None;
+        }
+        let together: Vec<OrderRequest> = passed.iter().chain(one).cloned().collect();
+        self.portfolio.admit(account, &together).err().map(|reason| (HOST_GROSS, reason))
     }
 
     /// Stores the orders of a step. The flag says whether rows may exist
@@ -1100,6 +1266,7 @@ impl Runner {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::sync::atomic::AtomicU64;
     use std::sync::Mutex;
     use std::time::Duration as StdDuration;
 
@@ -1150,6 +1317,29 @@ pub(super) mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn stamps_never_go_back_nor_stop_nor_run_away() {
+        let mut stamps = Stamps::default();
+        let ms = Duration::milliseconds;
+        assert_eq!(stamps.next(t(5_000), t(0)), (t(5_000), ms(0)));
+        assert_eq!(stamps.next(t(5_100), t(100)), (t(5_100), ms(0)));
+        // 2 s back: half speed until the wall clock is there again, 4 s later.
+        assert_eq!(stamps.next(t(3_200), t(200)), (t(5_150), ms(-2_000)));
+        let mut last = t(5_150);
+        for passed in (300..=4_000).step_by(100) {
+            let raw = t(3_000 + passed);
+            let (at, step) = stamps.next(raw, t(passed));
+            assert!(at > last && at >= raw && at <= t(5_100 + passed / 2), "{passed}: {at}");
+            assert_eq!(step, ms(0), "told once");
+            last = at;
+        }
+        assert_eq!(stamps.next(t(7_300), t(4_300)), (t(7_300), ms(0)), "reached");
+        // Forward at once; a second step back on the way is no trouble either.
+        assert_eq!(stamps.next(t(17_400), t(4_400)), (t(17_400), ms(10_000)));
+        assert_eq!(stamps.next(t(7_500), t(4_500)), (t(17_450), ms(-10_000)));
+        assert_eq!(stamps.next(t(2_600), t(4_600)), (t(17_500), ms(-5_000)));
     }
 
     /// Database double: what it stored, in order.
@@ -1576,6 +1766,66 @@ pub(super) mod tests {
         assert_eq!(rig.stop().await.0.stale_events, 1);
     }
 
+    /// `input` as a socket delivers it that is `ms` behind the venue.
+    fn behind(ms: i64, mut input: Input) -> Input {
+        let InputKind::Market(event) = &mut input.kind else { panic!("market data") };
+        event.ts_exchange -= Duration::milliseconds(ms);
+        input
+    }
+
+    /// Counts the books it is shown.
+    fn counts_books() -> (Arc<AtomicU64>, Scripted) {
+        let seen = Arc::new(AtomicU64::new(0));
+        let books = Arc::clone(&seen);
+        (seen, Scripted::new(move |ev, _: &mut Ctx<'_>| {
+            books.fetch_add(u64::from(is_book(ev)), Ordering::SeqCst);
+        }))
+    }
+
+    /// 2026-12-14: for hours the books came 34 s late, at the usual rate.
+    #[tokio::test(start_paused = true)]
+    async fn books_that_come_too_late_are_not_shown_and_count_as_a_hole() {
+        let (seen, strategy) = counts_books();
+        let (portfolio, desk) = free();
+        let core = testkit::core(Box::new(strategy), 50);
+        let rig = start(testkit::cfg(50), core, 64, None, Fake::default(), (portfolio, desk.clone()));
+        rig.feed(quotes(1)).await;
+        for ms in (200..=6_000).step_by(200) {
+            tokio::time::sleep(StdDuration::from_millis(200)).await;
+            rig.feed(behind(34_000, quotes(ms))).await;
+        }
+        assert_eq!(seen.load(Ordering::SeqCst), 1, "only the one in time");
+        tokio::time::sleep(StdDuration::from_millis(200)).await;
+        rig.feed(behind(400, quotes(6_200))).await;
+        assert_eq!(seen.load(Ordering::SeqCst), 2, "back in time");
+        rig.feed(behind(-34_000, quotes(6_201))).await;
+        assert_eq!(seen.load(Ordering::SeqCst), 2, "from the future: our clock is wrong");
+        assert_eq!(rig.stop().await.0.stale_events, 1);
+        let alarms = desk.raised();
+        // The clock of the fake venue is 7 ms ahead of ours.
+        assert!(alarms.len() == 1 && alarms[0].reason.contains("34007 ms late"), "told once: {alarms:?}");
+    }
+
+    /// The spot feeds know no venue time of a book, but that of the prints on
+    /// the same socket.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_print_makes_the_books_of_its_instrument_late() {
+        let (seen, strategy) = counts_books();
+        let rig = rig(strategy, 64);
+        let print = |ms| testkit::trade(ms, dec!(100), dec!(1), Side::Buy);
+        rig.feed(quotes(1)).await;
+        rig.feed(behind(34_000, print(100))).await;
+        rig.feed(quotes(101)).await;
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        rig.feed(print(200)).await;
+        rig.feed(quotes(201)).await;
+        assert_eq!(seen.load(Ordering::SeqCst), 2, "the socket has caught up");
+        rig.feed(behind(34_000, print(300))).await;
+        rig.feed(quotes(5_301)).await;
+        assert_eq!(seen.load(Ordering::SeqCst), 3, "an old sign of it counts no longer than a quote does");
+        rig.stop().await;
+    }
+
     /// Rests an order on the first book, cancels it on the third and sends
     /// another one then.
     fn rests_then_cancels() -> Scripted {
@@ -1592,6 +1842,32 @@ pub(super) mod tests {
                 }
             }
         })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_host_limit_turns_down_single_orders_of_a_step() {
+        // About 100 USD each at most; 160 are allowed.
+        let sizes = [dec!(1), dec!(1), dec!(0.5)];
+        let mut sent = false;
+        let strategy = Scripted::new(move |ev, ctx: &mut Ctx<'_>| {
+            if is_book(ev) && !std::mem::replace(&mut sent, true) {
+                for qty in sizes {
+                    ctx.submit(limit(Side::Buy, qty, dec!(99.5)));
+                }
+            }
+        });
+        let seen = strategy.seen();
+        let (_, desk) = free();
+        let portfolio = Portfolio::new(HostLimits { max_gross_usd: dec!(160), daily_loss_pct: dec!(1) });
+        let rig = start(testkit::cfg(50), testkit::core(Box::new(strategy), 50), 64, None, Fake::default(), (portfolio, desk));
+        rig.feed(quotes(1)).await;
+        rig.feed(quotes(100)).await;
+        assert_eq!(rig.db.db().rows, BTreeSet::from(["probe-1-1".to_owned(), "probe-1-3".to_owned()]), "what fits is stored");
+        assert_eq!(rig.db.last_status(), Some(OrderStatus::Open), "and rests");
+        let seen = seen.lock().unwrap();
+        let refused: Vec<_> = seen.iter().filter_map(|e| if let Event::Refused { client_id, code, .. } = e { Some((client_id.as_str(), code.as_str())) } else { None }).collect();
+        assert_eq!(refused, [("probe-1-2", "host_gross")]);
+        assert!(rig.db.rejects().is_empty(), "no row, nothing to close");
     }
 
     #[tokio::test(start_paused = true)]

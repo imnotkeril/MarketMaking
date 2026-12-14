@@ -26,10 +26,10 @@ use shared_core::types::Side;
 
 use super::capture::{self, Frame};
 use super::config::InstanceCfg;
-use super::core::{build_account, Input, InputKind, InstanceCore, RecordKind, State, StepOut};
+use super::core::{build_account, Denials, Input, InputKind, InstanceCore, RecordKind, State, StepOut};
 use super::source_md::{Item, MdRow};
 use super::source_pf::Timed;
-use super::stats::{Report, Stats};
+use super::stats::{Report, Stats, Totals};
 use super::store::{EquityPoint, Markout};
 use crate::platform::strategies::registry;
 
@@ -91,7 +91,8 @@ struct Driver {
 }
 
 impl Driver {
-    fn new(cfg: &InstanceCfg, core: InstanceCore, dir: &Path) -> anyhow::Result<Self> {
+    /// `saved`: what the stats go on from.
+    fn new(cfg: &InstanceCfg, core: InstanceCore, saved: Option<Totals>, dir: &Path) -> anyhow::Result<Self> {
         fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         let create = |name: &str| {
             let path = dir.join(name);
@@ -103,7 +104,7 @@ impl Driver {
         writeln!(equity, "ts,equity,realized,unrealized,fees,funding,equity_retail")?;
         let mut markouts = create("markouts.csv")?;
         writeln!(markouts, "fill_ts,client_id,fill_no,horizon_s,instrument,side,price,qty,mid,markout_bps")?;
-        let stats = Stats::new(cfg, &core, None);
+        let stats = Stats::new(cfg, &core, saved);
         let summary = Summary {
             instance: cfg.id.clone(),
             strategy: cfg.strategy.clone(),
@@ -132,7 +133,7 @@ impl Driver {
     fn step(&mut self, input: Input) -> anyhow::Result<()> {
         let mut waiting = self.begin(input)?;
         while waiting {
-            waiting = self.resume(Ok(()))?;
+            waiting = self.resume(&Denials::new(), Ok(()))?;
         }
         Ok(())
     }
@@ -151,8 +152,8 @@ impl Driver {
         self.absorb(&out)
     }
 
-    fn resume(&mut self, stored: Result<(), String>) -> anyhow::Result<bool> {
-        let out = self.core.resume(stored)?;
+    fn resume(&mut self, refused: &Denials, stored: Result<(), String>) -> anyhow::Result<bool> {
+        let out = self.core.resume_screened(refused, stored)?;
         self.absorb(&out)
     }
 
@@ -228,15 +229,25 @@ impl Driver {
 /// different config. The caller compares [`Summary::digest`] with
 /// [`Summary::live_digest`].
 ///
+/// A run that went on from an earlier one starts from [`capture::Header::start`].
+/// Its fills, orders and refusals in the summary are those of the capture, its
+/// account and [`Summary::stats`] go on from what was before.
+///
 /// # Errors
-/// A damaged capture, a config this build no longer accepts, or a file error.
+/// A damaged capture, one whose strategy was warmed up, a config this build no
+/// longer accepts, a state it does not take, or a file error.
 pub fn replay_capture(path: &Path, expected: Option<&InstanceCfg>, out: &Path) -> anyhow::Result<Summary> {
     let (header, mut frames) = capture::open(path)?;
     let cfg = header.instance;
     ensure!(expected.is_none_or(|e| *e == cfg), "{} was made with a different config of {:?}", path.display(), cfg.id);
-    let account = build_account(&cfg, &header.instruments, header.fees, header.created_at)?;
-    let core = InstanceCore::new(&cfg, account, registry::build(&cfg)?, header.generation, header.created_at)?;
-    let mut driver = Driver::new(&cfg, core, out)?;
+    ensure!(!header.warmed_up, "{}: the strategy saw recorded history before the capture, which does not hold it", path.display());
+    let mut account = build_account(&cfg, &header.instruments, header.fees, header.created_at)?;
+    let mut strategy = registry::build(&cfg)?;
+    if let Some(start) = &header.start {
+        start.apply(&mut account, strategy.as_mut(), header.created_at).map_err(anyhow::Error::msg)?;
+    }
+    let core = InstanceCore::new(&cfg, account, strategy, header.generation, header.created_at)?;
+    let mut driver = Driver::new(&cfg, core, header.start.and_then(|s| s.stats), out)?;
     while let Some(frame) = frames.next_frame()? {
         match frame {
             Frame::Input(input) => {
@@ -245,7 +256,10 @@ pub fn replay_capture(path: &Path, expected: Option<&InstanceCfg>, out: &Path) -
                 driver.begin(input)?;
             }
             Frame::Storage(error) => {
-                driver.resume(error.map_or(Ok(()), Err))?;
+                driver.resume(&Denials::new(), error.map_or(Ok(()), Err))?;
+            }
+            Frame::Screened { refused, error } => {
+                driver.resume(&refused, error.map_or(Ok(()), Err))?;
             }
             Frame::End { digest } => {
                 driver.summary.live_digest = Some(digest);
@@ -356,7 +370,7 @@ impl HistoryHost {
         let account = build_account(cfg, catalog, schedules, start)?;
         let core = InstanceCore::new(cfg, account, registry::build(cfg)?, GENERATION, start)?;
         let mut host = Self {
-            driver: Driver::new(cfg, core, out)?,
+            driver: Driver::new(cfg, core, None, out)?,
             window: *window,
             warming: window.warmup > Duration::zero(),
             next_tick: start + Duration::milliseconds(TICK_MS),
@@ -449,7 +463,10 @@ impl HistoryHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::runtime::testkit::{book, btc, cfg, instrument, schedules, t, trade};
+    use crate::platform::account::Account;
+    use crate::platform::runtime::capture::{Caps, Capture, Header};
+    use crate::platform::runtime::restore::StartState;
+    use crate::platform::runtime::testkit::{book, btc, cfg, drive, input, instrument, schedules, t, trade};
     use rust_decimal_macros::dec;
     use shared_core::market::{Bbo, BookSnapshot};
     use shared_core::types::Regime;
@@ -480,6 +497,90 @@ mod tests {
         w.observe(&event(MdPayload::Book(BookSnapshot { bids: vec![], asks: vec![], sequence: None })), t(0));
         w.observe(&bbo(), t(4_000));
         assert_eq!(w.check(t(5_100)), [btc()]);
+    }
+
+    /// The probe of generation 1, stopped by a crash when its entry of 2 is
+    /// filled by half and the exit not yet at the venue, and what the next
+    /// generation finds of it.
+    fn crashed() -> StartState {
+        let cfg = cfg(50);
+        let mut core = InstanceCore::new(&cfg, account(), registry::build(&cfg).unwrap(), 1, t(0)).unwrap();
+        let mut stats = Stats::new(&cfg, &core, None);
+        drive(&mut core, input(0, InputKind::Start { warmup: false }));
+        drive(&mut core, book(1, dec!(100), dec!(100.1)));
+        drive(&mut core, input(30_000, InputKind::Tick));
+        drive(&mut core, input(30_050, InputKind::Tick));
+        let fill = trade(30_100, dec!(99.9), dec!(1), Side::Sell);
+        stats.before(&fill, &core);
+        let out = drive(&mut core, fill);
+        stats.after(&out, &core);
+        let exec = core.account().exec();
+        let state = StartState {
+            positions: exec.positions(),
+            open_orders: exec.open_orders().into_iter().filter(|o| o.filled_qty > Decimal::ZERO).collect(),
+            marks: BTreeMap::from([(btc().to_string(), dec!(100.05))]),
+            day: None,
+            equity: Some(core.account().equity()),
+            peak_equity: Some(dec!(10_500)),
+            state: Some(core.snapshot().unwrap()),
+            stats: Some(stats.totals().clone()),
+        };
+        assert!(!state.positions[0].qty.is_zero() && !state.open_orders.is_empty(), "{state:?}");
+        state
+    }
+
+    fn account() -> Account {
+        build_account(&cfg(50), &[instrument()], schedules(), t(0)).unwrap()
+    }
+
+    /// Plays the host of generation 2 after [`crashed`] and captures it.
+    fn restarted(path: &Path, state: &StartState) -> (Header, String) {
+        let (cfg, now) = (cfg(50), t(40_000));
+        let (mut account, mut strategy) = (account(), registry::build(&cfg).unwrap());
+        state.apply(&mut account, strategy.as_mut(), now).unwrap();
+        let mut core = InstanceCore::new(&cfg, account, strategy, 2, now).unwrap();
+        let mut header = Header::new(&cfg, 2, now, vec![instrument()], schedules(), "test");
+        header.start = Some(state.clone());
+        let mut cap = Capture::create(path, &header, Caps { max_bytes: u64::MAX, max_time: Duration::days(1) }).unwrap();
+        let rows = (41..120).flat_map(|s| [input(s * 1_000, InputKind::Tick), book(s * 1_000 + 1, dec!(101), dec!(101.1))]);
+        for input in std::iter::once(input(40_000, InputKind::Start { warmup: false })).chain(rows) {
+            cap.push(&Frame::Input(input.clone())).unwrap();
+            let mut out = core.step(input).unwrap();
+            while !out.intents.is_empty() {
+                cap.push(&Frame::Storage(None)).unwrap();
+                out = core.resume(Ok(())).unwrap();
+            }
+        }
+        cap.finish(&core.digest()).unwrap();
+        (header, core.digest())
+    }
+
+    #[test]
+    fn should_replay_a_restored_run_to_the_digest_of_the_live_one() {
+        let dir = std::env::temp_dir().join(format!("mm-replay-{}-restored", std::process::id()));
+        let path = dir.join("live.cap");
+        let state = crashed();
+        let (header, digest) = restarted(&path, &state);
+        assert_eq!(capture::open(&path).unwrap().0, header, "the file holds the whole start state");
+        let s = replay_capture(&path, None, &dir.join("out")).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!((s.digest.as_str(), s.live_digest.as_deref()), (digest.as_str(), Some(digest.as_str())));
+        assert!(s.fills > 0 && s.positions.is_empty(), "it closed what it had found: {s:?}");
+        let before = state.stats.unwrap();
+        assert_eq!(s.stats.fills, before.fills + s.fills, "the stats go on as the live ones do");
+    }
+
+    #[test]
+    fn should_refuse_a_capture_whose_strategy_saw_history_before_it() {
+        let dir = std::env::temp_dir().join(format!("mm-replay-{}-warmed", std::process::id()));
+        let path = dir.join("live.cap");
+        let header = Header { warmed_up: true, ..Header::new(&cfg(0), 1, t(0), vec![instrument()], schedules(), "test") };
+        let cap = Capture::create(&path, &header, Caps { max_bytes: u64::MAX, max_time: Duration::days(1) }).unwrap();
+        cap.finish("0").unwrap();
+        let err = replay_capture(&path, None, &dir.join("out")).unwrap_err().to_string();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(err.contains("history"), "{err}");
     }
 
     /// Summary and decision log of one minute fed by `feed`.

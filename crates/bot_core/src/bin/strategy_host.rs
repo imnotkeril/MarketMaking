@@ -11,9 +11,10 @@
 //!
 //! Anything wrong with the host as a whole ends the process before a
 //! generation is used up. Trouble with one instance only blocks that one; the
-//! API says why.
+//! API says why. A venue that does not answer blocks its own instances until it
+//! does: they are tried again every [`LATE_EVERY`], the others run meanwhile.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +28,7 @@ use bot_core::platform::runtime::core::{build_account, InputKind};
 use bot_core::platform::runtime::health::{missing_history, recorded, run_health, Health};
 use bot_core::platform::runtime::host::{
     admit, blocked, launch, load_instances, run_feed, subscriptions, tick_at, CaptureSection, Handle, HostCfg, HostClock,
-    PgStorage, Planned, Runner, Spec, VenueFeed,
+    PgStorage, Planned, Route, Runner, Spec, VenueFeed,
 };
 use bot_core::platform::runtime::kill::{run_ledger, run_switch, Desk, Halts, Notifier, PgLedger};
 use bot_core::platform::runtime::portfolio::Portfolio;
@@ -36,8 +37,9 @@ use bot_core::platform::runtime::source_pf::{connect_read_only, PfSource};
 use bot_core::platform::runtime::store;
 use bot_core::platform::strategies::registry;
 use chrono::{DateTime, Utc};
-use rust_decimal::Decimal;
 use dashboard_api::strategies::{serve, StApiDeps, StInstanceDto};
+use futures_util::future::join_all;
+use rust_decimal::Decimal;
 use shared_core::fees::FeeSchedule;
 use shared_core::market::{Instrument, MarketData, MdEvent, Stream, Subscription, VenueId};
 use sqlx::{PgConnection, PgPool};
@@ -48,8 +50,12 @@ use tracing::{error, info, warn};
 /// Postgres advisory lock of the one running host ("mm-strat" in ASCII).
 const HOST_LOCK: i64 = 0x6d6d_2d73_7472_6174;
 const ATTEMPTS: u32 = 5;
+/// The instances of the other venues wait for these.
+const VENUE_ATTEMPTS: u32 = 2;
 /// Subscriptions until the clock of a venue could be measured.
 const CLOCK_ATTEMPTS: u32 = 3;
+/// Pause before the instances of a venue that did not answer are tried again.
+const LATE_EVERY: Duration = Duration::from_secs(30);
 /// The recorder writes with a delay: the last minute of history is loaded right
 /// before the start, when the subscriptions are open.
 const WARMUP_TAIL: chrono::Duration = chrono::Duration::minutes(1);
@@ -80,13 +86,17 @@ fn db(e: &sqlx::Error) -> String {
     format!("database: {e}")
 }
 
-/// Runs `call` up to [`ATTEMPTS`] times with growing pauses.
-async fn retry<T, E: std::fmt::Display, F: std::future::Future<Output = Result<T, E>>>(what: &str, call: impl Fn() -> F) -> Result<T, String> {
+/// Runs `call` up to `attempts` times with growing pauses.
+async fn retry<T, E, F>(what: &str, attempts: u32, call: impl Fn() -> F) -> Result<T, String>
+where
+    E: std::fmt::Display,
+    F: std::future::Future<Output = Result<T, E>>,
+{
     let mut attempt = 1;
     loop {
         match call().await {
             Ok(v) => return Ok(v),
-            Err(e) if attempt >= ATTEMPTS => return Err(format!("{what}: {e}")),
+            Err(e) if attempt >= attempts => return Err(format!("{what}: {e}")),
             Err(e) => warn!(what, attempt, error = %e, "failed, trying again"),
         }
         tokio::time::sleep(Duration::from_secs(2 * u64::from(attempt))).await;
@@ -98,14 +108,14 @@ async fn retry<T, E: std::fmt::Display, F: std::future::Future<Output = Result<T
 /// positions of the first. The lock lives as long as the returned connection
 /// (a restart of the database releases it).
 async fn open_db(url: &str) -> Result<(PgPool, PgConnection), String> {
-    let pool = retry("database", || connect(url)).await?;
+    let pool = retry("database", ATTEMPTS, || connect(url)).await?;
     let mut lock = pool.acquire().await.map_err(|e| db(&e))?.detach();
     // The container we replace may still be closing.
     for _ in 0..10 {
         let free: bool =
             sqlx::query_scalar("SELECT pg_try_advisory_lock($1)").bind(HOST_LOCK).fetch_one(&mut lock).await.map_err(|e| db(&e))?;
         if free {
-            retry("schema", || store::ensure_schema(&pool)).await?;
+            retry("schema", ATTEMPTS, || store::ensure_schema(&pool)).await?;
             return Ok((pool, lock));
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -113,27 +123,63 @@ async fn open_db(url: &str) -> Result<(PgPool, PgConnection), String> {
     Err("another strategy_host is running on this database".into())
 }
 
-/// Connectors of the configured venues and what they offer.
-struct Venues {
-    sources: BTreeMap<VenueId, Arc<dyn MarketData>>,
-    catalog: Vec<Instrument>,
-    streams: BTreeMap<VenueId, Vec<Stream>>,
+/// Connectors of the configured venues.
+type Sources = BTreeMap<VenueId, Arc<dyn MarketData>>;
+
+/// Connects to nothing yet.
+fn build_sources(planned: &[Planned]) -> Result<Sources, String> {
+    let ids: BTreeSet<&VenueId> = planned.iter().flat_map(|p| &p.cfg.instruments).map(|id| &id.venue).collect();
+    let build = |id: &VenueId| Ok((id.clone(), connectors::build(id, ConnectorConfig::default()).map_err(|e| e.to_string())?));
+    ids.into_iter().map(build).collect()
 }
 
-async fn open_venues(planned: &[Planned]) -> Result<Venues, String> {
-    let mut v = Venues { sources: BTreeMap::new(), catalog: Vec::new(), streams: BTreeMap::new() };
-    for venue in planned.iter().flat_map(|p| &p.cfg.instruments).map(|id| &id.venue) {
-        if v.sources.contains_key(venue) {
-            continue;
+/// What the venues offer, as far as they have answered.
+#[derive(Default)]
+struct Venues {
+    catalog: Vec<Instrument>,
+    streams: BTreeMap<VenueId, Vec<Stream>>,
+    /// Why there is nothing of the others.
+    missing: BTreeMap<VenueId, String>,
+}
+
+impl Venues {
+    /// Asks every venue that has not answered yet, all at once. `true`: there
+    /// is something new.
+    async fn load(&mut self, sources: &Sources) -> bool {
+        let open = sources.iter().filter(|(id, _)| !self.streams.contains_key(id)).map(|(id, source)| async move {
+            let what = format!("catalog of {id}");
+            let list = retry(&what, VENUE_ATTEMPTS, || async {
+                match source.instruments().await {
+                    Ok(list) if list.is_empty() => Err("empty".to_owned()),
+                    other => other.map_err(|e| e.to_string()),
+                }
+            });
+            (id, source, list.await)
+        });
+        let answers = join_all(open).await;
+        let mut new = false;
+        for (id, source, list) in answers {
+            match list {
+                Ok(list) => {
+                    info!(venue = %id, instruments = list.len(), "venue catalog loaded");
+                    self.catalog.extend(list);
+                    self.streams.insert(id.clone(), source.supported_streams().to_vec());
+                    self.missing.remove(id);
+                    new = true;
+                }
+                Err(e) => {
+                    warn!(venue = %id, error = e, "venue not there, its instances wait");
+                    self.missing.insert(id.clone(), e);
+                }
+            }
         }
-        let source = connectors::build(venue, ConnectorConfig::default()).map_err(|e| e.to_string())?;
-        let list = retry(&format!("catalog of {venue}"), || source.instruments()).await?;
-        info!(%venue, instruments = list.len(), "venue catalog loaded");
-        v.catalog.extend(list);
-        v.streams.insert(venue.clone(), source.supported_streams().to_vec());
-        v.sources.insert(venue.clone(), source);
+        new
     }
-    Ok(v)
+
+    /// Why an instance has to wait for a venue, if so.
+    fn missing(&self, p: &Planned) -> Option<String> {
+        p.cfg.instruments.iter().find_map(|id| self.missing.get(&id.venue)).cloned()
+    }
 }
 
 /// Subscribes, again if the clock of the venue could not be measured: without
@@ -142,7 +188,7 @@ async fn subscribe(source: &Arc<dyn MarketData>, sub: &Subscription) -> Result<m
     let venue = source.venue();
     let mut attempt = 1;
     loop {
-        let rx = retry(&format!("subscription of {venue}"), || source.subscribe(sub.clone())).await?;
+        let rx = retry(&format!("subscription of {venue}"), VENUE_ATTEMPTS, || source.subscribe(sub.clone())).await?;
         if source.clock_offset_ms().is_some() || attempt == CLOCK_ATTEMPTS {
             return Ok(rx);
         }
@@ -170,10 +216,28 @@ fn open_capture(section: Option<&CaptureSection>, header: &Header) -> Option<Cap
     }
 }
 
+/// What became of one instance.
+enum Outcome {
+    Running(watch::Receiver<Arc<StInstanceDto>>),
+    /// Until somebody does something about it and restarts the host.
+    Blocked(String),
+    /// Until its venue is there.
+    Waiting(String),
+}
+
+/// Instances that start together and the market data they share.
+#[derive(Default)]
+struct Batch {
+    runners: Vec<Runner>,
+    controls: Vec<mpsc::Sender<InputKind>>,
+    routes: Vec<Route>,
+    feeds: Vec<VenueFeed>,
+}
+
 struct Host {
     cfg: HostCfg,
     fees: BTreeMap<String, FeeSchedule>,
-    venues: Venues,
+    sources: Sources,
     pool: PgPool,
     clock: HostClock,
     portfolio: Portfolio,
@@ -191,14 +255,14 @@ impl Host {
     }
 
     /// All but the last minute of the warmup; `None` if the instance wants none.
-    async fn warmup(&self, p: &Planned) -> Result<Option<(Warmup, DateTime<Utc>)>, String> {
+    async fn warmup(&self, venues: &Venues, p: &Planned) -> Result<Option<(Warmup, DateTime<Utc>)>, String> {
         if p.cfg.warmup_mins == 0 {
             return Ok(None);
         }
         let now = self.clock.wall();
         let (from, until) = (now - chrono::Duration::minutes(p.cfg.warmup_mins.into()), now - WARMUP_TAIL);
         info!(instance = %p.cfg.id, minutes = p.cfg.warmup_mins, "warming up from history");
-        let account = build_account(&p.cfg, &self.venues.catalog, self.fees.clone(), from).map_err(|e| e.to_string())?;
+        let account = build_account(&p.cfg, &venues.catalog, self.fees.clone(), from).map_err(|e| e.to_string())?;
         let strategy = registry::build(&p.cfg).map_err(|e| e.to_string())?;
         let mut warmup = Warmup::new(&p.cfg, account, strategy, from)?;
         self.warm(p, &mut warmup, from, until.max(from)).await?;
@@ -206,34 +270,41 @@ impl Host {
     }
 
     /// Why this instance must not start, if so. Registers it in any case.
-    async fn refusal(&self, p: &Planned) -> Result<Option<String>, String> {
+    async fn refusal(&self, venues: &Venues, p: &Planned) -> Result<Option<Outcome>, String> {
         let now = self.clock.wall();
         if let Some(reason) = admit(&self.pool, &p.cfg, now).await.map_err(|e| db(&e))? {
-            return Ok(Some(reason));
+            return Ok(Some(Outcome::Blocked(reason)));
         }
         // The kill file may be newer than what the database says.
         if let Some(reason) = self.desk.reason(&p.cfg.id) {
-            return Ok(Some(reason));
+            return Ok(Some(Outcome::Blocked(reason)));
+        }
+        if let Some(reason) = venues.missing(p) {
+            return Ok(Some(Outcome::Waiting(reason)));
         }
         if p.cfg.warmup_mins > 0 {
             let from = now - chrono::Duration::minutes(p.cfg.warmup_mins.into());
             let rows = recorded(&self.pool, &p.wants, from, now).await.map_err(|e| db(&e))?;
             if let Some(reason) = missing_history(&p.wants, &rows) {
-                return Ok(Some(reason));
+                return Ok(Some(Outcome::Blocked(reason)));
             }
         }
-        Ok(p.refusal(&self.venues.catalog, &self.venues.streams)
-            .or_else(|| build_account(&p.cfg, &self.venues.catalog, self.fees.clone(), now).err().map(|e| e.to_string())))
+        let reason = p
+            .refusal(&venues.catalog, &venues.streams)
+            .or_else(|| build_account(&p.cfg, &venues.catalog, self.fees.clone(), now).err().map(|e| e.to_string()));
+        Ok(reason.map(Outcome::Blocked))
     }
 
     /// `Ok(Err(reason))`: this instance stays stopped, the others do not care.
     async fn start(
         &self,
+        venues: &Venues,
         planned: &Planned,
         warmup: Option<(Warmup, DateTime<Utc>)>,
         now: DateTime<Utc>,
     ) -> Result<Result<(Runner, Handle), String>, String> {
         let cfg = &planned.cfg;
+        let warmed_up = warmup.is_some();
         let strategy = if let Some((mut warmup, from)) = warmup {
             if let Err(e) = self.warm(planned, &mut warmup, from, now).await {
                 return Ok(Err(e));
@@ -245,19 +316,23 @@ impl Host {
         } else {
             registry::build(cfg).map_err(|e| e.to_string())?
         };
-        let account = build_account(cfg, &self.venues.catalog, self.fees.clone(), now).map_err(|e| e.to_string())?;
-        let Start { core, generation, stats } = match restore::begin(&self.pool, cfg, account, strategy, &self.desk, now).await.map_err(|e| db(&e))? {
+        let account = build_account(cfg, &venues.catalog, self.fees.clone(), now).map_err(|e| e.to_string())?;
+        let Start { core, generation, state } = match restore::begin(&self.pool, cfg, account, strategy, &self.desk, now).await.map_err(|e| db(&e))? {
             Ok(start) => start,
             Err(reason) => return Ok(Err(reason)),
         };
         let git_sha = std::env::var("GIT_SHA").unwrap_or_else(|_| "unknown".into());
-        let header = Header::new(cfg, generation, now, self.venues.catalog.clone(), self.fees.clone(), &git_sha);
+        let header = Header {
+            start: Some(state.clone()),
+            warmed_up,
+            ..Header::new(cfg, generation, now, venues.catalog.clone(), self.fees.clone(), &git_sha)
+        };
         info!(instance = %cfg.id, strategy = %cfg.strategy, generation, "instance starting (PAPER ONLY)");
         Ok(Ok(launch(Spec {
             planned: planned.clone(),
             core,
             generation,
-            stats,
+            stats: state.stats,
             storage: Box::new(PgStorage::new(self.pool.clone(), &cfg.id, generation)),
             capture: open_capture(self.cfg.capture.as_ref(), &header),
             clock: self.clock,
@@ -266,6 +341,73 @@ impl Host {
             desk: self.desk.clone(),
             health: self.health.clone(),
         })))
+    }
+
+    /// Starts what of `planned` can start now; one outcome for each.
+    async fn open(&self, venues: &Venues, planned: &[&Planned]) -> Result<(Batch, Vec<Outcome>), String> {
+        let mut held = Vec::new();
+        for p in planned {
+            held.push(self.refusal(venues, p).await?);
+        }
+        // It can take minutes: before the subscriptions, whose queues would overflow.
+        let mut warmups = Vec::new();
+        for (p, held) in planned.iter().zip(&mut held) {
+            let warmed = if held.is_none() { self.warmup(venues, p).await } else { Ok(None) };
+            warmups.push(warmed.unwrap_or_else(|e| {
+                *held = Some(Outcome::Blocked(e));
+                None
+            }));
+        }
+        // Market data first: a venue that is down must not use up generations.
+        let mut batch = Batch::default();
+        let wants = planned.iter().zip(&held).filter(|(_, h)| h.is_none()).map(|(p, _)| &p.wants);
+        let subscribed = subscriptions(wants).into_iter().map(|(venue, sub)| async move {
+            let source = self.sources.get(&venue).ok_or_else(|| format!("no connector for {venue}"));
+            let feed = match source {
+                Ok(source) => subscribe(source, &sub).await.map(|rx| VenueFeed { source: Arc::clone(source), rx }),
+                Err(e) => Err(e),
+            };
+            (venue, feed)
+        });
+        for (venue, feed) in join_all(subscribed).await {
+            match feed {
+                Ok(feed) => batch.feeds.push(feed),
+                Err(e) => {
+                    let of = |p: &&Planned| p.cfg.instruments.iter().any(|id| id.venue == venue);
+                    for (_, held) in planned.iter().zip(&mut held).filter(|(p, h)| h.is_none() && of(p)) {
+                        *held = Some(Outcome::Waiting(e.clone()));
+                    }
+                }
+            }
+        }
+        let mut outcomes = Vec::new();
+        for ((p, held), warmup) in planned.iter().zip(held).zip(warmups) {
+            // The clocks were measured by the subscriptions just now.
+            let held = held.or_else(|| self.health.refusal(&p.cfg).map(Outcome::Waiting));
+            let outcome = if let Some(held) = held {
+                held
+            } else {
+                let now = tick_at(&self.clock, batch.feeds.iter().map(|f| f.source.venue()), &self.health);
+                match self.start(venues, p, warmup, now).await? {
+                    Ok((runner, Handle { route, control, status })) => {
+                        batch.runners.push(runner);
+                        batch.routes.push(route);
+                        batch.controls.push(control);
+                        Outcome::Running(status)
+                    }
+                    Err(reason) => Outcome::Blocked(reason),
+                }
+            };
+            if let Outcome::Blocked(reason) | Outcome::Waiting(reason) = &outcome {
+                warn!(instance = %p.cfg.id, reason, "instance not started");
+            }
+            outcomes.push(outcome);
+        }
+        Ok((batch, outcomes))
+    }
+
+    fn blocked(&self, p: &Planned, reason: String) -> Arc<StInstanceDto> {
+        Arc::new(blocked(&p.cfg, reason, self.clock.wall()))
     }
 
     fn api(&self, jwt_secret: String, control_pin: String, instances: Vec<watch::Receiver<Arc<StInstanceDto>>>) -> Arc<StApiDeps> {
@@ -327,72 +469,37 @@ async fn run() -> Result<(), String> {
     let fees = fees::load_dir(Path::new(&cfg.fees_dir)).map_err(|e| e.to_string())?;
     let db_url = env("DATABASE_URL")?;
     let (pool, _lock) = open_db(&db_url).await?;
-    let venues = open_venues(&planned).await?;
+    let sources = build_sources(&planned)?;
+    let mut venues = Venues::default();
+    venues.load(&sources).await;
     let desk = open_desk(&cfg, &planned, &pool).await?;
     let portfolio = Portfolio::new(cfg.risk.limits());
-    let health = Health::new(venues.sources.clone(), &venues.catalog, cfg.health.max_clock_offset_ms);
-    let host = Host { cfg, fees, venues, pool, clock: HostClock::new(Utc::now), portfolio, desk, health, db_url };
+    let health = Health::new(sources.clone(), &venues.catalog, cfg.health.max_clock_offset_ms);
+    let host = Arc::new(Host { cfg, fees, sources, pool, clock: HostClock::new(Utc::now), portfolio, desk, health, db_url });
 
-    let mut refusals = Vec::new();
-    for p in &planned {
-        refusals.push(host.refusal(p).await?);
-    }
-    // It can take minutes: before the subscriptions, whose queues would overflow.
-    let mut warmups = Vec::new();
-    for (p, refusal) in planned.iter().zip(&mut refusals) {
-        let warmed = if refusal.is_none() { host.warmup(p).await } else { Ok(None) };
-        warmups.push(warmed.unwrap_or_else(|e| {
-            *refusal = Some(e);
-            None
-        }));
-    }
-    // Market data first: a venue that is down must not use up generations.
-    let mut feeds = Vec::new();
-    let wants = planned.iter().zip(&refusals).filter(|(_, r)| r.is_none()).map(|(p, _)| &p.wants);
-    for (venue, sub) in subscriptions(wants) {
-        let source = Arc::clone(host.venues.sources.get(&venue).ok_or_else(|| format!("no connector for {venue}"))?);
-        let rx = subscribe(&source, &sub).await?;
-        feeds.push(VenueFeed { source, rx });
-    }
-    // Measured by the subscriptions just now.
-    for (p, refusal) in planned.iter().zip(&mut refusals) {
-        if refusal.is_none() {
-            *refusal = host.health.refusal(&p.cfg);
-        }
-    }
-
-    let (mut status, mut routes, mut controls, mut runners) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for ((p, refusal), warmup) in planned.iter().zip(refusals).zip(warmups) {
-        let started = if let Some(reason) = refusal {
-            Err(reason)
-        } else {
-            let now = tick_at(&host.clock, feeds.iter().map(|f| f.source.venue()), &host.health);
-            host.start(p, warmup, now).await?
-        };
-        let (runner, handle) = match started {
-            Ok(started) => started,
-            Err(reason) => {
-                warn!(instance = %p.cfg.id, reason, "instance not started");
-                status.push(watch::channel(Arc::new(blocked(&p.cfg, reason, host.clock.wall()))).1);
-                continue;
+    let (batch, outcomes) = host.open(&venues, &planned.iter().collect::<Vec<_>>()).await?;
+    let (mut status, mut waiting) = (Vec::new(), Vec::new());
+    for (p, outcome) in planned.into_iter().zip(outcomes) {
+        status.push(match outcome {
+            Outcome::Running(status) => status,
+            Outcome::Blocked(reason) => watch::channel(host.blocked(&p, reason)).1,
+            Outcome::Waiting(reason) => {
+                let (tx, rx) = watch::channel(host.blocked(&p, reason));
+                waiting.push(Waiting { planned: p, status: tx });
+                rx
             }
-        };
-        runners.push(runner);
-        routes.push(handle.route);
-        controls.push(handle.control);
-        status.push(handle.status);
+        });
     }
     let api = tokio::spawn(serve(host.api(jwt_secret, control_pin, status)));
-    let mut tasks = JoinSet::new();
-    for runner in runners {
-        tasks.spawn(runner.run());
-    }
-    let feed = tokio::spawn(run_feed(feeds, routes, host.clock, host.health.clone()));
+    let mut fleet = Fleet::default();
+    fleet.add(batch, &host);
+    let (batches, more) = mpsc::channel(1);
     let mut guards = JoinSet::new();
     guards.spawn(run_switch(host.desk.clone(), host.cfg.risk.kill_file.clone()));
     guards.spawn(run_health(host.health.clone()));
     guards.spawn(run_ledger(host.desk.clone(), Box::new(PgLedger(host.pool.clone()))));
-    let result = supervise(tasks, controls, feed, api, &mut guards).await;
+    guards.spawn(run_late(Arc::clone(&host), venues, waiting, batches, LATE_EVERY));
+    let result = supervise(&host, fleet, more, api, &mut guards).await;
     guards.shutdown().await;
     if !tokio::time::timeout(FLUSH_TIMEOUT, host.desk.flush(&mut PgLedger(host.pool.clone()))).await.unwrap_or(false) {
         error!("the last kill states or alarms are not stored");
@@ -400,33 +507,121 @@ async fn run() -> Result<(), String> {
     result
 }
 
+/// An instance whose venue is not there yet.
+struct Waiting {
+    planned: Planned,
+    /// What the API shows of it.
+    status: watch::Sender<Arc<StInstanceDto>>,
+}
+
+/// Tries the waiting instances again until each is started or blocked for
+/// another reason; never returns.
+async fn run_late(
+    host: Arc<Host>,
+    mut venues: Venues,
+    mut waiting: Vec<Waiting>,
+    batches: mpsc::Sender<Batch>,
+    every: Duration,
+) {
+    while !waiting.is_empty() {
+        tokio::time::sleep(every).await;
+        if venues.load(&host.sources).await {
+            // It knows nothing of this venue yet, and would call it delisted.
+            host.health.refresh().await;
+        }
+        let planned: Vec<&Planned> = waiting.iter().map(|w| &w.planned).collect();
+        let (batch, outcomes) = match host.open(&venues, &planned).await {
+            Ok(opened) => opened,
+            Err(error) => {
+                warn!(error, "the waiting instances could not be started");
+                continue;
+            }
+        };
+        let mut still = Vec::new();
+        for (w, outcome) in waiting.into_iter().zip(outcomes) {
+            match outcome {
+                Outcome::Running(status) => {
+                    tokio::spawn(forward(status, w.status));
+                }
+                Outcome::Blocked(reason) => {
+                    w.status.send_replace(host.blocked(&w.planned, reason));
+                }
+                Outcome::Waiting(reason) => {
+                    w.status.send_replace(host.blocked(&w.planned, reason));
+                    still.push(w);
+                }
+            }
+        }
+        waiting = still;
+        if !batch.runners.is_empty() && batches.send(batch).await.is_err() {
+            break;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+/// Shows the status of an instance in the place the API knows.
+async fn forward(mut from: watch::Receiver<Arc<StInstanceDto>>, to: watch::Sender<Arc<StInstanceDto>>) {
+    loop {
+        let status = Arc::clone(&from.borrow_and_update());
+        to.send_replace(status);
+        if from.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Everything that runs.
+#[derive(Default)]
+struct Fleet {
+    tasks: JoinSet<()>,
+    controls: Vec<mpsc::Sender<InputKind>>,
+    feeds: JoinSet<VenueId>,
+}
+
+impl Fleet {
+    fn add(&mut self, batch: Batch, host: &Host) {
+        for runner in batch.runners {
+            self.tasks.spawn(runner.run());
+        }
+        self.controls.extend(batch.controls);
+        self.feeds.spawn(run_feed(batch.feeds, batch.routes, host.clock, host.health.clone()));
+    }
+}
+
 /// Waits for a reason to end, then lets every instance stop cleanly.
 async fn supervise(
-    mut tasks: JoinSet<()>,
-    controls: Vec<mpsc::Sender<InputKind>>,
-    mut feed: tokio::task::JoinHandle<VenueId>,
-    api: tokio::task::JoinHandle<std::io::Result<()>>,
+    host: &Host,
+    mut fleet: Fleet,
+    mut more: mpsc::Receiver<Batch>,
+    mut api: tokio::task::JoinHandle<std::io::Result<()>>,
     guards: &mut JoinSet<()>,
 ) -> Result<(), String> {
-    let result = tokio::select! {
-        () = shutdown_signal() => {
-            info!("stopping");
-            Ok(())
+    let mut shutdown = std::pin::pin!(shutdown_signal());
+    let result = loop {
+        tokio::select! {
+            () = &mut shutdown => {
+                info!("stopping");
+                break Ok(());
+            }
+            Some(venue) = fleet.feeds.join_next() => {
+                break Err(venue.map_or_else(|e| format!("feed: {e}"), |v| format!("{v} closed its market data")));
+            }
+            r = &mut api => break Err(format!("api ended: {r:?}")),
+            // No trading without a kill switch or a look at the venues.
+            Some(r) = guards.join_next() => break Err(format!("a guard task ended: {r:?}")),
+            Some(r) = fleet.tasks.join_next() => break Err(format!("an instance task ended by itself: {r:?}")),
+            Some(batch) = more.recv() => fleet.add(batch, host),
         }
-        venue = &mut feed => Err(venue.map_or_else(|e| format!("feed: {e}"), |v| format!("{v} closed its market data"))),
-        r = api => Err(format!("api ended: {r:?}")),
-        // No trading without a kill switch or a look at the venues.
-        Some(r) = guards.join_next() => Err(format!("a guard task ended: {r:?}")),
-        Some(r) = tasks.join_next() => Err(format!("an instance task ended by itself: {r:?}")),
     };
-    for control in &controls {
+    for control in &fleet.controls {
         // Closed: that instance has ended already.
         let _ = control.send(InputKind::Stop).await;
     }
-    if tokio::time::timeout(STOP_TIMEOUT, async { while tasks.join_next().await.is_some() {} }).await.is_err() {
+    if tokio::time::timeout(STOP_TIMEOUT, async { while fleet.tasks.join_next().await.is_some() {} }).await.is_err() {
         error!("some instances did not stop in time");
     }
-    feed.abort();
+    fleet.feeds.abort_all();
     result
 }
 
@@ -444,4 +639,160 @@ async fn shutdown_signal() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use bot_core::platform::runtime::testkit;
+    use shared_core::types::BotError;
+
+    use super::*;
+
+    /// A venue with one instrument that can be switched off.
+    struct Fake {
+        instrument: Instrument,
+        catalog: AtomicBool,
+        market_data: AtomicBool,
+        /// Keeps the subscriptions open.
+        open: Mutex<Vec<mpsc::Sender<MdEvent>>>,
+    }
+
+    impl Fake {
+        fn new(id: &str, up: bool) -> Arc<Self> {
+            let instrument = Instrument { id: id.parse().unwrap(), ..testkit::instrument() };
+            Arc::new(Self { instrument, catalog: up.into(), market_data: up.into(), open: Mutex::default() })
+        }
+    }
+
+    #[async_trait]
+    impl MarketData for Fake {
+        fn venue(&self) -> &VenueId {
+            &self.instrument.id.venue
+        }
+        fn supported_streams(&self) -> &[Stream] {
+            &Stream::ALL
+        }
+        async fn instruments(&self) -> Result<Vec<Instrument>, BotError> {
+            if self.catalog.load(Ordering::SeqCst) { Ok(vec![self.instrument.clone()]) } else { Err(BotError::ConfigError("maintenance".into())) }
+        }
+        async fn server_time(&self) -> Result<DateTime<Utc>, BotError> {
+            Ok(Utc::now())
+        }
+        fn clock_offset_ms(&self) -> Option<i64> {
+            Some(0)
+        }
+        async fn subscribe(&self, _sub: Subscription) -> Result<mpsc::Receiver<MdEvent>, BotError> {
+            if !self.market_data.load(Ordering::SeqCst) {
+                return Err(BotError::ConfigError("no market data".into()));
+            }
+            let (tx, rx) = mpsc::channel(1);
+            self.open.lock().unwrap().push(tx);
+            Ok(rx)
+        }
+    }
+
+    fn sources(fakes: &[&Arc<Fake>]) -> Sources {
+        fakes.iter().map(|f| (f.venue().clone(), Arc::clone(f) as Arc<dyn MarketData>)).collect()
+    }
+
+    /// The probe on the instrument of `fake`.
+    fn probe(id: &str, fake: &Fake) -> Planned {
+        let mut cfg = testkit::cfg(0);
+        cfg.id = id.into();
+        cfg.instruments = vec![fake.instrument.id.clone()];
+        cfg.fee_tier = [(fake.venue().clone(), "retail".to_owned())].into();
+        cfg.latency = cfg.latency.into_values().map(|l| (fake.venue().clone(), l)).collect();
+        Planned::new(cfg).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn should_go_on_with_the_venues_that_answer_and_ask_the_others_again() {
+        let (good, bad) = (Fake::new("binance_usdm:BTCUSDT:perp", true), Fake::new("bybit_linear:BTCUSDT:perp", false));
+        let sources = sources(&[&good, &bad]);
+        let (a, b) = (probe("a", &good), probe("b", &bad));
+        let mut venues = Venues::default();
+
+        assert!(venues.load(&sources).await);
+        assert_eq!(venues.catalog, std::slice::from_ref(&good.instrument));
+        assert_eq!(venues.missing(&a), None);
+        let reason = venues.missing(&b).expect("waits");
+        assert!(reason.contains("bybit_linear") && reason.contains("maintenance"), "{reason}");
+
+        assert!(!venues.load(&sources).await, "nothing new");
+        bad.catalog.store(true, Ordering::SeqCst);
+        assert!(venues.load(&sources).await);
+        assert_eq!(venues.catalog, [good.instrument.clone(), bad.instrument.clone()], "each once");
+        assert_eq!(venues.missing(&b), None);
+    }
+
+    /// Waits until the API would show `state`.
+    async fn wait(status: &mut watch::Receiver<Arc<StInstanceDto>>, what: &str, ok: impl Fn(&StInstanceDto) -> bool) {
+        let seen = tokio::time::timeout(Duration::from_secs(20), status.wait_for(|s| ok(s))).await.is_ok();
+        assert!(seen, "{what}: {:?}", status.borrow());
+    }
+
+    /// Scratch database only, with the platform's migrations.
+    #[tokio::test]
+    #[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+    async fn postgres_a_dead_venue_stops_only_its_own_instances_until_it_is_back() {
+        let db_url = std::env::var("ST_TEST_DATABASE_URL").expect("ST_TEST_DATABASE_URL");
+        let pool = PgPool::connect(&db_url).await.unwrap();
+        let (good, bad) = (Fake::new("binance_usdm:BTCUSDT:perp", true), Fake::new("bybit_linear:BTCUSDT:perp", false));
+        let unique = Utc::now().timestamp_micros();
+        let planned = [probe(&format!("good-{unique}"), &good), probe(&format!("bad-{unique}"), &bad)];
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let yaml = std::fs::read_to_string(root.join("config/strategies.yaml")).unwrap();
+        // Tests run in the directory of the crate.
+        let cfg = HostCfg::from_yaml(&yaml.replace("config/KILL", "KILL")).unwrap();
+        let desk = Desk::new(planned.iter().map(|p| p.cfg.id.clone()).collect(), Halts::default(), Notifier::default(), Utc::now);
+        let sources = sources(&[&good, &bad]);
+        let mut venues = Venues::default();
+        venues.load(&sources).await;
+        let host = Arc::new(Host {
+            fees: fees::load_dir(&root.join("config/fees")).unwrap(),
+            health: Health::new(sources.clone(), &venues.catalog, cfg.health.max_clock_offset_ms),
+            portfolio: Portfolio::new(cfg.risk.limits()),
+            clock: HostClock::new(Utc::now),
+            cfg,
+            sources,
+            pool,
+            desk,
+            db_url,
+        });
+
+        let (batch, mut outcomes) = host.open(&venues, &[&planned[0], &planned[1]]).await.unwrap();
+        let mut fleet = Fleet::default();
+        fleet.add(batch, &host);
+        let Some(Outcome::Waiting(reason)) = outcomes.pop() else { panic!("the second one waits") };
+        let Some(Outcome::Running(mut first)) = outcomes.pop() else { panic!("the first one runs") };
+        wait(&mut first, "first", |s| s.state == "running").await;
+
+        let [_, waiting] = planned;
+        let (tx, mut second) = watch::channel(host.blocked(&waiting, reason));
+        assert!(second.borrow().reason.as_deref().unwrap().contains("maintenance"), "{:?}", second.borrow());
+        let (batches, mut more) = mpsc::channel(1);
+        let waiting = vec![Waiting { planned: waiting, status: tx }];
+        let late = tokio::spawn(run_late(Arc::clone(&host), venues, waiting, batches, Duration::from_millis(200)));
+        bad.catalog.store(true, Ordering::SeqCst);
+        wait(&mut second, "the catalog alone is not enough", |s| s.reason.as_deref().is_some_and(|r| r.contains("no market data"))).await;
+        assert_eq!((second.borrow().generation, second.borrow().state.as_str()), (0, "blocked"), "no generation used up");
+        bad.market_data.store(true, Ordering::SeqCst);
+        let batch = tokio::time::timeout(Duration::from_secs(20), more.recv()).await.expect("starts").unwrap();
+        fleet.add(batch, &host);
+        wait(&mut second, "second", |s| s.state == "running" && s.generation == 1).await;
+        assert_eq!(first.borrow().generation, 1, "untouched");
+        assert!(!late.is_finished() && fleet.tasks.len() == 2 && fleet.feeds.len() == 2);
+
+        for control in &fleet.controls {
+            control.send(InputKind::Stop).await.unwrap();
+        }
+        while let Some(ended) = fleet.tasks.join_next().await {
+            ended.unwrap();
+        }
+        late.abort();
+    }
 }
