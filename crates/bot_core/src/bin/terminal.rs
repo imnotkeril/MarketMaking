@@ -21,6 +21,7 @@ use bot_core::platform::exec::{FeeBook, PaperConfig, PaperExecution};
 use bot_core::platform::fees;
 use bot_core::platform::terminal::engine::{Engine, EngineCfg, EngineIo};
 use bot_core::platform::terminal::flow::{self, FlowSource, PrintRing};
+use bot_core::platform::terminal::rest_budget::{self, RestBudget};
 use bot_core::platform::terminal::{backfill, klines, store, Account, RiskCfg};
 use chrono::Utc;
 use config::{Config, File};
@@ -75,6 +76,20 @@ impl Default for WatchSection {
     }
 }
 
+/// REST weight of the history requests (S-04b): trades of unrecorded symbols and candles.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestSection {
+    /// Weight a minute out of the 2400 of the host IP.
+    history_weight_per_min: u32,
+}
+
+impl Default for RestSection {
+    fn default() -> Self {
+        Self { history_weight_per_min: rest_budget::DEFAULT_PER_MIN }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TmConfig {
@@ -85,6 +100,8 @@ struct TmConfig {
     latency_ms: i64,
     #[serde(default)]
     watch: WatchSection,
+    #[serde(default)]
+    rest: RestSection,
     #[serde(default)]
     risk: RiskCfg,
     #[serde(default = "default_fees_dir")]
@@ -122,6 +139,10 @@ fn parse<S: config::Source + Send + Sync + 'static>(source: S, path: &str) -> Re
     }
     if cfg.watch.max_symbols == 0 || cfg.watch.new_per_min == 0 {
         return Err("watch.max_symbols and watch.new_per_min must be > 0".into());
+    }
+    let range = rest_budget::MIN_PER_MIN..=rest_budget::MAX_PER_MIN;
+    if !range.contains(&cfg.rest.history_weight_per_min) {
+        return Err(format!("rest.history_weight_per_min must be {} .. {}", range.start(), range.end()));
     }
     Ok(cfg)
 }
@@ -257,9 +278,10 @@ async fn run() -> Result<(), String> {
 
     let ring = PrintRing::new();
     engine.set_prints(ring.clone());
-    let backfill = Some(Arc::new(backfill::Backfill::new()?));
+    let budget = Arc::new(RestBudget::new(cfg.rest.history_weight_per_min));
+    let backfill = Some(Arc::new(backfill::Backfill::new(budget.clone())?));
     let flow = FlowSource { ring, pool: pool_ro, venue: venue.as_str().to_string(), backfill };
-    let deps = api_deps(&cfg, jwt_secret, control_pin, venue, inst_dtos, account_rx, cmd_tx, out_tx, flow)?;
+    let deps = api_deps(&cfg, jwt_secret, control_pin, venue, inst_dtos, account_rx, cmd_tx, out_tx, flow, budget)?;
     tokio::spawn(async move {
         if let Err(e) = serve(deps).await {
             error!(error = %e, "terminal api stopped");
@@ -284,6 +306,7 @@ fn api_deps(
     cmd_tx: mpsc::Sender<TmCommand>,
     out_tx: broadcast::Sender<Arc<Vec<u8>>>,
     flow: FlowSource,
+    budget: Arc<RestBudget>,
 ) -> Result<Arc<TmApiDeps>, String> {
     let api = dashboard_api::ApiConfig {
         host: cfg.api.host.clone(),
@@ -314,7 +337,7 @@ fn api_deps(
         out_tx,
         trade_token_secs: cfg.api.trade_token_hours.saturating_mul(3600),
         pin_failures: Mutex::new(VecDeque::new()),
-        klines: Some(klines::fetcher()?),
+        klines: Some(klines::fetcher(budget)?),
         footprint: Some(footprint),
         profile: Some(profile),
         clusters: Some(clusters),
@@ -364,5 +387,15 @@ account: { id: t, deposit_usdt: '1000', fee_tier: retail }
         assert!(with("watch: { max_symbols: 0 }").unwrap_err().contains("must be > 0"));
         assert!(with("watch: { new_per_min: 0 }").unwrap_err().contains("must be > 0"));
         assert!(with("watch: { max_symbol: 5 }").is_err());
+    }
+
+    #[test]
+    fn should_read_the_history_budget_and_refuse_one_that_starves_the_other_services() {
+        assert_eq!(with("").unwrap().rest.history_weight_per_min, 600);
+        assert_eq!(with("rest: { history_weight_per_min: 900 }").unwrap().rest.history_weight_per_min, 900);
+        for bad in ["59", "1201", "0"] {
+            assert!(with(&format!("rest: {{ history_weight_per_min: {bad} }}")).unwrap_err().contains("60 .. 1200"), "{bad}");
+        }
+        assert!(with("rest: { weight: 5 }").is_err());
     }
 }

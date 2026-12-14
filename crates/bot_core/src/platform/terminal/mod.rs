@@ -9,6 +9,9 @@ pub mod engine;
 pub mod flow;
 pub mod journal;
 pub mod klines;
+#[cfg(test)]
+mod mock_venue;
+pub mod rest_budget;
 pub mod store;
 
 pub use super::account::{self, risk, Account, AccountSnapshot, LockInfo, PositionSnap, RiskCfg, RiskDay, RiskGate, RiskView};

@@ -30,6 +30,11 @@ latency_ms: 50
 #   max_symbols: 20
 #   new_per_min: 10
 
+# REST weight a minute (of the venue's 2400 per host IP) for history requests: trades of unrecorded symbols and candles
+# (S-04b). 60 .. 1200, default 600. Same rule: uncomment only after the terminal image is rebuilt.
+# rest:
+#   history_weight_per_min: 600
+
 # Pre-trade risk gate (docs/platform/BLUEPRINT.md ADR-P5; owner rules, archive.md C8).
 risk:
   daily_loss_pct: "0.05"

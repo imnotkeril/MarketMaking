@@ -19,7 +19,7 @@ use crate::platform::indicators::cvd;
 use crate::platform::indicators::footprint::{BarSpec, Footprint, FootprintBar, FootprintCfg};
 use crate::platform::indicators::profile::Profile;
 use crate::platform::indicators::{Indicator, Print};
-use crate::platform::terminal::backfill::Backfill;
+use crate::platform::terminal::backfill::{Backfill, BackfillError};
 
 /// Live prints kept per symbol.
 const RING_KEEP_MS: i64 = 6 * 3_600_000;
@@ -174,7 +174,8 @@ impl FlowSource {
     }
 
     /// Recorded prints up to the ring's first live print, then the ring. A
-    /// symbol with no recorded trades there gets the venue's REST history.
+    /// symbol with no recorded trades there gets the venue's REST history; the
+    /// source ends in `(partial)` while trades of that history are missing.
     ///
     /// # Errors
     /// On a database error.
@@ -186,14 +187,23 @@ impl FlowSource {
             _ => Vec::new(),
         };
         let mut hist = "recorded";
+        let mut partial = false;
         if out.is_empty() && db_to - from >= BACKFILL_MIN_MS {
             if let Some(bf) = &self.backfill {
-                match bf.prints(symbol, from, db_to).await {
-                    Ok(v) => {
-                        out = v;
+                match bf.prints(symbol, from, db_to, first.is_some_and(|f| f <= to)).await {
+                    Ok(h) => {
+                        out = h.prints;
+                        partial = !h.complete;
                         hist = "rest";
                     }
-                    Err(e) => tracing::warn!(symbol, error = %e, "footprint backfill failed"),
+                    Err(e) => {
+                        partial = true;
+                        match e {
+                            // the budget logs the start of a pause, once
+                            BackfillError::Held(_) => tracing::debug!(symbol, error = %e, "footprint backfill on hold"),
+                            BackfillError::Venue(_) => tracing::warn!(symbol, error = %e, "footprint backfill failed"),
+                        }
+                    }
                 }
             }
         }
@@ -206,7 +216,7 @@ impl FlowSource {
             (true, true) => "none",
         };
         out.extend(live);
-        Ok((out, source.to_string()))
+        Ok((out, if partial { format!("{source} (partial)") } else { source.to_string() }))
     }
 }
 
@@ -539,5 +549,27 @@ mod tests {
         assert_eq!((b.d, b.cvd, fp.bars[1].cvd), (-1.0, -1.0, 3.0));
         let pf = profile_dto(&q("1m", 10), &pr, "live".into()).unwrap();
         assert_eq!((pf.v, pf.d, pf.poc), (7.0, 3.0, 101.0));
+    }
+
+    #[tokio::test]
+    async fn should_say_when_the_rest_history_is_partial() {
+        use crate::platform::terminal::mock_venue::MockVenue;
+
+        let v = MockVenue::start(1_000_000, 10).await;
+        let ring = PrintRing::new();
+        let src = FlowSource {
+            ring: ring.clone(),
+            pool: None,
+            venue: "binance_usdm".into(),
+            backfill: Some(Arc::new(Backfill::at(&v.base, Arc::default()).unwrap())),
+        };
+        let (from, now) = (v.now() - 100_000, v.now());
+        assert_eq!(src.prints("AUSDT", from, now).await.unwrap().1, "rest");
+        ring.push("AUSDT", p(now, "1", "1", true));
+        let (prints, source) = src.prints("AUSDT", from, now + 1).await.unwrap();
+        assert_eq!((prints.len(), source.as_str()), (10_001, "rest+live"));
+        assert_eq!(src.prints("AUSDT", now - 10_000_000, now).await.unwrap().1, "rest (partial)", "over the budget");
+        v.refuse_after(0, 429, Some("60"));
+        assert_eq!(src.prints("BUSDT", from, now).await.unwrap(), (Vec::new(), "none (partial)".to_string()));
     }
 }
