@@ -26,6 +26,8 @@ use crate::platform::terminal::{store as terminal_store, RiskDay};
 
 /// Same file the sqlx migrator embeds for `mm_bot` (idempotent, see its header).
 const SCHEMA: &str = include_str!("../../../../../migrations/20260101000023_strategies.up.sql");
+/// Index of the order history, same rules.
+const ORDERS_BY_TIME: &str = include_str!("../../../../../migrations/20260101000024_orders_by_time.up.sql");
 
 /// Applies the `tm_*` schema the runtime reuses, then the `st_*` one.
 ///
@@ -33,7 +35,8 @@ const SCHEMA: &str = include_str!("../../../../../migrations/20260101000023_stra
 /// On any SQL error.
 pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     terminal_store::ensure_schema(pool).await?;
-    sqlx::raw_sql(SCHEMA).execute(pool).await.map(|_| ())
+    sqlx::raw_sql(SCHEMA).execute(pool).await?;
+    sqlx::raw_sql(ORDERS_BY_TIME).execute(pool).await.map(|_| ())
 }
 
 /// The `tm_*` account of an instance (same as `core::build_account`).
