@@ -7,7 +7,8 @@
  * k x traded per minute, or manual sizes) are colored big / huge with their
  * resting age and touch count; iceberg suspects (`tm_iceberg`, last 2 min)
  * get an ICE mark at their price. The volume column is the session
- * volume-at-price histogram (6 h profile + live prints, buy / sell split).
+ * volume-at-price histogram (6 h profile + live prints, buy / sell split); a
+ * label says when the older part of that profile is still loading (S-04c).
  *
  * Sizes come from the deep local book (`tm_depth`, F2-06: server-side rows at
  * the step, with the resting age of each row) when it is synced at the current
@@ -77,6 +78,7 @@ function fmtAge(sec: number): string {
 }
 
 export function Ladder() {
+  const loading = useTmStore((s) => s.vap?.symbol === s.symbol && s.vap.history === "loading");
   const wrap = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const view = useRef<View>({ center: null, symbol: "", step: 0 });
@@ -388,6 +390,14 @@ export function Ladder() {
   return (
     <div ref={wrap} className="relative h-full w-full overflow-hidden select-none" aria-label="DOM ladder">
       <canvas ref={canvas} className="absolute inset-0 cursor-crosshair" />
+      {loading && (
+        <span
+          role="status"
+          className="pointer-events-none absolute right-0 top-0 bg-bg-elevated px-1 text-[10px] font-mono text-warn"
+        >
+          vol loading...
+        </span>
+      )}
     </div>
   );
 }
