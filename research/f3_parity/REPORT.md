@@ -134,7 +134,10 @@ comparison is not affected:
 
 **Live it is different, and this report does not cover it.** In the two hours before 2026-12-14 12:43Z `strategy-host` (all instances)
 logged 5,242 pauses for Binance, 1,892 for Coinbase and 2,507 for Kraken. The old `bot` (ETH) logged 0 / 117 / 189, `bot-btc` none.
-The feed code is the same; the cause is not known. It has to be found before F3-V03, or live parity will compare different quoting time.
+Cause, found by F3-33 (f): a VPN on the machine from 08:56Z to 13:01Z. Sockets opened in that window got their books a median 34 s late
+and in bursts. The recorder's sockets were older and did not go through it, so the recorded books are not affected. Counted here
+afterwards: from 13:02Z to 13:25Z `strategy-host` logged 1 pause for Binance, 32 for Coinbase and 42 for Kraken; `bot` 0 / 28 / 3.
+Live fills of `strategy-host` between 09:26Z and 13:02Z of that day must not be used for parity (F3-V03).
 
 ### Limits
 
