@@ -201,5 +201,15 @@ leverage cap, a diagnostic build only), and `replay` as it is.
 - The net cap over the venues (`check_net`) still rejects inside the plug-in and then backs off, as the `bot` does.
 - A side left out is not logged. Whoever looks at the dashboard sees a missing quote without a reason (F3-22).
 - A fast market near the cap drops a side for one cycle: the replaced order still counts until its cancel has arrived.
-- **`mm_parity` (F3-16) compares the plug-in with the old engine command by command and now finds this difference: 4 of its 9 tests fail.**
-  With `nocap.patch` all 9 pass, so nothing else differs. It needs a way to compare without the cap.
+
+### `mm_parity` compares without the cut
+
+`mm_parity` (F3-16) compares the plug-in with the old engine command by command and saw the cut as a difference: 4 of its 9 tests failed.
+The `bot` has no cap per venue, so there is nothing to compare. The parameter `venue_room` (default `true`) switches the cut off, only
+`mm_parity` sets it to `false`, and its `summary.json` says so in the line `venue_room`. The risk gate does not know the parameter: without
+the cut it refuses what is above a cap, as before F3-34.
+
+- All 9 tests of `mm_parity` pass. A test pins the default and that `mm-eth` and `mm-btc` do not set the parameter.
+- The default behaves as before the parameter: ETH d23a, warmup 15 min, `replay` at ec6550f against ba1a4c6 has the same digest
+  (`961b82eceb7cdcbd`), and fills, equity, markouts and orders are equal byte for byte. The table above needs no new runs.
+- Not run again: `mm_parity` on the golden windows (`decision.sh`).
