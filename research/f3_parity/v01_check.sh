@@ -12,7 +12,7 @@
 #              UPDATEs tm_orders, so a row that was missing at that moment would also still be `pending`
 # and once: `platform`, `bot`, `bot-btc` still run since before the first start of the host.
 # The digest depends on the code: captures are replayed by the image that made them (MM_REPLAY_IMAGE, default: the image
-# of the running strategy-host container).
+# of the running strategy-host container). A capture whose header names another commit than the image is not replayed.
 set -euo pipefail
 
 HOUR_GEN="${HOUR_GEN:-1}"
@@ -20,6 +20,9 @@ STOP_GEN="${STOP_GEN:-2}"
 MIN_MINS="${MIN_MINS:-60}"
 project="${COMPOSE_PROJECT_NAME:-marketmaking}"
 image="${MM_REPLAY_IMAGE:-$(docker inspect -f '{{.Image}}' "$project-strategy-host-1")}"
+# As the host writes it: without the variable the commit is `unknown`.
+commit="$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$image" | sed -n 's/^GIT_SHA=//p')"
+commit="${commit:-unknown}"
 # Start times before the first deploy of strategy-host (F3-06, 2026-12-12 22:23:01Z).
 started="platform 2026-12-12T21:36:43.276963049Z
 bot 2026-12-12T21:36:43.051348923Z
@@ -60,8 +63,15 @@ field() { # <summary file> <key>: a top-level text or number
 replay() { # <instance> <generation>: $tmp/<instance>-g<generation>.{json,fills}
   local name="$1-g$2"
   MSYS_NO_PATHCONV=1 docker run --rm --network none -v "${project}_strategy_captures:/captures:ro" "$image" bash -c '
+    # msgpack: the key, the length of the text, the text.
+    export LC_ALL=C
+    if [ "${#2}" -lt 32 ]; then len="$(printf "\\\\x%x" $((160 + ${#2})))"; else len="$(printf "\\\\xd9\\\\x%x" "${#2}")"; fi
+    if ! head -c 1048576 "/captures/$1.mmcap" | grep -aqF "$(printf "git_sha$len%s" "$2")"; then
+      echo "not made by the build $2 of this image: set MM_REPLAY_IMAGE to the one that made it" >&2
+      exit 3
+    fi
     replay --capture "/captures/$1.mmcap" --out /tmp/out >&2; code=$?
-    cat /tmp/out/fills.csv; exit $code' x "$name" >"$tmp/$name.csv" 2>"$tmp/$name.json"
+    cat /tmp/out/fills.csv; exit $code' x "$name" "$commit" >"$tmp/$name.csv" 2>"$tmp/$name.json"
 }
 
 check_generation() { # <generation>
@@ -148,7 +158,7 @@ check_start_times() {
   done <<<"$started"
 }
 
-echo "image $image, commit $(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$image" | sed -n 's/^GIT_SHA=//p')"
+echo "image $image, commit $commit"
 check_generation "$HOUR_GEN"
 [ "$STOP_GEN" = "$HOUR_GEN" ] || check_generation "$STOP_GEN"
 check_aa
