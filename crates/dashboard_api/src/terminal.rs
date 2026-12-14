@@ -15,7 +15,8 @@
 //! - `GET /api/tm/footprint?symbol=&bar=1m|t500|r20&step=0&minutes=60&reset=day`: footprint bars + CVD (F2-08)
 //! - `GET /api/tm/profile?symbol=&step=0&minutes=60` or `&from=&to=` (ms): volume profile (F2-08)
 //! - `GET /api/tm/clusters?symbol=&bar=1m|5m|15m|1h&days=1..7&metric=volume|delta&top=1|5|10|20&dir=any|up|down&from_h=0&to_h=24` (F2-11)
-//! - `POST /api/tm/watch {symbol, step?, density?: {mode, big, huge, ice_mult?, ice_min?}}`: stream this symbol + its deep book at `step` ticks (idle ones drop after 5 min)
+//! - `POST /api/tm/watch {symbol, step?, density?: {mode, big, huge, ice_mult?, ice_min?}}`: stream this symbol + its deep book at `step` ticks (idle ones drop after 5 min);
+//!   429 `{ok: false, reason}` above the `watch` limits of `config/terminal.yaml` (S-04)
 //! - `POST /api/tm/unlock {pin}`
 //! - `POST /api/tm/order {trade_token, client_id, symbol, side, qty, kind, price?, trigger?, tif?, reduce_only?}`
 //! - `POST /api/tm/reverse {trade_token, symbol, client_id}`
@@ -60,6 +61,15 @@ const MAX_PIN_FAILURES: usize = 5;
 /// Reply channel of a command.
 pub type Reply<T> = oneshot::Sender<T>;
 
+/// Why a symbol is not streamed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchError {
+    /// Too many watched symbols, or too many new ones a minute (429).
+    Limit(String),
+    /// Unknown symbol or a connector failure (400).
+    Other(String),
+}
+
 /// A command for the engine task (`bot_core` binary `terminal`).
 #[derive(Debug)]
 pub enum TmCommand {
@@ -68,7 +78,7 @@ pub enum TmCommand {
     CancelAll { symbol: Option<String>, reply: Reply<TmOrderResultDto> },
     Close { symbol: String, client_id: String, reply: Reply<TmOrderResultDto> },
     Reverse { symbol: String, client_id: String, reply: Reply<TmOrderResultDto> },
-    Watch { symbol: String, step: Option<u32>, density: Option<DensityParams>, reply: Reply<Result<(), String>> },
+    Watch { symbol: String, step: Option<u32>, density: Option<DensityParams>, reply: Reply<Result<(), WatchError>> },
     Orders { limit: i64, reply: Reply<Vec<TmOrderDto>> },
     Fills { hours: i64, reply: Reply<Vec<TmFillDto>> },
     /// Closed round trips of the UTC day (F2-14).
@@ -621,7 +631,13 @@ async fn watch_symbol(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Js
     }
     match ask(&deps, |reply| TmCommand::Watch { symbol: b.symbol.to_ascii_uppercase(), step: b.step, density: b.density, reply }).await {
         Ok(Ok(())) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "reason": e }))).into_response(),
+        Ok(Err(e)) => {
+            let (status, reason) = match e {
+                WatchError::Limit(r) => (StatusCode::TOO_MANY_REQUESTS, r),
+                WatchError::Other(r) => (StatusCode::BAD_REQUEST, r),
+            };
+            (status, Json(serde_json::json!({ "ok": false, "reason": reason }))).into_response()
+        }
         Err(s) => s.into_response(),
     }
 }
@@ -876,8 +892,12 @@ mod tests {
                     TmCommand::Cancel { reply, .. } | TmCommand::CancelAll { reply, .. } | TmCommand::Close { reply, .. } | TmCommand::Reverse { reply, .. } => {
                         let _ = reply.send(TmOrderResultDto { ok: true, ..TmOrderResultDto::default() });
                     }
-                    TmCommand::Watch { reply, .. } => {
-                        let _ = reply.send(Ok(()));
+                    TmCommand::Watch { symbol, reply, .. } => {
+                        let _ = reply.send(match symbol.as_str() {
+                            "FULLUSDT" => Err(WatchError::Limit("20 symbols are watched".into())),
+                            "NOPEUSDT" => Err(WatchError::Other("unknown symbol NOPEUSDT".into())),
+                            _ => Ok(()),
+                        });
                     }
                     TmCommand::Orders { reply, .. } => {
                         let _ = reply.send(Vec::new());
@@ -992,6 +1012,19 @@ mod tests {
         let (s, v) = call(&d, req(Method::GET, "/api/health", None, None)).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["paper_only"], true);
+    }
+
+    #[tokio::test]
+    async fn a_refused_watch_answers_4xx_with_the_reason() {
+        let d = deps();
+        let watch = |symbol: &str, jwt: Option<&str>| req(Method::POST, "/api/tm/watch", jwt, Some(serde_json::json!({ "symbol": symbol })));
+        let j = jwt();
+        assert_eq!(call(&d, watch("BTCUSDT", None)).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&d, watch("btcusdt", Some(&j))).await, (StatusCode::OK, serde_json::json!({ "ok": true })));
+        let (s, v) = call(&d, watch("FULLUSDT", Some(&j))).await;
+        assert_eq!((s, v), (StatusCode::TOO_MANY_REQUESTS, serde_json::json!({ "ok": false, "reason": "20 symbols are watched" })));
+        let (s, v) = call(&d, watch("NOPEUSDT", Some(&j))).await;
+        assert_eq!((s, v), (StatusCode::BAD_REQUEST, serde_json::json!({ "ok": false, "reason": "unknown symbol NOPEUSDT" })));
     }
 
     #[tokio::test]
