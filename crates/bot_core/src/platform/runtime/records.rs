@@ -83,7 +83,7 @@ fn json(row: &PgRow, column: &str) -> Result<Value, sqlx::Error> {
 }
 
 /// Text form of a unit enum, as in the database.
-fn name<T: Serialize>(v: &T) -> String {
+pub(super) fn name<T: Serialize>(v: &T) -> String {
     serde_json::to_value(v).ok().and_then(|j| j.as_str().map(str::to_owned)).unwrap_or_default()
 }
 

@@ -5,6 +5,7 @@
 
 pub mod capture;
 pub mod config;
+pub mod control;
 pub mod core;
 pub mod ctx;
 pub mod event;
