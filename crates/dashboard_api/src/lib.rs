@@ -13,6 +13,7 @@ pub mod terminal;
 pub mod polymarket;
 pub mod research;
 pub mod screener;
+pub mod strategies;
 pub mod rest_handlers;
 pub mod serializers;
 pub mod state;

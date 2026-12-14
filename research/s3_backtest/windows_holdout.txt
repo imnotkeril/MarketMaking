@@ -1,0 +1,5 @@
+# label from to: hold-out (S3-F4). Fixed on 2026-12-12 08:20Z, before any result of the new grid existed and before
+# h12 was recorded. Nothing after 2026-12-07 had been used before. 4 h each: the recorder host was off most of 12-08..12-12.
+# Run for the chosen config and base only (tune.py prints nothing else). Data is in the main tables, not in `golden`.
+h08 2026-12-08T03:30:00Z 2026-12-08T07:30:00Z
+h12 2026-12-12T09:00:00Z 2026-12-12T13:00:00Z

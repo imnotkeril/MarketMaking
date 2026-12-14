@@ -1,0 +1,6 @@
+# S3-T01: linear base vs Avellaneda-Stoikov at three risk aversions (k per venue from fit_k.py, tau 60 s)
+base|
+as_g005|MM_QUOTING_MODEL=as MM_AS_GAMMA=0.05
+as_g01|MM_QUOTING_MODEL=as MM_AS_GAMMA=0.1
+as_g02|MM_QUOTING_MODEL=as MM_AS_GAMMA=0.2
+as_g01_min6|MM_QUOTING_MODEL=as MM_AS_GAMMA=0.1 MM_AS_MIN_SPREAD_BPS=6

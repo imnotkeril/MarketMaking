@@ -1,0 +1,8 @@
+venue: kraken_spot
+checked: "2026-12-12"
+source: https://www.kraken.com/pro/fees
+# Kraken Pro, spot; the tier is set by 30-day volume or by assets held.
+tiers:
+  - { id: retail, maker_bps: "40", taker_bps: "80" }
+  - { id: t2, maker_bps: "30", taker_bps: "60", requirement: ">= $2.5K 30d" }
+  - { id: t3, maker_bps: "22", taker_bps: "38", requirement: ">= $10K 30d or $20K assets" }

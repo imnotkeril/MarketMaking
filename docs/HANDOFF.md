@@ -1,43 +1,56 @@
 # Handoff
 status: consumed
-date: 2026-12-07
-from-chat-tokens: 215000
+date: 2026-12-12
+from-chat-tokens: 295000
 
 ## Goal
-Phase F2: manual PAPER trading terminal (`/terminal`), side session of coordinator local_ba861a1b. Owner approved the full F2 scope (docs/plan.md `## Phase F2`) and wants autonomous progress; report in Russian.
+Owner wants autonomous progress (report in Russian): finish Sprint S3, build Phase F3 (Strategy runtime), and keep
+writing code that does not depend on background tasks.
 
 ## State
-- Done on develop: F2-00..F2-12 + F2-V01. F2-12 (3a765c0): grid workspace (`dashboard/lib/workspace.ts` pure model + `components/terminal/Workspace.tsx`), link groups, server-side `tm_layouts` / `tm_symbol_settings`, remappable hotkeys (HotkeyHelp editor), Chart takes `symbol`/`interval` props.
-- Next unchecked: F2-13 (position calculator + chart tool, `dashboard/lib/positionMath.ts` + node test), F2-14 (lock screen + day stats), F2-15 (journal, `tm_journal`, `/terminal/journal`), F2-V02 (phase exit QA + reviewer + security-reviewer on the order path / trade token).
-- Running: compose stack; `platform` records the F1 24 h acceptance run until ~2026-12-08 02:00 UTC; `terminal` + `dashboard` rebuilt at 3a765c0. Live layout "Default" in tm_layouts, trading symbol currently ETHUSDT in the browser pane (red group).
+- Done: F3-01 data part (schema `golden` in the main database, 48 of 48 table windows equal to the source, f58a6a0).
+- Done: F3-03 `InstanceCore` + `probe` (fe440de); 158 platform tests pass, clippy clean.
+- Running: nothing. Compose stack up; `bot`, `bot-btc`, `platform` untouched.
+- Branch/commit: develop @ 28a242b (code), tree clean.
+- Done: S3-F1 (28a242b): same fills.csv hash in three replays. S3-F2 is designed below, no code written.
 
 ## Decisions
-- Indicators live in `bot_core::platform::indicators` (Decimal, deterministic): footprint/cvd/profile/density/iceberg/cluster_search. Terminal glue in `terminal/flow.rs`: `PrintRing` (live prints + OI per watched symbol, 6 h) joined with recorded `pf_trades` / `pf_oi`; API fns injected into `TmApiDeps` (`footprint`, `profile`, `clusters`) like `klines`. `bin/terminal.rs` builds deps in `api_deps()`.
-- Book task (`terminal/book.rs`) now gets a `DepthHandle { shared: BookShared {step, flow: FlowCfg}, prints, tasks }`; it publishes `tm_density` (2 Hz) and `tm_iceberg`. Watch body carries `density: {mode, big, huge, ice_mult, ice_min}`; defaults median 20x/60x (live tail check: 5x was ~30 % of rows), iceberg min 0 = big threshold.
-- Tape aggregation/filter/speed are client-side pure fns in `dashboard/lib/tape.ts`, tested by `node dashboard/lib/tape.test.mjs` (Node strips TS types; no JS test runner in the dashboard). No `terminal/tape.rs`. Use the same pattern for `positionMath.ts` tests (F2-13).
-- Density thresholds, tape filters, footprint options are in localStorage for now; F2-12 is meant to move per-symbol settings server-side (`tm_symbol_settings`).
-- /terminal is now `ControlStrip` + `<Workspace/>`; new widget kinds go into `WIDGET_KINDS` (workspace.ts) and `body()` in Workspace.tsx. F2-13 position tool can be a widget kind (`calc`) and/or a Chart overlay.
-- Settings API: `SettingsFn`/`SettingsOp` injected into `TmApiDeps.settings` (bot_core `store::settings_handler`). Migration 022 is still NOT in `_sqlx_migrations` (mm_bot not rebuilt), so new `tm_*` tables (F2-15 `tm_journal`) may still be appended to 022 with IF NOT EXISTS; re-check `select version from _sqlx_migrations` first.
-- Per-symbol settings save only after `loadSymbolSettings` for the current symbol (`settingsFor`), debounced 800 ms.
+- `InstanceCore` protocol: `step(input)`; while `out.intents` is not empty, persist them, then `resume(Ok | Err(reason))`.
+- A panic halts the instance and cancels its orders; flatten or hold is the host's choice via `Flatten` (F3-09/10).
+- `build_account` refuses unequal per-venue latency / fee tier and `market_data_ms != 0` until F3-08.
+- Partial grid research/s3_backtest/out/tune is invalid: never pick a config from it. Rerun after S3-F1..F4.
+- F3-01 hash baseline (`baseline.sh`, `baseline_hashes.txt`) only after S3-F1 and S3-F3.
 
 ## Next
-1. Run `node E:/Main/Dev/coding-brain/scripts/step-brief.mjs --project . --task F2-13` (then F2-14, F2-15, F2-V02), build, check, tick plan, STATE line, local commit (`git add <paths>` only).
-2. Report to coordinator (local_ba861a1b) after each: commit first + Russian summary. Past ~250k tokens write a new handoff and stop.
+1. S3-F2 in bin/backtest.rs only (live risk unchanged). Design:
+   - `--loss-halt on|off` (default on). Off = set `cfg.risk.daily_loss_pct` and `max_drawdown_pct` to 1 in the replay.
+   - `Router::run` returns on a kill: await its JoinHandle, record `halted_at` from the simulated clock, then cancel_all
+     on every client. Read `halted_at` before the final `trigger_kill_switch`.
+   - In `collect`, keep the last mid before `from` and before `to`; mark-to-market net = cash flow of the window + end
+     inventory x end mid - start inventory x start mid.
+   - Write `halted_at` to summary.txt always, plus a new one-row `run.csv` (halted_at, inventory, mids, mtm usd / bps);
+     attribution.csv keeps its columns because the aggregation scripts read it.
+   Check: a run losing over $300 keeps quoting with the switch off and reports `halted_at` with it on.
+2. S3-F3 (shared_core/src/venues/paper.rs: latency sleeps in place / cancel_order, serial `cancel_all`,
+   `displayed_ahead` maps unknown depth to 0, `process_trade` has no duplicate or late print filter).
+3. F3-01 hash baseline, S3-F4, S3-B04 rerun.
 
 ## Open questions
-- none.
+- Q1 paper risk limits, Q2 ETH parity (was `bot` resumed after its 2026-12-06 halt), Q3 retiring old containers: all in
+  docs/plan.md Phase F3 with defaults; none blocks. BLUEPRINT addenda (F3-00, PROPOSED) need the owner's yes.
+- Push / PR of S3 to main waits for the owner.
 
 ## Traps
-- Do NOT rebuild/restart/stop `platform` or `timescaledb` until F1-V01 is ticked in docs/plan.md (another session runs F1-V01/F1-08 here from ~02:00 UTC Dec 8; re-read plan/STATE before editing them).
-- Paper only: never `execution.mode: live`, never exchange keys, never live order calls. Never open GridBot config.yaml, `Полезное/` credential files or ФЕРМА.xlsx.
-- Cargo runs in docker: `MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd):/src" -v mm-cargo-reg:/usr/local/cargo/registry -v mm-target:/src/target -w /src -e SQLX_OFFLINE=true rust:1-bookworm bash -c 'rustup component add clippy && cargo clippy --workspace --all-targets -- -D warnings'` (pedantic deny: too_many_lines/arguments(7), sort_by_key, is_multiple_of, Duration::from_mins, doc backticks).
-- Bash `grep` goes through an rtk wrapper and can hang on big trees (one call hung > 2 min): use the Grep tool or targeted files.
-- Dev login for smoke: `POST localhost:8080/api/login {"password":"admin"}` -> JWT (1 h); the dashboard redirects to /login when it expires (dev password admin). WS probe script pattern: Node 24 global WebSocket + `@msgpack/msgpack` via createRequire on dashboard/package.json, Host header `localhost:8086`.
-- Browser pane is narrow: resize_window 1700x1000 to see the terminal layout, reset to desktop after.
-- serializers.rs <-> dashboard/types/index.ts Tm* DTOs must stay in sync. Dashboard tsconfig target is old: Array.from / forEach for Map iterators.
-- BTC prices in this environment are ~48k; pf_trades side is lowercase `buy`/`sell`, venue `binance_usdm`, recording only ~8 h deep so far (cluster search days=1 sees ~84 5m bars).
+- `run.sh` builds from the working tree on every call: do not edit sources while it runs.
+- Schema `golden` (about 7.2 GB) is in the main database, so the daily dumps (7 kept) grow with it.
+- Long heredoc commands are refused on Windows: create files with the Write tool.
+- Auto mode sometimes returns no verdict because a hook rewrites the command: send that command again alone, as told.
+- `cargo test` in docker: image rust:1-bookworm, volume mm-target, SQLX_OFFLINE=true, MSYS_NO_PATHCONV=1, repo at /src.
+  clippy needs `rustup component add clippy` in each fresh container. Print PIPESTATUS: a pipe hides the test exit code.
+- Volume mm-t2 holds the backtest binary; rebuild it only with `e02_e03_sweep.sh build` and no sweep running.
+- Plugin sources must not contain HashMap, tokio::, std::fs or wall clocks (test in runtime/strategy.rs scans them).
 
 ## Verify
-- `git log --oneline -3` shows 3a765c0 (F2-12) under this note's commit
-- `docker compose ps` -> terminal, dashboard, platform healthy
-- `curl -s localhost:8086/api/health` -> paper_only true
+- `git status --short` is empty; `git log --oneline -4` contains 28a242b
+- `docker ps --filter ancestor=rust:1-bookworm` is empty
+- `bash research/f3_parity/freeze.sh verify` -> VERIFY OK

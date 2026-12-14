@@ -1,0 +1,319 @@
+//! Drawdown kill, and a long random session that must stay inside every limit
+//! (F3-07).
+
+use std::collections::{BTreeMap, VecDeque};
+
+use chrono::{DateTime, Duration, Utc};
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use shared_core::market::{
+    BookSnapshot, ExecEvent, ExecKind, Execution, Instrument, InstrumentId, InstrumentStatus, Mark, MdEvent, MdPayload, OrderKind,
+    OrderRequest, OrderView, Tif, TradePrint,
+};
+use shared_core::types::{Level, Side};
+
+use super::{Account, OrderWindow, RiskCfg, RiskCode};
+use crate::platform::exec::{FeeBook, PaperConfig, PaperExecution};
+
+fn t(ms: i64) -> DateTime<Utc> {
+    // 2027-01-15T08:00:00Z
+    DateTime::from_timestamp_millis(1_800_000_000_000 + ms).unwrap()
+}
+
+fn btc() -> InstrumentId {
+    "binance_usdm:BTCUSDT:perp".parse().unwrap()
+}
+
+/// Same symbol on a second venue, half a coin per contract.
+fn bybit() -> InstrumentId {
+    "bybit_linear:BTCUSDT:perp".parse().unwrap()
+}
+
+fn account(deposit: Decimal, risk: RiskCfg, latency_ms: i64) -> Account {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/fees");
+    let fees = FeeBook::new(crate::platform::fees::load_dir(&dir).unwrap(), "retail".into());
+    let latency = Duration::milliseconds(latency_ms);
+    let mut exec = PaperExecution::new(PaperConfig { order_latency: latency, cancel_latency: latency, retain_terminal: 50 }, fees);
+    for (id, contract_size) in [(btc(), dec!(1)), (bybit(), dec!(0.5))] {
+        exec.register(Instrument {
+            id,
+            base: "BTC".into(),
+            quote: "USDT".into(),
+            settle: "USDT".into(),
+            tick_size: dec!(0.1),
+            lot_size: dec!(0.001),
+            min_notional: Some(dec!(5)),
+            contract_size,
+            funding_interval_h: Some(8),
+            status: InstrumentStatus::Trading,
+            listed_at: None,
+        });
+    }
+    Account::new("test".into(), deposit, exec, risk, t(0))
+}
+
+fn md(id: &InstrumentId, ms: i64, payload: MdPayload) -> MdEvent {
+    MdEvent { instrument: id.clone(), ts_exchange: t(ms), ts_local: t(ms), payload }
+}
+
+fn book(id: &InstrumentId, ms: i64, bid: Decimal, ask: Decimal, size: Decimal) -> MdEvent {
+    let side = |price| vec![Level::new(price, size)];
+    md(id, ms, MdPayload::Book(BookSnapshot { bids: side(bid), asks: side(ask), sequence: None }))
+}
+
+/// Book of BTC with this mid.
+fn mid(ms: i64, mid: Decimal) -> MdEvent {
+    book(&btc(), ms, mid - dec!(0.05), mid + dec!(0.05), dec!(50))
+}
+
+fn order(id: &str, side: Side, qty: Decimal, kind: OrderKind) -> OrderRequest {
+    OrderRequest { client_id: id.into(), instrument: btc(), side, qty, kind, tif: Tif::Gtc, reduce_only: false }
+}
+
+fn limit(price: Decimal) -> OrderKind {
+    OrderKind::Limit { price }
+}
+
+fn cancelled(events: &[ExecEvent]) -> Vec<&str> {
+    events.iter().filter(|e| matches!(e.kind, ExecKind::Cancelled { .. })).map(|e| e.client_id.as_str()).collect()
+}
+
+/// Deposit 10,000, 1 BTC bought at 1000.1 for a fee of 0.50005, one opening and
+/// one reduce-only order resting. Equity = 9,999.49995 + mid - 1000.1.
+fn long(max_drawdown_pct: Option<Decimal>) -> Account {
+    let mut a = account(dec!(10000), RiskCfg { daily_loss_pct: dec!(0.9), max_drawdown_pct, ..RiskCfg::default() }, 0);
+    a.on_market(&mid(0, dec!(1000.05)));
+    a.submit(order("open", Side::Buy, dec!(1), OrderKind::Market), t(1)).unwrap();
+    a.submit(order("bid", Side::Buy, dec!(1), limit(dec!(500))), t(2)).unwrap();
+    a.submit(OrderRequest { reduce_only: true, ..order("tp", Side::Sell, dec!(1), limit(dec!(2000))) }, t(3)).unwrap();
+    a
+}
+
+#[test]
+fn should_kill_at_the_drawdown_limit_and_not_before() {
+    // 100.50005 below the peak of 10,000 at mid 900.1.
+    let pct = Some(dec!(0.010050005));
+    let mut a = long(pct);
+    assert!(cancelled(&a.on_market(&mid(10, dec!(900.2)))).is_empty());
+    assert!(!a.locked() && a.drawdown_kill().is_none(), "below the limit");
+    let events = a.on_market(&mid(11, dec!(900.1)));
+    assert_eq!(cancelled(&events), ["bid"], "opening orders go, the reduce-only one stays");
+    let kill = a.drawdown_kill().expect("killed exactly at the limit").clone();
+    assert_eq!(kill.at, t(11));
+    assert!(kill.reason.contains("drawdown"), "{}", kill.reason);
+    assert!(a.locked() && a.snapshot().killed);
+    assert!(a.risk_day().lock.is_none(), "not a daily lock");
+
+    let mut a = long(pct);
+    a.on_market(&mid(11, dec!(800)));
+    assert!(a.drawdown_kill().is_some(), "above the limit");
+}
+
+#[test]
+fn should_stay_killed_through_midnight_and_recovery_but_let_positions_close() {
+    let mut a = long(Some(dec!(0.01)));
+    a.on_market(&mid(10, dec!(800)));
+    a.on_market(&mid(11, dec!(1500)));
+    a.tick(t(24 * 3_600_000));
+    let now = t(24 * 3_600_000 + 1);
+    let refusal = a.place(order("more", Side::Buy, dec!(1), OrderKind::Market), now).unwrap_err();
+    assert_eq!(refusal.code, RiskCode::Locked);
+    a.place(order("out", Side::Sell, dec!(1), OrderKind::Market), now).unwrap();
+    assert!(a.exec().position(&btc()).qty.is_zero());
+}
+
+#[test]
+fn should_measure_the_drawdown_from_the_peak() {
+    let mut a = long(Some(dec!(0.02)));
+    a.on_market(&mid(10, dec!(1300.1)));
+    assert_eq!(a.peak_equity(), dec!(10299.49995));
+    a.on_market(&mid(11, dec!(1100.1)));
+    assert!(a.drawdown_kill().is_none());
+    // Still above the deposit, but 2 % of the peak = 205.99 below it.
+    a.on_market(&mid(12, dec!(1094.1)));
+    assert!(a.drawdown_kill().is_some());
+}
+
+#[test]
+fn should_start_a_new_peak_only_when_a_drawdown_kill_is_cleared() {
+    let mut a = long(Some(dec!(0.01)));
+    a.on_market(&mid(10, dec!(950.1)));
+    a.set_killed(true, t(11));
+    a.set_killed(false, t(12));
+    assert!(!a.locked());
+    assert_eq!(a.peak_equity(), dec!(10000), "a manual kill says nothing about the peak");
+    a.on_market(&mid(13, dec!(880.1)));
+    assert!(a.drawdown_kill().is_some());
+    a.set_killed(false, t(14));
+    assert!(!a.locked() && a.drawdown_kill().is_none());
+    assert_eq!(a.peak_equity(), dec!(9879.49995));
+    a.tick(t(15));
+    assert!(!a.locked(), "or clearing it would be impossible");
+}
+
+#[test]
+fn should_restore_the_peak_after_a_restart() {
+    let mut a = long(Some(dec!(0.05)));
+    a.restore_peak(dec!(12000));
+    a.tick(t(10));
+    assert!(a.drawdown_kill().is_some());
+    // Also a lower one than the deposit: the peak of a cleared kill.
+    let mut b = account(dec!(10000), RiskCfg { max_drawdown_pct: Some(dec!(0.05)), ..RiskCfg::default() }, 0);
+    b.restore_peak(dec!(8000));
+    assert_eq!(b.peak_equity(), dec!(8000));
+}
+
+#[test]
+fn should_never_kill_without_a_drawdown_limit() {
+    let mut a = long(None);
+    a.on_market(&mid(10, dec!(1)));
+    assert!(a.drawdown_kill().is_none() && !a.locked());
+}
+
+#[test]
+fn should_count_open_orders_per_venue_and_in_total() {
+    let risk = RiskCfg { max_open_orders: Some(3), max_venue_orders: Some(2), ..RiskCfg::default() };
+    let mut a = account(dec!(10000), risk, 50);
+    for id in [btc(), bybit()] {
+        a.on_market(&book(&id, 0, dec!(100), dec!(100.1), dec!(50)));
+    }
+    let on = |id: InstrumentId, name: &str| OrderRequest { instrument: id, ..order(name, Side::Buy, dec!(1), limit(dec!(99))) };
+    a.place(on(btc(), "a"), t(1)).unwrap();
+    a.place(on(btc(), "b"), t(1)).unwrap();
+    assert_eq!(a.place(on(btc(), "c"), t(1)).unwrap_err().code, RiskCode::MaxVenueOrders);
+    a.place(on(bybit(), "d"), t(1)).unwrap();
+    assert_eq!(a.place(on(bybit(), "e"), t(1)).unwrap_err().code, RiskCode::MaxOpenOrders);
+    a.cancel("a", t(100));
+    assert_eq!(a.place(on(bybit(), "f"), t(149)).unwrap_err().code, RiskCode::MaxOpenOrders, "the cancel has not landed");
+    a.tick(t(150));
+    a.place(on(bybit(), "g"), t(151)).unwrap();
+}
+
+/// xorshift64: the same session on every run.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) % n
+    }
+
+    /// `from + step * (0..n)`.
+    fn decimal(&mut self, from: Decimal, step: Decimal, n: u64) -> Decimal {
+        from + step * Decimal::from(self.below(n))
+    }
+}
+
+fn random_order(rng: &mut Rng, id: &InstrumentId, n: u32) -> OrderRequest {
+    let side = if rng.below(2) == 0 { Side::Buy } else { Side::Sell };
+    let price = rng.decimal(dec!(98.8), dec!(0.1), 25);
+    let (kind, tif) = match rng.below(10) {
+        0 | 1 => (OrderKind::Market, Tif::Ioc),
+        2 => (limit(price), Tif::Ioc),
+        3 => (OrderKind::StopMarket { trigger: price }, Tif::Gtc),
+        4 | 5 => (limit(price), Tif::PostOnly),
+        _ => (limit(price), Tif::Gtc),
+    };
+    OrderRequest {
+        client_id: format!("o{n}"),
+        instrument: id.clone(),
+        side,
+        qty: rng.decimal(dec!(0.1), dec!(0.1), 45),
+        kind,
+        tif,
+        reduce_only: rng.below(5) == 0,
+    }
+}
+
+const MAX_OPEN: usize = 12;
+const MAX_VENUE: usize = 7;
+const MAX_POSITION: Decimal = dec!(1000);
+/// Mark price, constant, so a limit in quote units is a limit in units.
+const MARK: Decimal = dec!(100);
+
+/// Position and open orders against the limits; returns |position| in quote
+/// units.
+fn assert_inside_limits(a: &Account, id: &InstrumentId, at: &str) -> Decimal {
+    let p = a.exec().position(id);
+    let usd = |qty: Decimal| qty * p.contract_size * MARK;
+    let open = a.exec().open_orders();
+    for (side, toward) in [(Side::Buy, p.qty), (Side::Sell, -p.qty)] {
+        let resting: Decimal =
+            open.iter().filter(|o| o.req.instrument == *id && o.req.side == side && !o.req.reduce_only).map(OrderView::remaining).sum();
+        let worst = usd(toward.max(Decimal::ZERO) + resting);
+        assert!(worst <= MAX_POSITION, "{at}: {id} {side:?} could reach {worst}, position {}", p.qty);
+    }
+    // Market and IOC orders on their way to close a position are over the cap.
+    let rests = |o: &OrderRequest| o.kind != OrderKind::Market && o.tif != Tif::Ioc;
+    let venue = open.iter().filter(|o| o.req.instrument.venue == id.venue && rests(&o.req)).count();
+    let total = open.iter().filter(|o| rests(&o.req)).count();
+    assert!(venue <= MAX_VENUE && total <= MAX_OPEN, "{at}: {venue} orders on {}, {total} in total", id.venue);
+    usd(p.qty.abs())
+}
+
+#[test]
+fn should_never_exceed_position_or_order_caps_in_a_random_session() {
+    let risk = RiskCfg {
+        daily_loss_pct: dec!(0.9),
+        max_position_usd: MAX_POSITION,
+        worst_case_position: true,
+        max_order_usd: Some(dec!(400)),
+        band_bps: Some(dec!(100)),
+        max_open_orders: Some(MAX_OPEN),
+        max_venue_orders: Some(MAX_VENUE),
+        order_window: Some(OrderWindow { max_orders: 30, secs: 10 }),
+        ..RiskCfg::default()
+    };
+    for (seed, latency_ms) in [(1, 0), (2, 50)] {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
+        let mut a = account(dec!(1000000), risk.clone(), latency_ms);
+        let ids = [btc(), bybit()];
+        for id in &ids {
+            a.on_market(&md(id, 0, MdPayload::Mark(Mark { mark: MARK, index: None })));
+        }
+        let mut ms = 0;
+        let mut refused: BTreeMap<&str, u32> = BTreeMap::new();
+        let mut accepted: VecDeque<DateTime<Utc>> = VecDeque::new();
+        let (mut fills, mut largest) = (0, Decimal::ZERO);
+        for n in 0..10_000 {
+            // Bursts of orders, then quiet spells.
+            ms += i64::try_from(if n % 50 < 25 { rng.below(60) } else { rng.below(900) }).unwrap();
+            let id = &ids[usize::from(rng.below(2) == 0)];
+            let at = format!("seed {seed}, order {n}");
+            let mut events = match rng.below(5) {
+                0 => {
+                    let bid = rng.decimal(dec!(99), dec!(0.1), 20);
+                    a.on_market(&book(id, ms, bid, bid + dec!(0.1), dec!(20)))
+                }
+                1 | 2 => {
+                    let aggressor = if rng.below(2) == 0 { Side::Buy } else { Side::Sell };
+                    let (price, qty) = (rng.decimal(dec!(98.9), dec!(0.1), 23), rng.decimal(dec!(0.5), dec!(0.5), 20));
+                    a.on_market(&md(id, ms, MdPayload::Trade(TradePrint { price, qty, aggressor, trade_id: n.to_string() })))
+                }
+                3 => a.cancel(&format!("o{}", u64::from(n).saturating_sub(rng.below(30))), t(ms)),
+                _ => a.tick(t(ms)),
+            };
+            assert_inside_limits(&a, id, &at);
+            match a.place(random_order(&mut rng, id, n), t(ms)) {
+                Ok(more) => {
+                    events.extend(more);
+                    accepted.push_back(t(ms));
+                }
+                Err(r) => *refused.entry(r.code.as_str()).or_default() += 1,
+            }
+            fills += events.iter().filter(|e| matches!(e.kind, ExecKind::Fill(_))).count();
+            largest = largest.max(assert_inside_limits(&a, id, &at));
+            while accepted.front().is_some_and(|x| *x <= t(ms - 1_000)) {
+                accepted.pop_front();
+            }
+            assert!(accepted.len() <= 10, "{at}: {} orders in a second", accepted.len());
+        }
+        // The session means something only if it pushed against every limit.
+        for code in ["collar", "max_open_orders", "max_order", "max_position", "max_venue_orders", "order_rate", "order_window"] {
+            assert!(refused.get(code).is_some_and(|n| *n >= 20), "{code} hardly tested: {refused:?}");
+        }
+        assert!(fills > 500 && largest > dec!(900), "{fills} fills, largest position {largest}");
+    }
+}

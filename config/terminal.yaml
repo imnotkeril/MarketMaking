@@ -22,6 +22,19 @@ account:
 # Paper engine latency (decision -> resting at the venue; cancel request -> gone).
 latency_ms: 50
 
+# Limits of the symbols streamed for the UI (S-04). Every watched symbol costs Binance REST weight of the host IP, which
+# the recorder and the bots share. A refused symbol answers 429; symbols with an open order or a position are never refused.
+# Defaults in the code. Uncomment only after the terminal image is rebuilt: images before S-04 refuse unknown keys and
+# would not start.
+# watch:
+#   max_symbols: 20
+#   new_per_min: 10
+
+# REST weight a minute (of the venue's 2400 per host IP) for history requests: trades of unrecorded symbols and candles
+# (S-04b). 60 .. 1200, default 600. Same rule: uncomment only after the terminal image is rebuilt.
+# rest:
+#   history_weight_per_min: 600
+
 # Pre-trade risk gate (docs/platform/BLUEPRINT.md ADR-P5; owner rules, archive.md C8).
 risk:
   daily_loss_pct: "0.05"

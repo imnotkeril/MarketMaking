@@ -18,7 +18,7 @@ COPY migrations ./migrations
 # in the live exchange clients.) BuildKit cache mounts keep the cargo registry
 # and target dir between builds, so a source-only change recompiles only our
 # crates instead of the whole dependency tree.
-RUN --mount=type=cache,target=/usr/local/cargo/registry     --mount=type=cache,target=/app/target     cargo build --release -p bot_core --bin mm_bot --bin pm_bot --bin screener --bin arb_bot --bin platform --bin terminal     && cp target/release/mm_bot target/release/pm_bot target/release/screener target/release/arb_bot target/release/platform target/release/terminal /usr/local/bin/
+RUN --mount=type=cache,target=/usr/local/cargo/registry     --mount=type=cache,target=/app/target     cargo build --release -p bot_core --bin mm_bot --bin pm_bot --bin screener --bin arb_bot --bin platform --bin terminal --bin strategy_host --bin replay     && cp target/release/mm_bot target/release/pm_bot target/release/screener target/release/arb_bot target/release/platform target/release/terminal target/release/strategy_host target/release/replay /usr/local/bin/
 
 # ---- Runtime ----
 FROM debian:bookworm-slim AS runtime
@@ -38,7 +38,14 @@ COPY --from=builder /usr/local/bin/arb_bot /usr/local/bin/arb_bot
 # F1 platform data layer: public market data recorder + catalog (compose service platform runs `platform`).
 COPY --from=builder /usr/local/bin/platform /usr/local/bin/platform
 COPY --from=builder /usr/local/bin/terminal /usr/local/bin/terminal
+# F3 strategy instances on live data, paper only (compose service strategy-host), and the replay of their captures.
+COPY --from=builder /usr/local/bin/strategy_host /usr/local/bin/strategy_host
+COPY --from=builder /usr/local/bin/replay /usr/local/bin/replay
 COPY config ./config
+
+# Commit of this build, written into captures. Last, so it does not spoil the layer cache.
+ARG GIT_SHA=unknown
+ENV GIT_SHA=$GIT_SHA
 
 ENV CONFIG_PATH=config/config.yaml
 EXPOSE 8080

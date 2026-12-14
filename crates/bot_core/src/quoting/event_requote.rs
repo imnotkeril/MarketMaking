@@ -25,6 +25,8 @@ pub enum RequoteTrigger {
     Cycle,
     /// A book update of the venue (S3-E01).
     BookEvent,
+    /// A lead move that pulls a side of this venue (S3-E02).
+    Pull,
 }
 
 /// `quoting.event_driven` / `min_requote_ms` plus the risk order-rate cap.

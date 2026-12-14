@@ -21,6 +21,7 @@ use bot_core::platform::exec::{FeeBook, PaperConfig, PaperExecution};
 use bot_core::platform::fees;
 use bot_core::platform::terminal::engine::{Engine, EngineCfg, EngineIo};
 use bot_core::platform::terminal::flow::{self, FlowSource, PrintRing};
+use bot_core::platform::terminal::rest_budget::{self, RestBudget};
 use bot_core::platform::terminal::{backfill, klines, store, Account, RiskCfg};
 use chrono::Utc;
 use config::{Config, File};
@@ -57,6 +58,38 @@ struct AccountSection {
     fee_tier: String,
 }
 
+/// Limits of the symbols streamed for the UI (S-04); each one costs REST weight
+/// of the host IP. Symbols with an open order or a position are never refused.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct WatchSection {
+    /// Symbols watched at the same time.
+    max_symbols: usize,
+    /// New symbols a minute.
+    new_per_min: usize,
+}
+
+impl Default for WatchSection {
+    fn default() -> Self {
+        let d = EngineCfg::default();
+        Self { max_symbols: d.max_watched, new_per_min: d.max_new_per_min }
+    }
+}
+
+/// REST weight of the history requests (S-04b): trades of unrecorded symbols and candles.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestSection {
+    /// Weight a minute out of the 2400 of the host IP.
+    history_weight_per_min: u32,
+}
+
+impl Default for RestSection {
+    fn default() -> Self {
+        Self { history_weight_per_min: rest_budget::DEFAULT_PER_MIN }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TmConfig {
@@ -65,6 +98,10 @@ struct TmConfig {
     account: AccountSection,
     #[serde(default = "default_latency")]
     latency_ms: i64,
+    #[serde(default)]
+    watch: WatchSection,
+    #[serde(default)]
+    rest: RestSection,
     #[serde(default)]
     risk: RiskCfg,
     #[serde(default = "default_fees_dir")]
@@ -85,8 +122,12 @@ fn env(key: &str) -> Result<String, String> {
 
 fn load() -> Result<TmConfig, String> {
     let path = std::env::var("TM_CONFIG_PATH").unwrap_or_else(|_| "config/terminal.yaml".to_string());
+    parse(File::from(Path::new(&path)).required(true), &path)
+}
+
+fn parse<S: config::Source + Send + Sync + 'static>(source: S, path: &str) -> Result<TmConfig, String> {
     let cfg: TmConfig = Config::builder()
-        .add_source(File::from(Path::new(&path)).required(true))
+        .add_source(source)
         .build()
         .and_then(Config::try_deserialize)
         .map_err(|e| format!("{path}: {e}"))?;
@@ -95,6 +136,13 @@ fn load() -> Result<TmConfig, String> {
     }
     if cfg.account.deposit_usdt <= Decimal::ZERO {
         return Err("account.deposit_usdt must be > 0".into());
+    }
+    if cfg.watch.max_symbols == 0 || cfg.watch.new_per_min == 0 {
+        return Err("watch.max_symbols and watch.new_per_min must be > 0".into());
+    }
+    let range = rest_budget::MIN_PER_MIN..=rest_budget::MAX_PER_MIN;
+    if !range.contains(&cfg.rest.history_weight_per_min) {
+        return Err(format!("rest.history_weight_per_min must be {} .. {}", range.start(), range.end()));
     }
     Ok(cfg)
 }
@@ -218,7 +266,7 @@ async fn run() -> Result<(), String> {
     let (cmd_tx, cmd_rx) = mpsc::channel(256);
     let src: Arc<dyn MarketData> = source;
     let mut engine = Engine::new(
-        EngineCfg::default(),
+        EngineCfg { max_watched: cfg.watch.max_symbols, max_new_per_min: cfg.watch.new_per_min, ..EngineCfg::default() },
         account,
         pool,
         venue.clone(),
@@ -230,9 +278,10 @@ async fn run() -> Result<(), String> {
 
     let ring = PrintRing::new();
     engine.set_prints(ring.clone());
-    let backfill = Some(Arc::new(backfill::Backfill::new()?));
+    let budget = Arc::new(RestBudget::new(cfg.rest.history_weight_per_min));
+    let backfill = Some(Arc::new(backfill::Backfill::new(budget.clone())?));
     let flow = FlowSource { ring, pool: pool_ro, venue: venue.as_str().to_string(), backfill };
-    let deps = api_deps(&cfg, jwt_secret, control_pin, venue, inst_dtos, account_rx, cmd_tx, out_tx, flow)?;
+    let deps = api_deps(&cfg, jwt_secret, control_pin, venue, inst_dtos, account_rx, cmd_tx, out_tx, flow, budget)?;
     tokio::spawn(async move {
         if let Err(e) = serve(deps).await {
             error!(error = %e, "terminal api stopped");
@@ -257,6 +306,7 @@ fn api_deps(
     cmd_tx: mpsc::Sender<TmCommand>,
     out_tx: broadcast::Sender<Arc<Vec<u8>>>,
     flow: FlowSource,
+    budget: Arc<RestBudget>,
 ) -> Result<Arc<TmApiDeps>, String> {
     let api = dashboard_api::ApiConfig {
         host: cfg.api.host.clone(),
@@ -287,11 +337,65 @@ fn api_deps(
         out_tx,
         trade_token_secs: cfg.api.trade_token_hours.saturating_mul(3600),
         pin_failures: Mutex::new(VecDeque::new()),
-        klines: Some(klines::fetcher()?),
+        klines: Some(klines::fetcher(budget)?),
         footprint: Some(footprint),
         profile: Some(profile),
         clusters: Some(clusters),
         settings,
         journal,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use config::FileFormat;
+
+    use super::*;
+
+    const YAML: &str = "
+api: { host: 127.0.0.1, port: 8086, allowed_origins: [], allowed_hosts: [] }
+venue: binance_usdm
+account: { id: t, deposit_usdt: '1000', fee_tier: retail }
+";
+
+    fn with(extra: &str) -> Result<TmConfig, String> {
+        parse(File::from_str(&format!("{YAML}{extra}\n"), FileFormat::Yaml), "test")
+    }
+
+    #[test]
+    fn should_read_the_shipped_config() {
+        let yaml = include_str!("../../../../config/terminal.yaml");
+        assert!(parse(File::from_str(yaml, FileFormat::Yaml), "shipped").is_ok());
+    }
+
+    #[test]
+    fn should_limit_watches_by_default_when_the_key_is_absent() {
+        let w = with("").unwrap().watch;
+        assert_eq!((w.max_symbols, w.new_per_min), (20, 10));
+    }
+
+    #[test]
+    fn should_read_the_watch_limits() {
+        let w = with("watch: { max_symbols: 5 }").unwrap().watch;
+        assert_eq!((w.max_symbols, w.new_per_min), (5, 10));
+        let w = with("watch: { max_symbols: 30, new_per_min: 3 }").unwrap().watch;
+        assert_eq!((w.max_symbols, w.new_per_min), (30, 3));
+    }
+
+    #[test]
+    fn should_refuse_zero_limits_and_unknown_keys() {
+        assert!(with("watch: { max_symbols: 0 }").unwrap_err().contains("must be > 0"));
+        assert!(with("watch: { new_per_min: 0 }").unwrap_err().contains("must be > 0"));
+        assert!(with("watch: { max_symbol: 5 }").is_err());
+    }
+
+    #[test]
+    fn should_read_the_history_budget_and_refuse_one_that_starves_the_other_services() {
+        assert_eq!(with("").unwrap().rest.history_weight_per_min, 600);
+        assert_eq!(with("rest: { history_weight_per_min: 900 }").unwrap().rest.history_weight_per_min, 900);
+        for bad in ["59", "1201", "0"] {
+            assert!(with(&format!("rest: {{ history_weight_per_min: {bad} }}")).unwrap_err().contains("60 .. 1200"), "{bad}");
+        }
+        assert!(with("rest: { weight: 5 }").is_err());
+    }
 }

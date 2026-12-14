@@ -1,0 +1,23 @@
+# Separate from the main stack on purpose: own project, no database, no keys.
+name: mm-record
+
+services:
+  recorder:
+    build: .
+    image: mm-record:latest
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 20s
+    cpus: 1.0
+    mem_limit: 512m
+    environment:
+      SYMBOLS: btcusdt,ethusdt
+      MIN_FREE_GB: "25"
+      MAX_DATA_GB: "90"
+    volumes:
+      - ./data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"

@@ -1,0 +1,11 @@
+//! Strategy plug-ins: one module each, listed in [`registry`].
+//!
+//! Plug-ins are deterministic event handlers; a test in `runtime::strategy`
+//! scans this directory for clocks, randomness and I/O.
+
+pub mod cvd_div;
+pub mod grid;
+pub mod mm;
+pub mod pairs;
+pub mod probe;
+pub mod registry;

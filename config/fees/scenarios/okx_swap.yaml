@@ -1,0 +1,5 @@
+# BIG-02 tier slots; rates live in ../okx_swap.yaml, source docs/platform/FEES.md (read 2026-12-07).
+venue: okx_swap
+retail: { tier: retail }
+vip: { tier: vip8, volume_usd: "1000000000", assets_usd: "250000000" }
+mm: { unavailable: "no public MM program found" }

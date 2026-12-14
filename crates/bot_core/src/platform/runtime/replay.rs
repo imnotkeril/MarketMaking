@@ -1,0 +1,421 @@
+//! `ReplayHost`: drives the core from recorded events, as fast as it can.
+//!
+//! Two kinds of replay share one driver and the same outputs:
+//! - [`replay_capture`]: the exact inputs of a live run; the digest must equal
+//!   the live one.
+//! - [`HistoryHost`]: rows of a recorded window. What a live host adds to the
+//!   market data (ticks, staleness, start, end of warmup, stop) is generated
+//!   here from the runtime clock, so the result depends on the rows only.
+//!
+//! Outputs in the chosen directory: `fills.csv`, `decisions.log` (everything
+//! except the market inputs) and `summary.json`.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{ensure, Context};
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use shared_core::fees::{FeeSchedule, Role};
+use shared_core::market::{ExecEvent, ExecKind, Execution, Instrument, InstrumentId, MdEvent, MdPayload};
+use shared_core::types::Side;
+
+use super::capture::{self, Frame};
+use super::config::InstanceCfg;
+use super::core::{build_account, Input, InputKind, InstanceCore, RecordKind, State, StepOut};
+use super::source_pf::Timed;
+use crate::platform::strategies::registry;
+
+/// Clock step of a history replay: resolution of strategy timers, paper
+/// latency and staleness when no market data arrives.
+pub const TICK_MS: i64 = 100;
+
+/// Generation of a history replay (there is no stored counter to bump).
+const GENERATION: u64 = 1;
+
+/// Simulated time after the stop, so the last cancels land.
+const DRAIN_SECS: i64 = 5;
+
+/// Result of one replay. Holds nothing that differs between two runs of the
+/// same inputs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Summary {
+    pub instance: String,
+    pub strategy: String,
+    pub digest: String,
+    /// Digest the live host wrote at the end of the capture; `None` for a
+    /// history replay and for a capture that was cut.
+    pub live_digest: Option<String>,
+    /// Runtime clock of the core at creation and at the end.
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
+    pub state: State,
+    pub inputs: u64,
+    /// Times an instrument went stale because its quotes stopped.
+    pub holes: u64,
+    /// Orders that passed the risk gate.
+    pub orders: u64,
+    /// Refused orders by code.
+    pub refused: BTreeMap<String, u64>,
+    pub fills: u64,
+    pub maker_fills: u64,
+    /// Quote units.
+    pub notional: Decimal,
+    pub fees: Decimal,
+    pub deposit: Decimal,
+    /// Marked to the last price, open positions included.
+    pub equity: Decimal,
+    /// Signed open position per instrument, flat ones left out.
+    pub positions: BTreeMap<String, Decimal>,
+}
+
+/// The core, its output files and the counters of the summary.
+struct Driver {
+    core: InstanceCore,
+    dir: PathBuf,
+    fills: BufWriter<File>,
+    decisions: BufWriter<File>,
+    summary: Summary,
+}
+
+impl Driver {
+    fn new(cfg: &InstanceCfg, core: InstanceCore, dir: &Path) -> anyhow::Result<Self> {
+        fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        let create = |name: &str| {
+            let path = dir.join(name);
+            File::create(&path).map(BufWriter::new).with_context(|| format!("create {}", path.display()))
+        };
+        let mut fills = create("fills.csv")?;
+        writeln!(fills, "ts,client_id,instrument,side,price,qty,role,fee,remaining")?;
+        let summary = Summary {
+            instance: cfg.id.clone(),
+            strategy: cfg.strategy.clone(),
+            digest: String::new(),
+            live_digest: None,
+            from: core.now(),
+            to: core.now(),
+            state: core.state().clone(),
+            inputs: 0,
+            holes: 0,
+            orders: 0,
+            refused: BTreeMap::new(),
+            fills: 0,
+            maker_fills: 0,
+            notional: Decimal::ZERO,
+            fees: Decimal::ZERO,
+            deposit: cfg.deposit,
+            equity: cfg.deposit,
+            positions: BTreeMap::new(),
+        };
+        Ok(Self { core, dir: dir.to_owned(), fills, decisions: create("decisions.log")?, summary })
+    }
+
+    /// One input, with a storage that always works.
+    fn step(&mut self, input: Input) -> anyhow::Result<()> {
+        let mut waiting = self.begin(input)?;
+        while waiting {
+            waiting = self.resume(Ok(()))?;
+        }
+        Ok(())
+    }
+
+    /// `true`: orders wait for [`Self::resume`].
+    fn begin(&mut self, input: Input) -> anyhow::Result<bool> {
+        self.summary.inputs += 1;
+        let out = self.core.step(input)?;
+        self.absorb(&out)
+    }
+
+    fn resume(&mut self, stored: Result<(), String>) -> anyhow::Result<bool> {
+        let out = self.core.resume(stored)?;
+        self.absorb(&out)
+    }
+
+    fn absorb(&mut self, out: &StepOut) -> anyhow::Result<bool> {
+        for r in out.log.iter().filter(|r| r.kind != RecordKind::Input) {
+            writeln!(self.decisions, "{}", r.line)?;
+        }
+        for r in &out.refused {
+            *self.summary.refused.entry(r.code.clone()).or_default() += 1;
+        }
+        self.summary.orders += out.intents.len() as u64;
+        for e in &out.executions {
+            self.fill(e)?;
+        }
+        Ok(!out.intents.is_empty())
+    }
+
+    fn fill(&mut self, e: &ExecEvent) -> anyhow::Result<()> {
+        let ExecKind::Fill(f) = &e.kind else { return Ok(()) };
+        let s = &mut self.summary;
+        s.fills += 1;
+        s.maker_fills += u64::from(f.role == Role::Maker);
+        s.fees += f.fee;
+        if let Some(i) = self.core.account().exec().instrument(&e.instrument) {
+            s.notional += i.notional(f.qty, f.price);
+        }
+        let ts = e.ts.to_rfc3339_opts(SecondsFormat::Micros, true);
+        let side = if e.side == Side::Buy { "buy" } else { "sell" };
+        let role = if f.role == Role::Maker { "maker" } else { "taker" };
+        let row = [f.price, f.qty].map(|d| d.normalize().to_string()).join(",");
+        writeln!(self.fills, "{ts},{},{},{side},{row},{role},{},{}", e.client_id, e.instrument, f.fee.normalize(), f.remaining.normalize())?;
+        Ok(())
+    }
+
+    fn finish(mut self) -> anyhow::Result<Summary> {
+        self.fills.flush()?;
+        self.decisions.flush()?;
+        let mut s = self.summary;
+        // `orders` counted every intent so far; `warmup` ones never became intents.
+        let turned_down: u64 = s.refused.iter().filter(|(code, _)| !matches!(code.as_str(), "warmup" | "stopped")).map(|(_, n)| n).sum();
+        s.orders = s.orders.saturating_sub(turned_down);
+        s.digest = self.core.digest();
+        s.to = self.core.now();
+        s.state = self.core.state().clone();
+        s.equity = self.core.account().equity();
+        let positions = self.core.account().exec().positions();
+        s.positions = positions.into_iter().filter(|p| !p.qty.is_zero()).map(|p| (p.instrument.to_string(), p.qty)).collect();
+        let path = self.dir.join("summary.json");
+        fs::write(&path, serde_json::to_string_pretty(&s)? + "\n").with_context(|| format!("write {}", path.display()))?;
+        Ok(s)
+    }
+}
+
+/// Replays a capture file into `out`. With `expected`, refuses a capture of a
+/// different config. The caller compares [`Summary::digest`] with
+/// [`Summary::live_digest`].
+///
+/// # Errors
+/// A damaged capture, a config this build no longer accepts, or a file error.
+pub fn replay_capture(path: &Path, expected: Option<&InstanceCfg>, out: &Path) -> anyhow::Result<Summary> {
+    let (header, mut frames) = capture::open(path)?;
+    let cfg = header.instance;
+    ensure!(expected.is_none_or(|e| *e == cfg), "{} was made with a different config of {:?}", path.display(), cfg.id);
+    let account = build_account(&cfg, &header.instruments, header.fees, header.created_at)?;
+    let core = InstanceCore::new(&cfg, account, registry::build(&cfg)?, header.generation, header.created_at)?;
+    let mut driver = Driver::new(&cfg, core, out)?;
+    while let Some(frame) = frames.next_frame()? {
+        match frame {
+            Frame::Input(input) => {
+                let quotes_stopped = matches!(input.kind, InputKind::Stale { .. });
+                driver.summary.holes += u64::from(quotes_stopped);
+                driver.begin(input)?;
+            }
+            Frame::Storage(error) => {
+                driver.resume(error.map_or(Ok(()), Err))?;
+            }
+            Frame::End { digest } => {
+                driver.summary.live_digest = Some(digest);
+                break;
+            }
+        }
+    }
+    driver.finish()
+}
+
+/// Window of a history replay: the strategy starts at `from - warmup` with its
+/// orders muted and trades in `[from, to)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
+    pub warmup: Duration,
+}
+
+impl Window {
+    /// First instant of data needed.
+    #[must_use]
+    pub fn start(&self) -> DateTime<Utc> {
+        self.from - self.warmup
+    }
+}
+
+#[derive(Debug)]
+struct Quotes {
+    last: DateTime<Utc>,
+    /// Fed by books; then BBO updates no longer count.
+    depth: bool,
+    stale: bool,
+}
+
+/// Finds instruments whose quotes stopped. Trades do not count: a book older
+/// than the limit is stale even while prints arrive.
+#[derive(Debug)]
+pub struct StaleWatch {
+    after: Duration,
+    quotes: BTreeMap<InstrumentId, Quotes>,
+}
+
+impl StaleWatch {
+    /// Quotes older than `after` are stale.
+    #[must_use]
+    pub const fn new(after: Duration) -> Self {
+        Self { after, quotes: BTreeMap::new() }
+    }
+
+    /// Notes a market event received at `now`. The live host passes a monotonic
+    /// clock here and to [`Self::check`], so a jump of the host clock neither
+    /// hides nor invents a hole.
+    pub fn observe(&mut self, event: &MdEvent, now: DateTime<Utc>) {
+        let depth = match event.payload {
+            MdPayload::Book(_) => true,
+            MdPayload::Bbo(_) => false,
+            _ => return,
+        };
+        if let Some(q) = self.quotes.get_mut(&event.instrument) {
+            if depth || !q.depth {
+                *q = Quotes { last: now, depth, stale: false };
+            }
+        } else {
+            self.quotes.insert(event.instrument.clone(), Quotes { last: now, depth, stale: false });
+        }
+    }
+
+    /// Instruments that went stale since the last call, once per hole. One that
+    /// never had a quote is not reported: the core does not trust it yet.
+    pub fn check(&mut self, now: DateTime<Utc>) -> Vec<InstrumentId> {
+        let after = self.after;
+        self.quotes
+            .iter_mut()
+            .filter(|(_, q)| !q.stale && now - q.last > after)
+            .map(|(id, q)| {
+                q.stale = true;
+                id.clone()
+            })
+            .collect()
+    }
+}
+
+/// Replays recorded rows through one instance.
+pub struct HistoryHost {
+    driver: Driver,
+    window: Window,
+    warming: bool,
+    next_tick: DateTime<Utc>,
+    watch: StaleWatch,
+}
+
+impl HistoryHost {
+    /// Builds the instance and starts it at [`Window::start`].
+    ///
+    /// # Errors
+    /// An empty window, an invalid config or a file error in `out`.
+    pub fn new(
+        cfg: &InstanceCfg,
+        catalog: &[Instrument],
+        schedules: BTreeMap<String, FeeSchedule>,
+        window: &Window,
+        out: &Path,
+    ) -> anyhow::Result<Self> {
+        ensure!(window.from < window.to, "the window ends before it starts");
+        ensure!(window.warmup >= Duration::zero(), "negative warmup");
+        let start = window.start();
+        let account = build_account(cfg, catalog, schedules, start)?;
+        let core = InstanceCore::new(cfg, account, registry::build(cfg)?, GENERATION, start)?;
+        let mut host = Self {
+            driver: Driver::new(cfg, core, out)?,
+            window: *window,
+            warming: window.warmup > Duration::zero(),
+            next_tick: start + Duration::milliseconds(TICK_MS),
+            watch: StaleWatch::new(Duration::milliseconds(cfg.stale_ms.into())),
+        };
+        host.step(start, InputKind::Start { warmup: host.warming })?;
+        Ok(host)
+    }
+
+    /// The instance, for inspection.
+    #[must_use]
+    pub const fn core(&self) -> &InstanceCore {
+        &self.driver.core
+    }
+
+    /// Feeds rows in the order of [`super::source_pf::order_rows`]; rows outside
+    /// the window are ignored.
+    ///
+    /// # Errors
+    /// A file error.
+    pub fn feed(&mut self, rows: Vec<Timed>) -> anyhow::Result<()> {
+        for row in rows {
+            if row.at < self.window.start() || row.at >= self.window.to {
+                continue;
+            }
+            self.advance(row.at)?;
+            self.watch.observe(&row.event, row.at);
+            self.step(row.at, InputKind::Market(row.event))?;
+        }
+        Ok(())
+    }
+
+    /// Runs to the end of the window, stops the strategy and writes the summary.
+    /// A position stays open and is marked to the last price.
+    ///
+    /// # Errors
+    /// A file error.
+    pub fn finish(mut self) -> anyhow::Result<Summary> {
+        self.advance(self.window.to)?;
+        self.step(self.window.to, InputKind::Stop)?;
+        self.step(self.window.to + Duration::seconds(DRAIN_SECS), InputKind::Tick)?;
+        self.driver.finish()
+    }
+
+    /// Everything the clock causes up to and including `to`.
+    fn advance(&mut self, to: DateTime<Utc>) -> anyhow::Result<()> {
+        while self.next_tick <= to {
+            let now = self.next_tick;
+            self.next_tick = now + Duration::milliseconds(TICK_MS);
+            for instrument in self.watch.check(now) {
+                self.driver.summary.holes += 1;
+                self.step(now, InputKind::Stale { instrument, reason: "no quotes".into() })?;
+            }
+            if self.warming && now >= self.window.from {
+                self.warming = false;
+                self.step(now, InputKind::EndWarmup)?;
+            }
+            self.step(now, InputKind::Tick)?;
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, at: DateTime<Utc>, kind: InputKind) -> anyhow::Result<()> {
+        self.driver.step(Input { at, kind })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::runtime::testkit::{btc, t};
+    use rust_decimal_macros::dec;
+    use shared_core::market::{Bbo, BookSnapshot};
+
+    fn event(payload: MdPayload) -> MdEvent {
+        MdEvent { instrument: btc(), ts_exchange: t(0), ts_local: t(0), payload }
+    }
+
+    fn bbo() -> MdEvent {
+        event(MdPayload::Bbo(Bbo { bid: dec!(1), bid_size: dec!(1), ask: dec!(2), ask_size: dec!(1) }))
+    }
+
+    #[test]
+    fn should_report_each_hole_once_and_only_after_a_first_quote() {
+        let mut w = StaleWatch::new(Duration::seconds(5));
+        assert!(w.check(t(60_000)).is_empty());
+        w.observe(&bbo(), t(60_000));
+        assert!(w.check(t(65_000)).is_empty());
+        assert_eq!(w.check(t(65_001)), [btc()]);
+        assert!(w.check(t(70_000)).is_empty());
+        w.observe(&bbo(), t(70_000));
+        assert_eq!(w.check(t(76_000)), [btc()]);
+    }
+
+    #[test]
+    fn should_not_let_bbo_updates_hide_a_dead_book_stream() {
+        let mut w = StaleWatch::new(Duration::seconds(5));
+        w.observe(&event(MdPayload::Book(BookSnapshot { bids: vec![], asks: vec![], sequence: None })), t(0));
+        w.observe(&bbo(), t(4_000));
+        assert_eq!(w.check(t(5_100)), [btc()]);
+    }
+}

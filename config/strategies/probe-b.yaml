@@ -1,0 +1,7 @@
+# Smoke test of the live host. probe-a and probe-b are equal except for the id (A/A test, F3-V01):
+# they must get the same fills.
+id: probe-b
+strategy: probe
+instruments: ["binance_usdm:BTCUSDT:perp"]
+fee_tier: { binance_usdm: retail }
+latency: { binance_usdm: { order_ms: 50, cancel_ms: 50 } }

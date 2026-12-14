@@ -1,0 +1,5 @@
+# BIG-02 tier slots; rates live in ../binance_spot.yaml, source docs/platform/FEES.md (read 2026-12-07).
+venue: binance_spot
+retail: { tier: retail }
+vip: { tier: vip9, volume_usd: "4000000000", also: "5,500 BNB held" }
+mm: { unavailable: "Spot LP program (weekly maker share >= 0.05 %), rates not read" }

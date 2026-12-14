@@ -1,0 +1,6 @@
+DROP TABLE IF EXISTS st_host;
+DROP TABLE IF EXISTS st_markouts;
+DROP TABLE IF EXISTS st_equity;
+DROP TABLE IF EXISTS st_events;
+DROP TABLE IF EXISTS st_snapshots;
+DROP TABLE IF EXISTS st_instances;

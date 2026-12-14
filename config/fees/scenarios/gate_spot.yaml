@@ -1,0 +1,5 @@
+# BIG-02 tier slots; rates live in ../gate_spot.yaml, source docs/platform/FEES.md (read 2026-12-07).
+venue: gate_spot
+retail: { tier: retail }
+vip: { tier: retail_gt, also: "fees paid in GT" }
+mm: { unavailable: "MM program exists, rates not read" }

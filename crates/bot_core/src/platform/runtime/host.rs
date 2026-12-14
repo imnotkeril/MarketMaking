@@ -1,0 +1,1509 @@
+//! Live `StrategyHost` (F3-06): the parts between the venues, the database and
+//! the synchronous [`InstanceCore`]. The binary `strategy_host` wires them.
+//!
+//! One feed task ([`run_feed`]) stamps every market event and every 100 ms tick
+//! once and fans it out, so equal instances see equal inputs. One [`Runner`]
+//! task per instance steps its core, stores orders before they are executed
+//! (write-ahead) and their results after, and can capture its inputs.
+//!
+//! Nothing is dropped silently: an instance that falls behind is cut off,
+//! marked stale and resynced by the next book. A database that fails stops new
+//! orders, never cancels.
+//!
+//! PAPER ONLY: [`HostCfg::from_yaml`] refuses any other execution mode.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Duration, Utc};
+use config::{Config, File, FileFormat};
+use dashboard_api::strategies::{StInstanceDto, StPositionDto};
+use futures_util::stream::{self, BoxStream, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use shared_core::market::{
+    ExecEvent, ExecKind, Execution, Instrument, InstrumentId, MarketData, MdEvent, MdPayload, OrderRequest, OrderStatus, OrderView,
+    Position, Stream, Subscription, VenueId,
+};
+use shared_core::math::decimal::to_f64;
+use sqlx::PgPool;
+use tokio::sync::{mpsc, watch};
+use tokio::time::{Instant, MissedTickBehavior};
+use tracing::{error, info, warn};
+
+use super::capture::{Capture, Frame};
+use super::config::InstanceCfg;
+use super::core::{Input, InputKind, InstanceCore, State, StepOut};
+use super::params::FieldError;
+use super::replay::{StaleWatch, TICK_MS};
+use super::store::{self, DesiredState, EventRow, IntentError, Lifecycle};
+use crate::config::ExecutionMode;
+use crate::platform::strategies::registry;
+use crate::platform::terminal::{store as tm, RiskDay};
+
+/// Longest wait for one database call of a running instance.
+const DB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// A failed write is tried again at most this often.
+const RETRY_EVERY_MS: i64 = 1_000;
+/// How long a stopping instance waits for its cancels to land.
+const STOP_WAIT_MS: i64 = 3_000;
+const PUBLISH_EVERY_MS: i64 = 1_000;
+
+// ---------------------------------------------------------------- config
+
+/// API listener, like the other binaries.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiSection {
+    pub host: String,
+    pub port: u16,
+    pub allowed_origins: Vec<String>,
+    pub allowed_hosts: Vec<String>,
+}
+
+/// Own section type: here `mode` has no default and must be written out.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionSection {
+    pub mode: ExecutionMode,
+}
+
+/// Which instances write their inputs to disk, and how much.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureSection {
+    pub instances: Vec<String>,
+    pub dir: String,
+    pub max_mb: u64,
+    pub max_mins: u32,
+}
+
+/// `config/strategies.yaml`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostCfg {
+    pub execution: ExecutionSection,
+    pub api: ApiSection,
+    /// One YAML file per instance.
+    pub instances_dir: String,
+    pub fees_dir: String,
+    /// Messages an instance may fall behind before it is resynced.
+    pub queue: usize,
+    #[serde(default)]
+    pub capture: Option<CaptureSection>,
+}
+
+impl HostCfg {
+    /// Parses the host file.
+    ///
+    /// # Errors
+    /// Bad YAML, an unknown or missing field, or an execution mode other than
+    /// paper.
+    pub fn from_yaml(text: &str) -> Result<Self, String> {
+        let cfg: Self = Config::builder()
+            .add_source(File::from_str(text, FileFormat::Yaml))
+            .build()
+            .and_then(Config::try_deserialize)
+            .map_err(|e| e.to_string())?;
+        if cfg.execution.mode != ExecutionMode::Paper {
+            return Err("execution.mode must be paper: strategy_host has no live execution".into());
+        }
+        if cfg.queue == 0 {
+            return Err("queue must be > 0".into());
+        }
+        Ok(cfg)
+    }
+}
+
+/// Streams wanted per instrument.
+pub type Wants = BTreeMap<InstrumentId, BTreeSet<Stream>>;
+
+/// A configured instance and the market data its strategy asks for.
+#[derive(Debug, Clone)]
+pub struct Planned {
+    pub cfg: InstanceCfg,
+    pub wants: Wants,
+}
+
+impl Planned {
+    /// Validates `cfg` against its strategy.
+    ///
+    /// # Errors
+    /// The offending field.
+    pub fn new(cfg: InstanceCfg) -> Result<Self, FieldError> {
+        let mut wants = Wants::new();
+        for sub in registry::build(&cfg)?.subscriptions() {
+            for id in sub.instruments {
+                if !cfg.instruments.contains(&id) {
+                    return Err(FieldError::new("instruments", format!("the strategy also needs {id}")));
+                }
+                wants.entry(id).or_default().extend(sub.streams.iter().copied());
+            }
+        }
+        Ok(Self { cfg, wants })
+    }
+
+    /// Why this instance cannot run with the venues as they are now, if so.
+    #[must_use]
+    pub fn refusal(&self, catalog: &[Instrument], supported: &BTreeMap<VenueId, Vec<Stream>>) -> Option<String> {
+        if self.cfg.warmup_mins > 0 {
+            return Some("warmup_mins is not supported by the live host yet (F3-11)".into());
+        }
+        if let Some(id) = self.cfg.instruments.iter().find(|id| !catalog.iter().any(|i| i.id == **id)) {
+            return Some(format!("{id} is not listed by its venue"));
+        }
+        self.wants.iter().find_map(|(id, streams)| {
+            let has = supported.get(&id.venue).map_or(&[][..], Vec::as_slice);
+            streams.iter().find(|s| !has.contains(s)).map(|s| format!("{} does not provide the stream {s}", id.venue))
+        })
+    }
+}
+
+/// Reads every `*.yaml` of `dir`, in file name order.
+///
+/// # Errors
+/// An unreadable directory or file, an invalid instance, or an id used twice:
+/// the host must not start with a config that says something else than meant.
+pub fn load_instances(dir: &Path) -> Result<Vec<Planned>, String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut paths = entries.map(|e| e.map(|e| e.path())).collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    paths.retain(|p| p.extension().is_some_and(|e| e == "yaml"));
+    paths.sort();
+    let mut out: Vec<Planned> = Vec::new();
+    for path in paths {
+        let fail = |e: String| format!("{}: {e}", path.display());
+        let text = std::fs::read_to_string(&path).map_err(|e| fail(e.to_string()))?;
+        let planned = InstanceCfg::from_yaml(&text).and_then(Planned::new).map_err(|e| fail(e.to_string()))?;
+        if out.iter().any(|p| p.cfg.id == planned.cfg.id) {
+            return Err(fail(format!("instance id {:?} is used twice", planned.cfg.id)));
+        }
+        out.push(planned);
+    }
+    Ok(out)
+}
+
+/// One subscription per venue that covers every instance. It can be wider than
+/// what one instance asked for; [`Route`] filters.
+#[must_use]
+pub fn subscriptions<'a>(wants: impl IntoIterator<Item = &'a Wants>) -> BTreeMap<VenueId, Subscription> {
+    let mut sets: BTreeMap<VenueId, (BTreeSet<InstrumentId>, BTreeSet<Stream>)> = BTreeMap::new();
+    for (id, streams) in wants.into_iter().flatten() {
+        let (ids, all) = sets.entry(id.venue.clone()).or_default();
+        ids.insert(id.clone());
+        all.extend(streams);
+    }
+    sets.into_iter()
+        .map(|(venue, (ids, all))| {
+            (venue, Subscription { instruments: ids.into_iter().collect(), streams: all.into_iter().collect() })
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------- clock
+
+/// Monotonic and wall clock of the host. Follows tokio's test clock.
+#[derive(Debug, Clone, Copy)]
+pub struct HostClock {
+    start: Instant,
+    base: DateTime<Utc>,
+    wall: fn() -> DateTime<Utc>,
+}
+
+impl HostClock {
+    /// Production passes `Utc::now`.
+    #[must_use]
+    pub fn new(wall: fn() -> DateTime<Utc>) -> Self {
+        Self { start: Instant::now(), base: wall(), wall }
+    }
+
+    /// Never jumps; only differences mean something.
+    #[must_use]
+    pub fn mono(&self) -> DateTime<Utc> {
+        self.base + Duration::from_std(self.start.elapsed()).unwrap_or(Duration::MAX)
+    }
+
+    #[must_use]
+    pub fn wall(&self) -> DateTime<Utc> {
+        (self.wall)()
+    }
+}
+
+// ---------------------------------------------------------------- feed
+
+/// One host input, stamped once for all instances.
+#[derive(Debug, Clone)]
+pub struct Msg {
+    /// Runtime clock: exchange time as far as the venue offset is known.
+    pub at: DateTime<Utc>,
+    /// [`HostClock::mono`] at receipt.
+    pub mono: DateTime<Utc>,
+    /// `None` = clock tick.
+    pub event: Option<Arc<MdEvent>>,
+}
+
+/// Feed side of one instance.
+#[derive(Debug, Clone)]
+pub struct Route {
+    wants: Wants,
+    tx: mpsc::Sender<Msg>,
+    lagged: Arc<AtomicBool>,
+}
+
+impl Route {
+    fn wants(&self, event: &MdEvent) -> bool {
+        let stream = match &event.payload {
+            MdPayload::Gap(gap) => Some(gap.stream),
+            _ => event.stream(),
+        };
+        self.wants.get(&event.instrument).zip(stream).is_some_and(|(all, s)| all.contains(&s))
+    }
+
+    /// Hands the message over without waiting. When the queue is full the
+    /// instance gets nothing more until it has resynced.
+    pub fn send(&self, msg: &Msg) {
+        if msg.event.as_ref().is_some_and(|e| !self.wants(e)) || self.lagged.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(msg.clone()) {
+            self.lagged.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// An open subscription.
+pub struct VenueFeed {
+    pub source: Arc<dyn MarketData>,
+    pub rx: mpsc::Receiver<MdEvent>,
+}
+
+fn offset(source: &dyn MarketData) -> Duration {
+    Duration::milliseconds(source.clock_offset_ms().unwrap_or(0))
+}
+
+/// Runtime clock of a tick: the wall clock corrected by the smallest venue
+/// offset, so a tick is never ahead of any venue's events.
+#[must_use]
+pub fn tick_at(clock: &HostClock, venues: &[VenueFeed]) -> DateTime<Utc> {
+    clock.wall() + venues.iter().map(|v| offset(v.source.as_ref())).min().unwrap_or_else(Duration::zero)
+}
+
+/// Feeds every route until a venue closes its stream; returns that venue.
+/// Without venues (every instance blocked) it only ticks, forever.
+pub async fn run_feed(venues: Vec<VenueFeed>, routes: Vec<Route>, clock: HostClock) -> VenueId {
+    let mut sources = Vec::new();
+    let mut streams: Vec<BoxStream<'static, (usize, Option<MdEvent>)>> = Vec::new();
+    for (i, VenueFeed { source, mut rx }) in venues.into_iter().enumerate() {
+        sources.push(source);
+        // `select_all` forgets ended streams: mark the end.
+        let events = stream::poll_fn(move |cx| rx.poll_recv(cx)).map(move |e| (i, Some(e)));
+        streams.push(events.chain(stream::once(async move { (i, None) })).boxed());
+    }
+    let live = !streams.is_empty();
+    let mut events = stream::select_all(streams);
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(TICK_MS.unsigned_abs()));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        let msg = tokio::select! {
+            Some((i, event)) = events.next(), if live => {
+                let Some(event) = event else { return sources[i].venue().clone() };
+                Msg { at: event.ts_local + offset(sources[i].as_ref()), mono: clock.mono(), event: Some(Arc::new(event)) }
+            }
+            _ = tick.tick() => {
+                let behind = sources.iter().map(|s| offset(s.as_ref())).min().unwrap_or_else(Duration::zero);
+                Msg { at: clock.wall() + behind, mono: clock.mono(), event: None }
+            }
+        };
+        for route in &routes {
+            route.send(&msg);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- storage
+
+/// Something an instance did that must reach the database, in order.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Write {
+    /// Engine events of one step with the current views of what they touched;
+    /// stored in one transaction.
+    Exec { events: Vec<ExecEvent>, orders: Vec<OrderView>, positions: Vec<Position> },
+    /// A written-ahead order that never reached the paper engine.
+    Reject { client_id: String, reason: String, at: DateTime<Utc> },
+    RiskDay(RiskDay),
+    /// Line of the instance's event log.
+    Event { at: DateTime<Utc>, kind: String, detail: Value },
+}
+
+/// Storage of one instance.
+#[async_trait]
+pub trait Storage: Send {
+    /// Stores one step's orders, all or none, before they are executed.
+    async fn write_ahead(&mut self, orders: &[OrderRequest], now: DateTime<Utc>) -> Result<(), IntentError>;
+
+    /// Stores one result. With `retry`, an earlier attempt failed but may have
+    /// been committed all the same: it must not be stored twice.
+    async fn save(&mut self, write: &Write, retry: bool) -> Result<(), String>;
+}
+
+/// [`Storage`] in `tm_*` (account `st:<instance>`) and `st_events`.
+///
+/// Known limit: a commit that lands after our timeout AND after the check of
+/// the retry would store a fill twice. That needs a database that answers the
+/// check while it still sits on the older transaction for over a second.
+#[derive(Debug, Clone)]
+pub struct PgStorage {
+    pool: PgPool,
+    instance: String,
+    account: String,
+    generation: u64,
+}
+
+impl PgStorage {
+    #[must_use]
+    pub fn new(pool: PgPool, instance: &str, generation: u64) -> Self {
+        Self { pool, instance: instance.to_owned(), account: store::account_id(instance), generation }
+    }
+
+    async fn stored(&self, client_id: &str, ts: DateTime<Utc>, detail: String) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM tm_events WHERE account = $1 AND client_id = $2 AND ts = $3 AND detail = $4::jsonb)",
+        )
+        .bind(&self.account)
+        .bind(client_id)
+        .bind(ts)
+        .bind(detail)
+        .fetch_one(&self.pool)
+        .await
+    }
+
+    async fn try_save(&self, write: &Write, retry: bool) -> Result<(), sqlx::Error> {
+        match write {
+            Write::Exec { events, orders, positions } => {
+                // One transaction: one event stored means all of them are.
+                if let (true, Some(first)) = (retry, events.first()) {
+                    let detail = serde_json::to_string(first).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
+                    if self.stored(&first.client_id, first.ts, detail).await? {
+                        return Ok(());
+                    }
+                }
+                tm::record(&self.pool, &self.account, events, orders, positions).await
+            }
+            Write::Reject { client_id, reason, at } => {
+                // The event is written last, so it proves the update.
+                if retry && self.stored(client_id, *at, json!({ "reason": reason }).to_string()).await? {
+                    return Ok(());
+                }
+                tm::record_reject(&self.pool, &self.account, client_id, reason, *at).await
+            }
+            Write::RiskDay(day) => tm::upsert_risk_day(&self.pool, &self.account, day).await,
+            Write::Event { at, kind, detail } => {
+                let row = EventRow {
+                    instance: Some(self.instance.clone()),
+                    generation: Some(self.generation),
+                    ts: *at,
+                    kind: kind.clone(),
+                    detail: detail.clone(),
+                };
+                store::log_event(&self.pool, &row).await
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl Storage for PgStorage {
+    async fn write_ahead(&mut self, orders: &[OrderRequest], now: DateTime<Utc>) -> Result<(), IntentError> {
+        store::write_intents(&self.pool, &self.account, orders, now).await
+    }
+
+    async fn save(&mut self, write: &Write, retry: bool) -> Result<(), String> {
+        self.try_save(write, retry).await.map_err(|e| e.to_string())
+    }
+}
+
+/// Registers the instance and says why it must not start, if so. The first
+/// registration makes it a running paper instance; later the stored lifecycle
+/// and wish of the owner win.
+///
+/// # Errors
+/// On any database error.
+pub async fn admit(pool: &PgPool, cfg: &InstanceCfg, now: DateTime<Utc>) -> Result<Option<String>, sqlx::Error> {
+    let before = store::instance(pool, &cfg.id).await?;
+    store::register_instance(pool, cfg, now).await?;
+    // A crash right after the registration leaves a candidate that never ran.
+    if before.is_none_or(|r| r.lifecycle == Lifecycle::Candidate && r.generation == 0) {
+        store::set_lifecycle(pool, &cfg.id, Lifecycle::Paper, now).await?;
+        store::set_desired(pool, &cfg.id, DesiredState::Running, now).await?;
+    }
+    let row = store::instance(pool, &cfg.id).await?.ok_or(sqlx::Error::RowNotFound)?;
+    if let Some(reason) = store::host_kill(pool).await? {
+        return Ok(Some(format!("host kill switch: {reason}")));
+    }
+    if let Some(reason) = row.kill {
+        return Ok(Some(format!("kill switch: {reason}")));
+    }
+    if row.lifecycle != Lifecycle::Paper {
+        return Ok(Some(format!("lifecycle is {:?}", row.lifecycle).to_lowercase()));
+    }
+    if row.desired == DesiredState::Stopped {
+        return Ok(Some("stopped by the owner".into()));
+    }
+    let day = tm::load(pool, &store::account_id(&cfg.id), now.date_naive()).await?.day;
+    Ok(day.and_then(|d| d.lock).map(|l| format!("locked until {}: {}", l.until.format("%F %H:%M UTC"), l.reason)))
+}
+
+/// Closes what an earlier run left behind, because until F3-11 every start is a
+/// fresh account. The old values go to `st_events` first. Returns whether there
+/// was anything.
+///
+/// # Errors
+/// On any database error.
+pub async fn reset_leftovers(pool: &PgPool, instance: &str, generation: u64, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
+    let account = store::account_id(instance);
+    let old = tm::load(pool, &account, now.date_naive()).await?;
+    let flat: Vec<Position> = old.positions.iter().map(|p| Position::flat(p.instrument.clone(), p.contract_size)).collect();
+    if old.open_orders.is_empty() && flat == old.positions {
+        return Ok(false);
+    }
+    let detail = json!({ "why": "no restore yet (F3-11)", "positions": old.positions, "open_orders": old.open_orders });
+    let row = EventRow { instance: Some(instance.to_owned()), generation: Some(generation), ts: now, kind: "reset".into(), detail };
+    store::log_event(pool, &row).await?;
+    if old.open_orders.is_empty() {
+        tm::save_positions(pool, &account, &flat, now).await?;
+        return Ok(true);
+    }
+    let events: Vec<ExecEvent> = old
+        .open_orders
+        .iter()
+        .map(|o| ExecEvent {
+            ts: now,
+            client_id: o.req.client_id.clone(),
+            instrument: o.req.instrument.clone(),
+            side: o.req.side,
+            kind: ExecKind::Cancelled { reason: "host restart".into() },
+        })
+        .collect();
+    let views: Vec<OrderView> =
+        old.open_orders.into_iter().map(|o| OrderView { status: OrderStatus::Cancelled, updated_at: now, ..o }).collect();
+    tm::record(pool, &account, &events, &views, &flat).await?;
+    Ok(true)
+}
+
+// ---------------------------------------------------------------- runner
+
+#[derive(Debug)]
+enum CaptureState {
+    Off,
+    On(Capture),
+    Done,
+    Failed,
+}
+
+impl CaptureState {
+    const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On(_) => "on",
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Pending {
+    write: Write,
+    retry: bool,
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    orders: u64,
+    fills: u64,
+    refused: u64,
+    stale: u64,
+    lags: u64,
+}
+
+/// What [`launch`] needs for one instance.
+pub struct Spec {
+    pub planned: Planned,
+    /// Just created, not started.
+    pub core: InstanceCore,
+    pub generation: u64,
+    pub storage: Box<dyn Storage>,
+    pub capture: Option<Capture>,
+    pub clock: HostClock,
+    /// Capacity of the input queue.
+    pub queue: usize,
+}
+
+/// The host's ends of one running instance.
+pub struct Handle {
+    pub route: Route,
+    /// Stop, kill and the like; taken before market data.
+    pub control: mpsc::Sender<InputKind>,
+    pub status: watch::Receiver<Arc<StInstanceDto>>,
+}
+
+/// The task of one instance.
+pub struct Runner {
+    cfg: InstanceCfg,
+    core: InstanceCore,
+    storage: Box<dyn Storage>,
+    rx: mpsc::Receiver<Msg>,
+    control: mpsc::Receiver<InputKind>,
+    lagged: Arc<AtomicBool>,
+    clock: HostClock,
+    stale_after: Duration,
+    watch: StaleWatch,
+    capture: CaptureState,
+    backlog: VecDeque<Pending>,
+    /// Monotonic time of the last failed write of an outage.
+    failed_at: Option<DateTime<Utc>>,
+    risk_day: Option<RiskDay>,
+    state: State,
+    count: Counters,
+    /// Fields that never change are filled once.
+    status: StInstanceDto,
+    published: Option<DateTime<Utc>>,
+    status_tx: watch::Sender<Arc<StInstanceDto>>,
+}
+
+/// Status of an instance without a task.
+#[must_use]
+pub fn blocked(cfg: &InstanceCfg, reason: String, now: DateTime<Utc>) -> StInstanceDto {
+    StInstanceDto {
+        id: cfg.id.clone(),
+        strategy: cfg.strategy.clone(),
+        params_hash: store::params_hash(&cfg.strategy, &cfg.params),
+        state: "blocked".into(),
+        reason: Some(reason),
+        instruments: cfg.instruments.iter().map(ToString::to_string).collect(),
+        deposit: to_f64(cfg.deposit),
+        capture: "off".into(),
+        updated_at: now,
+        ..StInstanceDto::default()
+    }
+}
+
+/// Wires one instance; the caller spawns [`Runner::run`].
+#[must_use]
+pub fn launch(spec: Spec) -> (Runner, Handle) {
+    let Spec { planned: Planned { cfg, wants }, core, generation, storage, capture, clock, queue } = spec;
+    let (tx, rx) = mpsc::channel(queue);
+    let (control_tx, control) = mpsc::channel(16);
+    let lagged = Arc::new(AtomicBool::new(false));
+    let status = StInstanceDto { generation, state: "created".into(), reason: None, ..blocked(&cfg, String::new(), clock.wall()) };
+    let (status_tx, status_rx) = watch::channel(Arc::new(status.clone()));
+    let stale_after = Duration::milliseconds(cfg.stale_ms.into());
+    let runner = Runner {
+        state: core.state().clone(),
+        cfg,
+        core,
+        storage,
+        rx,
+        control,
+        lagged: Arc::clone(&lagged),
+        clock,
+        stale_after,
+        watch: StaleWatch::new(stale_after),
+        capture: capture.map_or(CaptureState::Off, CaptureState::On),
+        backlog: VecDeque::new(),
+        failed_at: None,
+        risk_day: None,
+        count: Counters::default(),
+        status,
+        published: None,
+        status_tx,
+    };
+    (runner, Handle { route: Route { wants, tx, lagged }, control: control_tx, status: status_rx })
+}
+
+impl Runner {
+    /// Runs until [`InputKind::Stop`] arrives or the feed ends, then closes the
+    /// capture and the event log.
+    pub async fn run(mut self) {
+        self.input(self.core.now(), InputKind::Start { warmup: false }).await;
+        self.publish(true);
+        let mut controlled = true;
+        let mut stop_by: Option<DateTime<Utc>> = None;
+        loop {
+            if stop_by.is_some_and(|t| self.open_orders() == 0 || self.clock.mono() >= t) {
+                break;
+            }
+            if self.lagged.load(Ordering::SeqCst) {
+                self.resync().await;
+            }
+            tokio::select! {
+                biased;
+                kind = self.control.recv(), if controlled => match kind {
+                    Some(kind) => {
+                        if kind == InputKind::Stop {
+                            stop_by = Some(self.clock.mono() + Duration::milliseconds(STOP_WAIT_MS));
+                        }
+                        self.input(self.core.now(), kind).await;
+                    }
+                    None => controlled = false,
+                },
+                msg = self.rx.recv() => if let Some(msg) = msg {
+                    self.message(msg).await;
+                } else {
+                    if stop_by.is_none() {
+                        self.input(self.core.now(), InputKind::Stop).await;
+                    }
+                    break;
+                },
+            }
+            self.publish(false);
+        }
+        self.finish().await;
+    }
+
+    fn open_orders(&self) -> usize {
+        self.core.account().exec().open_orders().len()
+    }
+
+    async fn message(&mut self, msg: Msg) {
+        if self.clock.mono() - msg.mono > self.stale_after {
+            // A slow database can hold us up without filling the queue.
+            self.resync().await;
+            return;
+        }
+        for instrument in self.watch.check(msg.mono) {
+            self.count.stale += 1;
+            let reason = format!("no quotes for {} ms", self.cfg.stale_ms);
+            self.input(msg.at, InputKind::Stale { instrument, reason }).await;
+        }
+        let kind = match msg.event {
+            Some(event) => {
+                self.watch.observe(&event, msg.mono);
+                InputKind::Market(Arc::unwrap_or_clone(event))
+            }
+            None => InputKind::Tick,
+        };
+        self.input(msg.at, kind).await;
+    }
+
+    /// Forgets the queue and distrusts every instrument until its next book.
+    /// The flag is cleared before the `Stale` inputs, so whatever the feed
+    /// dropped is always followed by one.
+    async fn resync(&mut self) {
+        let mut dropped = 0_u64;
+        while self.rx.try_recv().is_ok() {
+            dropped += 1;
+        }
+        self.lagged.store(false, Ordering::SeqCst);
+        self.count.lags += 1;
+        warn!(instance = %self.cfg.id, dropped, "instance fell behind the feed; resyncing");
+        let at = self.core.now();
+        for instrument in self.cfg.instruments.clone() {
+            self.input(at, InputKind::Stale { instrument, reason: "lagged".into() }).await;
+        }
+        self.queue(Write::Event { at, kind: "lag".into(), detail: json!({ "dropped": dropped }) });
+    }
+
+    /// One input through the core, with every order stored before it executes.
+    async fn input(&mut self, at: DateTime<Utc>, kind: InputKind) {
+        if matches!(&self.capture, CaptureState::On(c) if c.is_full(self.core.now())) {
+            self.close_capture();
+        }
+        let input = Input { at, kind };
+        if matches!(self.capture, CaptureState::On(_)) {
+            self.capture(&Frame::Input(input.clone()));
+        }
+        let mut step = self.core.step(input);
+        let mut rejects = false;
+        loop {
+            let out = match step {
+                Ok(out) => out,
+                Err(e) => {
+                    error!(instance = %self.cfg.id, error = %e, "step protocol broken");
+                    break;
+                }
+            };
+            self.collect(&out, rejects);
+            self.flush(false).await;
+            if out.intents.is_empty() {
+                break;
+            }
+            let stored;
+            (stored, rejects) = self.write_ahead(&out.intents).await;
+            self.capture(&Frame::Storage(stored.clone().err()));
+            step = self.core.resume(stored);
+        }
+        let account = self.core.account();
+        if self.risk_day.as_ref() != Some(account.risk_day()) {
+            let day = account.risk_day().clone();
+            self.risk_day = Some(day.clone());
+            self.queue(Write::RiskDay(day));
+        }
+        if *self.core.state() != self.state {
+            self.state = self.core.state().clone();
+            info!(instance = %self.cfg.id, state = ?self.state, "state changed");
+            self.queue(Write::Event { at: self.core.now(), kind: "state".into(), detail: json!(self.state) });
+            self.publish(true);
+        }
+        self.flush(false).await;
+    }
+
+    /// Queues what one step or resume produced. `rejects`: a `storage` refusal
+    /// may have left its order row behind.
+    fn collect(&mut self, out: &StepOut, rejects: bool) {
+        let at = self.core.now();
+        self.count.orders += out.intents.len() as u64;
+        self.count.refused += out.refused.len() as u64;
+        self.count.fills += out.executions.iter().filter(|e| matches!(e.kind, ExecKind::Fill(_))).count() as u64;
+        if !out.executions.is_empty() {
+            let exec = self.core.account().exec();
+            let touched: BTreeSet<&str> = out.executions.iter().map(|e| e.client_id.as_str()).collect();
+            let write = Write::Exec {
+                events: out.executions.clone(),
+                orders: touched.into_iter().filter_map(|id| exec.order(id)).collect(),
+                positions: exec.positions(),
+            };
+            self.queue(write);
+        }
+        for r in &out.refused {
+            let has_row = match r.code.as_str() {
+                "warmup" | "stopped" => false,
+                "storage" => rejects,
+                _ => true,
+            };
+            if has_row {
+                let reason = format!("{}: {}", r.code, r.reason);
+                self.queue(Write::Reject { client_id: r.client_id.clone(), reason, at });
+            }
+        }
+    }
+
+    /// Stores the orders of a step. The flag says whether rows may exist
+    /// although the orders are refused.
+    async fn write_ahead(&mut self, orders: &[OrderRequest]) -> (Result<(), String>, bool) {
+        if !self.backlog.is_empty() {
+            return (Err(format!("{} earlier results are not stored yet", self.backlog.len())), false);
+        }
+        let now = self.core.now();
+        let (reason, rows) = match tokio::time::timeout(DB_TIMEOUT, self.storage.write_ahead(orders, now)).await {
+            Ok(Ok(())) => return (Ok(()), false),
+            // Somebody else's rows: hands off.
+            Ok(Err(e @ IntentError::ReusedClientId(_))) => (e.to_string(), false),
+            Ok(Err(e)) => (e.to_string(), true),
+            Err(_) => ("database: timeout".to_owned(), true),
+        };
+        warn!(instance = %self.cfg.id, reason, orders = orders.len(), "orders not stored, refused");
+        (Err(reason), rows)
+    }
+
+    fn queue(&mut self, write: Write) {
+        self.backlog.push_back(Pending { write, retry: false });
+    }
+
+    /// Writes the backlog in order; after a failure waits before the next try.
+    async fn flush(&mut self, force: bool) {
+        let now = self.clock.mono();
+        if !force && self.failed_at.is_some_and(|t| now - t < Duration::milliseconds(RETRY_EVERY_MS)) {
+            return;
+        }
+        while let Some(next) = self.backlog.front_mut() {
+            let saved = tokio::time::timeout(DB_TIMEOUT, self.storage.save(&next.write, next.retry)).await;
+            if let Err(e) = saved.unwrap_or_else(|_| Err("timeout".into())) {
+                next.retry = true;
+                if self.failed_at.is_none() {
+                    warn!(instance = %self.cfg.id, error = %e, "results not stored; new orders are refused until they are");
+                }
+                self.failed_at = Some(self.clock.mono());
+                return;
+            }
+            self.backlog.pop_front();
+        }
+        if self.failed_at.take().is_some() {
+            info!(instance = %self.cfg.id, "results stored again");
+        }
+    }
+
+    fn capture(&mut self, frame: &Frame) {
+        if let CaptureState::On(capture) = &mut self.capture {
+            if let Err(e) = capture.push(frame) {
+                error!(instance = %self.cfg.id, error = %format!("{e:#}"), "capture given up");
+                self.capture = CaptureState::Failed;
+            }
+        }
+    }
+
+    fn close_capture(&mut self) {
+        match std::mem::replace(&mut self.capture, CaptureState::Done) {
+            CaptureState::On(capture) => {
+                let digest = self.core.digest();
+                if let Err(e) = capture.finish(&digest) {
+                    error!(instance = %self.cfg.id, error = %format!("{e:#}"), "capture not finished");
+                    self.capture = CaptureState::Failed;
+                } else {
+                    info!(instance = %self.cfg.id, digest, "capture finished");
+                }
+            }
+            other => self.capture = other,
+        }
+    }
+
+    async fn finish(&mut self) {
+        self.close_capture();
+        let detail = json!({ "digest": self.core.digest(), "open_orders": self.open_orders() });
+        self.queue(Write::Event { at: self.core.now(), kind: "stop".into(), detail });
+        self.flush(true).await;
+        if !self.backlog.is_empty() {
+            error!(instance = %self.cfg.id, lost = self.backlog.len(), "results lost: the database did not take them before the stop");
+        }
+        self.publish(true);
+        info!(instance = %self.cfg.id, digest = %self.core.digest(), "instance ended");
+    }
+
+    fn publish(&mut self, force: bool) {
+        let now = self.clock.mono();
+        if !force && self.published.is_some_and(|t| now - t < Duration::milliseconds(PUBLISH_EVERY_MS)) {
+            return;
+        }
+        self.published = Some(now);
+        let account = self.core.account();
+        let exec = account.exec();
+        let (state, reason) = match self.core.state() {
+            State::Created => ("created", None),
+            State::Warmup => ("warmup", None),
+            State::Running => ("running", None),
+            State::Stopped { reason } => ("stopped", Some(reason.clone())),
+        };
+        let position = |p: &Position| StPositionDto {
+            instrument: p.instrument.to_string(),
+            qty: to_f64(p.qty),
+            avg_entry: to_f64(p.avg_entry),
+            realized: to_f64(p.realized),
+            fees: to_f64(p.fees),
+            funding: to_f64(p.funding),
+        };
+        let dto = StInstanceDto {
+            state: state.into(),
+            reason,
+            locked: account.locked(),
+            lock_reason: account.risk_day().lock.as_ref().map(|l| l.reason.clone()),
+            equity: to_f64(account.equity()),
+            unrealized: to_f64(account.unrealized()),
+            positions: exec.positions().iter().map(position).collect(),
+            open_orders: exec.open_orders().len(),
+            orders: self.count.orders,
+            fills: self.count.fills,
+            refused: self.count.refused,
+            stale_events: self.count.stale,
+            lags: self.count.lags,
+            unsaved_writes: self.backlog.len(),
+            capture: self.capture.as_str().into(),
+            digest: self.core.digest(),
+            clock: Some(self.core.now()),
+            updated_at: self.clock.wall(),
+            ..self.status.clone()
+        };
+        self.status_tx.send_replace(Arc::new(dto));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::time::Duration as StdDuration;
+
+    use rust_decimal_macros::dec;
+    use shared_core::market::{Bbo, StreamGap};
+    use shared_core::types::{BotError, Side};
+
+    use super::super::capture::{Caps, Header};
+    use super::super::ctx::Ctx;
+    use super::super::event::Event;
+    use super::super::replay::replay_capture;
+    use super::super::strategy::Strategy;
+    use super::super::testkit::{self, book, btc, instrument, limit, schedules, t, Scripted};
+    use super::*;
+
+    const HOST: &str = "execution: { mode: paper }\napi: { host: 0.0.0.0, port: 1, allowed_origins: [], allowed_hosts: [] }\n\
+                        instances_dir: a\nfees_dir: b\nqueue: 8\n";
+
+    fn wall() -> DateTime<Utc> {
+        t(0)
+    }
+
+    fn is_book(ev: Option<&Event>) -> bool {
+        matches!(ev, Some(Event::Market(MdEvent { payload: MdPayload::Book(_), .. })))
+    }
+
+    fn is_trade(ev: Option<&Event>) -> bool {
+        matches!(ev, Some(Event::Market(MdEvent { payload: MdPayload::Trade(_), .. })))
+    }
+
+    /// Own directory, removed at the end.
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let name = format!("mm-host-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst));
+            let dir = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Database double: what it stored, in order.
+    #[derive(Default)]
+    struct Db {
+        rows: BTreeSet<String>,
+        saved: Vec<Write>,
+        /// `intent <id>` / event kinds, in order of arrival.
+        log: Vec<String>,
+        down: bool,
+        /// Commits, then reports an error, this many times.
+        lose_answer: u32,
+        tries: u32,
+    }
+
+    #[derive(Clone, Default)]
+    struct Fake(Arc<Mutex<Db>>);
+
+    impl Fake {
+        fn db(&self) -> std::sync::MutexGuard<'_, Db> {
+            self.0.lock().unwrap()
+        }
+
+        fn fills(&self) -> usize {
+            let fills = |w: &Write| match w {
+                Write::Exec { events, .. } => events.iter().filter(|e| matches!(e.kind, ExecKind::Fill(_))).count(),
+                _ => 0,
+            };
+            self.db().saved.iter().map(fills).sum()
+        }
+
+        fn rejects(&self) -> Vec<String> {
+            let db = self.db();
+            db.saved.iter().filter_map(|w| if let Write::Reject { reason, .. } = w { Some(reason.clone()) } else { None }).collect()
+        }
+
+        fn last_status(&self) -> Option<OrderStatus> {
+            let db = self.db();
+            db.saved.iter().rev().find_map(|w| if let Write::Exec { orders, .. } = w { orders.first().map(|o| o.status) } else { None })
+        }
+    }
+
+    #[async_trait]
+    impl Storage for Fake {
+        async fn write_ahead(&mut self, orders: &[OrderRequest], _now: DateTime<Utc>) -> Result<(), IntentError> {
+            let mut db = self.db();
+            if db.down {
+                return Err(IntentError::Db(sqlx::Error::PoolTimedOut));
+            }
+            let used: Vec<String> = orders.iter().map(|o| o.client_id.clone()).filter(|id| db.rows.contains(id)).collect();
+            if !used.is_empty() {
+                return Err(IntentError::ReusedClientId(used));
+            }
+            for o in orders {
+                db.rows.insert(o.client_id.clone());
+                db.log.push(format!("intent {}", o.client_id));
+            }
+            Ok(())
+        }
+
+        async fn save(&mut self, write: &Write, retry: bool) -> Result<(), String> {
+            let mut db = self.db();
+            db.tries += 1;
+            if db.down {
+                return Err("down".into());
+            }
+            if !(retry && db.saved.contains(write)) {
+                db.saved.push(write.clone());
+                if let Write::Exec { events, .. } = write {
+                    db.log.extend(events.iter().map(|e| format!("exec {}", e.client_id)));
+                }
+            }
+            if db.lose_answer > 0 {
+                db.lose_answer -= 1;
+                return Err("connection lost".into());
+            }
+            Ok(())
+        }
+    }
+
+    struct Rig {
+        handle: Handle,
+        db: Fake,
+        task: tokio::task::JoinHandle<()>,
+        clock: HostClock,
+    }
+
+    fn wants() -> Wants {
+        [(btc(), [Stream::Book, Stream::Trades].into())].into()
+    }
+
+    fn rig_with(strategy: impl Strategy + 'static, queue: usize, capture: Option<Capture>, db: Fake) -> Rig {
+        let clock = HostClock::new(wall);
+        let (runner, handle) = launch(Spec {
+            planned: Planned { cfg: testkit::cfg(50), wants: wants() },
+            core: testkit::core(Box::new(strategy), 50),
+            generation: 1,
+            storage: Box::new(db.clone()),
+            capture,
+            clock,
+            queue,
+        });
+        Rig { handle, db, task: tokio::spawn(runner.run()), clock }
+    }
+
+    fn rig(strategy: impl Strategy + 'static, queue: usize) -> Rig {
+        rig_with(strategy, queue, None, Fake::default())
+    }
+
+    impl Rig {
+        fn msg(&self, input: Input) -> Msg {
+            let event = if let InputKind::Market(e) = input.kind { Some(Arc::new(e)) } else { None };
+            Msg { at: input.at, mono: self.clock.mono(), event }
+        }
+
+        /// Sends without letting the runner work.
+        fn push(&self, input: Input) {
+            self.handle.route.send(&self.msg(input));
+        }
+
+        /// Sends and waits until the runner is idle again.
+        async fn feed(&self, input: Input) {
+            self.push(input);
+            settle().await;
+        }
+
+        fn status(&self) -> Arc<StInstanceDto> {
+            Arc::clone(&self.handle.status.borrow())
+        }
+
+        async fn stop(self) -> (Arc<StInstanceDto>, Fake) {
+            self.handle.control.send(InputKind::Stop).await.unwrap();
+            for i in 0..50 {
+                if self.task.is_finished() {
+                    break;
+                }
+                self.push(tick(1_000_000 + i * 100));
+                tokio::time::sleep(StdDuration::from_millis(100)).await;
+            }
+            self.task.await.unwrap();
+            let status = Arc::clone(&self.handle.status.borrow());
+            (status, self.db)
+        }
+    }
+
+    async fn settle() {
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn tick(ms: i64) -> Input {
+        testkit::input(ms, InputKind::Tick)
+    }
+
+    fn quotes(ms: i64) -> Input {
+        book(ms, dec!(100.0), dec!(100.1))
+    }
+
+    /// Buys 1 at `price` on the first book.
+    fn buys_at(price: rust_decimal::Decimal) -> Scripted {
+        let mut sent = false;
+        Scripted::new(move |ev, ctx: &mut Ctx<'_>| {
+            if is_book(ev) && !sent {
+                sent = true;
+                ctx.submit(limit(Side::Buy, dec!(1), price));
+            }
+        })
+    }
+
+    #[test]
+    fn non_paper_mode_refuses_to_start() {
+        HostCfg::from_yaml(HOST).unwrap();
+        let live = HostCfg::from_yaml(&HOST.replace("mode: paper", "mode: live")).unwrap_err();
+        assert!(live.contains("must be paper"), "{live}");
+        for bad in ["mode: shadow", ""] {
+            HostCfg::from_yaml(&HOST.replace("mode: paper", bad)).unwrap_err();
+        }
+        HostCfg::from_yaml(&HOST.replace("execution: { mode: paper }\n", "")).unwrap_err();
+    }
+
+    #[test]
+    fn instance_files_are_all_valid_or_the_host_does_not_start() {
+        let dir = TempDir::new();
+        let yaml = |id: &str| serde_json::to_string(&InstanceCfg { id: id.into(), ..testkit::cfg(50) }).unwrap();
+        std::fs::write(dir.0.join("a.yaml"), yaml("a")).unwrap();
+        std::fs::write(dir.0.join("b.yaml"), yaml("b")).unwrap();
+        std::fs::write(dir.0.join("notes.txt"), "x").unwrap();
+        let planned = load_instances(&dir.0).unwrap();
+        assert_eq!(planned.iter().map(|p| p.cfg.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(planned[0].wants, wants());
+
+        std::fs::write(dir.0.join("c.yaml"), yaml("a")).unwrap();
+        assert!(load_instances(&dir.0).unwrap_err().contains("used twice"));
+        std::fs::write(dir.0.join("c.yaml"), "id: c").unwrap();
+        load_instances(&dir.0).unwrap_err();
+    }
+
+    #[test]
+    fn an_instance_the_venue_cannot_serve_is_refused_alone() {
+        let planned = Planned::new(testkit::cfg(50)).unwrap();
+        let venue = btc().venue;
+        let both = BTreeMap::from([(venue.clone(), vec![Stream::Book, Stream::Trades])]);
+        assert_eq!(planned.refusal(&[instrument()], &both), None);
+        assert!(planned.refusal(&[], &both).unwrap().contains("not listed"));
+        let books = BTreeMap::from([(venue, vec![Stream::Book])]);
+        assert!(planned.refusal(&[instrument()], &books).unwrap().contains("trades"));
+        let warm = Planned { cfg: InstanceCfg { warmup_mins: 5, ..planned.cfg.clone() }, ..planned };
+        assert!(warm.refusal(&[instrument()], &both).unwrap().contains("warmup"));
+    }
+
+    #[test]
+    fn one_subscription_per_venue_covers_all_instances() {
+        let eth: InstrumentId = "binance_usdm:ETHUSDT:perp".parse().unwrap();
+        let okx: InstrumentId = "okx_swap:BTC-USDT-SWAP:perp".parse().unwrap();
+        let a: Wants = [(btc(), [Stream::Book].into()), (okx.clone(), [Stream::Bbo].into())].into();
+        let b: Wants = [(btc(), [Stream::Trades].into()), (eth.clone(), [Stream::Book].into())].into();
+        let subs = subscriptions([&a, &b]);
+        assert_eq!(subs.len(), 2);
+        let binance = &subs[&btc().venue];
+        assert_eq!((&binance.instruments, &binance.streams), (&vec![btc(), eth], &vec![Stream::Book, Stream::Trades]));
+        assert_eq!(subs[&okx.venue].instruments, [okx]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn order_row_exists_before_its_first_event() {
+        let rig = rig(buys_at(dec!(100.1)), 64);
+        rig.feed(quotes(1)).await;
+        assert_eq!(rig.db.db().log.len(), 1, "stored while the order is still on its way");
+        rig.feed(quotes(60)).await;
+        let log = rig.db.db().log.clone();
+        let id = log[0].strip_prefix("intent ").unwrap();
+        assert!(log.len() > 1 && log[1..].iter().all(|l| *l == format!("exec {id}")), "{log:?}");
+        assert_eq!(rig.db.fills(), 1);
+        let (status, _) = rig.stop().await;
+        assert_eq!((status.state.as_str(), status.orders, status.fills), ("stopped", 1, 1));
+        assert!(status.positions[0].qty > 0.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn equal_instances_get_equal_fills_from_one_feed() {
+        let a = rig(buys_at(dec!(100.1)), 64);
+        let b = rig(buys_at(dec!(100.1)), 64);
+        let (tx, rx) = mpsc::channel(64);
+        let venues = vec![VenueFeed { source: Arc::new(FakeVenue(btc().venue)), rx }];
+        let feed = tokio::spawn(run_feed(venues, vec![a.handle.route.clone(), b.handle.route.clone()], a.clock));
+        for ms in [1, 60, 200, 350] {
+            let InputKind::Market(event) = quotes(ms).kind else { unreachable!() };
+            tx.send(event).await.unwrap();
+            tokio::time::sleep(StdDuration::from_millis(130)).await;
+        }
+        drop(tx);
+        assert_eq!(feed.await.unwrap(), btc().venue, "a closed venue ends the feed");
+        assert_eq!((a.db.fills(), b.db.fills()), (1, 1));
+        let ((a, _), (b, _)) = (a.stop().await, b.stop().await);
+        assert_eq!(a.digest, b.digest);
+        // Offset of the fake venue: 7 ms.
+        assert!(a.clock.unwrap() > t(350));
+    }
+
+    struct FakeVenue(VenueId);
+
+    #[async_trait]
+    impl MarketData for FakeVenue {
+        fn venue(&self) -> &VenueId {
+            &self.0
+        }
+        fn supported_streams(&self) -> &[Stream] {
+            &Stream::ALL
+        }
+        async fn instruments(&self) -> Result<Vec<Instrument>, BotError> {
+            Ok(vec![instrument()])
+        }
+        async fn server_time(&self) -> Result<DateTime<Utc>, BotError> {
+            Ok(t(0))
+        }
+        fn clock_offset_ms(&self) -> Option<i64> {
+            Some(7)
+        }
+        async fn subscribe(&self, _sub: Subscription) -> Result<mpsc::Receiver<MdEvent>, BotError> {
+            Ok(mpsc::channel(1).1)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn events_are_stamped_with_the_venue_offset_and_filtered() {
+        let (tx, mut rx) = mpsc::channel(64);
+        let route = Route { wants: wants(), tx, lagged: Arc::default() };
+        let (md, md_rx) = mpsc::channel(8);
+        let venues = vec![VenueFeed { source: Arc::new(FakeVenue(btc().venue)), rx: md_rx }];
+        let feed = tokio::spawn(run_feed(venues, vec![route], HostClock::new(wall)));
+        let event = |payload| MdEvent { instrument: btc(), ts_exchange: t(10), ts_local: t(10), payload };
+        let gap = |stream| event(MdPayload::Gap(StreamGap { stream, reason: "x".into() }));
+        let bbo = Bbo { bid: dec!(1), bid_size: dec!(1), ask: dec!(2), ask_size: dec!(1) };
+        for e in [event(MdPayload::Bbo(bbo)), gap(Stream::Mark), gap(Stream::Book)] {
+            md.send(e).await.unwrap();
+        }
+        drop(md);
+        feed.await.unwrap();
+        let mut got = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            assert_eq!(m.at, if m.event.is_some() { t(17) } else { t(7) });
+            got.extend(m.event);
+        }
+        assert_eq!(got.iter().map(|e| e.payload.clone()).collect::<Vec<_>>(), [gap(Stream::Book).payload]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overflow_makes_the_instance_stale_until_the_next_book() {
+        // Tries to trade on every print.
+        let strategy = Scripted::new(|ev, ctx: &mut Ctx<'_>| {
+            if is_trade(ev) {
+                ctx.submit(limit(Side::Buy, dec!(0.1), dec!(99.5)));
+            }
+        });
+        let rig = rig(strategy, 4);
+        let print = |ms| testkit::trade(ms, dec!(100), dec!(1), Side::Buy);
+        rig.feed(quotes(1)).await;
+        for ms in 2..10 {
+            rig.push(quotes(ms));
+        }
+        assert!(rig.handle.route.lagged.load(Ordering::SeqCst));
+        settle().await;
+        assert!(!rig.handle.route.lagged.load(Ordering::SeqCst), "fed again after the resync");
+        rig.feed(print(20)).await;
+        assert_eq!(rig.db.rejects().len(), 1, "stale: no trading on the old book");
+        assert!(rig.db.rejects()[0].starts_with("stale"));
+        rig.feed(quotes(30)).await;
+        rig.feed(print(40)).await;
+        assert_eq!(rig.db.rejects().len(), 1, "fresh again");
+        let (status, db) = rig.stop().await;
+        assert_eq!(status.lags, 1);
+        assert!(db.db().saved.iter().any(|w| matches!(w, Write::Event { kind, .. } if kind == "lag")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_old_queue_is_not_traded_on() {
+        let rig = rig(buys_at(dec!(100.1)), 64);
+        settle().await;
+        let old = rig.msg(quotes(1));
+        tokio::time::sleep(StdDuration::from_secs(6)).await;
+        rig.handle.route.send(&old);
+        settle().await;
+        assert_eq!(rig.stop().await.0.orders, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hole_in_the_quotes_makes_the_instrument_stale() {
+        let rig = rig(buys_at(dec!(99.5)), 64);
+        rig.feed(quotes(1)).await;
+        tokio::time::sleep(StdDuration::from_millis(5_100)).await;
+        rig.feed(tick(5_101)).await;
+        assert_eq!(rig.stop().await.0.stale_events, 1);
+    }
+
+    /// Rests an order on the first book, cancels it on the third and sends
+    /// another one then.
+    fn rests_then_cancels() -> Scripted {
+        let mut books = 0;
+        let mut id = String::new();
+        Scripted::new(move |ev, ctx: &mut Ctx<'_>| {
+            if is_book(ev) {
+                books += 1;
+                if books == 1 {
+                    id = ctx.submit(limit(Side::Buy, dec!(1), dec!(99.5)));
+                } else if books == 3 {
+                    ctx.cancel(id.clone());
+                    ctx.submit(limit(Side::Buy, dec!(1), dec!(99.4)));
+                }
+            }
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_database_stops_orders_but_not_cancels() {
+        let rig = rig(rests_then_cancels(), 64);
+        rig.feed(quotes(1)).await;
+        rig.feed(quotes(100)).await;
+        assert_eq!(rig.db.last_status(), Some(OrderStatus::Open));
+        rig.db.db().down = true;
+        rig.feed(quotes(200)).await;
+        rig.feed(tick(300)).await;
+        tokio::time::sleep(StdDuration::from_millis(1_100)).await;
+        rig.feed(tick(1_400)).await;
+        let status = rig.status();
+        assert_eq!((status.open_orders, status.refused), (0, 1), "cancelled at the paper venue, new order refused");
+        assert!(status.unsaved_writes > 0);
+        assert_eq!(rig.db.last_status(), Some(OrderStatus::Open));
+
+        rig.db.db().down = false;
+        tokio::time::sleep(StdDuration::from_millis(1_100)).await;
+        rig.feed(tick(2_600)).await;
+        assert_eq!(rig.db.last_status(), Some(OrderStatus::Cancelled), "stored once the database is back");
+        // The insert was tried and may have left a row: closed as well.
+        assert_eq!(rig.db.rejects().len(), 1);
+        assert_eq!(rig.stop().await.0.unsaved_writes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unsaved_result_refuses_new_orders_without_touching_the_database() {
+        let rig = rig(rests_then_cancels(), 64);
+        rig.feed(quotes(1)).await;
+        rig.db.db().down = true;
+        rig.feed(quotes(100)).await; // the acknowledgement cannot be stored
+        let tries = rig.db.db().tries;
+        rig.feed(quotes(200)).await;
+        assert_eq!(rig.db.db().tries, tries, "retried at most once a second");
+        rig.db.db().down = false;
+        tokio::time::sleep(StdDuration::from_millis(1_100)).await;
+        rig.feed(tick(1_300)).await;
+        assert_eq!(rig.status().refused, 1);
+        assert!(rig.db.rejects().is_empty(), "its row was never written");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_does_not_store_a_fill_twice() {
+        let rig = rig(buys_at(dec!(100.1)), 64);
+        rig.feed(quotes(1)).await;
+        rig.db.db().lose_answer = 1;
+        rig.feed(quotes(60)).await;
+        assert_eq!((rig.db.fills(), rig.db.db().lose_answer), (1, 0));
+        tokio::time::sleep(StdDuration::from_millis(1_100)).await;
+        rig.feed(tick(1_200)).await;
+        let (status, db) = rig.stop().await;
+        assert_eq!((status.unsaved_writes, db.fills()), (0, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reused_client_id_does_not_touch_the_old_order() {
+        let first = rig(buys_at(dec!(99.5)), 64);
+        first.feed(quotes(1)).await;
+        let (_, db) = first.stop().await;
+        let saved = db.db().saved.len();
+        // Same generation again: must never happen, but then nothing may break.
+        let again = rig_with(buys_at(dec!(99.5)), 64, None, db.clone());
+        again.feed(quotes(1)).await;
+        assert_eq!(again.stop().await.0.refused, 1);
+        let later = db.db().saved.split_off(saved);
+        assert!(!later.iter().any(|w| matches!(w, Write::Reject { .. } | Write::Exec { .. })), "{later:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_waits_for_cancels_and_a_dead_feed_stops_too() {
+        let rig = rig(buys_at(dec!(99.5)), 64);
+        rig.feed(quotes(1)).await;
+        rig.feed(quotes(100)).await;
+        let (status, db) = rig.stop().await;
+        assert_eq!((status.state.as_str(), status.open_orders), ("stopped", 0));
+        assert_eq!(db.last_status(), Some(OrderStatus::Cancelled));
+        assert!(matches!(db.db().saved.last(), Some(Write::Event { kind, .. }) if kind == "stop"));
+
+        let Rig { handle: Handle { route, control, status }, task, .. } = self::rig(buys_at(dec!(99.5)), 64);
+        drop(route);
+        task.await.unwrap();
+        assert_eq!(status.borrow().state, "stopped");
+        drop(control);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_captured_run_replays_to_the_same_digest() {
+        let dir = TempDir::new();
+        let path = dir.0.join("probe-g1.mmcap");
+        let cfg = testkit::cfg(50);
+        let header = Header::new(&cfg, 1, t(0), vec![instrument()], schedules(), "test");
+        let caps = Caps { max_bytes: 1 << 20, max_time: Duration::hours(1) };
+        let capture = Capture::create(&path, &header, caps).unwrap();
+        let strategy = registry::build(&cfg).unwrap();
+        let core = testkit::core(strategy, 50);
+        let (clock, db) = (HostClock::new(wall), Fake::default());
+        let planned = Planned::new(cfg.clone()).unwrap();
+        let storage = Box::new(db.clone());
+        let (runner, handle) = launch(Spec { planned, core, generation: 1, storage, capture: Some(capture), clock, queue: 64 });
+        let rig = Rig { handle, db, task: tokio::spawn(runner.run()), clock };
+        for s in 0..180_i64 {
+            rig.db.db().down = (70..75).contains(&s);
+            rig.feed(quotes(s * 1_000)).await;
+            tokio::time::sleep(StdDuration::from_secs(1)).await;
+        }
+        let (status, _) = rig.stop().await;
+        assert!(status.orders > 0, "the probe must have traded");
+        assert_eq!(status.capture, "done");
+        let summary = replay_capture(&path, Some(&cfg), &dir.0.join("out")).unwrap();
+        assert_eq!(summary.live_digest.as_deref(), Some(status.digest.as_str()));
+        assert_eq!(summary.digest, status.digest);
+    }
+
+    /// Scratch database only, like the tests of `store`.
+    #[tokio::test]
+    #[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+    async fn postgres_start_trade_retry_and_reset() {
+        let pool = PgPool::connect(&std::env::var("ST_TEST_DATABASE_URL").expect("ST_TEST_DATABASE_URL")).await.unwrap();
+        store::ensure_schema(&pool).await.unwrap();
+        let now = Utc::now();
+        let id = format!("host-{}", now.timestamp_micros());
+        let cfg = InstanceCfg { id: id.clone(), ..testkit::cfg(0) };
+        let account = store::account_id(&id);
+
+        assert_eq!(admit(&pool, &cfg, now).await.unwrap(), None);
+        store::set_kill(&pool, &id, Some("test"), now).await.unwrap();
+        assert!(admit(&pool, &cfg, now).await.unwrap().unwrap().contains("test"));
+        store::set_kill(&pool, &id, None, now).await.unwrap();
+        store::set_desired(&pool, &id, DesiredState::Stopped, now).await.unwrap();
+        assert!(admit(&pool, &cfg, now).await.unwrap().unwrap().contains("owner"));
+        let generation = store::bump_generation(&pool, &id, now).await.unwrap();
+        assert!(!reset_leftovers(&pool, &id, generation, now).await.unwrap());
+
+        // One resting and one filled order, results sent twice as after a lost answer.
+        let built = super::super::core::build_account(&cfg, &[instrument()], schedules(), t(0)).unwrap();
+        let script = Scripted::new(|ev, ctx: &mut Ctx<'_>| {
+            if is_book(ev) && ctx.open_orders().next().is_none() {
+                ctx.submit(limit(Side::Buy, dec!(1), dec!(99.5)));
+                ctx.submit(limit(Side::Buy, dec!(1), dec!(100.1)));
+            }
+        });
+        let mut core = InstanceCore::new(&cfg, built, Box::new(script), generation, t(0)).unwrap();
+        let mut pg = PgStorage::new(pool.clone(), &id, generation);
+        testkit::drive(&mut core, testkit::input(0, InputKind::Start { warmup: false }));
+        for ms in [1, 2] {
+            let out = testkit::drive(&mut core, quotes(ms));
+            pg.write_ahead(&out.intents, core.now()).await.unwrap();
+            if out.executions.is_empty() {
+                continue;
+            }
+            let exec = core.account().exec();
+            let ids: BTreeSet<&str> = out.executions.iter().map(|e| e.client_id.as_str()).collect();
+            let orders = ids.into_iter().filter_map(|i| exec.order(i)).collect();
+            let write = Write::Exec { events: out.executions.clone(), orders, positions: exec.positions() };
+            pg.save(&write, false).await.unwrap();
+            pg.save(&write, true).await.unwrap();
+        }
+        assert_eq!(tm::fills(&pool, &account, t(0), 10).await.unwrap().len(), 1);
+        let reject = Write::Reject { client_id: "nobody".into(), reason: "risk: x".into(), at: now };
+        pg.save(&reject, false).await.unwrap();
+        pg.save(&reject, true).await.unwrap();
+        let rejects: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tm_events WHERE account = $1 AND kind = 'risk_reject'")
+            .bind(&account)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rejects, 1);
+
+        assert!(reset_leftovers(&pool, &id, generation + 1, now).await.unwrap());
+        let after = tm::load(&pool, &account, now.date_naive()).await.unwrap();
+        assert!(after.open_orders.is_empty() && after.positions.iter().all(|p| p.qty.is_zero()));
+        let log = store::events(&pool, Some(&id), 10).await.unwrap();
+        assert_eq!(log[0].kind, "reset");
+        assert_eq!(log[0].detail["open_orders"].as_array().map(Vec::len), Some(1));
+        assert!(!reset_leftovers(&pool, &id, generation + 2, now).await.unwrap());
+    }
+}

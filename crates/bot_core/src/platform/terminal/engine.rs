@@ -5,7 +5,7 @@
 //! Single owner, sequential: commands and market events are handled one at a
 //! time by [`Engine::run`], so fills, risk state and persistence never race.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +15,7 @@ use dashboard_api::serializers::{
     TmAccountDto, TmBookDto, TmDayStatsDto, TmExecDto, TmFillDto, TmLockDto, TmMarketDto, TmOrderDto, TmOrderResultDto, TmPositionDto,
     TmTradeDto, TmTradesDto, TmWsOut,
 };
-use dashboard_api::terminal::{encode_ws, DensityParams, TmCommand};
+use dashboard_api::terminal::{encode_ws, DensityParams, TmCommand, WatchError};
 use rust_decimal::Decimal;
 use shared_core::market::{
     ExecEvent, ExecKind, Execution, Instrument, InstrumentId, MarketData, MdEvent, MdPayload, OrderRequest, OrderStatus,
@@ -50,11 +50,23 @@ pub struct EngineCfg {
     pub book_levels: usize,
     /// Run the deep local book (`tm_depth`, F2-06) next to each live feed.
     pub deep_book: bool,
+    /// Symbols watched at the same time (S-04); symbols with an open order or a
+    /// position are never refused, but take a slot.
+    pub max_watched: usize,
+    /// New feeds a minute (S-04); symbols with exposure neither wait nor count.
+    pub max_new_per_min: usize,
 }
 
 impl Default for EngineCfg {
     fn default() -> Self {
-        Self { idle_drop: chrono::Duration::minutes(5), trade_batch: Duration::from_millis(50), book_levels: 20, deep_book: true }
+        Self {
+            idle_drop: chrono::Duration::minutes(5),
+            trade_batch: Duration::from_millis(50),
+            book_levels: 20,
+            deep_book: true,
+            max_watched: 20,
+            max_new_per_min: 10,
+        }
     }
 }
 
@@ -87,6 +99,8 @@ pub struct Engine {
     instruments: HashMap<String, Instrument>,
     source: Source,
     feeds: HashMap<String, (DateTime<Utc>, Option<JoinHandle<()>>)>,
+    /// When the feeds charged to `max_new_per_min` were started (last minute).
+    new_feeds: VecDeque<DateTime<Utc>>,
     trades: HashMap<String, Vec<TmTradeDto>>,
     market: HashMap<String, MarketCtx>,
     /// Deep-book tasks per symbol: ladder step (ticks) + feed/book handles.
@@ -125,6 +139,7 @@ impl Engine {
             instruments,
             source,
             feeds: HashMap::new(),
+            new_feeds: VecDeque::new(),
             trades: HashMap::new(),
             market: HashMap::new(),
             depth: HashMap::new(),
@@ -185,22 +200,48 @@ impl Engine {
         self.instruments.get(symbol).map(|i| i.id.clone())
     }
 
-    /// Starts (or refreshes) the feed of a symbol.
+    /// Room for one more feed (S-04): every feed costs venue REST weight, and a
+    /// ban of the host IP would also stop the other services on it. A passed
+    /// check is charged to the rate.
+    fn admit(&mut self, now: DateTime<Utc>) -> Result<(), WatchError> {
+        self.drop_idle(now);
+        let (cap, rate) = (self.cfg.max_watched, self.cfg.max_new_per_min);
+        if self.feeds.len() >= cap {
+            let mins = self.cfg.idle_drop.num_minutes();
+            return Err(WatchError::Limit(format!("{} symbols are watched (limit {cap}), an unused one is freed after {mins} min", self.feeds.len())));
+        }
+        let minute = chrono::Duration::minutes(1);
+        while self.new_feeds.front().is_some_and(|t| *t <= now - minute) {
+            self.new_feeds.pop_front();
+        }
+        if self.new_feeds.len() >= rate {
+            let wait = self.new_feeds.front().map_or(60, |t| (*t + minute - now).num_seconds().max(1));
+            return Err(WatchError::Limit(format!("above {rate} new symbols a minute, retry in {wait} s")));
+        }
+        self.new_feeds.push_back(now);
+        Ok(())
+    }
+
+    /// Starts (or refreshes) the feed of a symbol. Symbols with an open order or
+    /// a position are outside the limits: without a feed they could not fill.
     ///
     /// # Errors
-    /// Unknown symbol or a connector failure.
-    pub async fn watch(&mut self, symbol: &str, now: DateTime<Utc>) -> Result<(), String> {
-        let id = self.id_of(symbol).ok_or_else(|| format!("unknown symbol {symbol}"))?;
+    /// Unknown symbol, a connector failure, or a limit of new feeds.
+    pub async fn watch(&mut self, symbol: &str, now: DateTime<Utc>) -> Result<(), WatchError> {
+        let id = self.id_of(symbol).ok_or_else(|| WatchError::Other(format!("unknown symbol {symbol}")))?;
         if let Some(entry) = self.feeds.get_mut(symbol) {
             entry.0 = now;
             return Ok(());
+        }
+        if !self.exposed_symbols().contains(symbol) {
+            self.admit(now)?;
         }
         let handle = match &self.source {
             Some(src) => {
                 let mut rx = src
                     .subscribe(Subscription { instruments: vec![id], streams: STREAMS.to_vec() })
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| WatchError::Other(e.to_string()))?;
                 let tx = self.io.md_tx.clone();
                 Some(tokio::spawn(async move {
                     while let Some(ev) = rx.recv().await {
@@ -441,14 +482,16 @@ impl Engine {
         if !fresh {
             return self.replay(&req.client_id).await;
         }
-        self.watch(&req.instrument.symbol, now).await.ok();
-        match self.account.submit(req.clone(), now) {
+        let r = match self.account.submit(req.clone(), now) {
             Ok(events) => {
                 self.emit(&events).await;
                 self.result(&events, Some(&req.client_id))
             }
             Err(reason) => self.refuse(&req, reason, now).await,
-        }
+        };
+        // After the order: an accepted one is exposure and gets its feed above the limits too.
+        self.watch(&req.instrument.symbol, now).await.ok();
+        r
     }
 
     /// Handles one API command.
@@ -704,11 +747,19 @@ mod tests {
     use shared_core::types::{Level, Side};
     use tokio::sync::oneshot;
 
+    fn id(symbol: &str) -> InstrumentId {
+        InstrumentId::new(VenueId::new("binance_usdm").unwrap(), symbol, Kind::Perp).unwrap()
+    }
+
     fn btc() -> InstrumentId {
-        InstrumentId::new(VenueId::new("binance_usdm").unwrap(), "BTCUSDT", Kind::Perp).unwrap()
+        id("BTCUSDT")
     }
 
     fn engine() -> (Engine, broadcast::Receiver<Arc<Vec<u8>>>) {
+        engine_with(EngineCfg::default(), &["BTCUSDT"], None)
+    }
+
+    fn engine_with(cfg: EngineCfg, symbols: &[&str], source: Source) -> (Engine, broadcast::Receiver<Arc<Vec<u8>>>) {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/fees");
         let fees = FeeBook::new(crate::platform::fees::load_dir(&dir).unwrap(), "retail".into());
         let exec = PaperExecution::new(
@@ -716,9 +767,9 @@ mod tests {
             fees,
         );
         let account = Account::new("t".into(), dec!(10000), exec, RiskCfg::default(), Utc::now());
-        let inst = Instrument {
-            id: btc(),
-            base: "BTC".into(),
+        let inst = |symbol: &&str| Instrument {
+            id: id(symbol),
+            base: symbol.trim_end_matches("USDT").into(),
             quote: "USDT".into(),
             settle: "USDT".into(),
             tick_size: dec!(0.1),
@@ -732,7 +783,8 @@ mod tests {
         let (out_tx, out_rx) = broadcast::channel(1024);
         let (account_tx, _) = watch::channel(Arc::new(TmAccountDto::default()));
         let (md_tx, _) = mpsc::channel(8);
-        let e = Engine::new(EngineCfg::default(), account, None, btc().venue, vec![inst], None, EngineIo { out_tx, account_tx, md_tx });
+        let insts = symbols.iter().map(inst).collect();
+        let e = Engine::new(cfg, account, None, btc().venue, insts, source, EngineIo { out_tx, account_tx, md_tx });
         (e, out_rx)
     }
 
@@ -742,8 +794,12 @@ mod tests {
     }
 
     async fn submit(e: &mut Engine, req: OrderRequest) -> TmOrderResultDto {
+        submit_at(e, req, Utc::now()).await
+    }
+
+    async fn submit_at(e: &mut Engine, req: OrderRequest, now: DateTime<Utc>) -> TmOrderResultDto {
         let (tx, rx) = oneshot::channel();
-        e.on_command(TmCommand::Submit { req, reply: tx }, Utc::now()).await;
+        e.on_command(TmCommand::Submit { req, reply: tx }, now).await;
         rx.await.unwrap()
     }
 
@@ -810,5 +866,189 @@ mod tests {
         types(&mut rx);
         e.flush_trades();
         assert_eq!(types(&mut rx), vec!["tm_trades".to_string()]);
+    }
+
+    // --- S-04: limits of watched symbols ---
+
+    const SYMBOLS: [&str; 5] = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "ADAUSDT"];
+
+    /// `n` seconds after a fixed start.
+    fn at(secs: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(1_765_000_000 + secs, 0).unwrap()
+    }
+
+    fn limited(max_watched: usize, max_new_per_min: usize) -> Engine {
+        engine_with(EngineCfg { max_watched, max_new_per_min, ..EngineCfg::default() }, &SYMBOLS, None).0
+    }
+
+    /// A watch through the command the API sends.
+    async fn watch_cmd(e: &mut Engine, symbol: &str, now: DateTime<Utc>) -> Result<(), WatchError> {
+        let (reply, rx) = oneshot::channel();
+        e.on_command(TmCommand::Watch { symbol: symbol.into(), step: None, density: None, reply }, now).await;
+        rx.await.unwrap()
+    }
+
+    fn limit_reason(r: Result<(), WatchError>) -> String {
+        match r {
+            Err(WatchError::Limit(reason)) => reason,
+            other => panic!("expected a limit refusal, got {other:?}"),
+        }
+    }
+
+    /// Places a buy limit order that rests below the market. The book comes
+    /// first, as from an earlier watch: the gate wants a reference price.
+    async fn rest_order(e: &mut Engine, symbol: &str, client_id: &str, now: DateTime<Utc>) -> TmOrderResultDto {
+        let book = BookSnapshot { bids: vec![Level::new(dec!(1099), dec!(1))], asks: vec![Level::new(dec!(1100), dec!(1))], sequence: None };
+        e.on_md(&MdEvent { instrument: id(symbol), ts_exchange: now, ts_local: now, payload: MdPayload::Book(book) }).await;
+        let req = OrderRequest { instrument: id(symbol), ..req(client_id, Side::Buy, dec!(0.01), OrderKind::Limit { price: dec!(1000) }) };
+        submit_at(e, req, now).await
+    }
+
+    fn watched(e: &Engine) -> Vec<String> {
+        e.account_dto().watched
+    }
+
+    #[test]
+    fn should_default_to_twenty_symbols() {
+        assert_eq!(EngineCfg::default().max_watched, 20);
+        assert_eq!(EngineCfg::default().max_new_per_min, 10);
+    }
+
+    #[tokio::test]
+    async fn should_refuse_a_new_symbol_above_the_cap() {
+        let mut e = limited(2, 100);
+        assert_eq!(watch_cmd(&mut e, "BTCUSDT", at(0)).await, Ok(()));
+        assert_eq!(watch_cmd(&mut e, "ETHUSDT", at(0)).await, Ok(()));
+        let reason = limit_reason(watch_cmd(&mut e, "SOLUSDT", at(1)).await);
+        assert!(reason.contains("limit 2"), "{reason}");
+        assert_eq!(watched(&e), ["BTCUSDT", "ETHUSDT"], "nobody loses the feed, nothing is opened");
+        assert_eq!(watch_cmd(&mut e, "ETHUSDT", at(2)).await, Ok(()), "a watched symbol is refreshed at the cap");
+        assert_eq!(watch_cmd(&mut e, "NOPEUSDT", at(2)).await, Err(WatchError::Other("unknown symbol NOPEUSDT".into())));
+    }
+
+    #[tokio::test]
+    async fn should_free_the_slot_of_an_idle_feed() {
+        let mut e = limited(2, 100);
+        watch_cmd(&mut e, "BTCUSDT", at(0)).await.unwrap();
+        watch_cmd(&mut e, "ETHUSDT", at(0)).await.unwrap();
+        watch_cmd(&mut e, "ETHUSDT", at(200)).await.unwrap();
+        limit_reason(watch_cmd(&mut e, "SOLUSDT", at(300)).await);
+        // BTC was last asked for 301 s ago, ETH 101 s ago; no timer tick in between
+        assert_eq!(watch_cmd(&mut e, "SOLUSDT", at(301)).await, Ok(()));
+        assert_eq!(watched(&e), ["ETHUSDT", "SOLUSDT"]);
+    }
+
+    #[tokio::test]
+    async fn should_limit_new_watches_per_minute() {
+        let mut e = limited(100, 2);
+        watch_cmd(&mut e, "BTCUSDT", at(0)).await.unwrap();
+        for s in 1..30 {
+            watch_cmd(&mut e, "BTCUSDT", at(s)).await.expect("a watched symbol costs nothing");
+        }
+        watch_cmd(&mut e, "ETHUSDT", at(30)).await.unwrap();
+        let reason = limit_reason(watch_cmd(&mut e, "SOLUSDT", at(31)).await);
+        assert!(reason.contains("2 new symbols a minute") && reason.contains("29 s"), "{reason}");
+        limit_reason(watch_cmd(&mut e, "SOLUSDT", at(59)).await);
+        assert_eq!(watched(&e), ["BTCUSDT", "ETHUSDT"]);
+        // the first watch leaves the window; refused attempts did not count
+        assert_eq!(watch_cmd(&mut e, "SOLUSDT", at(60)).await, Ok(()));
+        limit_reason(watch_cmd(&mut e, "XRPUSDT", at(61)).await);
+        assert_eq!(watch_cmd(&mut e, "XRPUSDT", at(90)).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn should_open_the_feed_of_an_accepted_order_above_both_limits() {
+        for (cap, rate) in [(1, 100), (100, 1)] {
+            let mut e = limited(cap, rate);
+            watch_cmd(&mut e, "BTCUSDT", at(0)).await.unwrap();
+            limit_reason(watch_cmd(&mut e, "ETHUSDT", at(1)).await);
+            assert!(rest_order(&mut e, "ETHUSDT", "eth", at(1)).await.ok);
+            assert_eq!(watched(&e), ["BTCUSDT", "ETHUSDT"], "an order without a feed would never fill");
+            assert_eq!(watch_cmd(&mut e, "ETHUSDT", at(2)).await, Ok(()));
+            limit_reason(watch_cmd(&mut e, "SOLUSDT", at(2)).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn should_not_open_a_feed_for_a_refused_order_above_the_cap() {
+        let mut e = limited(1, 100);
+        watch_cmd(&mut e, "BTCUSDT", at(0)).await.unwrap();
+        let r = OrderRequest { instrument: id("ETHUSDT"), reduce_only: true, ..req("r", Side::Sell, dec!(1), OrderKind::Market) };
+        assert!(!submit_at(&mut e, r, at(1)).await.ok);
+        assert_eq!(watched(&e), ["BTCUSDT"]);
+    }
+
+    #[tokio::test]
+    async fn should_keep_exposed_symbols_above_the_cap_until_they_are_flat() {
+        let mut e = limited(1, 1);
+        // the state after a restart: two positions and nothing watched yet
+        for s in ["BTCUSDT", "ETHUSDT"] {
+            let mut p = e.account().exec().position(&id(s));
+            p.qty = dec!(0.01);
+            p.avg_entry = dec!(1000);
+            e.account.exec_mut().restore_position(p);
+        }
+        for s in ["BTCUSDT", "ETHUSDT"] {
+            assert_eq!(watch_cmd(&mut e, s, at(0)).await, Ok(()), "{s}");
+        }
+        assert!(rest_order(&mut e, "SOLUSDT", "sol", at(0)).await.ok);
+        e.on_second(at(3600), false).await;
+        assert_eq!(watched(&e), ["BTCUSDT", "ETHUSDT", "SOLUSDT"], "exposure outlives the cap and the idle timer");
+        limit_reason(watch_cmd(&mut e, "XRPUSDT", at(3600)).await);
+        // the order is gone: the symbol is an ordinary idle one again
+        let (reply, rx) = oneshot::channel();
+        e.on_command(TmCommand::Cancel { client_id: "sol".into(), reply }, at(3601)).await;
+        assert!(rx.await.unwrap().ok);
+        e.on_second(at(3602), false).await;
+        assert_eq!(watched(&e), ["BTCUSDT", "ETHUSDT"]);
+    }
+
+    #[tokio::test]
+    async fn should_not_charge_exposed_symbols_to_the_rate_limit() {
+        let mut e = limited(100, 1);
+        for s in ["BTCUSDT", "ETHUSDT"] {
+            assert!(rest_order(&mut e, s, s, at(0)).await.ok);
+        }
+        assert_eq!(watch_cmd(&mut e, "SOLUSDT", at(1)).await, Ok(()), "the owner still has the whole budget");
+        limit_reason(watch_cmd(&mut e, "XRPUSDT", at(2)).await);
+    }
+
+    /// Counts subscriptions and refuses them all.
+    struct DeadVenue(VenueId, std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl MarketData for DeadVenue {
+        fn venue(&self) -> &VenueId {
+            &self.0
+        }
+        fn supported_streams(&self) -> &[Stream] {
+            &STREAMS
+        }
+        async fn instruments(&self) -> Result<Vec<Instrument>, shared_core::types::BotError> {
+            Ok(Vec::new())
+        }
+        async fn server_time(&self) -> Result<DateTime<Utc>, shared_core::types::BotError> {
+            Ok(Utc::now())
+        }
+        fn clock_offset_ms(&self) -> Option<i64> {
+            None
+        }
+        async fn subscribe(&self, _: Subscription) -> Result<mpsc::Receiver<MdEvent>, shared_core::types::BotError> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            Err(shared_core::types::BotError::KillSwitchActivated)
+        }
+    }
+
+    #[tokio::test]
+    async fn should_charge_a_failed_subscription_to_the_rate_limit() {
+        let venue = Arc::new(DeadVenue(btc().venue, std::sync::atomic::AtomicUsize::new(0)));
+        let cfg = EngineCfg { max_new_per_min: 2, ..EngineCfg::default() };
+        let (mut e, _rx) = engine_with(cfg, &SYMBOLS, Some(venue.clone()));
+        for _ in 0..2 {
+            assert!(matches!(watch_cmd(&mut e, "BTCUSDT", at(0)).await, Err(WatchError::Other(_))));
+        }
+        limit_reason(watch_cmd(&mut e, "BTCUSDT", at(1)).await);
+        assert_eq!(venue.1.load(Ordering::Relaxed), 2, "the venue is not asked again");
+        assert!(watched(&e).is_empty());
     }
 }

@@ -349,9 +349,16 @@ Verdict: every fill is in exactly one trip (flips in two halves), trip net == da
 ### Screenshots
 `docs/screenshots/terminal/f2v02-a-workspace-linked.jpg`, `f2v02-b-journal.jpg`, `f2v02-c-journal-review.jpg` (headless Edge, 1700x1000).
 
-### Still open for the phase exit
-- The owner trades a paper session with ladder + footprint + linked charts (owner action).
-- Browser view of the lock screen on a locked test account (F2-14 carry-over): API lock verified on a scratch account, the overlay itself not yet seen in a browser.
+### Closed 2026-12-12
+- Owner paper session: the owner reports having traded the terminal on paper (chat, 2026-12-12) and is keeping it as is.
+- Lock screen in a browser (F2-14 carry-over): scratch `terminal` (`docker compose run --no-deps`, account `qa_lock`,
+  deposit 20 USDT, port 8096; `terminal`/`platform`/`timescaledb` untouched) driven by 4 market buy + close round trips
+  of 0.006 BTCUSDT: net -0.20, -0.48, -0.76, -1.00 -> lock; the 5th opening order -> `trading locked: only orders that
+  reduce the position are allowed`. Dashboard dev server (:3310, `NEXT_PUBLIC_TM_API_URL=http://localhost:8096`)
+  `/terminal` shows the modal "Trading locked for the day": reason `daily loss -1.00 reached the limit -1.00 (5.00%)`,
+  locked-at, unlock at the next UTC day, countdown, "no override here"; only Close position / Cancel all are offered;
+  the day strip shows 100 % of the limit used. PASS. Screenshot `docs/screenshots/terminal/f2v02-d-lock-screen.jpg`.
+  Cleanup: scratch container removed, `qa_lock` rows deleted from tm_* (39 rows + tm_accounts).
 
 ### Owner bug: workspace clipped, no scroll, "Layouts: terminal unreachable" (2026-12-07)
 - Cause 1: the grid always squeezed 12 rows into the viewport, so widgets were cut inside their cells and there was nothing to scroll to; the calc widget I added in F2-13 testing overlapped the footprint (the 12 x 12 screen was full) and the account had shrunk to 2 rows.
@@ -360,3 +367,56 @@ Verdict: every fill is in exactly one trip (flips in two halves), trip net == da
 - Fix: the workspace has its own vertical scroll area; rows are at least 60 px and layouts may grow below the first 12 rows (`MAX_ROWS` 36), so every panel is reachable; overlapping widgets are moved to a free spot on load (`unstack`) and new widgets go below a full screen; the page root clips sideways overflow (`overflow-clip`); layout list retried 1/2/4 s before the fallback; calc form capped at 360 px. Saved "Default" repaired (calc under the 3 small charts, account 4 rows). Node test for unstack/rows.
 - Verified (headless Edge, fresh login): 1440x900, 1920x1080, 2000x1000: no sideways overflow (`main` scrollWidth == clientWidth), no layouts error, workspace scrolls to the full account + orders panel. Before: `docs/screenshots/terminal/f2v02-layout-before.webp`; after: `f2v02-layout-1440.jpg`, `f2v02-layout-1920.jpg`, `f2v02-layout-1920-scrolled.jpg`, `f2v02-layout-2000-scrolled.jpg`.
 - Not changed: footprint column widths (each column is sized by its own bid x ask text).
+
+## F3 - strategy platform, slice A acceptance (F3-V01)
+
+Date: 2026-12-13 02:55-16:40 UTC · Image: `a813b13c47ac`, commit `dadfcd0` (F3-06) · Env: local compose stack, PAPER only,
+Binance USD-M public data, no keys · Instances: `probe-a` and `probe-b`, equal except for the id, BTCUSDT perp, retail
+fees, 50 ms order and cancel latency · Check: `bash research/f3_parity/v01_check.sh` (read-only, about 30 s).
+
+**Verdict: PASS, exit 0.** No product bug found in what was tested; two observations below.
+
+### Runs of the host
+
+| Generation | From - to (UTC, 2026-12-13 unless stated) | End of the capture | End of the run |
+|---|---|---|---|
+| 1 | 12-12 22:23:02 - 02:56:52 | 65 min cap, 12-12 23:28:02 | `docker stop` |
+| 2 | 02:56:57 - 03:13:03 | the stop itself | `docker stop` |
+| 3 | 03:13:06 - still running | 65 min cap, 04:18:06 | - |
+
+### Results
+
+| Acceptance point | Evidence | Result |
+|---|---|---|
+| Capture replayed = live digest, at least 1 h | generation 1, 65 min: a `939c554243059076`, b `2e607fa3c70d7060`; generation 3, 65 min: a `e67d87aaabc5a2ba`, b `ebbea5c4031590bf`. Replay takes about 2 s | PASS |
+| Replay = database (independent of the digest) | fills row by row (time, id, side, price, qty, role, fee) and number of orders, per instance: 195 fills / 226 orders (gen 1), 38 / 51 (gen 2), 155 / 205 (gen 3) | PASS |
+| A/A: both instances get the same fills | all three generations, 18 h: 2904 fills, 3602 orders, 7353 events equal after removing the instance name | PASS |
+| Write-ahead | 7206 orders with events: none without a `tm_orders` row, none with a row younger than its first event (shortest distance 50 ms), none still `pending` | PASS |
+| Clean stop, done with an open order | exit code 0 within 3 s, order cancelled, 0 open orders left, `stop` row in `st_events`. Generation 2 was stopped inside its capture: digest in `st_events` = end of the capture = replay (a `117da539d770be56`, b `8281a192efda44ed`) | PASS |
+| `platform`, `bot`, `bot-btc` not restarted | start times equal those noted before F3-06, 0 restarts | PASS |
+
+Write-ahead: both times come from the runtime clock, so they alone do not prove the order of the two database writes. The
+third count does: `terminal::store::record` only UPDATEs `tm_orders`, so a row inserted after its event was stored would
+have missed that update.
+
+### Negative controls (altered copies of the script or of a capture; nothing written to the database)
+
+Fill price off by 0.1, one row of `probe-b` left out, row times moved by 60 ms, one order row hidden, another start time of
+`platform`, 66 min wanted, order count off by one, stop digest of a run that went on after its capture: each fails in its own
+line with exit 1. A capture with one price digit changed replays to another digest, a cut capture is refused.
+
+### Observations
+
+- O-F3-1 (for F3-11): a second start on the same UTC day begins with the deposit (10000) and flat positions, but
+  `tm_risk_days.start_equity` keeps the value of the first run (9983.94): the upsert leaves it alone on conflict. A restore
+  that reads this row would measure the daily loss from the wrong start. Reproduce: `docker stop` and `docker start` the
+  service, compare `tm_risk_days` of `st:probe-a` with the `reset` event in `st_events`.
+- O-F3-2 (cosmetic): the start warning "orders or positions of the last run closed" also appears when nothing was open; it is
+  triggered by the accumulated fees of a flat position.
+
+### Not covered
+
+- Restore after a restart (F3-11), kill and database faults (F3-09, F3-10), a crash instead of a clean stop.
+- Feed gaps: no stale or lag input occurred in the captured hours (`holes` = 0), so their live replay is covered by unit tests only.
+- Funding: no position was open at a settlement.
+- Captures replay only with the code that made them: after a rebuild of `strategy-host` set `MM_REPLAY_IMAGE` to the old image.
