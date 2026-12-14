@@ -15,7 +15,7 @@ Inspect order flow, simulate fills, and replay the events behind each trade.</p>
 <p align="center">
   <a href="https://github.com/imnotkeril/MarketMaking/actions/workflows/ci.yml"><img src="https://github.com/imnotkeril/MarketMaking/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/release-v0.3.0-blue" alt="Release v0.3.0">
-  <img src="https://img.shields.io/badge/tests-852%20passing-brightgreen" alt="852 Rust tests passing locally">
+  <img src="https://img.shields.io/badge/tests-1278%20passing-brightgreen" alt="1278 Rust tests passing locally">
   <img src="https://img.shields.io/badge/License-MIT-yellow" alt="License: MIT">
   <img src="https://img.shields.io/badge/Rust-stable-orange?logo=rust&logoColor=white" alt="Rust">
   <img src="https://img.shields.io/badge/Next.js-14-black?logo=nextdotjs&logoColor=white" alt="Next.js 14">
@@ -26,7 +26,7 @@ Inspect order flow, simulate fills, and replay the events behind each trade.</p>
   <a href="#screenshots"><img src="docs/img/terminal.png" alt="Paper trading workspace with linked charts, market depth, trade tape and footprint" width="900"></a>
 </p>
 
-> Runs locally against public market data. Orders are simulated. The fill model assumes front-of-queue execution, so displayed performance can overstate achievable fills and returns.
+> Runs locally against public market data. Orders are simulated, and simulated results do not show what real trading would earn. The two fill models and their limits: [how a paper fill happens](#how-a-paper-fill-happens).
 
 ## Try it
 
@@ -35,9 +35,11 @@ Start with the [local quickstart](#quickstart), then open [the terminal](http://
 ## Highlights
 
 - **Market data through execution.** Public WebSockets from Binance, Coinbase and Kraken drive market-making engines for ETH/USDT and BTC/USDT.
+- **Strategy platform.** One host runs several paper strategies side by side: market making, grid, pairs and CVD divergence, each with its own account, limits and statistics.
 - **Order-flow workspace.** Depth ladder, trade tape, footprint, volume profile and cumulative delta alongside linked charts.
 - **Playback and attribution.** Inspect simulated fills, post-fill markouts, and P&L components such as spread, fees and adverse selection.
-- **Risk and recovery.** Inventory limits and stale-data guards protect the paper engine. A persistent kill state survives service restarts.
+- **Live and replay share one core.** A strategy runs the same code on live data and on recorded days. A captured live run can be replayed and checked against the original decisions.
+- **Risk and recovery.** Position, order-rate and loss limits guard every instance. Kills, positions and statistics survive restarts, and services wait for the database instead of running without storage.
 
 ## Architecture
 ```mermaid
@@ -50,8 +52,30 @@ flowchart LR
   B --> M["Prometheus / Grafana"]
   V --> R["Market-data recorder"] --> T
   T --> A
+  F["Perpetual and spot venues<br/>public WS"] --> R
+  F --> S["strategy_host<br/>paper instances, risk, kill switch"]
+  V --> S
+  S --> T
+  F --> X["terminal<br/>manual paper orders"] --> D
+  X --> T
 ```
-One bot process per pair (`bot` for ETH/USDT, `bot-btc` for BTC/USDT) serves its own API; both share one TimescaleDB and every row carries its `symbol`. Full detail: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+One bot process per pair (`bot` for ETH/USDT, `bot-btc` for BTC/USDT) serves its own API; both share one TimescaleDB and every row carries its `symbol`. `strategy-host` is a separate service with its own paper engine. Full detail: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+
+## Strategy platform
+
+`strategy-host` starts one instance per file in `config/strategies/`. Limits over all instances are in `config/strategies.yaml`.
+
+| Strategy | Instances | What it does |
+|---|---|---|
+| `mm` | `mm-eth`, `mm-btc` | The quoting engine of the bots, ported to the platform, on three spot venues |
+| `grid` | `grid-sol` | Buys below and sells above the mid on a perpetual, with an inventory cap and a trend stop |
+| `pairs` | `pairs-eth-btc` | Two-leg mean reversion of ETH against BTC perpetuals |
+| `cvd_div` | `cvd-btc` | Fades a second price extreme when cumulative volume delta diverges |
+| `probe` | `probe-a`, `probe-b` | Test instances: small orders that exercise the runtime and lose the spread by design |
+
+Every instance has position, order-size, order-rate, daily-loss and drawdown limits. The host adds a gross limit and a daily loss limit over all of them. A kill comes from a breach or from the kill file `config/KILL`, and it survives restarts.
+
+**Status.** The platform runs in paper. These are research implementations, and none of them is shown to be profitable. The first comparison of the new `mm` with the old engine did not meet its tolerance on the number of orders; the result and the cause are in the [parity report](research/f3_parity/REPORT.md). The dashboard has no strategy pages yet; the state is available from the API on port 8087.
 
 ## Screenshots
 
@@ -109,6 +133,12 @@ kill, clear-kill, restart behaviour, password rotation): [`docs/RUNBOOK.md`](doc
 | Dashboard | http://localhost:3300 (`MM_DASHBOARD_PORT`) |
 | ETH bot API / WS | http://localhost:8080 · ws://localhost:8080/ws |
 | BTC bot API / WS | http://localhost:8081 · ws://localhost:8081/ws |
+| Polymarket simulator API | http://localhost:8082 |
+| Arbitrage monitor API | http://localhost:8083 |
+| Screener API | http://localhost:8084 |
+| Market-data recorder API | http://localhost:8085 |
+| Paper terminal API / WS | http://localhost:8086 |
+| Strategy host API | http://localhost:8087 |
 | TimescaleDB | 127.0.0.1:5434 (`MM_TSDB_PORT`) |
 | Redis | 127.0.0.1:6380 (`MM_REDIS_PORT`, requires `REDIS_PASSWORD`) |
 | Prometheus / Grafana | http://localhost:9090 · http://localhost:3001 |
@@ -142,7 +172,7 @@ docker compose up -d --build --no-deps dashboard
 
 ## Testing
 
-On December 8, `cargo test --workspace --locked` passed 852 tests locally. See the [CI workflow](.github/workflows/ci.yml) for automated checks.
+On December 14, 2026, `cargo test --workspace` passed 1278 tests locally; 39 more are ignored by default. See the [CI workflow](.github/workflows/ci.yml) for automated checks.
 
 ```bash
 # Rust workspace
@@ -171,6 +201,7 @@ The WS message contract lives in two places that must stay in sync:
 | `POSTGRES_USER`, `POSTGRES_DB`, `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `GRAFANA_PASSWORD` | Local service configuration |
 | `DATABASE_URL`, `REDIS_URL`, `RUST_LOG` | Connection and logging settings |
 | `MM_DASHBOARD_PORT`, `MM_TSDB_PORT`, `MM_REDIS_PORT` | Optional Compose host-port overrides |
+| `MM_NO_DATABASE` | Local runs and tests only: `1` starts a service without a database. Nothing is stored and the bot stays halted |
 
 Copy the [environment example](.env.example) and keep the resulting `.env` local.
 
@@ -183,9 +214,13 @@ Copy the [environment example](.env.example) and keep the resulting `.env` local
 The old `*_eth` / `daily_loss_limit_usd` keys are rejected at startup with a clear error.
 `dashboard.allowed_origins` / `allowed_hosts` must list the URL you open the dashboard from.
 
+Other services have their own files: `platform.yaml` (recorder), `terminal.yaml`, `strategies.yaml` with one file per instance in `strategies/`, `screener.yaml`, `arbitrage.yaml`, `polymarket.yaml`. Venue fees are in `config/fees/`. A change needs a restart of that service.
+
 ## How a paper fill happens
 
-Each quoting cycle (default 500 ms, scaled by regime) the engine places a bid and an
+There are two fill models.
+
+**Bots (`bot`, `bot-btc`).** Each quoting cycle (default 500 ms, scaled by regime) the engine places a bid and an
 ask around the cross-venue mid (`quoting.base_spread_bps`, skewed by inventory).
 The paper venue fills a resting order when a real trade on that venue prints
 through our price (sell aggressor at or below our bid, buy aggressor at or above
@@ -193,9 +228,13 @@ our ask), at our quoted price, with the configured maker fee. It assumes we are
 always at the front of the queue — an optimistic simplification, documented in
 `config/config.yaml`.
 
+**Terminal and `strategy-host`.** A resting order joins the back of the displayed queue. Prints at its price
+eat the queue ahead first, and one print never fills more than its own size. Orders and cancels arrive after a
+configured latency. Marketable orders walk the recorded book and pay the taker fee.
+
 ## Paper trading limits
 
-The paper fill model assumes front-of-queue execution and omits market impact. Live exchange execution has not been validated. The paper stack uses public market data and requires no exchange credentials.
+The bots' fill model assumes front-of-queue execution. The model of the terminal and the strategy platform has a queue and latency, but it cannot see hidden size. Neither includes market impact. Live exchange execution has not been validated. The paper stack uses public market data and requires no exchange credentials.
 
 ## Features by workflow
 
@@ -205,6 +244,7 @@ The paper fill model assumes front-of-queue execution and omits market impact. L
 | **Read order flow** | DOM ladder, depth density and iceberg indications, trade tape with aggregation and size filters, footprint, volume profile, cumulative volume delta, open interest and historical cluster search. |
 | **Plan and manage paper orders** | Position sizing from entry, stop and target, order presets, positions, order log and fills, daily loss and profit locks. |
 | **Inspect market making** | ETH/USDT and BTC/USDT engines, simulated fills, session replay, P&L attribution, inventory and post-fill markouts. |
+| **Run strategies in paper** | Several instances in one host, limits per instance and over all, kill switch, restore after a restart, P&L split, markouts, replay over recorded data. |
 | **Review trades** | Round trips, fees, maximum favorable and adverse excursions, tags and notes, grouped results by setup and time, CSV export. |
 | **Compare markets and run research** | Perpetual screener, basis and funding monitor, Polymarket paper simulation, signal diagnostics, fill-model comparisons and maker fee-tier matrix. |
 | **Monitor operations** | Recorder coverage, instrument catalog, service health, audit events and persistent paper risk controls. |
@@ -213,6 +253,7 @@ The paper fill model assumes front-of-queue execution and omits market impact. L
 
 - `docs/SPEC.md` — requirements and acceptance criteria
 - `docs/ARCHITECTURE.md` — components, channels, ADRs, schema
+- `docs/platform/BLUEPRINT.md` — design of the strategy platform
 - `docs/RUNBOOK.md` — operator guide: start/stop, kill paths, clear-kill, restart, rotation
 - `docs/QA.md`, `docs/REVIEW.md` — QA report (paper-ready verdict) and adversarial review
 - `CHANGELOG.md` — what changed
@@ -225,11 +266,13 @@ The paper fill model assumes front-of-queue execution and omits market impact. L
 ## Project structure
 ```
 crates/shared_core    types, venue clients, paper venue
-crates/bot_core       signals, regime, quoting, risk, persistence (binary mm_bot)
+crates/bot_core       engines and services; binaries: mm_bot, strategy_host, terminal,
+                      platform, screener, arb_bot, pm_bot, backtest, replay
 crates/dashboard_api  Axum REST + WS
 dashboard/            Next.js terminal
 migrations/           TimescaleDB schema
-config/               config.yaml
+config/               service settings, strategy instances, venue fees
+research/             experiments and reports on recorded data
 docs/                 spec, architecture, runbook, QA, release, screenshots
 python/               regime model training (optional)
 ```
