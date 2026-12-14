@@ -652,6 +652,33 @@ async fn should_only_reduce_and_cancel_while_the_instrument_is_halted() {
     assert!(a.last_refusal().contains("delisted"), "gone from the catalog: {}", a.last_refusal());
 }
 
+/// Paper must not fill what a halted venue cannot: neither a resting order nor
+/// one on its way.
+#[tokio::test(start_paused = true)]
+async fn should_take_the_orders_off_a_halted_instrument() {
+    let rig = Rig::one().await;
+    let a = &rig.instances[0];
+    rig.act(0, rest()).await;
+    rig.venue.set(InstrumentStatus::Halted);
+    rig.health.refresh().await;
+    // Decided right before the host looks at the catalog again.
+    a.cmds.lock().unwrap().push_back(market(Side::Buy, false));
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(a.store.orders(), [OrderStatus::Cancelled], "the strategy did not ask for it");
+    rig.print(dec!(99.0)).await;
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(a.store.fills(), 0);
+    assert!(a.last_refusal().starts_with("halted: "), "{}", a.last_refusal());
+
+    rig.venue.set(InstrumentStatus::Trading);
+    rig.health.refresh().await;
+    sleep(Duration::from_millis(200)).await;
+    rig.act(0, rest()).await;
+    assert_eq!(a.store.orders().last(), Some(&OrderStatus::Open));
+    rig.print(dec!(99.0)).await;
+    assert_eq!(a.store.fills(), 1, "trades again");
+}
+
 /// Funding time while holding a perp.
 #[tokio::test(start_paused = true)]
 async fn should_accrue_the_last_predicted_rate_or_flag_that_none_was_seen() {

@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use shared_core::fees::{FeeSchedule, Role};
 use shared_core::market::{
-    BookSnapshot, ExecEvent, Execution, Instrument, InstrumentId, MdEvent, MdPayload, OrderKind, OrderRequest, Stream, Tif,
+    BookSnapshot, ExecEvent, Execution, Instrument, InstrumentId, InstrumentStatus, MdEvent, MdPayload, OrderKind, OrderRequest, Stream, Tif,
 };
 use shared_core::types::{Level, Regime, Side};
 
@@ -77,6 +77,10 @@ pub enum InputKind {
     /// The host does not trust this instrument's data any more. A new book
     /// makes it fresh again.
     Stale { instrument: InstrumentId, reason: String },
+    /// The venue changed the status of this instrument. Unless it trades, its
+    /// orders are cancelled, opening ones on their way are rejected and prints
+    /// fill nothing. A reduce-only order still passes while it is halted.
+    Status { instrument: InstrumentId, status: InstrumentStatus },
     /// Kill switch: cancels opening orders, then only reducing ones pass.
     Kill { on: bool, reason: String },
     /// Cancels everything and closes every position at market. Works on a
@@ -578,6 +582,7 @@ impl InstanceCore {
             InputKind::Start { .. } | InputKind::EndWarmup | InputKind::Tick => {}
             InputKind::Market(event) => self.on_market(event),
             InputKind::Stale { instrument, .. } => self.mark_stale(&instrument),
+            InputKind::Status { instrument, status } => self.set_status(&instrument, status),
             InputKind::Kill { on, reason } => {
                 self.kill_reason = on.then_some(reason);
                 let events = self.account.set_killed(on, self.world.now);
@@ -605,8 +610,13 @@ impl InstanceCore {
         if !self.world.markets.contains_key(&id) {
             return;
         }
-        let events = self.account.on_market(&event);
-        self.executed(events);
+        // A resting order is at the venue until its cancel arrives, but nobody
+        // trades there. The clock of the account has moved already.
+        let halted = self.world.markets.get(&id).is_some_and(|m| m.meta.status != InstrumentStatus::Trading);
+        if !(halted && matches!(event.payload, MdPayload::Trade(_))) {
+            let events = self.account.on_market(&event);
+            self.executed(events);
+        }
         match &event.payload {
             MdPayload::Book(book) => {
                 self.has_depth.insert(id.clone());
@@ -650,6 +660,16 @@ impl InstanceCore {
         self.executed(events);
         if was_fresh {
             self.queue.push_back(Event::Stale(id.clone()));
+        }
+    }
+
+    fn set_status(&mut self, id: &InstrumentId, status: InstrumentStatus) {
+        let Some(market) = self.world.markets.get_mut(id) else { return };
+        market.meta.status = status;
+        self.account.set_status(id, status);
+        if status != InstrumentStatus::Trading {
+            let events = self.account.cancel_all(Some(id), self.world.now);
+            self.executed(events);
         }
     }
 
@@ -816,6 +836,45 @@ mod tests {
         a.resume(Ok(())).unwrap();
         b.resume_screened(&Denials::new(), Ok(())).unwrap();
         assert_eq!(a.digest(), b.digest());
+    }
+
+    #[test]
+    fn should_not_open_anything_on_an_instrument_that_stopped_trading() {
+        let status = |ms, status| input(ms, InputKind::Status { instrument: btc(), status });
+        let open = |c: &InstanceCore| c.account().exec().open_orders().len();
+        let held = |c: &InstanceCore| c.account().exec().position(&btc()).qty;
+        for stopped in [InstrumentStatus::Halted, InstrumentStatus::PreLaunch, InstrumentStatus::Delisted] {
+            // One order rests, another one is sent 10 ms before the halt.
+            let mut c = core(
+                Box::new(Scripted::new(|ev, ctx| match ev {
+                    None => {
+                        ctx.set_timer(1, t(200));
+                        ctx.set_timer(2, t(1_000));
+                    }
+                    Some(Event::Fresh(_)) => drop(ctx.submit(limit(Side::Buy, dec!(1), dec!(99.5)))),
+                    Some(Event::Timer(_)) => drop(ctx.submit(limit(Side::Buy, dec!(1), dec!(100.1)))),
+                    _ => {}
+                })),
+                50,
+            );
+            drive(&mut c, input(0, InputKind::Start { warmup: false }));
+            drive(&mut c, book(1, dec!(100), dec!(100.1)));
+            drive(&mut c, input(200, InputKind::Tick));
+            assert_eq!(open(&c), 2);
+            drive(&mut c, status(210, stopped));
+            // The cancel has not arrived yet: a late print must not fill.
+            let out = drive(&mut c, trade(220, dec!(99), dec!(5), Side::Sell));
+            assert!(out.executions.is_empty(), "{out:?}");
+            let out = drive(&mut c, input(300, InputKind::Tick));
+            let kinds: Vec<_> = out.executions.iter().map(|e| &e.kind).collect();
+            assert!(matches!(kinds[..], [ExecKind::Reject { .. }, ExecKind::Cancelled { .. }]), "{kinds:?}");
+            assert_eq!((open(&c), held(&c)), (0, dec!(0)));
+
+            drive(&mut c, status(900, InstrumentStatus::Trading));
+            drive(&mut c, input(1_000, InputKind::Tick));
+            drive(&mut c, input(1_100, InputKind::Tick));
+            assert_eq!(held(&c), dec!(1), "trades again");
+        }
     }
 
     #[test]

@@ -17,7 +17,8 @@ use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use shared_core::market::{
-    ExecEvent, Execution, InstrumentId, MdEvent, MdPayload, OrderKind, OrderRequest, OrderView, Position, Tif, TradePrint,
+    ExecEvent, Execution, Instrument, InstrumentId, InstrumentStatus, MdEvent, MdPayload, OrderKind, OrderRequest, OrderView, Position, Tif,
+    TradePrint,
 };
 use shared_core::types::Side;
 
@@ -232,6 +233,15 @@ impl Account {
     /// Restores the persisted peak, after the positions.
     pub const fn restore_peak(&mut self, peak: Decimal) {
         self.peak = peak;
+    }
+
+    /// The venue changed the status of an instrument. Unless it trades, the
+    /// engine takes no opening order for it, nor one already on its way. What
+    /// rests there stays: cancel it.
+    pub fn set_status(&mut self, id: &InstrumentId, status: InstrumentStatus) {
+        if let Some(instrument) = self.exec.instrument(id).cloned() {
+            self.exec.register(Instrument { status, ..instrument });
+        }
     }
 
     /// Kill switch: only reducing orders pass while on; turning it on cancels

@@ -33,8 +33,8 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use shared_core::market::{
-    ExecEvent, ExecKind, Execution, Instrument, InstrumentId, MarketData, MdEvent, MdPayload, OrderRequest, OrderView,
-    Position, Stream, Subscription, VenueId,
+    ExecEvent, ExecKind, Execution, Instrument, InstrumentId, InstrumentStatus, MarketData, MdEvent, MdPayload, OrderRequest,
+    OrderView, Position, Stream, Subscription, VenueId,
 };
 use shared_core::math::decimal::to_f64;
 use sqlx::PgPool;
@@ -817,6 +817,10 @@ impl Runner {
             let reason = format!("no quotes for {} ms", self.cfg.stale_ms);
             self.input(msg.at, InputKind::Stale { instrument, reason }).await;
         }
+        // Before any print or book that follows the change.
+        for (instrument, status) in self.status_changes() {
+            self.input(msg.at, InputKind::Status { instrument, status }).await;
+        }
         let kind = if let Some(event) = msg.event {
             self.watch.observe(&event, msg.mono);
             self.funding.observe(&event);
@@ -855,6 +859,16 @@ impl Runner {
             let detail = json!({ "instrument": missed.instrument.to_string(), "settled_at": missed.at, "qty": missed.qty });
             self.queue(Write::Event { at, kind: "funding_unknown".into(), detail });
         }
+    }
+
+    /// Instruments whose status at the venue is not the one the core knows.
+    fn status_changes(&self) -> Vec<(InstrumentId, InstrumentStatus)> {
+        let exec = self.core.account().exec();
+        let changed = |id: &InstrumentId| {
+            let now = if let Some(Trouble::NotTrading(s)) = self.health.trouble(id) { s } else { InstrumentStatus::Trading };
+            (exec.instrument(id)?.status != now).then(|| (id.clone(), now))
+        };
+        self.cfg.instruments.iter().filter_map(changed).collect()
     }
 
     /// Forgets the queue and distrusts every instrument until its next book.
