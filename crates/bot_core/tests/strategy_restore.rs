@@ -354,7 +354,7 @@ impl Lab {
         }
         let begun = restore::begin(&self.pool, &self.cfg, self.account(), strategy, &desk, wall()).await.unwrap();
         assert!(desk.flush(&mut PgLedger(self.pool.clone())).await);
-        let Start { core, generation, stats } = begun?;
+        let Start { core, generation, state } = begun?;
 
         let venue: Arc<dyn MarketData> = Arc::new(Venue(self.instrument.clone()));
         let sources = BTreeMap::from([(self.instrument.id.venue.clone(), venue)]);
@@ -366,7 +366,7 @@ impl Lab {
             planned: Planned { cfg: self.cfg.clone(), wants },
             core,
             generation,
-            stats,
+            stats: state.stats,
             storage: Box::new(storage),
             capture: None,
             clock,

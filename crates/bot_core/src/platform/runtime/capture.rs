@@ -20,6 +20,7 @@ use shared_core::market::Instrument;
 
 use super::config::InstanceCfg;
 use super::core::{Denials, Input};
+use super::restore::StartState;
 
 /// First bytes of every capture; the digit is the format version.
 pub const MAGIC: &[u8; 8] = b"MMCAP-1\n";
@@ -41,6 +42,14 @@ pub struct Header {
     /// Commit of the capturing binary, for people: digests can only be
     /// expected to match with the same code.
     pub git_sha: String,
+    /// What the account and the strategy went on from; `None` for a core that
+    /// started from nothing, and in the captures of builds before F3-33.
+    #[serde(default)]
+    pub start: Option<StartState>,
+    /// The strategy had seen recorded history before the first frame, which the
+    /// file does not hold: such a run cannot be replayed.
+    #[serde(default)]
+    pub warmed_up: bool,
 }
 
 impl Header {
@@ -56,7 +65,8 @@ impl Header {
     ) -> Self {
         instruments.retain(|i| cfg.instruments.contains(&i.id));
         fees.retain(|venue, _| cfg.fee_tier.keys().any(|v| v.as_str() == venue));
-        Self { instance: cfg.clone(), generation, created_at, instruments, fees, git_sha: git_sha.to_owned() }
+        let git_sha = git_sha.to_owned();
+        Self { instance: cfg.clone(), generation, created_at, instruments, fees, git_sha, start: None, warmed_up: false }
     }
 }
 

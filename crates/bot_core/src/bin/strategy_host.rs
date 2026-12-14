@@ -234,6 +234,7 @@ impl Host {
         now: DateTime<Utc>,
     ) -> Result<Result<(Runner, Handle), String>, String> {
         let cfg = &planned.cfg;
+        let warmed_up = warmup.is_some();
         let strategy = if let Some((mut warmup, from)) = warmup {
             if let Err(e) = self.warm(planned, &mut warmup, from, now).await {
                 return Ok(Err(e));
@@ -246,18 +247,22 @@ impl Host {
             registry::build(cfg).map_err(|e| e.to_string())?
         };
         let account = build_account(cfg, &self.venues.catalog, self.fees.clone(), now).map_err(|e| e.to_string())?;
-        let Start { core, generation, stats } = match restore::begin(&self.pool, cfg, account, strategy, &self.desk, now).await.map_err(|e| db(&e))? {
+        let Start { core, generation, state } = match restore::begin(&self.pool, cfg, account, strategy, &self.desk, now).await.map_err(|e| db(&e))? {
             Ok(start) => start,
             Err(reason) => return Ok(Err(reason)),
         };
         let git_sha = std::env::var("GIT_SHA").unwrap_or_else(|_| "unknown".into());
-        let header = Header::new(cfg, generation, now, self.venues.catalog.clone(), self.fees.clone(), &git_sha);
+        let header = Header {
+            start: Some(state.clone()),
+            warmed_up,
+            ..Header::new(cfg, generation, now, self.venues.catalog.clone(), self.fees.clone(), &git_sha)
+        };
         info!(instance = %cfg.id, strategy = %cfg.strategy, generation, "instance starting (PAPER ONLY)");
         Ok(Ok(launch(Spec {
             planned: planned.clone(),
             core,
             generation,
-            stats,
+            stats: state.stats,
             storage: Box::new(PgStorage::new(self.pool.clone(), &cfg.id, generation)),
             capture: open_capture(self.cfg.capture.as_ref(), &header),
             clock: self.clock,
