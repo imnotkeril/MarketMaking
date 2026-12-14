@@ -337,6 +337,7 @@ impl Rig {
                 planned: Planned { cfg, wants },
                 core,
                 generation: 1,
+                stats: None,
                 storage: Box::new(store.clone()),
                 capture: None,
                 clock,
