@@ -25,6 +25,20 @@ pub struct HostLimits {
     pub daily_loss_pct: Decimal,
 }
 
+/// All instances together, as they last reported; zeros before the first report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostTotals {
+    /// Exposure, see [`exposure`], and its limit.
+    pub gross: Decimal,
+    pub max_gross: Decimal,
+    /// Equity at the start of the day, summed like `pnl` over the instances
+    /// that have reached the newest day.
+    pub start: Decimal,
+    pub pnl: Decimal,
+    /// Loss that locks every instance, as a positive amount.
+    pub loss_limit: Decimal,
+}
+
 /// Last report of one instance.
 #[derive(Debug, Clone, Copy)]
 struct Slot {
@@ -41,6 +55,17 @@ struct Book {
     slots: Vec<Option<Slot>>,
     /// Last day the loss limit was reached: one breach per day.
     breached: Option<NaiveDate>,
+}
+
+impl Book {
+    /// Newest day with its start equity and result. Around midnight some
+    /// instances are still in the old day: they do not count.
+    fn day(&self) -> Option<(NaiveDate, Decimal, Decimal)> {
+        let day = self.slots.iter().flatten().map(|s| s.day).max()?;
+        let today = || self.slots.iter().flatten().filter(|s| s.day == day);
+        let start: Decimal = today().map(|s| s.start).sum();
+        Some((day, start, today().map(|s| s.equity).sum::<Decimal>() - start))
+    }
 }
 
 /// The shared account of all instances.
@@ -70,6 +95,19 @@ impl Portfolio {
         let mut book = locked(&self.0);
         book.slots.push(None);
         Member { book: Arc::clone(&self.0), slot: book.slots.len() - 1 }
+    }
+
+    #[must_use]
+    pub fn totals(&self) -> HostTotals {
+        let book = locked(&self.0);
+        let (start, pnl) = book.day().map_or((Decimal::ZERO, Decimal::ZERO), |(_, start, pnl)| (start, pnl));
+        HostTotals {
+            gross: book.slots.iter().flatten().map(|s| s.gross).sum(),
+            max_gross: book.limits.max_gross_usd,
+            start,
+            pnl,
+            loss_limit: start * book.limits.daily_loss_pct,
+        }
     }
 }
 
@@ -103,14 +141,10 @@ impl Member {
         let slot = Slot { gross: exposure(account, &[]), day: own.day, start: own.start_equity, equity: account.equity() };
         let mut book = locked(&self.book);
         book.slots[self.slot] = Some(slot);
-        // Around midnight some instances are still in the old day.
-        let day = book.slots.iter().flatten().map(|s| s.day).max()?;
+        let (day, start, pnl) = book.day()?;
         if book.breached.is_some_and(|d| d >= day) {
             return None;
         }
-        let today = || book.slots.iter().flatten().filter(|s| s.day == day);
-        let start: Decimal = today().map(|s| s.start).sum();
-        let pnl = today().map(|s| s.equity).sum::<Decimal>() - start;
         let pct = book.limits.daily_loss_pct;
         let limit = start * pct;
         if pnl > -limit {
@@ -302,6 +336,29 @@ mod tests {
         quote(&mut a, DAY_MS, dec!(70));
         let again = ma.report(&a, t(DAY_MS)).expect("a new day can breach again");
         assert_eq!(again.lock.unwrap().until, t(MIDNIGHT_MS + DAY_MS));
+    }
+
+    #[test]
+    fn totals_add_up_all_instances_but_the_day_only_the_newest() {
+        let p = portfolio(dec!(5000), dec!(0.1));
+        let (mut a, b, ma, mb) = (account(), account(), p.join(), p.join());
+        let zero = HostTotals { gross: dec!(0), max_gross: dec!(5000), start: dec!(0), pnl: dec!(0), loss_limit: dec!(0) };
+        assert_eq!(p.totals(), zero, "nobody has reported");
+        a.place(market("a", Side::Buy, dec!(10)), t(1)).unwrap();
+        quote(&mut a, 2, dec!(90));
+        ma.report(&a, t(2));
+        mb.report(&b, t(2));
+        // 10 * (90 - 100) and a fee of 0.5 on 1,000.
+        let day = HostTotals { gross: dec!(900), start: dec!(20000), pnl: dec!(-100.5), loss_limit: dec!(2000), ..zero };
+        assert_eq!(p.totals(), day);
+
+        // `a` is in the new day, `b` still in the old one: its exposure counts, its result does not.
+        a.tick(t(MIDNIGHT_MS));
+        ma.report(&a, t(MIDNIGHT_MS));
+        let next = HostTotals { start: dec!(9899.5), pnl: dec!(0), loss_limit: dec!(989.95), ..day };
+        assert_eq!(p.totals(), next);
+        assert!(mb.admit(&b, &[market("b", Side::Buy, dec!(1))]).is_ok());
+        assert_eq!(p.totals().gross, dec!(1000), "an admitted order counts at once");
     }
 
     #[test]
