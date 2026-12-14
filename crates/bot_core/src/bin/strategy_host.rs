@@ -557,7 +557,7 @@ async fn run_late(
             break;
         }
     }
-    std::future::pending().await
+    std::future::pending::<()>().await;
 }
 
 /// Shows the status of an instance in the place the API knows.
@@ -717,7 +717,7 @@ mod tests {
         let mut venues = Venues::default();
 
         assert!(venues.load(&sources).await);
-        assert_eq!(venues.catalog, [good.instrument.clone()]);
+        assert_eq!(venues.catalog, std::slice::from_ref(&good.instrument));
         assert_eq!(venues.missing(&a), None);
         let reason = venues.missing(&b).expect("waits");
         assert!(reason.contains("bybit_linear") && reason.contains("maintenance"), "{reason}");
