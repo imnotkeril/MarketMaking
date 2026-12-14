@@ -23,14 +23,16 @@ use bot_core::persistence::connect;
 use bot_core::platform::connectors::{self, ConnectorConfig};
 use bot_core::platform::fees;
 use bot_core::platform::runtime::capture::{Caps, Capture, Header};
-use bot_core::platform::runtime::core::{build_account, InputKind, InstanceCore};
+use bot_core::platform::runtime::core::{build_account, InputKind};
 use bot_core::platform::runtime::health::{missing_history, recorded, run_health, Health};
 use bot_core::platform::runtime::host::{
-    admit, blocked, launch, load_instances, reset_leftovers, run_feed, subscriptions, tick_at, CaptureSection, Handle, HostCfg, HostClock,
+    admit, blocked, launch, load_instances, run_feed, subscriptions, tick_at, CaptureSection, Handle, HostCfg, HostClock,
     PgStorage, Planned, Runner, Spec, VenueFeed,
 };
 use bot_core::platform::runtime::kill::{run_ledger, run_switch, Desk, Halts, Notifier, PgLedger};
 use bot_core::platform::runtime::portfolio::Portfolio;
+use bot_core::platform::runtime::restore::{self, Start, Warmup};
+use bot_core::platform::runtime::source_pf::{connect_read_only, PfSource};
 use bot_core::platform::runtime::store;
 use bot_core::platform::strategies::registry;
 use chrono::{DateTime, Utc};
@@ -48,6 +50,10 @@ const HOST_LOCK: i64 = 0x6d6d_2d73_7472_6174;
 const ATTEMPTS: u32 = 5;
 /// Subscriptions until the clock of a venue could be measured.
 const CLOCK_ATTEMPTS: u32 = 3;
+/// The recorder writes with a delay: the last minute of history is loaded right
+/// before the start, when the subscriptions are open.
+const WARMUP_TAIL: chrono::Duration = chrono::Duration::minutes(1);
+const WARMUP_CHUNK: chrono::Duration = chrono::Duration::minutes(10);
 /// Docker kills the container 10 s after SIGTERM.
 const STOP_TIMEOUT: Duration = Duration::from_secs(8);
 /// For the last kill states and alarms after that.
@@ -173,9 +179,32 @@ struct Host {
     portfolio: Portfolio,
     desk: Desk,
     health: Health,
+    db_url: String,
 }
 
 impl Host {
+    /// Feeds the recorded `[from, to)` to the strategy that warms up.
+    async fn warm(&self, p: &Planned, warmup: &mut Warmup, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<(), String> {
+        let subs: Vec<Subscription> = subscriptions([&p.wants]).into_values().collect();
+        let conn = connect_read_only(&self.db_url).await.map_err(|e| format!("{e:#}"))?;
+        warmup.run(PfSource::new(conn, &subs, (from, to), WARMUP_CHUNK).await.map_err(|e| format!("{e:#}"))?).await
+    }
+
+    /// All but the last minute of the warmup; `None` if the instance wants none.
+    async fn warmup(&self, p: &Planned) -> Result<Option<(Warmup, DateTime<Utc>)>, String> {
+        if p.cfg.warmup_mins == 0 {
+            return Ok(None);
+        }
+        let now = self.clock.wall();
+        let (from, until) = (now - chrono::Duration::minutes(p.cfg.warmup_mins.into()), now - WARMUP_TAIL);
+        info!(instance = %p.cfg.id, minutes = p.cfg.warmup_mins, "warming up from history");
+        let account = build_account(&p.cfg, &self.venues.catalog, self.fees.clone(), from).map_err(|e| e.to_string())?;
+        let strategy = registry::build(&p.cfg).map_err(|e| e.to_string())?;
+        let mut warmup = Warmup::new(&p.cfg, account, strategy, from)?;
+        self.warm(p, &mut warmup, from, until.max(from)).await?;
+        Ok(Some((warmup, until.max(from))))
+    }
+
     /// Why this instance must not start, if so. Registers it in any case.
     async fn refusal(&self, p: &Planned) -> Result<Option<String>, String> {
         let now = self.clock.wall();
@@ -197,19 +226,34 @@ impl Host {
             .or_else(|| build_account(&p.cfg, &self.venues.catalog, self.fees.clone(), now).err().map(|e| e.to_string())))
     }
 
-    async fn start(&self, planned: &Planned, now: DateTime<Utc>) -> Result<(Runner, Handle), String> {
+    /// `Ok(Err(reason))`: this instance stays stopped, the others do not care.
+    async fn start(
+        &self,
+        planned: &Planned,
+        warmup: Option<(Warmup, DateTime<Utc>)>,
+        now: DateTime<Utc>,
+    ) -> Result<Result<(Runner, Handle), String>, String> {
         let cfg = &planned.cfg;
-        let generation = store::bump_generation(&self.pool, &cfg.id, now).await.map_err(|e| db(&e))?;
-        if reset_leftovers(&self.pool, &cfg.id, generation, now).await.map_err(|e| db(&e))? {
-            warn!(instance = %cfg.id, "orders or positions of the last run closed: no restore yet (F3-11)");
-        }
+        let strategy = if let Some((mut warmup, from)) = warmup {
+            if let Err(e) = self.warm(planned, &mut warmup, from, now).await {
+                return Ok(Err(e));
+            }
+            match warmup.finish(now) {
+                Ok(strategy) => strategy,
+                Err(e) => return Ok(Err(e)),
+            }
+        } else {
+            registry::build(cfg).map_err(|e| e.to_string())?
+        };
         let account = build_account(cfg, &self.venues.catalog, self.fees.clone(), now).map_err(|e| e.to_string())?;
-        let strategy = registry::build(cfg).map_err(|e| e.to_string())?;
-        let core = InstanceCore::new(cfg, account, strategy, generation, now).map_err(|e| e.to_string())?;
+        let Start { core, generation } = match restore::begin(&self.pool, cfg, account, strategy, &self.desk, now).await.map_err(|e| db(&e))? {
+            Ok(start) => start,
+            Err(reason) => return Ok(Err(reason)),
+        };
         let git_sha = std::env::var("GIT_SHA").unwrap_or_else(|_| "unknown".into());
         let header = Header::new(cfg, generation, now, self.venues.catalog.clone(), self.fees.clone(), &git_sha);
         info!(instance = %cfg.id, strategy = %cfg.strategy, generation, "instance starting (PAPER ONLY)");
-        Ok(launch(Spec {
+        Ok(Ok(launch(Spec {
             planned: planned.clone(),
             core,
             generation,
@@ -220,7 +264,7 @@ impl Host {
             portfolio: self.portfolio.clone(),
             desk: self.desk.clone(),
             health: self.health.clone(),
-        }))
+        })))
     }
 
     fn api(&self, jwt_secret: String, control_pin: String, instances: Vec<watch::Receiver<Arc<StInstanceDto>>>) -> Arc<StApiDeps> {
@@ -280,16 +324,26 @@ async fn run() -> Result<(), String> {
     info!(instances = planned.len(), "strategy_host starting (PAPER ONLY)");
 
     let fees = fees::load_dir(Path::new(&cfg.fees_dir)).map_err(|e| e.to_string())?;
-    let (pool, _lock) = open_db(&env("DATABASE_URL")?).await?;
+    let db_url = env("DATABASE_URL")?;
+    let (pool, _lock) = open_db(&db_url).await?;
     let venues = open_venues(&planned).await?;
     let desk = open_desk(&cfg, &planned, &pool).await?;
     let portfolio = Portfolio::new(cfg.risk.limits());
     let health = Health::new(venues.sources.clone(), &venues.catalog, cfg.health.max_clock_offset_ms);
-    let host = Host { cfg, fees, venues, pool, clock: HostClock::new(Utc::now), portfolio, desk, health };
+    let host = Host { cfg, fees, venues, pool, clock: HostClock::new(Utc::now), portfolio, desk, health, db_url };
 
     let mut refusals = Vec::new();
     for p in &planned {
         refusals.push(host.refusal(p).await?);
+    }
+    // It can take minutes: before the subscriptions, whose queues would overflow.
+    let mut warmups = Vec::new();
+    for (p, refusal) in planned.iter().zip(&mut refusals) {
+        let warmed = if refusal.is_none() { host.warmup(p).await } else { Ok(None) };
+        warmups.push(warmed.unwrap_or_else(|e| {
+            *refusal = Some(e);
+            None
+        }));
     }
     // Market data first: a venue that is down must not use up generations.
     let mut feeds = Vec::new();
@@ -306,15 +360,22 @@ async fn run() -> Result<(), String> {
         }
     }
 
-    let now = tick_at(&host.clock, feeds.iter().map(|f| f.source.venue()), &host.health);
     let (mut status, mut routes, mut controls, mut runners) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for (p, refusal) in planned.iter().zip(refusals) {
-        if let Some(reason) = refusal {
-            warn!(instance = %p.cfg.id, reason, "instance not started");
-            status.push(watch::channel(Arc::new(blocked(&p.cfg, reason, host.clock.wall()))).1);
-            continue;
-        }
-        let (runner, handle) = host.start(p, now).await?;
+    for ((p, refusal), warmup) in planned.iter().zip(refusals).zip(warmups) {
+        let started = if let Some(reason) = refusal {
+            Err(reason)
+        } else {
+            let now = tick_at(&host.clock, feeds.iter().map(|f| f.source.venue()), &host.health);
+            host.start(p, warmup, now).await?
+        };
+        let (runner, handle) = match started {
+            Ok(started) => started,
+            Err(reason) => {
+                warn!(instance = %p.cfg.id, reason, "instance not started");
+                status.push(watch::channel(Arc::new(blocked(&p.cfg, reason, host.clock.wall()))).1);
+                continue;
+            }
+        };
         runners.push(runner);
         routes.push(handle.route);
         controls.push(handle.control);

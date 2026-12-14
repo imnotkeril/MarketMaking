@@ -11,13 +11,13 @@ mod account_tests;
 #[cfg(test)]
 mod gate_tests;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use shared_core::market::{
-    ExecEvent, Execution, InstrumentId, MdEvent, MdPayload, OrderKind, OrderRequest, OrderView, Position, Tif,
+    ExecEvent, Execution, InstrumentId, MdEvent, MdPayload, OrderKind, OrderRequest, OrderView, Position, Tif, TradePrint,
 };
 use shared_core::types::Side;
 
@@ -152,6 +152,61 @@ impl Account {
     /// Returns `true` once after the daily window changed.
     pub const fn take_day_dirty(&mut self) -> bool {
         std::mem::replace(&mut self.day_dirty, false)
+    }
+
+    /// Loads what an earlier run of this account stored: positions, the last
+    /// price of each instrument by its id, resting orders. Nothing is sent or
+    /// filled here; an order is armed and comes back with the next event. Kills,
+    /// the daily window and the peak stay as they are: see [`Self::set_killed`],
+    /// [`Self::restore_day`] and [`Self::restore_peak`].
+    ///
+    /// # Errors
+    /// The account has traded or was restored before, or the stored state is not
+    /// one an account can have. Nothing was changed then.
+    pub fn restore(
+        &mut self,
+        positions: &[Position],
+        marks: &BTreeMap<String, Decimal>,
+        orders: &[OrderView],
+        now: DateTime<Utc>,
+    ) -> Result<(), String> {
+        if !self.exec.is_untouched() {
+            return Err("the account is in use".into());
+        }
+        let mut held = BTreeSet::new();
+        if let Some(p) = positions.iter().find(|p| !held.insert(&p.instrument)) {
+            return Err(format!("position in {} is there twice", p.instrument));
+        }
+        let mut ids = BTreeSet::new();
+        for OrderView { req, status, .. } in orders {
+            if !ids.insert(&req.client_id) {
+                return Err(format!("order {} is there twice", req.client_id));
+            }
+            if status.is_terminal() || req.kind == OrderKind::Market {
+                return Err(format!("order {} is not resting", req.client_id));
+            }
+            if self.exec.instrument(&req.instrument).is_none() {
+                return Err(format!("order {} is on the unknown instrument {}", req.client_id, req.instrument));
+            }
+        }
+
+        // Prices before orders, so that no price can fill one.
+        for p in positions {
+            self.exec.restore_position(p.clone());
+            let Some(price) = marks.get(&p.instrument.to_string()).copied() else { continue };
+            // As a trade: the first quote replaces it. A mark would stay.
+            let print = TradePrint { price, qty: Decimal::ZERO, aggressor: Side::Buy, trade_id: "restore".into() };
+            self.exec.on_market(&MdEvent {
+                instrument: p.instrument.clone(),
+                ts_exchange: now,
+                ts_local: now,
+                payload: MdPayload::Trade(print),
+            });
+        }
+        for o in orders {
+            self.exec.restore_order(o.clone(), now);
+        }
+        Ok(())
     }
 
     /// Restores the persisted daily window if it is today's.
