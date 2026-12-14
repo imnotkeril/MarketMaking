@@ -27,3 +27,130 @@ beside the fill count: the platform fills an order in parts, so the count alone 
 
 **A miss counts as explained** only if `replay` against `shadow` is inside the same tolerance for that metric and pair, with
 `shadow` in the place of the old side. Anything else is a miss of the port. `agg.py --gate` applies exactly this rule.
+
+### Result (2026-12-14): gate NOT PASSED
+
+48 of 48 paired runs, 96 of 96 control runs. `bash closed_loop.sh && python agg.py --gate` ends with exit 1: **the number of orders
+misses on both pairs and the fill-model control does not explain it.** Everything else is inside its tolerance or shows the same gap
+in the control.
+
+Mean over the 24 runs of a pair, `+-` = standard error over the 8 windows.
+
+| BTC | old | new | new - old | limit | shadow - old | new - shadow | new - closed | verdict |
+|---|--:|--:|--:|--:|--:|--:|--:|---|
+| orders | 130,992 | 121,260 | -7.43 +-3.41 % | 5 | 0.00 % | -7.43 +-3.41 % | -7.40 +-3.39 % | **MISS** |
+| fills | 1,432 | 10,917 | +663 +-181 % | 10 | +696 +-195 % | -4.23 +-2.35 % | -1.87 +-0.99 % | same in the control |
+| notional, USD | 521,472 | 419,932 | -19.47 +-6.37 % | 10 | -16.06 +-4.98 % | -4.07 +-1.95 % | -3.61 +-1.43 % | same in the control |
+| share Binance | 80.74 | 86.02 | +5.28 +-1.04 pp | 5 | +5.00 +-0.58 pp | +0.28 +-0.58 pp | +0.70 +-0.58 pp | same in the control |
+| share Coinbase | 12.57 | 9.33 | -3.23 +-0.62 pp | 5 | -3.36 +-0.48 pp | +0.12 +-0.28 pp | -0.27 +-0.25 pp | inside |
+| share Kraken | 6.70 | 4.65 | -2.05 +-0.56 pp | 5 | -1.65 +-0.28 pp | -0.40 +-0.45 pp | -0.43 +-0.43 pp | inside |
+| edge, bps | 2.37 | 2.47 | +0.10 +-0.02 | 0.3 | +0.00 +-0.02 | +0.10 +-0.02 | +0.02 +-0.01 | inside |
+| markout 5 s, bps | -1.20 | -1.24 | -0.04 +-0.05 | 0.5 | -0.11 +-0.04 | +0.07 +-0.04 | -0.01 +-0.01 | inside |
+| net, bps | -13.02 | -11.85 | +1.17 +-0.24 | - | +2.19 +-1.19 | -1.01 +-1.17 | +0.18 +-0.16 | not gated |
+
+| ETH | old | new | new - old | limit | shadow - old | new - shadow | new - closed | verdict |
+|---|--:|--:|--:|--:|--:|--:|--:|---|
+| orders | 162,341 | 148,963 | -8.24 +-3.38 % | 5 | 0.00 % | -8.24 +-3.38 % | -8.19 +-3.38 % | **MISS** |
+| fills | 1,963 | 9,800 | +399 +-81 % | 10 | +424 +-90 % | -4.64 +-2.58 % | -4.49 +-1.96 % | same in the control |
+| notional, USD | 497,777 | 373,899 | -24.89 +-5.71 % | 10 | -20.11 +-4.12 % | -5.98 +-2.34 % | -4.72 +-1.76 % | same in the control |
+| share Binance | 84.89 | 87.26 | +2.36 +-0.63 pp | 5 | +2.01 +-0.44 pp | +0.35 +-0.29 pp | +0.54 +-0.26 pp | inside |
+| share Coinbase | 11.33 | 9.01 | -2.32 +-0.44 pp | 5 | -1.81 +-0.37 pp | -0.50 +-0.32 pp | -0.81 +-0.29 pp | inside |
+| share Kraken | 3.78 | 3.73 | -0.05 +-0.33 pp | 5 | -0.20 +-0.21 pp | +0.15 +-0.19 pp | +0.27 +-0.18 pp | inside |
+| edge, bps | 2.05 | 2.25 | +0.20 +-0.05 | 0.3 | +0.08 +-0.02 | +0.12 +-0.04 | +0.08 +-0.04 | inside |
+| markout 5 s, bps | -1.36 | -1.47 | -0.11 +-0.08 | 0.5 | -0.13 +-0.04 | +0.02 +-0.06 | -0.01 +-0.02 | inside |
+| net, bps | -12.16 | -11.82 | +0.34 +-0.20 | - | -0.68 +-2.23 | +1.02 +-2.31 | +0.08 +-0.07 | not gated |
+
+### The order miss: position cap per venue (F3-34)
+
+The risk gate of the platform caps the position on **each venue** at `max_position_usd` (5,000 USD). The old bot caps only the net
+position over the three venues. When a venue is at its cap, the gate refuses the order that would add to it. The plug-in hands the
+refusal to the engine's reject backoff (1 s, doubled up to 30 s, `quoting/core.rs`), so one refusal keeps that side of that venue
+empty for up to 60 quote cycles.
+
+| orders at rest, 24 runs | closed control | new | gap | refusals | orders lost per refusal |
+|---|--:|--:|--:|--:|--:|
+| BTC Binance | 306,112 | 301,153 | -1.6 % | 994 | 5 |
+| BTC Coinbase | 1,103,505 | 992,990 | -10.0 % | 2,813 | 39 |
+| BTC Kraken | 1,733,127 | 1,616,091 | -6.8 % | 1,788 | 65 |
+| ETH Binance | 397,305 | 377,164 | -5.1 % | 2,960 | 7 |
+| ETH Coinbase | 1,556,721 | 1,271,160 | -18.3 % | 4,258 | 67 |
+| ETH Kraken | 1,939,994 | 1,926,784 | -0.7 % | 160 | 83 |
+
+- All 12,973 refusals have the code `max_position`; no other limit ever acted.
+- 99.8 % of the gap (550,532 of 551,422 orders) is on a venue of a run with at least one refusal. The 79 venue-runs without a refusal
+  differ by 890 of 3.67 million orders (-0.02 %).
+- The 19 runs without any refusal (11 BTC, 8 ETH) have the orders of the closed control within 0.05 %. In 10 of the 11 BTC runs the
+  notional is equal to two decimals of a percent as well; the eleventh (d27 w15) is +3.1 %, cause not looked for.
+- The worst runs are ETH d23a (-24 to -28 %) and BTC d23b (-19 to -22 %).
+- Not proven by a run without the venue cap: the config cannot switch it off alone, because the same value also sets the skew and the
+  net cap of the plug-in.
+
+**What the cap prevents.** Largest position per run at the last fill price, warmup included, start from zero, deposit 10,000 USD:
+
+| USD, median / maximum of the 24 runs | one venue | gross, all venues | net |
+|---|--:|--:|--:|
+| BTC old bot | 11,875 / 56,629 | 23,898 / 114,407 | 2,493 / 3,280 |
+| BTC old engine on `PaperExecution` | 7,433 / 25,382 | 14,137 / 50,560 | 2,460 / 3,241 |
+| ETH old bot | 13,846 / 45,213 | 26,854 / 89,572 | 2,439 / 3,305 |
+| ETH old engine on `PaperExecution` | 11,622 / 23,950 | 23,053 / 46,990 | 2,371 / 3,809 |
+
+The old bot looks flat but is long on one venue and short on another, gross up to eleven times the deposit. A spot account cannot
+be short without borrowing or a stock of coins. So the cap is not a porting error to be removed for the sake of the table: whether it stays is the decision of
+F3-34, and a larger gross exposure is the owner's.
+
+### Fill model
+
+`PaperExecution` gives 5 to 8 times the fills and 16 to 20 % less notional for **the same order commands** (shadow against old): it fills
+at most the size of each print, the old paper venue fills the whole order. Behind that, the port itself is 4 to 6 % below the control in
+notional, and that goes with the refusals: in the runs without one the mean difference to the closed control is +0.3 % (BTC) and
+-0.1 % (ETH).
+Old paper results and those of the platform must not be compared on fill count or turnover.
+
+### Settings of the two engines
+
+| | old `backtest` | `PaperExecution` (`replay`, shadow, closed) |
+|---|---|---|
+| maker fee, bps: Binance / Coinbase / Kraken | 7.5 / 25 / 40 | 7.5 / 25 / 40 |
+| order and cancel latency, ms | 80 / 50 / 60 | 80 / 50 / 60 |
+| market data latency, ms | 80 / 50 / 60 | 80 / 50 / 60 |
+| fill | `Queue`, whole order | queue, at most the print |
+| tick ETH | not rounded | 0.01 on all three |
+| tick BTC | not rounded | 0.01 / 0.01 / 0.1 |
+| lot ETH | not rounded | 0.0001 / 1e-8 / 1e-8 |
+| lot BTC | not rounded | 0.00001 / 1e-8 / 1e-8 |
+
+Ticks and lots are those of 2026-12-14, not of the recorded days.
+
+### Pauses for stale books
+
+Both sides pause a venue when its book is older than 500 ms, by the same code. On the recorded books they pause equally, so the
+comparison is not affected:
+
+| pauses in 6 h 15 min, old / new | Binance | Coinbase | Kraken |
+|---|--:|--:|--:|
+| ETH d23a w15 | 6 / 5 | 470 / 469 | 800 / 798 |
+| ETH d07a w15 | 3 / 2 | 481 / 480 | 234 / 233 |
+| BTC d23b w15 | 10 / 9 | 265 / 263 | 516 / 515 |
+
+**Live it is different, and this report does not cover it.** In the two hours before 2026-12-14 12:43Z `strategy-host` (all instances)
+logged 5,242 pauses for Binance, 1,892 for Coinbase and 2,507 for Kraken. The old `bot` (ETH) logged 0 / 117 / 189, `bot-btc` none.
+The feed code is the same; the cause is not known. It has to be found before F3-V03, or live parity will compare different quoting time.
+
+### Limits
+
+- The shadow's commands follow the inventory of the old fills, so its own inventory drifts. Its net (+-1.2 and +-2.2 bps) says nothing.
+- Both sides trade through the warmup and have the loss limits out of reach. Runs with a muted warmup or with active limits: not done.
+- The same recorded books for both sides, from the old bot's recorder. Differences of the live feeds are not part of L3.
+- `agg.py` reproduces the numbers of `backtest` within 3 fills, 0.008 bps edge and 0.013 bps net per run.
+
+### Builds
+
+`backtest` 151dd3c (old side), `replay` b0bba41, controls e8cf130. 16 of the `replay` runs were made with 151dd3c, before the gzip fix of the
+Binance catalog. Three of them were repeated with b0bba41 and have the same digest: ETH d26a w30, ETH d23a w15, BTC d23a w15.
+The shadow run leaves the fills of the old side unchanged in all 48 runs (checked by `closed_loop.sh`).
+
+### Verdict
+
+- **Port of `mm` (decisions, orders, edge, markout):** no difference found apart from the venue cap.
+- **Fill model:** different by design, measured above.
+- **Gate L3:** not passed, on orders. It can pass only after the decision of F3-34, or with the difference accepted and written down there.
