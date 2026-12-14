@@ -585,6 +585,35 @@ async fn should_refuse_orders_but_cancel_while_the_database_is_away() {
     }
 }
 
+/// The wall clock of the host steps back: orders, cancels and the closing
+/// orders of a kill still arrive, at most twice as late.
+#[tokio::test(start_paused = true)]
+async fn should_not_stand_still_when_the_wall_clock_steps_back() {
+    let rig = Rig::one().await;
+    let a = &rig.instances[0];
+    rig.live(1_000).await;
+    rig.act(0, market(Side::Buy, false)).await;
+    rig.act(0, rest()).await;
+    assert_eq!((a.store.qty(), a.store.orders().last()), (dec!(1), Some(&OrderStatus::Open)));
+    let before = wall();
+
+    jump_wall(-60_000);
+    rig.live(1_000).await;
+    rig.act(0, Cmd::CancelAll).await;
+    assert_eq!(a.store.orders().last(), Some(&OrderStatus::Cancelled));
+    rig.desk.kill("a", "drill").unwrap();
+    rig.live(1_000).await;
+    assert_eq!(a.store.qty(), Decimal::ZERO, "the kill switch closed the position");
+
+    // The clocks meet again after twice the step, and from then on they agree.
+    rig.live(116_000).await;
+    let clock = a.status().clock.unwrap();
+    assert!(clock > before + chrono::Duration::seconds(58) && clock < before + chrono::Duration::seconds(62), "{before} {clock}");
+    rig.live(10_000).await;
+    let ahead = a.status().clock.unwrap() - wall();
+    assert!(ahead.abs() < chrono::Duration::milliseconds(1_100), "{ahead}");
+}
+
 /// A kill needs no database: the opening orders go at once.
 #[tokio::test(start_paused = true)]
 async fn should_cancel_on_a_kill_while_the_database_hangs() {

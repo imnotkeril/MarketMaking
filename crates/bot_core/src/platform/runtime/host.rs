@@ -67,6 +67,9 @@ const PUBLISH_EVERY_MS: i64 = 1_000;
 /// State for a restart; also stored after every execution and at the end.
 const SNAPSHOT_EVERY_MS: i64 = 10_000;
 
+/// A larger step of the wall clock is worth a warning.
+const CLOCK_STEP_WARN_MS: i64 = 1_000;
+
 /// Codes of the orders the host turns down itself ([`Denial`]). None of them was
 /// stored, so none has a row to close.
 const KILLED: &str = "killed";
@@ -304,6 +307,44 @@ impl HostClock {
     }
 }
 
+/// Stamps of one source of inputs (a venue, or the ticks). The clock of an
+/// instance never goes back, so after a step back of the wall clock every input
+/// would be "now" for as long as the step was, and neither an order nor a
+/// cancel nor the closing order of a kill would arrive. Instead the stamps go on
+/// at half the speed of the monotonic clock until the wall clock is reached
+/// again: never back, never stopped. A step forward is followed at once.
+///
+/// One per source: venues whose clocks differ must not push each other.
+#[derive(Debug, Default)]
+struct Stamps {
+    /// Last time asked for, last time given, and when.
+    last: Option<(DateTime<Utc>, DateTime<Utc>, DateTime<Utc>)>,
+}
+
+impl Stamps {
+    /// Stamp for an input at wall clock time `raw`, and how far `raw` stepped
+    /// against the monotonic clock since the last call.
+    fn next(&mut self, raw: DateTime<Utc>, mono: DateTime<Utc>) -> (DateTime<Utc>, Duration) {
+        let (at, step) = self.last.map_or((raw, Duration::zero()), |(last_raw, last_at, last_mono)| {
+            let passed = mono - last_mono;
+            (raw.max(last_at + passed / 2), raw - last_raw - passed)
+        });
+        self.last = Some((raw, at, mono));
+        (at, step)
+    }
+}
+
+/// `step` is seen between two ticks; a smaller one than a tick stops nothing.
+fn log_step(step: Duration) {
+    let step_ms = step.num_milliseconds();
+    let what = if step_ms < 0 { "stepped back: instances run at half speed until it is reached again" } else { "stepped forward" };
+    if step_ms.abs() > CLOCK_STEP_WARN_MS {
+        warn!(step_ms, "runtime clock {what}");
+    } else if step_ms.abs() >= TICK_MS {
+        info!(step_ms, "runtime clock {what}");
+    }
+}
+
 // ---------------------------------------------------------------- feed
 
 /// One host input, stamped once for all instances.
@@ -374,13 +415,22 @@ pub async fn run_feed(venues: Vec<VenueFeed>, routes: Vec<Route>, clock: HostClo
     let mut events = stream::select_all(streams);
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(TICK_MS.unsigned_abs()));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut ticks = Stamps::default();
+    let mut venues: Vec<Stamps> = ids.iter().map(|_| Stamps::default()).collect();
     loop {
         let msg = tokio::select! {
             Some((i, event)) = events.next(), if live => {
                 let Some(event) = event else { return ids[i].clone() };
-                Msg { at: event.ts_local + health.offset(&ids[i]), mono: clock.mono(), event: Some(Arc::new(event)) }
+                let mono = clock.mono();
+                let (at, _) = venues[i].next(event.ts_local + health.offset(&ids[i]), mono);
+                Msg { at, mono, event: Some(Arc::new(event)) }
             }
-            _ = tick.tick() => Msg { at: tick_at(&clock, &ids, &health), mono: clock.mono(), event: None },
+            _ = tick.tick() => {
+                let mono = clock.mono();
+                let (at, step) = ticks.next(tick_at(&clock, &ids, &health), mono);
+                log_step(step);
+                Msg { at, mono, event: None }
+            }
         };
         for route in &routes {
             route.send(&msg);
@@ -1197,6 +1247,29 @@ pub(super) mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn stamps_never_go_back_nor_stop_nor_run_away() {
+        let mut stamps = Stamps::default();
+        let ms = Duration::milliseconds;
+        assert_eq!(stamps.next(t(5_000), t(0)), (t(5_000), ms(0)));
+        assert_eq!(stamps.next(t(5_100), t(100)), (t(5_100), ms(0)));
+        // 2 s back: half speed until the wall clock is there again, 4 s later.
+        assert_eq!(stamps.next(t(3_200), t(200)), (t(5_150), ms(-2_000)));
+        let mut last = t(5_150);
+        for passed in (300..=4_000).step_by(100) {
+            let raw = t(3_000 + passed);
+            let (at, step) = stamps.next(raw, t(passed));
+            assert!(at > last && at >= raw && at <= t(5_100 + passed / 2), "{passed}: {at}");
+            assert_eq!(step, ms(0), "told once");
+            last = at;
+        }
+        assert_eq!(stamps.next(t(7_300), t(4_300)), (t(7_300), ms(0)), "reached");
+        // Forward at once; a second step back on the way is no trouble either.
+        assert_eq!(stamps.next(t(17_400), t(4_400)), (t(17_400), ms(10_000)));
+        assert_eq!(stamps.next(t(7_500), t(4_500)), (t(17_450), ms(-10_000)));
+        assert_eq!(stamps.next(t(2_600), t(4_600)), (t(17_500), ms(-5_000)));
     }
 
     /// Database double: what it stored, in order.
