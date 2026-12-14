@@ -103,6 +103,10 @@ run_new() { # the same for `replay`: complete only if <dir>/new/<binary>.done ex
     mv "$root/$dir/new" "$root/$dir/new_${before#replay_}"
   fi
   rm -rf "${root:?}/$dir/new"
+  if [ -f "$root/$dir/new_${new_bin#replay_}/$new_bin.done" ]; then
+    mv "$root/$dir/new_${new_bin#replay_}" "$root/$dir/new"
+    return 0
+  fi
   # Of the log only what agg.py needs: it is ~100 MB per run.
   paper_run "$dir" '
     "./target/release/$NEW" --db-url "$db" --instance "$(dirname "$1")/mm-$2.yaml" --source md --md-schema golden \
