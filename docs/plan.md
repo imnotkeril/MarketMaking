@@ -61,6 +61,11 @@ Found by F3-12 (2026-12-14), first point of the F3-32 session (call it F3-32 (0)
 their live digest, with or without F3-12 (g4: 14663dcc47137b13, live cf419f09aeede1cf). Find the commit and say whether the change is intended
 (then captures are evidence only with the build that wrote them, written down and checked by `v01_check.sh`) or a defect.
 
+Found by F3-17 (2026-12-14), **F3-34** · BE · opus · tier A, after the F3-17 report, before F3-V03 · position cap of `mm`: the platform gate caps each
+venue at `max_position_usd` (5,000), the old bot caps only the net position over the venues. Up to -28 % resting orders on ETH, -19 % on BTC in windows with
+refusals; the runs without a refusal agree within 0.21 %. Decide from the F3-17 report: a separate net cap of the instance, or the difference stays and is documented.
+A larger gross exposure than today is the owner's decision.
+
 **Speed is never dropped (owner, 2026-12-12).** A test that shows no gain only covers the conditions it tested. LAT-05 therefore
 reports where speed pays and where it does not, and is run again when strategy, fees, venue or order size change. It decides the
 order of work, not whether the work exists. Money steps (server, keys) still need the owner's yes each time.
