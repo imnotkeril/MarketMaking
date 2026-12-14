@@ -72,6 +72,8 @@ A larger gross exposure than today is the owner's decision.
 
 **F3-34, direction (2026-12-14, after the F3-17 report):** keep the cap per venue (the old bot reached 114,407 USD gross on a 10,000 USD deposit); the `mm` core must know the cap and stop quoting the side that would exceed it, with sizes cut to the room left, so that no refusal and no reject backoff (up to 30 s) happens. Closing orders always pass. Then repeat the L3 gate; orders that the cap itself removes must be shown apart from a fault of the port. A looser cap = the owner's decision. After F3-32/33, before F3-V03.
 
+**OPS-04 (2026-12-14):** the watchdog does not check `strategy-host` and `terminal` (health and stored rows). Add both with a test, before F3-V02.
+
 **Speed is never dropped (owner, 2026-12-12).** A test that shows no gain only covers the conditions it tested. LAT-05 therefore
 reports where speed pays and where it does not, and is run again when strategy, fees, venue or order size change. It decides the
 order of work, not whether the work exists. Money steps (server, keys) still need the owner's yes each time.
