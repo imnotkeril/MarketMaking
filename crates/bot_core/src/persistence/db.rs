@@ -80,18 +80,20 @@ const LOG_EVERY: u32 = 15;
 const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Result of [`open`].
+/// Result of [`open`]; `T` is what its `prepare` returns.
 #[derive(Debug)]
-pub struct Opened {
+pub struct Opened<T = ()> {
     /// `None` only in a deliberate [`NO_DATABASE_ENV`] run.
     pub pool: Option<PgPool>,
     /// Kept current by a background probe; goes into the API's health handler.
     pub storage: Storage,
-    /// The database was unreachable at start and came up later.
+    /// The database was unreachable (or `prepare` failed) at start and came up later.
     pub late: bool,
+    /// What `prepare` returned; `None` without a database.
+    pub prepared: Option<T>,
 }
 
-impl Opened {
+impl<T> Opened<T> {
     /// The kill to start with, fail closed. `stored` is what the kill store
     /// holds (`halt::load_initial`) and always wins. Without one, a kill store
     /// that was unreachable at start still means halted: the wait for the
@@ -100,7 +102,7 @@ impl Opened {
     pub fn startup_kill(&self, stored: Option<HaltInfo>) -> Option<HaltInfo> {
         stored.or_else(|| {
             self.late.then(|| HaltInfo {
-                reason: "kill store was unreachable at start: starting halted (clear-kill to resume)".to_string(),
+                reason: "kill store or fills were unreachable at start: starting halted (clear-kill to resume)".to_string(),
                 at: Utc::now(),
             })
         })
@@ -109,28 +111,29 @@ impl Opened {
 
 /// Opens the database of a recording service (OPS-01). Waits for as long as it
 /// takes: a service without its database must not run. `prepare` (migrations /
-/// schema) is part of the wait. Meanwhile `api` answers 503, afterwards a probe
+/// schema, the state to start from) is part of the wait: a service must not go on
+/// with an empty state because one query failed (OPS-02). Meanwhile `api` answers 503, afterwards a probe
 /// keeps [`Opened::storage`] current.
 ///
 /// # Errors
 /// Configuration only: no or a malformed `url` without [`NO_DATABASE_ENV`].
-pub async fn open<F, Fut, E>(service: &str, url: Option<&str>, api: (&str, u16), prepare: F) -> Result<Opened, BotError>
+pub async fn open<F, Fut, T, E>(service: &str, url: Option<&str>, api: (&str, u16), prepare: F) -> Result<Opened<T>, BotError>
 where
     F: Fn(PgPool) -> Fut,
-    Fut: Future<Output = Result<(), E>>,
+    Fut: Future<Output = Result<T, E>>,
     E: Display,
 {
     let disabled = std::env::var(NO_DATABASE_ENV).is_ok_and(|v| v == "1");
     let Some(options) = connect_options(disabled, url)? else {
         warn!("{NO_DATABASE_ENV}=1: {service} runs WITHOUT a database, nothing is stored");
-        return Ok(Opened { pool: None, storage: Storage::disabled(), late: false });
+        return Ok(Opened { pool: None, storage: Storage::disabled(), late: false, prepared: None });
     };
 
     let waiting = tokio::spawn(serve_waiting(api.0.to_string(), api.1, service.to_string()));
-    let (pool, late) = until_ready(service, || async {
+    let ((pool, prepared), late) = until_ready(service, || async {
         let pool = pool_options().connect_with(options.clone()).await.map_err(|e| e.to_string())?;
-        prepare(pool.clone()).await.map_err(|e| format!("schema: {e}"))?;
-        Ok(pool)
+        let prepared = prepare(pool.clone()).await.map_err(|e| format!("prepare: {e}"))?;
+        Ok((pool, prepared))
     })
     .await;
     // Wait for the abort, so the port is free for the real API.
@@ -141,7 +144,7 @@ where
     let storage = Storage::missing();
     storage.set_up(true);
     tokio::spawn(probe(pool.clone(), storage.clone()));
-    Ok(Opened { pool: Some(pool), storage, late })
+    Ok(Opened { pool: Some(pool), storage, late, prepared: Some(prepared) })
 }
 
 /// `None` = run without a database, which only the explicit setting allows.
@@ -519,7 +522,7 @@ mod tests {
     }
 
     fn opened(late: bool) -> Opened {
-        Opened { pool: None, storage: Storage::missing(), late }
+        Opened { pool: None, storage: Storage::missing(), late, prepared: None }
     }
 
     #[test]

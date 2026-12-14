@@ -22,13 +22,13 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use super::{
-    chunk, de_dec, de_dec_opt, de_i64_opt, event, http_client, levels, measure_clock, perp_symbols, requested, run_ws,
+    chunk, de_dec, de_dec_opt, de_i64_opt, event, get_json_paused, http_client, levels, measure_clock, perp_symbols, requested, run_ws,
     spawn_clock_task, stale_for, venue_err, ClockOffset, ConnectorConfig, TimeSource, Wanted, WsParser, WsSpec,
 };
 
 use crate::platform::terminal::rest_budget::{usdm_pause, VenuePause};
 
-const REST: &str = "https://fapi.binance.com";
+pub(crate) const REST: &str = "https://fapi.binance.com";
 const WS_PUBLIC: &str = "wss://fstream.binance.com/public/stream?streams=";
 const WS_MARKET: &str = "wss://fstream.binance.com/market/stream?streams=";
 const DEFAULT_FUNDING_H: u32 = 8;
@@ -57,15 +57,7 @@ impl Inner {
 
     /// GET + JSON decode of `/fapi/v1/<path>`; nothing is sent while the venue has us on hold.
     async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, BotError> {
-        let err = |e: &dyn std::fmt::Display| venue_err(&self.venue, format!("GET {path}: {e}"));
-        self.pause.check().map_err(|e| err(&e))?;
-        let resp = self.http.get(format!("{}/fapi/v1/{path}", self.rest)).send().await.map_err(|e| err(&e))?;
-        let status = resp.status();
-        self.pause.observe(status.as_u16(), resp.headers());
-        if !status.is_success() {
-            return Err(err(&format!("HTTP {status}")));
-        }
-        resp.json().await.map_err(|e| err(&e))
+        get_json_paused(&self.http, &self.venue, &format!("{}/fapi/v1/{path}", self.rest), &self.pause).await
     }
 }
 

@@ -260,9 +260,9 @@ Walked on the running paper stack without killing or restarting anything:
 
 Two layers notice a dead bot or a service without storage. A killed or halted bot still answers `/api/health` with 200 (healthy by design; the halt shows in the JSON).
 
-**No service records without its database (OPS-01).** `bot`, `bot-btc`, `platform`, `screener`, `arb-bot` and `pm-bot` wait for the database at startup for as long as it takes (one attempt every ~4 s, one ERROR log line a minute) and start by themselves when it answers. While they wait, and whenever a running service loses its database, `/api/health` answers **503** with `"storage":"missing"`. A run without a database needs the explicit setting `MM_NO_DATABASE=1` (tests, local runs; compose does not pass it on): `"storage":"disabled"`, nothing is stored, the bot stays halted.
+**No service records without its database (OPS-01).** `bot`, `bot-btc`, `platform`, `terminal`, `screener`, `arb-bot` and `pm-bot` wait for the database at startup for as long as it takes (one attempt every ~4 s, one ERROR log line a minute) and start by themselves when it answers. While they wait, and whenever a running service loses its database, `/api/health` answers **503** with `"storage":"missing"`. A run without a database needs the explicit setting `MM_NO_DATABASE=1` (tests, local runs; compose does not pass it on): `"storage":"disabled"`, nothing is stored, the bot stays halted. For the bots the wait includes loading their fills (OPS-02): if that query fails they retry and never start from zero position; the ERROR line names the cause (`loading the fills: ...`).
 
-**Kill switch.** Nothing is quoted while the bot waits. A stored kill always wins. With no stored kill, a database that was unreachable for more than 10 s at start still means halted (`kill store was unreachable at start`); this halt is stored like any other and needs clear-kill with the PIN. Data is recorded meanwhile.
+**Kill switch.** Nothing is quoted while the bot waits. A stored kill always wins. With no stored kill, a database that was unreachable (or fills that could not be loaded) for more than 10 s at start still means halted (`kill store or fills were unreachable at start`); this halt is stored like any other and needs clear-kill with the PIN. Data is recorded meanwhile.
 
 | Layer | What | Where |
 |---|---|---|

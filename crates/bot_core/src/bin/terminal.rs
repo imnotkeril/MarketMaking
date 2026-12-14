@@ -6,8 +6,9 @@
 //! this process: orders only ever reach `PaperExecution`.
 //!
 //! Config: `$TM_CONFIG_PATH` (default `config/terminal.yaml`). Secrets from the
-//! environment like `platform`: `DATABASE_URL` (optional: without it nothing is
-//! persisted and restarts lose state), `JWT_SECRET`, `CONTROL_PIN`.
+//! environment like `platform`: `DATABASE_URL` (the service waits for it;
+//! `MM_NO_DATABASE=1` runs memory-only, restarts lose state), `JWT_SECRET`,
+//! `CONTROL_PIN`.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -15,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bot_core::config::{check_secrets, ExecutionMode};
-use bot_core::persistence::connect;
+use bot_core::persistence::db::{self, Opened};
 use bot_core::platform::connectors::{BinanceUsdm, ConnectorConfig};
 use bot_core::platform::exec::{FeeBook, PaperConfig, PaperExecution};
 use bot_core::platform::fees;
@@ -26,12 +27,13 @@ use bot_core::platform::terminal::{backfill, klines, store, Account, RiskCfg};
 use chrono::Utc;
 use config::{Config, File};
 use dashboard_api::serializers::{TmAccountDto, TmInstrumentDto};
+use dashboard_api::storage::Storage;
 use dashboard_api::terminal::{serve, TmApiDeps, TmCommand};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use shared_core::market::{Instrument, InstrumentStatus, Kind, MarketData, VenueId};
 use shared_core::math::decimal::to_f64;
-use sqlx::PgPool;
+use shared_core::types::BotError;
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{error, info, warn};
 
@@ -160,28 +162,10 @@ async fn main() {
     }
 }
 
-async fn open_db() -> Option<PgPool> {
-    let Ok(url) = std::env::var("DATABASE_URL") else {
-        warn!("DATABASE_URL not set; terminal state is NOT persisted");
-        return None;
-    };
-    match tokio::time::timeout(Duration::from_secs(15), connect(&url)).await {
-        Ok(Ok(pool)) => match store::ensure_schema(&pool).await {
-            Ok(()) => Some(pool),
-            Err(e) => {
-                error!(error = %e, "terminal schema failed; running without persistence");
-                None
-            }
-        },
-        Ok(Err(e)) => {
-            warn!(error = %e, "database unreachable; running without persistence");
-            None
-        }
-        Err(_) => {
-            warn!("database connect timed out; running without persistence");
-            None
-        }
-    }
+/// Waits for the database for as long as it takes (OPS-01, OPS-02): paper orders
+/// and fills must never live in memory only.
+async fn open_db(url: Option<&str>, api: (&str, u16)) -> Result<Opened, BotError> {
+    db::open("terminal", url, api, |p| async move { store::ensure_schema(&p).await }).await
 }
 
 fn instrument_dto(i: &Instrument, risk: &RiskCfg) -> TmInstrumentDto {
@@ -241,12 +225,15 @@ async fn run() -> Result<(), String> {
         .rates("BTCUSDT", &cfg.account.fee_tier)
         .map_err(|e| e.to_string())?;
 
+    // Before anything is asked from the venue: the wait may be long.
+    let Opened { pool, storage, .. } =
+        open_db(std::env::var("DATABASE_URL").ok().as_deref(), (&cfg.api.host, cfg.api.port)).await.map_err(|e| e.to_string())?;
+
     let source = Arc::new(BinanceUsdm::new(ConnectorConfig::default()).map_err(|e| e.to_string())?);
     let instruments = load_instruments(&source).await?;
     info!(n = instruments.len(), "instruments loaded");
     let inst_dtos: Vec<TmInstrumentDto> = instruments.iter().map(|i| instrument_dto(i, &cfg.risk)).collect();
 
-    let pool = open_db().await;
     let pool_ro = pool.clone();
     if let Some(p) = &pool {
         store::upsert_account(p, &cfg.account.id, cfg.account.deposit_usdt, &cfg.account.fee_tier).await.map_err(|e| e.to_string())?;
@@ -281,7 +268,7 @@ async fn run() -> Result<(), String> {
     let budget = Arc::new(RestBudget::new(cfg.rest.history_weight_per_min));
     let backfill = Some(Arc::new(backfill::Backfill::new(budget.clone())?));
     let flow = FlowSource { ring, pool: pool_ro, venue: venue.as_str().to_string(), backfill };
-    let deps = api_deps(&cfg, jwt_secret, control_pin, venue, inst_dtos, account_rx, cmd_tx, out_tx, flow, budget)?;
+    let deps = api_deps(&cfg, jwt_secret, control_pin, venue, inst_dtos, account_rx, cmd_tx, out_tx, flow, budget, storage)?;
     tokio::spawn(async move {
         if let Err(e) = serve(deps).await {
             error!(error = %e, "terminal api stopped");
@@ -307,6 +294,7 @@ fn api_deps(
     out_tx: broadcast::Sender<Arc<Vec<u8>>>,
     flow: FlowSource,
     budget: Arc<RestBudget>,
+    storage: Storage,
 ) -> Result<Arc<TmApiDeps>, String> {
     let api = dashboard_api::ApiConfig {
         host: cfg.api.host.clone(),
@@ -330,6 +318,7 @@ fn api_deps(
     let (footprint, profile) = flow::handlers(flow);
     Ok(Arc::new(TmApiDeps {
         cfg: api,
+        storage,
         venue,
         instruments: Arc::new(inst_dtos),
         account: account_rx,
@@ -397,5 +386,29 @@ account: { id: t, deposit_usdt: '1000', fee_tier: retail }
             assert!(with(&format!("rest: {{ history_weight_per_min: {bad} }}")).unwrap_err().contains("60 .. 1200"), "{bad}");
         }
         assert!(with("rest: { weight: 5 }").is_err());
+    }
+
+    /// OPS-02: the old code gave up after a few attempts and ran without persistence.
+    #[tokio::test]
+    async fn should_wait_for_the_database_and_answer_503_meanwhile() {
+        let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let (db, api) = (free(), free());
+        let url = format!("postgres://u:p@127.0.0.1:{db}/x");
+        let health = async {
+            let client = reqwest::Client::new();
+            // longer than the old code needed to give up
+            tokio::time::sleep(Duration::from_secs(16)).await;
+            let r = client.get(format!("http://127.0.0.1:{api}/api/health")).send().await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        };
+        tokio::select! {
+            r = open_db(Some(&url), ("127.0.0.1", api)) => panic!("went on without a database: {r:?}"),
+            (code, body) = health => assert!(code == 503 && body.contains("terminal"), "{code} {body}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn should_refuse_to_start_without_a_database_url() {
+        assert!(open_db(None, ("127.0.0.1", 0)).await.is_err());
     }
 }

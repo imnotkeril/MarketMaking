@@ -36,6 +36,8 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
+use super::terminal::rest_budget::VenuePause;
+
 pub use binance_usdm::BinanceUsdm;
 pub use bybit::BybitLinear;
 pub use clock::ClockOffset;
@@ -126,8 +128,34 @@ pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(
     venue: &VenueId,
     url: &str,
 ) -> Result<T, BotError> {
+    fetch_json(http, venue, url, None).await
+}
+
+/// [`get_json`] that sends nothing while the venue has us on hold and starts
+/// the pause when it refuses this request (S-04c).
+pub(crate) async fn get_json_paused<T: serde::de::DeserializeOwned>(
+    http: &reqwest::Client,
+    venue: &VenueId,
+    url: &str,
+    pause: &VenuePause,
+) -> Result<T, BotError> {
+    fetch_json(http, venue, url, Some(pause)).await
+}
+
+async fn fetch_json<T: serde::de::DeserializeOwned>(
+    http: &reqwest::Client,
+    venue: &VenueId,
+    url: &str,
+    pause: Option<&VenuePause>,
+) -> Result<T, BotError> {
+    if let Some(p) = pause {
+        p.check().map_err(|e| venue_err(venue, format!("GET {url}: {e}")))?;
+    }
     let resp = http.get(url).send().await.map_err(|e| venue_err(venue, format!("GET {url}: {e}")))?;
     let status = resp.status();
+    if let Some(p) = pause {
+        p.observe(status.as_u16(), resp.headers());
+    }
     if !status.is_success() {
         return Err(venue_err(venue, format!("GET {url}: HTTP {status}")));
     }

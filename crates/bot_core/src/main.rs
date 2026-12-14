@@ -14,7 +14,6 @@ use bot_core::bus::{Bus, FillPersistReceiver};
 use bot_core::config::AppConfig;
 use bot_core::market_data::{self, FreshMids};
 use bot_core::monitors::{self, ClockMonitorConfig, HealthSamplerConfig};
-use bot_core::persistence::db;
 use bot_core::persistence::order_events::{OrderEventSink, PgOrderEventSink};
 use bot_core::persistence::repositories::risk_state;
 use bot_core::persistence::PersistenceWriter;
@@ -76,25 +75,14 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // 3. Persistence (§16.1): nothing starts before the database is there
-    //    (OPS-01); a run without one needs MM_NO_DATABASE=1 and stays halted.
+    //    (OPS-01) and this symbol's fills are loaded (OPS-02): earlier days
+    //    seed position/lots (R-10), today's also drive P&L / fees. A run
+    //    without a database needs MM_NO_DATABASE=1 and stays halted.
     let api = (cfg.dashboard.host.as_str(), cfg.dashboard.port);
-    let database = db::open("mm_bot", Some(&secrets.database_url), api, |p| async move { db::migrate(&p).await })
+    let (database, restored) = restore::open_with_state(Some(&secrets.database_url), api, &cfg.trading.symbol)
         .await
         .map_err(|e| anyhow::anyhow!("database: {e}"))?;
     let pool = database.pool.clone();
-
-    // 3b. Restore this symbol's fills (start from zero without a DB):
-    //     earlier days seed position/lots (R-10), today's also drive P&L / fees.
-    let restored = match &pool {
-        Some(pool) => match restore::load_restored_state(pool, &cfg.trading.symbol).await {
-            Ok(state) => state,
-            Err(err) => {
-                warn!(error = %err, "could not load persisted fills; starting from zero");
-                RestoredState::default()
-            }
-        },
-        None => RestoredState::default(),
-    };
     info!(
         symbol = %cfg.trading.symbol,
         carryover_fills = restored.carryover.len(),

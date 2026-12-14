@@ -8,9 +8,10 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
-use shared_core::types::{Fill, Side, Venue};
+use shared_core::types::{BotError, Fill, Side, Venue};
 use sqlx::{PgPool, Row};
 
+use crate::persistence::db::{self, Opened};
 use crate::persistence::repositories::risk_state;
 use crate::risk::manager::RiskBaselines;
 use crate::risk::RiskManager;
@@ -148,6 +149,23 @@ pub async fn load_restored_state(pool: &PgPool, symbol: &str) -> Result<Restored
     Ok(state)
 }
 
+/// Opens the bot's database and loads the state to start from. Both are one
+/// wait (OPS-02): until the fills can be read nothing starts, because a start
+/// from zero position would quote against inventory it does not know. After a
+/// long wait the bot starts halted ([`Opened::startup_kill`]).
+///
+/// # Errors
+/// Configuration only, see [`db::open`].
+pub async fn open_with_state(url: Option<&str>, api: (&str, u16), symbol: &str) -> Result<(Opened<RestoredState>, RestoredState), BotError> {
+    let mut opened = db::open("mm_bot", url, api, |p| async move {
+        db::migrate(&p).await.map_err(|e| e.to_string())?;
+        load_restored_state(&p, symbol).await.map_err(|e| format!("loading the fills: {e}"))
+    })
+    .await?;
+    let state = opened.prepared.take().unwrap_or_default();
+    Ok((opened, state))
+}
+
 #[cfg(test)]
 #[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
@@ -266,6 +284,37 @@ mod tests {
         assert_eq!(parse_side("buy"), Some(Side::Buy));
         assert_eq!(parse_side("SELL"), Some(Side::Sell));
         assert_eq!(parse_side("?"), None);
+    }
+
+    /// OPS-02: a failed load of the fills after connecting started the bot from
+    /// zero position. Hides the `fills` table, so the database must be a scratch
+    /// one of its own: `MM_TEST_DATABASE_URL=postgres://...`.
+    #[tokio::test]
+    #[ignore = "needs a scratch TimescaleDB of its own (MM_TEST_DATABASE_URL)"]
+    async fn should_not_start_from_zero_while_the_fills_cannot_be_loaded() {
+        let url = std::env::var("MM_TEST_DATABASE_URL").expect("MM_TEST_DATABASE_URL");
+        let pool = PgPool::connect(&url).await.unwrap();
+        db::migrate(&pool).await.unwrap();
+        let symbol = format!("T{}/USDT", Utc::now().timestamp_micros());
+        let id = format!("ops02-{symbol}");
+        crate::persistence::repositories::fills::insert_batch(&pool, &symbol, &[fill(&id, Venue::Binance, Side::Buy, dec!(2), dec!(2000), dec!(0))])
+            .await
+            .unwrap();
+
+        sqlx::query("ALTER TABLE fills RENAME TO fills_hidden").execute(&pool).await.unwrap();
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let open = open_with_state(Some(&url), ("127.0.0.1", free), &symbol);
+        tokio::pin!(open);
+        let early = tokio::time::timeout(std::time::Duration::from_secs(12), &mut open).await;
+        sqlx::query("ALTER TABLE fills_hidden RENAME TO fills").execute(&pool).await.unwrap();
+        assert!(early.is_err(), "started with {} fills instead of waiting", early.unwrap().unwrap().1.today.len());
+
+        let (opened, state) = tokio::time::timeout(std::time::Duration::from_secs(20), open).await.expect("goes on by itself").unwrap();
+        let mut risk = manager();
+        replay_state(&mut risk, &state);
+        assert_eq!(risk.position_snapshot().net_eth, dec!(2));
+        let kill = opened.startup_kill(None).expect("a late start is a halted start");
+        assert!(kill.reason.contains("fills"), "{}", kill.reason);
     }
 
     #[test]
