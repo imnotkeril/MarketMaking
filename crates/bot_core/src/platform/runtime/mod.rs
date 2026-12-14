@@ -13,6 +13,7 @@ pub mod host;
 pub mod kill;
 pub mod params;
 pub mod portfolio;
+pub mod records;
 pub mod replay;
 pub mod restore;
 pub mod source_md;
