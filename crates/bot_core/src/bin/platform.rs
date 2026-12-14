@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bot_core::config::{check_secrets, ExecutionMode};
-use bot_core::persistence::connect;
+use bot_core::persistence::db;
 use bot_core::platform::catalog::{Catalog, CatalogCfg, CatalogRow, CatalogSource, Class, LiveStats, RecordMode};
 use bot_core::platform::connectors::{BinanceUsdm, BybitLinear, ConnectorConfig, GateSpot, MexcSpot, OkxSwap};
 use bot_core::platform::dq::Dq;
@@ -91,30 +91,6 @@ async fn main() {
     if let Err(e) = run().await {
         error!(error = %e, "platform failed");
         std::process::exit(1);
-    }
-}
-
-async fn open_db() -> Option<PgPool> {
-    let Ok(url) = std::env::var("DATABASE_URL") else {
-        warn!("DATABASE_URL not set; nothing will be recorded");
-        return None;
-    };
-    match tokio::time::timeout(Duration::from_secs(15), connect(&url)).await {
-        Ok(Ok(pool)) => match recorder::ensure_schema(&pool).await {
-            Ok(()) => Some(pool),
-            Err(e) => {
-                error!(error = %e, "platform schema failed; running without recording");
-                None
-            }
-        },
-        Ok(Err(e)) => {
-            warn!(error = %e, "database unreachable; running without recording");
-            None
-        }
-        Err(_) => {
-            warn!("database connect timed out; running without recording");
-            None
-        }
     }
 }
 
@@ -348,7 +324,11 @@ async fn run() -> Result<(), String> {
         }
     };
 
-    let pool = open_db().await;
+    let url = std::env::var("DATABASE_URL").ok();
+    let db = db::open("platform", url.as_deref(), (&cfg.api.host, cfg.api.port), |p| async move { recorder::ensure_schema(&p).await })
+        .await
+        .map_err(|e| e.to_string())?;
+    let (pool, storage) = (db.pool, db.storage);
     let (sources, cat_sources) = build_sources()?;
 
     let live = Arc::new(LiveStats::new());
@@ -371,7 +351,6 @@ async fn run() -> Result<(), String> {
     let rx = subscribe_all(&sources, &modes, &live, &panels).await;
 
     let dq = Arc::new(Dq::new());
-    let db = pool.is_some();
     spawn_sink(pool, rx, Arc::clone(&dq), sources.clone());
 
     // API.
@@ -381,6 +360,7 @@ async fn run() -> Result<(), String> {
     let api_cfg = api_config(&cfg.api, jwt_secret, control_pin);
     let deps = Arc::new(PfApiDeps {
         cfg: api_cfg,
+        storage: storage.clone(),
         run_id: run_id.clone(),
         state: state_rx,
         catalog: cat_rx,
@@ -413,7 +393,7 @@ async fn run() -> Result<(), String> {
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                let state = build_state(&run_id, started, &panels, &dq, db, (n_full, n_bbo), &mut last_events);
+                let state = build_state(&run_id, started, &panels, &dq, storage.is_up(), (n_full, n_bbo), &mut last_events);
                 if let Some(bytes) = encode(&PfWsOut::PfState(state.clone())) {
                     let _ = out_tx.send(bytes);
                 }

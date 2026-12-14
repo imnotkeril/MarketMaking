@@ -27,6 +27,7 @@ use tokio::sync::{broadcast, watch};
 use tracing::info;
 
 use crate::serializers::{ArbBasisPointDto, ArbFundingPrintDto, ArbStateDto, ArbTradeDto, ArbWsOut};
+use crate::storage::Storage;
 use crate::{auth, check_host_origin, cors_layer, rest_handlers, ws_handler, ApiConfig};
 
 /// Rolling in-memory history written by the engine.
@@ -43,6 +44,8 @@ pub type SharedArbHistory = Arc<RwLock<ArbHistory>>;
 
 pub struct ArbApiDeps {
     pub cfg: ApiConfig,
+    /// Database state; `/api/health` answers 503 while it is missing (OPS-01).
+    pub storage: Storage,
     pub run_id: String,
     pub state: watch::Receiver<Arc<ArbStateDto>>,
     pub history: SharedArbHistory,
@@ -70,10 +73,10 @@ fn require_jwt(deps: &ArbApiDeps, headers: &HeaderMap) -> Result<(), StatusCode>
         .map_err(|_| StatusCode::UNAUTHORIZED)
 }
 
-async fn health(State(deps): State<Arc<ArbApiDeps>>) -> Json<serde_json::Value> {
+async fn health(State(deps): State<Arc<ArbApiDeps>>) -> (StatusCode, Json<serde_json::Value>) {
     let s = deps.state.borrow().clone();
     let fresh = s.books.iter().filter(|b| b.fresh).count();
-    Json(serde_json::json!({ "status": "ok", "service": "arb_bot", "paper": true, "run_id": deps.run_id, "fresh_books": fresh }))
+    deps.storage.health(serde_json::json!({ "service": "arb_bot", "paper": true, "run_id": deps.run_id, "fresh_books": fresh }))
 }
 
 async fn state(State(deps): State<Arc<ArbApiDeps>>, headers: HeaderMap) -> Result<Json<ArbStateDto>, StatusCode> {
@@ -228,7 +231,7 @@ mod tests {
         let mut h = ArbHistory::default();
         h.trades.extend([trade(1, "retail"), trade(2, "zero_fee"), trade(3, "zero_fee")]);
         h.funding_prints.push(ArbFundingPrintDto { venue: "okx".into(), coin: "BTC".into(), time: 1, rate_bps: 1.0, apr_pct: 10.95 });
-        Arc::new(ArbApiDeps { cfg: cfg(), run_id: "r1".into(), state: rx, history: Arc::new(RwLock::new(h)), out_tx: broadcast::channel(4).0 })
+        Arc::new(ArbApiDeps { cfg: cfg(), run_id: "r1".into(), storage: Storage::disabled(), state: rx, history: Arc::new(RwLock::new(h)), out_tx: broadcast::channel(4).0 })
     }
 
     fn get_req(uri: &str, token: Option<&str>) -> Request<Body> {
@@ -267,6 +270,19 @@ mod tests {
         assert_eq!(f.as_array().map(Vec::len), Some(1));
         let b = json("/api/arb/basis_history?coin=BTC&hours=1").await;
         assert_eq!(b.as_array().map(Vec::len), Some(0));
+    }
+
+    #[tokio::test]
+    async fn health_is_503_while_the_database_is_missing() {
+        let mut d = Arc::into_inner(deps()).expect("only handle");
+        d.storage = Storage::missing();
+        let storage = d.storage.clone();
+        let app = router(Arc::new(d));
+        let resp = app.clone().oneshot(get_req("/api/health", None)).await.expect("infallible");
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        storage.set_up(true);
+        let resp = app.oneshot(get_req("/api/health", None)).await.expect("infallible");
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]

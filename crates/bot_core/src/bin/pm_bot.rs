@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bot_core::config::{check_secrets, ExecutionMode};
-use bot_core::persistence::connect;
+use bot_core::persistence::db;
 use bot_core::polymarket::connector::{run_ws, RestClient};
 use bot_core::polymarket::engine::{selection_loop, Engine, EngineConfig};
 use bot_core::polymarket::store;
@@ -79,25 +79,12 @@ async fn run() -> Result<(), String> {
     let run_id = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
     info!(%run_id, "pm_bot starting (PAPER ONLY: public data, simulated quotes)");
 
-    let pool = match tokio::time::timeout(Duration::from_secs(15), connect(&env("DATABASE_URL")?)).await {
-        Ok(Ok(pool)) => match store::ensure_schema(&pool).await {
-            Ok(()) => Some(pool),
-            Err(e) => {
-                error!(error = %e, "pm schema failed; running without storage");
-                None
-            }
-        },
-        Ok(Err(e)) => {
-            warn!(error = %e, "database unreachable; running without storage");
-            None
-        }
-        Err(_) => {
-            warn!("database connect timed out; running without storage");
-            None
-        }
-    };
+    let url = std::env::var("DATABASE_URL").ok();
+    let db = db::open("pm_bot", url.as_deref(), (&cfg.api.host, cfg.api.port), |p| async move { store::ensure_schema(&p).await })
+        .await
+        .map_err(|e| e.to_string())?;
 
-    let (store_tx, writer) = match pool.clone() {
+    let (store_tx, writer) = match db.pool.clone() {
         Some(p) => {
             let (tx, rx) = mpsc::channel(100_000);
             (Some(tx), Some(tokio::spawn(store::run_writer(p, run_id.clone(), rx))))
@@ -125,7 +112,7 @@ async fn run() -> Result<(), String> {
         allowed_origins: cfg.api.allowed_origins.clone(),
         allowed_hosts: cfg.api.allowed_hosts.clone(),
     };
-    let deps = Arc::new(PmApiDeps { cfg: api_cfg, db: pool, run_id, state: state_rx, out_tx });
+    let deps = Arc::new(PmApiDeps { cfg: api_cfg, storage: db.storage, db: db.pool, run_id, state: state_rx, out_tx });
     tokio::spawn(async move {
         if let Err(e) = serve(deps).await {
             error!(error = %e, "pm api stopped");

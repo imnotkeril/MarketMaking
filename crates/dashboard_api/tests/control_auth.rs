@@ -42,7 +42,7 @@ fn deps(host: &str) -> Arc<ApiDeps> {
         // In-memory durable store, so a clear-kill that got past auth would really clear the halt.
         halt: halt::HaltState::with_store(Some(Arc::new(halt::MemoryKillStore::new())), "ETH/USDT"),
         mode: Arc::new(RwLock::new(RunMode::Running)),
-        db_connected: Arc::new(AtomicBool::new(false)),
+        storage: dashboard_api::storage::Storage::disabled(),
         db: None,
         out_tx: ApiDeps::out_channel(),
         cfg: ApiConfig {

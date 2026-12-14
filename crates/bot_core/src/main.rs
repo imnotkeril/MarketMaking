@@ -33,6 +33,7 @@ use bot_core::supervisor::{
 };
 use chrono::Utc;
 use dashboard_api::halt::{self, HaltState, KillStore, PgKillStore, GENERIC_REASON};
+use dashboard_api::storage::Storage;
 use rust_decimal::Decimal;
 use shared_core::math::decimal::to_f64;
 use shared_core::types::{
@@ -74,13 +75,15 @@ async fn main() -> anyhow::Result<()> {
         cfg.regime.model_path.as_deref().map(std::path::Path::new),
     );
 
-    // 3. Persistence (§16.1): degrade gracefully if DB is unreachable so
-    //    paper trading works without docker-compose up (deviation from
-    //    §16.2 noted in SPEC review — a CRITICAL alert is raised).
-    let pool = connect_database(&secrets.database_url, &bus).await;
-    let db_connected = Arc::new(AtomicBool::new(pool.is_some()));
+    // 3. Persistence (§16.1): nothing starts before the database is there
+    //    (OPS-01); a run without one needs MM_NO_DATABASE=1 and stays halted.
+    let api = (cfg.dashboard.host.as_str(), cfg.dashboard.port);
+    let database = db::open("mm_bot", Some(&secrets.database_url), api, |p| async move { db::migrate(&p).await })
+        .await
+        .map_err(|e| anyhow::anyhow!("database: {e}"))?;
+    let pool = database.pool.clone();
 
-    // 3b. Restore this symbol's fills (start from zero if the DB is down):
+    // 3b. Restore this symbol's fills (start from zero without a DB):
     //     earlier days seed position/lots (R-10), today's also drive P&L / fees.
     let restored = match &pool {
         Some(pool) => match restore::load_restored_state(pool, &cfg.trading.symbol).await {
@@ -108,7 +111,8 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(PgOrderEventSink::new(p, cfg.trading.symbol.clone())) as Arc<dyn OrderEventSink>
     });
     let halt = HaltState::with_store(kill_store.clone(), cfg.trading.symbol.clone());
-    let startup_kill = halt::load_initial(kill_store.as_ref(), &cfg.trading.symbol).await;
+    let stored_kill = halt::load_initial(kill_store.as_ref(), &cfg.trading.symbol).await;
+    let startup_kill = database.startup_kill(stored_kill);
 
     spawn_persistence(&cfg, pool.clone(), bus.clone(), fill_persist_rx);
     // F-13: market-data recorder (trades + top-N books); observer only, drops
@@ -166,7 +170,7 @@ async fn main() -> anyhow::Result<()> {
     monitors::spawn_health_sampler(HealthSamplerConfig::from_app_config(&cfg), &bus, &clients, halt.clone());
 
     // 12. Dashboard API (§10, ADR-002)
-    spawn_dashboard_api(&cfg, &secrets, &bus, Arc::clone(&db_connected), pool.clone(), &restored.today, halt.clone());
+    spawn_dashboard_api(&cfg, &secrets, &bus, database.storage, pool.clone(), &restored.today, halt.clone());
 
     // 13. Kill-switch self-test (§16.2e)
     kill_switch_self_test();
@@ -582,38 +586,6 @@ fn spawn_baseline_write(pool: sqlx::PgPool, symbol: String, b: RiskBaselines, fa
     });
 }
 
-/// Connects to `TimescaleDB` and runs migrations. `None` (with a CRITICAL
-/// alert) if the database is unreachable or migrations fail: the bot then runs
-/// without persistence / history.
-async fn connect_database(database_url: &str, bus: &Bus) -> Option<sqlx::PgPool> {
-    let connect = tokio::time::timeout(Duration::from_secs(10), db::connect(database_url)).await;
-    match connect {
-        Ok(Ok(pool)) => {
-            if let Err(err) = db::migrate(&pool).await {
-                error!(error = %err, "migrations failed; persistence disabled");
-                return None;
-            }
-            info!("database connected, migrations applied");
-            Some(pool)
-        }
-        Ok(Err(err)) => {
-            warn!(error = %err, "TimescaleDB unreachable — running WITHOUT persistence (start docker-compose for storage)");
-            let _ = bus.alert_tx.send(Alert {
-                severity: AlertSeverity::Critical,
-                kind: AlertKind::System,
-                venue: None,
-                message: "TimescaleDB unreachable: persistence disabled".to_string(),
-                timestamp: Utc::now(),
-            });
-            None
-        }
-        Err(_) => {
-            warn!("TimescaleDB connect timed out — running WITHOUT persistence");
-            None
-        }
-    }
-}
-
 fn spawn_persistence(
     cfg: &AppConfig,
     pool: Option<sqlx::PgPool>,
@@ -637,7 +609,7 @@ fn spawn_dashboard_api(
     cfg: &AppConfig,
     secrets: &bot_core::config::SecretsConfig,
     bus: &Bus,
-    db_connected: Arc<AtomicBool>,
+    storage: Storage,
     db: Option<sqlx::PgPool>,
     restored_fills: &[Fill],
     halt: dashboard_api::halt::HaltState,
@@ -699,7 +671,7 @@ fn spawn_dashboard_api(
             kill_switch,
             halt,
             mode,
-            db_connected,
+            storage,
             db,
             out_tx,
             cfg: api_cfg,
