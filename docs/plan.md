@@ -74,6 +74,8 @@ A larger gross exposure than today is the owner's decision.
 
 **OPS-04 (2026-12-14):** the watchdog does not check `strategy-host` and `terminal` (health and stored rows). Add both with a test, before F3-V02.
 
+F3-33 (g), with (c): a single Coinbase print with an old venue time (15 to 43 minutes, 3 times in 3.5 h on 2026-12-14) raises the `late` alarm. Dropping the print is right and the books are held back for `stale_ms` only; the alarm should wait until the lateness lasts (several prints in a row, or late data over some seconds), otherwise the owner learns to ignore it.
+
 **Speed is never dropped (owner, 2026-12-12).** A test that shows no gain only covers the conditions it tested. LAT-05 therefore
 reports where speed pays and where it does not, and is run again when strategy, fees, venue or order size change. It decides the
 order of work, not whether the work exists. Money steps (server, keys) still need the owner's yes each time.
