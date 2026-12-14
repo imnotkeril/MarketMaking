@@ -352,7 +352,9 @@ const LATE_EPISODE: Duration = Duration::minutes(1);
 
 /// Finds market data that comes too late to trade on. A connection that does
 /// not keep up delivers everything, at the usual rate and ever later: judged by
-/// its arrival a book is fresh, and shows the market of half a minute ago.
+/// its arrival a book is fresh, and shows the market of half a minute ago. Data
+/// from the future is no better: then our clock or its offset is wrong, and
+/// nobody knows how late the data is.
 #[derive(Debug, Default)]
 struct Late {
     /// Last late print per instrument. The spot feeds stamp a book with its
@@ -363,12 +365,12 @@ struct Late {
 }
 
 impl Late {
-    /// How far `event`, received at venue time `now`, is behind, if by more than
-    /// `limit`; with `true` for the first one of an episode. A late print stands
+    /// How far `event`, received at venue time `now`, is behind (or ahead, below
+    /// zero), if by more than `limit`; with `true` for the first one of an episode. A late print stands
     /// for `limit` or until the next one in time.
     fn check(&mut self, event: &MdEvent, now: DateTime<Utc>, limit: Duration) -> Option<(Duration, bool)> {
         let id = &event.instrument;
-        let own = Some(now - event.ts_exchange).filter(|behind| *behind > limit);
+        let own = Some(now - event.ts_exchange).filter(|behind| behind.abs() > limit);
         let behind = match event.payload {
             MdPayload::Trade(_) => {
                 if let Some(behind) = own {
@@ -939,10 +941,13 @@ impl Runner {
         let received = event.ts_local + self.health.offset(&event.instrument.venue);
         let Some((behind, first)) = self.late.check(event, received, self.stale_after) else { return false };
         if first {
-            let behind_ms = behind.num_milliseconds();
-            warn!(instance = %self.cfg.id, instrument = %event.instrument, behind_ms, "market data comes too late and is not used");
-            let detail = json!({ "instrument": event.instrument.to_string(), "behind_ms": behind_ms });
-            self.queue(Write::Event { at: self.core.now(), kind: "late".into(), detail });
+            let (ms, id) = (behind.num_milliseconds(), &event.instrument);
+            let why = if ms > 0 {
+                format!("{id}: market data comes {ms} ms late and is not used")
+            } else {
+                format!("{id}: market data is {} ms ahead of our clock, whose offset must be wrong; it is not used", -ms)
+            };
+            self.desk.late(&self.cfg.id, self.status.generation, &why);
         }
         true
     }
@@ -1781,7 +1786,9 @@ pub(super) mod tests {
     #[tokio::test(start_paused = true)]
     async fn books_that_come_too_late_are_not_shown_and_count_as_a_hole() {
         let (seen, strategy) = counts_books();
-        let rig = rig(strategy, 64);
+        let (portfolio, desk) = free();
+        let core = testkit::core(Box::new(strategy), 50);
+        let rig = start(testkit::cfg(50), core, 64, None, Fake::default(), (portfolio, desk.clone()));
         rig.feed(quotes(1)).await;
         for ms in (200..=6_000).step_by(200) {
             tokio::time::sleep(StdDuration::from_millis(200)).await;
@@ -1791,12 +1798,12 @@ pub(super) mod tests {
         tokio::time::sleep(StdDuration::from_millis(200)).await;
         rig.feed(behind(400, quotes(6_200))).await;
         assert_eq!(seen.load(Ordering::SeqCst), 2, "back in time");
-        let (status, db) = rig.stop().await;
-        assert_eq!(status.stale_events, 1);
-        let db = db.db();
-        let late: Vec<_> = db.saved.iter().filter_map(|w| if let Write::Event { kind, detail, .. } = w { (kind == "late").then_some(detail) } else { None }).collect();
+        rig.feed(behind(-34_000, quotes(6_201))).await;
+        assert_eq!(seen.load(Ordering::SeqCst), 2, "from the future: our clock is wrong");
+        assert_eq!(rig.stop().await.0.stale_events, 1);
+        let alarms = desk.raised();
         // The clock of the fake venue is 7 ms ahead of ours.
-        assert_eq!(late, [&json!({ "instrument": btc().to_string(), "behind_ms": 34_007 })], "told once");
+        assert!(alarms.len() == 1 && alarms[0].reason.contains("34007 ms late"), "told once: {alarms:?}");
     }
 
     /// The spot feeds know no venue time of a book, but that of the prints on

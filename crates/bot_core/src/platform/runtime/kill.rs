@@ -98,6 +98,8 @@ pub enum AlarmKind {
     Panic,
     /// A kill or lock is over: an event, not an alert.
     Cleared,
+    /// Market data that cannot be trusted by its time.
+    Late,
 }
 
 impl AlarmKind {
@@ -109,6 +111,7 @@ impl AlarmKind {
             Self::Lock => "lock",
             Self::Panic => "panic",
             Self::Cleared => "kill_cleared",
+            Self::Late => "late",
         }
     }
 
@@ -118,6 +121,7 @@ impl AlarmKind {
             Self::Kill => Some(("CRITICAL", "RiskWarning")),
             Self::Lock => Some(("WARNING", "RiskWarning")),
             Self::Panic => Some(("CRITICAL", "System")),
+            Self::Late => Some(("WARNING", "System")),
             Self::Cleared => None,
         }
     }
@@ -383,10 +387,21 @@ impl Desk {
         self.raise(&mut self.inbox(), AlarmKind::Lock, Some(instance), Some(generation), clean(reason));
     }
 
+    /// Tells that an instance gets market data it cannot use; stops nothing.
+    pub(super) fn late(&self, instance: &str, generation: u64, reason: &str) {
+        self.raise(&mut self.inbox(), AlarmKind::Late, Some(instance), Some(generation), clean(reason));
+    }
+
+    /// Alarms nobody has stored yet.
+    #[cfg(test)]
+    pub(super) fn raised(&self) -> Vec<Alarm> {
+        self.inbox().alarms.iter().map(|(alarm, _)| alarm.clone()).collect()
+    }
+
     fn raise(&self, inbox: &mut Inbox, kind: AlarmKind, instance: Option<&str>, generation: Option<u64>, reason: String) {
         let name = instance.unwrap_or("strategy-host");
         if let Some((severity, _)) = kind.alert() {
-            error!(instance = name, kind = kind.as_str(), reason, "halted");
+            error!(instance = name, kind = kind.as_str(), reason, "alarm");
             self.0.notifier.send(severity, name, &format!("{}: {reason}", kind.as_str()));
         } else {
             info!(instance = name, reason, "halt is over");
