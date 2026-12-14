@@ -286,4 +286,5 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 - [~] OPS-01 (2026-12-14): first commit 6f83dce on claude/ops-01-db-retry-237486, its five test services run on a scratch database.
 - [!] 5-hour limit 94 % at 03:45Z, reset 07:20Z: after it wake the cut workers, send GO to the F3-12 session.
 - [~] F3-11 (2026-12-14): done, restore on start, peak and day start kept, mismatch stays stopped with one alert, probe on_start fixed; strategy_restore 17/17, worker's workspace run 1124 ok, clippy clean, smoke with docker kill + restart ok (no position was open there) (e48a074); merged into integration/f3, full check of the merge running; ticked when it reaches develop with the strategy-host rebuild. Open = F3-33 in the QUEUE.
+- [x] integration/f3 64d0184 (with F3-11, F3-16, S-04, S-04b) full check 2026-12-14: 1209 passed, 0 failed, clippy clean. F3-12 starts from claude/f3-12-6ea6c8 after the limit reset.
 - [ ] Next: QUEUE steps 5-7 and 12 in parallel (F3-V01, F3-09, F3-15, F3-18..20); in the background the S3-B04 finalists with the japan profile, LAT-03, S3-R close-out. LAT-02 check not before 2026-12-15 21:37Z (power loss 2026-12-12).
