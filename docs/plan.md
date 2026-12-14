@@ -41,6 +41,12 @@ Left by S-04b (2026-12-14), small, before step 11: **S-04c** · FE + BE · (a) t
 `source` ends in ` (partial)`, today a partial answer stays until the symbol changes; (b) depth snapshots and open-interest polls in
 `platform/connectors` stop on 429 / 418 too. A common budget with recorder, platform and bots stays open. check: tsc + lint, mock venue test.
 
+Found by the orchestrator (2026-12-14), **OPS-01** · BE · opus · tier A, next free slot: after a PC restart the services start before the
+database, give up after 4 attempts (~8 s) and run WITHOUT storage for good, still `healthy`. It cost ~9 h of md_* / pf_* / scr_* / arb_* / pm_*.
+Do: `bot`, `platform`, `screener`, `arb_bot`, `pm_bot` keep retrying the database (or exit so Docker restarts them), health answers
+unhealthy while storage is missing, an alert when the newest row is older than 5 min. A kill store that is unreachable at start still
+means halted. check: start each binary with the database down, bring it up 60 s later: rows arrive without a restart.
+
 **Speed is never dropped (owner, 2026-12-12).** A test that shows no gain only covers the conditions it tested. LAT-05 therefore
 reports where speed pays and where it does not, and is run again when strategy, fees, venue or order size change. It decides the
 order of work, not whether the work exists. Money steps (server, keys) still need the owner's yes each time.

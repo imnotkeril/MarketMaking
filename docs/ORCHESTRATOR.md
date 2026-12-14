@@ -62,3 +62,5 @@ question, with your recommendation. Meanwhile take the next task that does not d
 - Own context near 350k: the owner (2026-12-13) wants you to start the next orchestrator chat yourself: write `docs/HANDOFF.md`, start a fresh
   session in this folder with the same /loop text and the list of running worker ids, then stop your own loop. Notes of older workers
   reach only the chat that started them, so the new one checks them with `list_sessions` / `list_events`.
+
+Hourly check, data (2026-12-14): `healthy` containers do not prove storage. Look at the newest row of md_book, pf_book, scr_samples, arb_opps, pm_book; older than 10 min = a service lost the database (OPS-01).
