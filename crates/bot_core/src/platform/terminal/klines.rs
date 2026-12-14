@@ -8,6 +8,8 @@ use std::time::Duration;
 use dashboard_api::serializers::TmKlineDto;
 use dashboard_api::terminal::KlinesFn;
 
+use crate::platform::terminal::rest_budget::{RestBudget, Tier};
+
 const REST: &str = "https://fapi.binance.com";
 
 /// Parses the venue's array-of-arrays answer
@@ -33,18 +35,34 @@ pub fn parse(body: &serde_json::Value) -> Result<Vec<TmKlineDto>, String> {
         .collect()
 }
 
-/// Fetches up to `limit` candles ending now.
-///
-/// # Errors
-/// Transport, HTTP status or decode failure.
-pub async fn fetch(http: &reqwest::Client, symbol: &str, interval: &str, limit: u16) -> Result<Vec<TmKlineDto>, String> {
+/// Request weight of `limit` candles (venue table).
+const fn weight(limit: u16) -> u32 {
+    match limit {
+        0..=99 => 1,
+        100..=499 => 2,
+        500..=1000 => 5,
+        _ => 10,
+    }
+}
+
+/// Fetches up to `limit` candles ending now, paid from `budget`.
+async fn fetch(
+    http: &reqwest::Client,
+    base: &str,
+    budget: &RestBudget,
+    symbol: &str,
+    interval: &str,
+    limit: u16,
+) -> Result<Vec<TmKlineDto>, String> {
+    budget.take(weight(limit), Tier::Chart).map_err(|e| format!("klines: {e}"))?;
     let resp = http
-        .get(format!("{REST}/fapi/v1/klines"))
+        .get(format!("{base}/fapi/v1/klines"))
         .query(&[("symbol", symbol), ("interval", interval), ("limit", &limit.to_string())])
         .send()
         .await
         .map_err(|e| format!("klines: {e}"))?;
     let status = resp.status();
+    budget.observe(status.as_u16(), resp.headers());
     if !status.is_success() {
         return Err(format!("klines: venue answered {status}"));
     }
@@ -52,19 +70,20 @@ pub async fn fetch(http: &reqwest::Client, symbol: &str, interval: &str, limit: 
     parse(&body)
 }
 
-/// The fetcher the terminal API calls (own HTTP client, 8 s timeout).
+/// The fetcher the terminal API calls (own HTTP client, 8 s timeout). It shares
+/// `budget` with the trade history: a refusal of one pauses both.
 ///
 /// # Errors
 /// If the HTTP client cannot be built.
-pub fn fetcher() -> Result<KlinesFn, String> {
+pub fn fetcher(budget: Arc<RestBudget>) -> Result<KlinesFn, String> {
     let http = reqwest::Client::builder()
         .user_agent("mm-terminal/0.1")
         .timeout(Duration::from_secs(8))
         .build()
         .map_err(|e| format!("http client: {e}"))?;
     Ok(Arc::new(move |symbol, interval, limit| {
-        let http = http.clone();
-        Box::pin(async move { fetch(&http, &symbol, &interval, limit).await })
+        let (http, budget) = (http.clone(), budget.clone());
+        Box::pin(async move { fetch(&http, REST, &budget, &symbol, &interval, limit).await })
     }))
 }
 
@@ -84,5 +103,26 @@ mod tests {
         assert!((k[1].c - 100.2).abs() < f64::EPSILON);
         assert!(parse(&serde_json::json!({ "code": -1121 })).is_err());
         assert!(parse(&serde_json::json!([[1, "1"]])).is_err());
+    }
+
+    #[tokio::test]
+    async fn should_pay_from_the_shared_budget_and_stop_on_a_refusal() {
+        use crate::platform::terminal::mock_venue::MockVenue;
+
+        let v = MockVenue::start(10, 1).await;
+        let http = reqwest::Client::new();
+        let b = RestBudget::new(60);
+        for _ in 0..6 {
+            assert_eq!(fetch(&http, &v.base, &b, "BTCUSDT", "1m", 1500).await.expect("candles").len(), 1);
+        }
+        assert!(fetch(&http, &v.base, &b, "BTCUSDT", "1m", 1500).await.expect_err("spent").contains("weight budget"));
+        assert_eq!(v.requests(), 6, "6 x weight 10");
+
+        let b = RestBudget::default();
+        v.refuse_after(0, 418, Some("300"));
+        assert!(fetch(&http, &v.base, &b, "BTCUSDT", "1m", 500).await.expect_err("banned").contains("418"));
+        assert!(b.take(20, Tier::Recent).is_err(), "the trade history waits too");
+        assert!(fetch(&http, &v.base, &b, "BTCUSDT", "1m", 500).await.is_err());
+        assert_eq!(v.requests(), 7);
     }
 }
