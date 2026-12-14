@@ -486,3 +486,266 @@ impl Warmup {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rust_decimal_macros::dec;
+    use shared_core::market::{MdEvent, MdPayload, OrderKind, OrderRequest};
+    use shared_core::types::Side;
+
+    use super::super::core::build_account;
+    use super::super::ctx::NewOrder;
+    use super::super::testkit::{book, btc, cfg, instrument, limit, schedules, t, Scripted};
+    use super::*;
+    use crate::platform::strategies::probe;
+
+    /// Bought 3 at 100, sold 1 at 110, fees 0.2, contracts of half a coin.
+    fn found() -> Found {
+        let position = Position {
+            qty: dec!(2),
+            avg_entry: dec!(100),
+            realized: dec!(5),
+            fees: dec!(0.2),
+            funding: dec!(-7),
+            ..Position::flat(btc(), dec!(0.5))
+        };
+        let mut found = Found::default();
+        found.account.positions = vec![position];
+        found.fills.insert(btc().to_string(), FillSum { qty: dec!(2), fees: dec!(0.2), cash: dec!(-190) });
+        found
+    }
+
+    fn order(id: &str, status: OrderStatus, at: i64) -> OrderView {
+        let new = limit(Side::Buy, dec!(1), dec!(99));
+        let req = OrderRequest {
+            client_id: id.into(),
+            instrument: new.instrument,
+            side: new.side,
+            qty: new.qty,
+            kind: new.kind,
+            tif: new.tif,
+            reduce_only: false,
+        };
+        OrderView { req, status, filled_qty: Decimal::ZERO, avg_price: None, queue_ahead: None, created_at: t(0), updated_at: t(at) }
+    }
+
+    fn saved() -> Saved {
+        Saved {
+            strategy: "probe".into(),
+            version: 1,
+            state: Some(json!({ "entry": null, "exit": null })),
+            deposit: dec!(10000),
+            equity: dec!(10100),
+            peak_equity: dec!(10500),
+            drawdown_kill: false,
+            marks: BTreeMap::new(),
+        }
+    }
+
+    fn snapshot(saved: &Saved, at: i64) -> Snapshot {
+        Snapshot { generation: 1, ts: t(at), data: json!(saved) }
+    }
+
+    fn plan(found: Found, now: i64) -> Result<(StartState, Closed), String> {
+        found.plan(&cfg(50), &probe::meta(), t(now))
+    }
+
+    type Damage = fn(&mut Found);
+
+    struct Panics;
+    impl Strategy for Panics {
+        fn meta(&self) -> StrategyMeta {
+            probe::meta()
+        }
+        fn subscriptions(&self) -> Vec<Subscription> {
+            Vec::new()
+        }
+        fn on_start(&mut self, _: &mut Ctx<'_>) {}
+        fn on_event(&mut self, _: &Event, _: &mut Ctx<'_>) {}
+        fn on_stop(&mut self, _: &mut Ctx<'_>) {}
+        fn snapshot(&self) -> Value {
+            Value::Null
+        }
+        fn restore(&mut self, _: &Value) -> Result<(), String> {
+            panic!("injected")
+        }
+    }
+
+    #[test]
+    fn should_accept_only_the_position_its_fills_add_up_to() {
+        assert_eq!(found().reconcile(), Ok(()), "funding has no fills");
+        let cases: [(&str, Damage); 8] = [
+            ("position of", |f| f.account.positions[0].qty += dec!(0.000000001)),
+            ("fees of", |f| f.account.positions[0].fees += dec!(0.000002)),
+            ("realized of", |f| f.account.positions[0].realized -= dec!(0.000002)),
+            ("realized of", |f| f.account.positions[0].avg_entry += dec!(0.001)),
+            ("position of", |f| f.account.positions.clear()),
+            ("position of", |f| f.fills.clear()),
+            ("is filled 0, its fills say 1", |f| {
+                f.account.open_orders.push(order("a", OrderStatus::Open, 0));
+                f.filled.insert("a".into(), dec!(1));
+            }),
+            ("is filled 1, its fills say 0", |f| {
+                f.account.open_orders.push(OrderView { filled_qty: dec!(1), ..order("a", OrderStatus::PartiallyFilled, 0) });
+            }),
+        ];
+        for (n, (why, damage)) in cases.into_iter().enumerate() {
+            let mut f = found();
+            damage(&mut f);
+            let e = f.reconcile().unwrap_err();
+            assert!(e.contains(why), "{n}: {e}");
+        }
+        // Rounding of the average entry is no mismatch.
+        let mut f = found();
+        f.account.positions[0].realized += dec!(0.0000005);
+        f.account.positions[0].fees -= dec!(0.0000005);
+        assert_eq!(f.reconcile(), Ok(()));
+        assert_eq!(Found::default().reconcile(), Ok(()), "a new instance");
+    }
+
+    #[test]
+    fn should_keep_only_acknowledged_orders_after_a_break_shorter_than_stale() {
+        let with = |now| {
+            let mut f = Found { snapshot: Some(snapshot(&saved(), 1_000)), ..found() };
+            f.account.open_orders = vec![order("a", OrderStatus::Open, 500), order("b", OrderStatus::Pending, 2_000)];
+            plan(f, now).unwrap()
+        };
+        // The last sign of life is the newer order, not the snapshot.
+        let (state, closed) = with(7_000);
+        assert_eq!(state.open_orders.iter().map(|o| o.req.client_id.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert_eq!(closed.iter().map(|(o, why)| (o.req.client_id.as_str(), why.as_str())).collect::<Vec<_>>(), [(
+            "b",
+            "never acknowledged before the restart"
+        )]);
+        let (state, closed) = with(7_001);
+        assert!(state.open_orders.is_empty());
+        assert_eq!(closed[0].1, "the host was down for 5 s");
+        assert_eq!(closed[1].1, "never acknowledged before the restart", "also after a long one");
+    }
+
+    #[test]
+    fn should_refuse_a_position_but_close_an_order_of_a_dropped_instrument() {
+        let eth: InstrumentId = "binance_usdm:ETHUSDT:perp".parse().unwrap();
+        let mut f = found();
+        f.account.positions[0].instrument = eth.clone();
+        let e = plan(f, 0).unwrap_err();
+        assert!(e.contains("holds 2 of binance_usdm:ETHUSDT:perp"), "{e}");
+
+        let mut f = Found::default();
+        f.account.positions = vec![Position { realized: dec!(5), ..Position::flat(eth.clone(), Decimal::ONE) }];
+        let mut o = order("a", OrderStatus::Open, 0);
+        o.req.instrument = eth;
+        f.account.open_orders = vec![o];
+        let (state, closed) = plan(f, 0).unwrap();
+        assert_eq!((state.positions.len(), closed.len()), (1, 1), "a flat one still holds its profit");
+        assert!(closed[0].1.contains("not an instrument"));
+    }
+
+    #[test]
+    fn should_use_a_snapshot_of_this_strategy_and_version_only() {
+        let others = [
+            json!(Saved { version: 2, ..saved() }),
+            json!(Saved { strategy: "grid".into(), ..saved() }),
+            json!({ "from": "an older host" }),
+        ];
+        for data in others {
+            let snapshot = || Some(Snapshot { data: data.clone(), ..snapshot(&saved(), 0) });
+            let (state, _) = plan(Found { snapshot: snapshot(), ..Found::default() }, 0).unwrap();
+            assert_eq!((state.state, state.equity, state.peak_equity), (None, None, None));
+            let e = plan(Found { snapshot: snapshot(), ..found() }, 0).unwrap_err();
+            assert!(e.contains("this is probe version 1"), "{e}");
+            let mut f = Found { snapshot: snapshot(), ..Found::default() };
+            f.account.open_orders = vec![order("a", OrderStatus::Open, 0)];
+            assert!(plan(f, 0).is_err());
+        }
+        let (state, _) = plan(Found { snapshot: Some(snapshot(&saved(), 0)), ..found() }, 0).unwrap();
+        assert_eq!((state.state, state.equity, state.peak_equity), (saved().state, Some(dec!(10100)), Some(dec!(10500))));
+    }
+
+    #[test]
+    fn should_move_every_reference_by_what_was_paid_in() {
+        let day = RiskDay { day: t(0).date_naive(), start_equity: dec!(9900), lock: None };
+        let with = |s: Saved| {
+            let mut f = Found { snapshot: Some(snapshot(&s, 0)), ..Found::default() };
+            f.account.day = Some(day.clone());
+            let (state, _) = plan(f, 0).unwrap();
+            (state.day.unwrap().start_equity, state.equity.unwrap(), state.peak_equity.unwrap())
+        };
+        assert_eq!(with(saved()), (dec!(9900), dec!(10100), dec!(10500)));
+        let smaller = Saved { deposit: dec!(7000), ..saved() };
+        assert_eq!(with(smaller), (dec!(12900), dec!(13100), dec!(13500)));
+        let cleared = Saved { drawdown_kill: true, ..saved() };
+        assert_eq!(with(cleared), (dec!(9900), dec!(10100), dec!(10100)), "a new peak");
+    }
+
+    #[test]
+    fn should_apply_the_stored_day_or_begin_one_and_not_survive_a_panic() {
+        let apply = |state: &StartState, strategy: &mut dyn Strategy| {
+            let mut account = build_account(&cfg(50), &[instrument()], schedules(), t(0)).unwrap();
+            state.apply(&mut account, strategy, t(0)).map(|()| account)
+        };
+        let mut quiet = Scripted::new(|_, _| {});
+        let (mut state, _) = plan(Found { snapshot: Some(snapshot(&Saved { state: None, ..saved() }, 0)), ..Found::default() }, 0).unwrap();
+        let account = apply(&state, &mut quiet).unwrap();
+        assert_eq!((account.risk_day().start_equity, account.peak_equity()), (dec!(10100), dec!(10500)));
+        state.day = Some(RiskDay { day: t(0).date_naive(), start_equity: dec!(9000), lock: None });
+        assert_eq!(apply(&state, &mut quiet).unwrap().risk_day().start_equity, dec!(9000));
+
+        state.state = Some(Value::Null);
+        assert!(apply(&state, &mut Panics).unwrap_err().contains("panic"));
+    }
+
+    // ------------------------------------------------------------ warmup
+
+    fn warmup(strategy: Scripted) -> Result<Warmup, String> {
+        let cfg = cfg(50);
+        let account = build_account(&cfg, &[instrument()], schedules(), t(0)).unwrap();
+        Warmup::new(&cfg, account, Box::new(strategy), t(0))
+    }
+
+    fn row(ms: i64) -> Timed {
+        let Input { kind: InputKind::Market(event), .. } = book(ms, dec!(100), dec!(100.1)) else { unreachable!() };
+        Timed { at: t(ms), event }
+    }
+
+    fn is_book(ev: Option<&Event>) -> bool {
+        matches!(ev, Some(Event::Market(MdEvent { payload: MdPayload::Book(_), .. })))
+    }
+
+    #[test]
+    fn should_mute_every_order_of_the_warmup() {
+        let strategy = Scripted::new(|ev, ctx| {
+            if is_book(ev) {
+                ctx.submit(NewOrder { kind: OrderKind::Market, ..limit(Side::Buy, dec!(1), dec!(1)) });
+            }
+        });
+        let seen = strategy.seen();
+        let mut w = warmup(strategy).unwrap();
+        w.feed((1..=20).map(|n| row(n * 100)).collect()).unwrap();
+        w.finish(t(2_500)).unwrap();
+        let seen = seen.lock().unwrap();
+        let count = |f: fn(&Event) -> bool| seen.iter().filter(|e| f(e)).count();
+        assert_eq!(count(|e| matches!(e, Event::Refused { code, .. } if code == "warmup")), 20);
+        assert_eq!(count(|e| matches!(e, Event::Exec(_))), 0);
+    }
+
+    #[test]
+    fn should_tell_the_strategy_about_holes_in_and_after_the_history() {
+        let strategy = Scripted::new(|_, _| {});
+        let seen = strategy.seen();
+        let mut w = warmup(strategy).unwrap();
+        // Silence of 10 s twice; stale after 5.
+        w.feed(vec![row(100), row(10_100)]).unwrap();
+        let holes = || seen.lock().unwrap().iter().filter(|e| matches!(e, Event::Stale(_))).count();
+        assert_eq!(holes(), 1);
+        w.finish(t(20_100)).unwrap();
+        assert_eq!(holes(), 2, "the last rows are too old to trade on");
+    }
+
+    #[test]
+    fn should_not_hand_over_a_strategy_that_failed_in_the_warmup() {
+        assert!(warmup(Scripted::new(|ev, _| assert!(ev.is_some(), "injected"))).err().unwrap().contains("warmup"));
+        let mut w = warmup(Scripted::new(|ev, _| assert!(!is_book(ev), "injected"))).unwrap();
+        assert!(w.feed(vec![row(100)]).unwrap_err().contains("injected"));
+    }
+}

@@ -2,7 +2,7 @@
 //! dies after the write-ahead, after a fill, in the warmup or is stopped
 //! cleanly, and the next start has to go on from what `tm_*` and `st_*` say.
 //!
-//! Scratch TimescaleDB with every migration, never the main one:
+//! A scratch `TimescaleDB` with every migration, never the main one:
 //! `ST_TEST_DATABASE_URL=... cargo test -p bot_core --test strategy_restore --
 //! --include-ignored --test-threads=1`
 
@@ -331,8 +331,8 @@ impl Lab {
         build_account(&self.cfg, std::slice::from_ref(&self.instrument), schedules(), wall()).unwrap()
     }
 
-    fn puppet(&self, hub: &Shared) -> Box<Puppet> {
-        Box::new(Puppet { hub: Arc::clone(hub), memory: Memory::default(), id: self.instrument.id.clone() })
+    fn puppet(&self, hub: &Shared) -> Puppet {
+        Puppet { hub: Arc::clone(hub), memory: Memory::default(), id: self.instrument.id.clone() }
     }
 
     /// The start of `bin/strategy_host.rs` for one instance.
@@ -342,7 +342,7 @@ impl Lab {
         if let Some(reason) = admit(&self.pool, &self.cfg, wall()).await.unwrap() {
             return Err(format!("not admitted: {reason}"));
         }
-        let mut strategy: Box<dyn Strategy> = self.puppet(&hub);
+        let mut strategy: Box<dyn Strategy> = Box::new(self.puppet(&hub));
         if self.cfg.warmup_mins > 0 {
             let from = wall() - chrono::Duration::minutes(self.cfg.warmup_mins.into());
             let mut warmup = Warmup::new(&self.cfg, self.account(), strategy, from)?;
@@ -573,7 +573,7 @@ async fn should_send_nothing_in_the_warmup_and_survive_a_stop_in_it() {
     let shared = Shared::default();
     hub(&shared).greedy = Some(lab.limit(Side::Buy, dec!(1), dec!(99.9)));
     let from = wall() - chrono::Duration::minutes(2);
-    let mut warmup = Warmup::new(&lab.cfg, lab.account(), lab.puppet(&shared), from).unwrap();
+    let mut warmup = Warmup::new(&lab.cfg, lab.account(), Box::new(lab.puppet(&shared)), from).unwrap();
     warmup.run(lab.history(from, from + chrono::Duration::minutes(1)).await).await.unwrap();
     drop(warmup);
     assert!(hub(&shared).muted > 30, "{} orders muted", hub(&shared).muted);
