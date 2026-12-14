@@ -281,6 +281,13 @@ impl PaperExecution {
         self.positions.get_mut(id).map_or(Decimal::ZERO, |p| p.accrue_funding(rate, mark))
     }
 
+    /// `true` until the first order, fill or restored state. Also an order that
+    /// ended without a fill counts.
+    #[must_use]
+    pub fn is_untouched(&self) -> bool {
+        self.seen.is_empty() && self.positions.is_empty()
+    }
+
     /// Restores a position after a restart (F2-02 persistence).
     pub fn restore_position(&mut self, p: Position) {
         self.positions.insert(p.instrument.clone(), p);
@@ -840,6 +847,20 @@ mod tests {
         assert_eq!(f[0].qty, dec!(0.3));
         assert_eq!(f[0].role, Role::Maker);
         assert_eq!(e.order("b").unwrap().status, OrderStatus::PartiallyFilled);
+    }
+
+    #[test]
+    fn should_be_untouched_only_before_the_first_order_or_position() {
+        let mut e = engine(0);
+        std_book(&mut e);
+        assert!(e.is_untouched(), "market data alone does not count");
+        e.submit(req("bad", Side::Buy, dec!(0.0001), OrderKind::Market), t(1));
+        assert!(e.open_orders().is_empty() && e.positions().is_empty());
+        assert!(!e.is_untouched(), "a rejected order left no other trace");
+
+        let mut e = engine(0);
+        e.restore_position(Position::flat(btc(), dec!(1)));
+        assert!(!e.is_untouched());
     }
 
     #[test]

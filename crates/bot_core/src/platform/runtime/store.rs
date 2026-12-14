@@ -22,7 +22,7 @@ use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Row};
 
 use super::config::InstanceCfg;
-use crate::platform::terminal::store as terminal_store;
+use crate::platform::terminal::{store as terminal_store, RiskDay};
 
 /// Same file the sqlx migrator embeds for `mm_bot` (idempotent, see its header).
 const SCHEMA: &str = include_str!("../../../../../migrations/20260101000023_strategies.up.sql");
@@ -352,7 +352,28 @@ pub async fn write_intents(pool: &PgPool, account: &str, orders: &[OrderRequest]
     Ok(tx.commit().await?)
 }
 
-/// Latest state of a strategy.
+/// Stores the daily window, its start equity included: the account in memory is
+/// right, also when a restart had to change the start
+/// ([`terminal_store::upsert_risk_day`] keeps the first one).
+///
+/// # Errors
+/// On any SQL error.
+pub async fn save_risk_day(pool: &PgPool, account: &str, d: &RiskDay) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO tm_risk_days (account, day, start_equity, locked_at, lock_reason) VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (account, day) DO UPDATE SET start_equity = $3, locked_at = $4, lock_reason = $5",
+    )
+    .bind(account)
+    .bind(d.day)
+    .bind(d.start_equity)
+    .bind(d.lock.as_ref().map(|l| l.at))
+    .bind(d.lock.as_ref().map(|l| l.reason.as_str()))
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+/// State an instance goes on from; `data` is [`super::restore::Saved`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub generation: u64,
@@ -594,7 +615,7 @@ pub async fn markouts(pool: &PgPool, instance: &str, from: DateTime<Utc>, limit:
 mod tests {
     use super::*;
     use crate::platform::runtime::testkit::{btc, cfg};
-    use crate::platform::terminal::account::{LockInfo, RiskDay};
+    use crate::platform::terminal::account::LockInfo;
     use chrono::{Duration, DurationRound};
     use rust_decimal_macros::dec;
     use serde_json::json;

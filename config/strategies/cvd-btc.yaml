@@ -1,0 +1,19 @@
+# OF-1: fade of a second extreme on CVD divergence (owner setup, docs/platform/inventory/archive.md D8).
+# Parameters fixed before the first replay (F3-19); any change is a new trial, to be counted in F3-21.
+id: cvd-btc
+strategy: cvd_div
+params:
+  range_bps: "5" # "10-range" of the source is ambiguous
+  bounce_bps: "20"
+  touch_bps: "3"
+  min_cvd_share: "0.1"
+  stop_offset_bps: "2"
+  min_risk_bps: "10" # so that three risks are never closer than the first target
+  max_risk_bps: "20"
+  tp1_bps: "30"
+  tp2_r: "3"
+  trail_r: "2"
+  order_usd: "900"
+instruments: ["binance_usdm:BTCUSDT:perp"]
+fee_tier: { binance_usdm: retail }
+latency: { binance_usdm: { order_ms: 50, cancel_ms: 50 } }

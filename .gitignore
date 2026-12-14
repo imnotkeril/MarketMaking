@@ -11,3 +11,6 @@ python/models/
 
 # Daily pg_dump output (docker-compose backup service)
 backups/
+
+# F3-09 global kill file
+config/KILL

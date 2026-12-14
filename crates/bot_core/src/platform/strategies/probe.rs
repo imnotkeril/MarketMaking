@@ -2,6 +2,8 @@
 //! best bid, cancelled after `cancel_after_secs`; a fill is closed at market.
 //! Exercises orders, cancels, fills and timers. Loses the spread by design.
 
+use std::collections::BTreeSet;
+
 use chrono::Duration;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -143,6 +145,16 @@ impl Strategy for Probe {
 
     fn on_start(&mut self, ctx: &mut Ctx<'_>) {
         ctx.set_timer(PLACE, ctx.now() + self.every);
+        // After a restore: orders that did not survive will never report back.
+        let open: BTreeSet<&str> = ctx.open_orders().map(|o| o.req.client_id.as_str()).collect();
+        for slot in [&mut self.live.entry, &mut self.live.exit] {
+            if slot.as_deref().is_some_and(|id| !open.contains(id)) {
+                *slot = None;
+            }
+        }
+        if self.live.entry.is_some() {
+            ctx.set_timer(CANCEL, ctx.now() + self.cancel_after);
+        }
     }
 
     fn on_event(&mut self, ev: &Event, ctx: &mut Ctx<'_>) {
@@ -191,11 +203,12 @@ impl Strategy for Probe {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::runtime::core::{InputKind, InstanceCore, State};
-    use crate::platform::runtime::testkit::{book, btc, cfg, core, drive, input, trade};
+    use crate::platform::runtime::core::{build_account, InputKind, InstanceCore, State};
+    use crate::platform::runtime::testkit::{book, btc, cfg, core, drive, input, instrument, schedules, t, trade};
     use crate::platform::strategies::registry;
     use rust_decimal_macros::dec;
-    use shared_core::market::{Execution, OrderStatus};
+    use shared_core::market::{Execution, OrderStatus, OrderView, Position};
+    use std::collections::BTreeMap;
 
     /// Defaults: every 30 s, cancel after 10 s, 200 USD = 2 at 100.
     fn started(latency_ms: u32) -> InstanceCore {
@@ -216,6 +229,56 @@ mod tests {
         drive(&mut c, input(40_000, InputKind::Tick));
         assert_eq!(c.account().exec().order(&order.client_id).unwrap().status, OrderStatus::Cancelled);
         assert_eq!(drive(&mut c, input(60_000, InputKind::Tick)).intents.len(), 1, "next round");
+    }
+
+    /// Generation 2 after a crash: what the last snapshot remembers, and what
+    /// the account really holds.
+    fn restarted(live: &Value, qty: Decimal, orders: &[OrderView]) -> InstanceCore {
+        let cfg = cfg(0);
+        let mut account = build_account(&cfg, &[instrument()], schedules(), t(0)).unwrap();
+        let position = Position { qty, avg_entry: dec!(100), ..Position::flat(btc(), Decimal::ONE) };
+        account.restore(&[position], &BTreeMap::new(), orders, t(0)).unwrap();
+        let mut strategy = registry::build(&cfg).unwrap();
+        strategy.restore(live).unwrap();
+        let mut c = InstanceCore::new(&cfg, account, strategy, 2, t(0)).unwrap();
+        drive(&mut c, input(0, InputKind::Start { warmup: false }));
+        drive(&mut c, book(1, dec!(100), dec!(100.1)));
+        c
+    }
+
+    #[test]
+    fn should_place_again_when_the_restart_closed_its_entry() {
+        let mut c = restarted(&json!({ "entry": "probe-1-1", "exit": null }), Decimal::ZERO, &[]);
+        let out = drive(&mut c, input(30_000, InputKind::Tick));
+        let [order] = out.intents.as_slice() else { panic!("{:?}", out.intents) };
+        assert_eq!((order.client_id.as_str(), order.side, order.reduce_only), ("probe-2-1", Side::Buy, false));
+    }
+
+    #[test]
+    fn should_close_what_it_filled_before_the_crash_and_not_enter_twice() {
+        // The fill, or the exit for it, is newer than the snapshot.
+        for exit in [Value::Null, json!("probe-1-2")] {
+            let mut c = restarted(&json!({ "entry": "probe-1-1", "exit": exit }), dec!(2), &[]);
+            let out = drive(&mut c, input(30_000, InputKind::Tick));
+            let [order] = out.intents.as_slice() else { panic!("{:?}", out.intents) };
+            assert_eq!((order.side, order.qty, order.reduce_only), (Side::Sell, dec!(2), true), "exit, not a second entry");
+            assert!(c.account().exec().position(&btc()).qty.is_zero());
+            let out = drive(&mut c, input(60_000, InputKind::Tick));
+            assert_eq!(out.intents.iter().map(|o| o.side).collect::<Vec<_>>(), [Side::Buy], "then the next round");
+        }
+    }
+
+    #[test]
+    fn should_keep_and_cancel_an_entry_that_survived_the_restart() {
+        let mut before = started(0);
+        drive(&mut before, input(30_000, InputKind::Tick));
+        let orders = before.account().exec().open_orders();
+        let mut c = restarted(&before.snapshot().unwrap(), Decimal::ZERO, &orders);
+        assert!(drive(&mut c, input(9_999, InputKind::Tick)).intents.is_empty());
+        assert_eq!(c.account().exec().open_orders().len(), 1, "still the same one");
+        drive(&mut c, input(10_000, InputKind::Tick));
+        assert!(c.account().exec().open_orders().is_empty(), "cancelled in time");
+        assert_eq!(drive(&mut c, input(30_000, InputKind::Tick)).intents.len(), 1);
     }
 
     #[test]

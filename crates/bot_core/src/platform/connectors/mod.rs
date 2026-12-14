@@ -31,7 +31,7 @@ use futures_util::{SinkExt, StreamExt};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer};
 use shared_core::market::{InstrumentId, Kind, MarketData, MdEvent, MdPayload, Stream, StreamGap, Subscription, VenueId};
-use shared_core::types::{BotError, Level};
+use shared_core::types::{BotError, Level, Venue};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
@@ -93,6 +93,9 @@ pub fn build(venue: &VenueId, cfg: ConnectorConfig) -> Result<Arc<dyn MarketData
         "okx_swap" => Arc::new(OkxSwap::new(cfg)?),
         "gate" => Arc::new(GateSpot::new(cfg)?),
         "mexc" => Arc::new(MexcSpot::new(cfg)?),
+        "binance_spot" => Arc::new(LegacySpot::new(Venue::Binance, cfg)?),
+        "coinbase_spot" => Arc::new(LegacySpot::new(Venue::Coinbase, cfg)?),
+        "kraken_spot" => Arc::new(LegacySpot::new(Venue::Kraken, cfg)?),
         _ => return Err(BotError::ConfigError(format!("no market-data connector for venue {venue}"))),
     })
 }
@@ -475,7 +478,7 @@ mod tests {
 
     #[test]
     fn should_build_the_connector_of_each_venue_and_refuse_others() {
-        for venue in ["binance_usdm", "bybit_linear", "okx_swap", "gate", "mexc"] {
+        for venue in ["binance_usdm", "bybit_linear", "okx_swap", "gate", "mexc", "binance_spot", "coinbase_spot", "kraken_spot"] {
             let id = VenueId::new(venue).unwrap();
             assert_eq!(build(&id, ConnectorConfig::default()).unwrap().venue(), &id);
         }

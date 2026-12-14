@@ -1,0 +1,25 @@
+# SA-1: ETH against BTC, 1 min closes, static hedge ratio (docs/plan.md F3-20). Paper only.
+# Fixed on 2026-12-13 before the first replay; a change is a new parameter set (F3-21 counts them).
+# Needs 432 closes (90 % of the window) before the first trade. The live host has no warmup yet (F3-11), so
+# `warmup_mins` stays unset here; a replay passes `--warmup-mins 480`.
+id: pairs-eth-btc
+strategy: pairs
+# The first leg is explained by the second one.
+instruments: ["binance_usdm:ETHUSDT:perp", "binance_usdm:BTCUSDT:perp"]
+fee_tier: { binance_usdm: retail }
+latency: { binance_usdm: { order_ms: 50, cancel_ms: 50 } }
+params:
+  window_mins: 480
+  entry_z: "2"
+  exit_z: "0.5"
+  stop_z: "4"
+  min_half_life_mins: 5
+  max_half_life_mins: 120
+  time_stop_half_lives: "3"
+  gross_usd: "2000"
+  # Retail taker of config/fees/binance_usdm.yaml; a test keeps the two equal.
+  taker_fee_bps: "5"
+  slippage_bps: "1"
+  leg_timeout_ms: 3000
+# One leg can be up to 5/6 of gross_usd.
+limits: { max_order_usd: "2000", max_position_usd: "2000" }

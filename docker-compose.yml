@@ -283,6 +283,7 @@ services:
       CONTROL_PIN: ${CONTROL_PIN:?set CONTROL_PIN in .env (6+ digits, not trivial)}
       MM_DEV_INSECURE: ${MM_DEV_INSECURE:-}
       ST_CONFIG_PATH: config/strategies.yaml
+      ST_NOTIFY_CMD: ${MM_ST_NOTIFY_CMD:-}
     volumes:
       - ./config:/app/config:ro
       - strategy_captures:/captures

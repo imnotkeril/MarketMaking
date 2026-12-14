@@ -5,7 +5,9 @@
 //!
 //! Config: `$ST_CONFIG_PATH` (default `config/strategies.yaml`) plus one file
 //! per instance. Environment: `DATABASE_URL` (required: orders are stored
-//! before they execute), `JWT_SECRET`, `CONTROL_PIN`, optional `GIT_SHA`.
+//! before they execute), `JWT_SECRET`, `CONTROL_PIN`, optional `GIT_SHA` and
+//! `ST_NOTIFY_CMD` (run as `<cmd> <SEVERITY> <name> <message>` on every kill,
+//! lock and panic; default off).
 //!
 //! Anything wrong with the host as a whole ends the process before a
 //! generation is used up. Trouble with one instance only blocks that one; the
@@ -21,17 +23,23 @@ use bot_core::persistence::connect;
 use bot_core::platform::connectors::{self, ConnectorConfig};
 use bot_core::platform::fees;
 use bot_core::platform::runtime::capture::{Caps, Capture, Header};
-use bot_core::platform::runtime::core::{build_account, InputKind, InstanceCore};
+use bot_core::platform::runtime::core::{build_account, InputKind};
+use bot_core::platform::runtime::health::{missing_history, recorded, run_health, Health};
 use bot_core::platform::runtime::host::{
-    admit, blocked, launch, load_instances, reset_leftovers, run_feed, subscriptions, tick_at, CaptureSection, Handle, HostCfg, HostClock,
+    admit, blocked, launch, load_instances, run_feed, subscriptions, tick_at, CaptureSection, Handle, HostCfg, HostClock,
     PgStorage, Planned, Runner, Spec, VenueFeed,
 };
+use bot_core::platform::runtime::kill::{run_ledger, run_switch, Desk, Halts, Notifier, PgLedger};
+use bot_core::platform::runtime::portfolio::Portfolio;
+use bot_core::platform::runtime::restore::{self, Start, Warmup};
+use bot_core::platform::runtime::source_pf::{connect_read_only, PfSource};
 use bot_core::platform::runtime::store;
 use bot_core::platform::strategies::registry;
 use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
 use dashboard_api::strategies::{serve, StApiDeps, StInstanceDto};
 use shared_core::fees::FeeSchedule;
-use shared_core::market::{Instrument, MarketData, Stream, VenueId};
+use shared_core::market::{Instrument, MarketData, MdEvent, Stream, Subscription, VenueId};
 use sqlx::{PgConnection, PgPool};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -40,8 +48,16 @@ use tracing::{error, info, warn};
 /// Postgres advisory lock of the one running host ("mm-strat" in ASCII).
 const HOST_LOCK: i64 = 0x6d6d_2d73_7472_6174;
 const ATTEMPTS: u32 = 5;
+/// Subscriptions until the clock of a venue could be measured.
+const CLOCK_ATTEMPTS: u32 = 3;
+/// The recorder writes with a delay: the last minute of history is loaded right
+/// before the start, when the subscriptions are open.
+const WARMUP_TAIL: chrono::Duration = chrono::Duration::minutes(1);
+const WARMUP_CHUNK: chrono::Duration = chrono::Duration::minutes(10);
 /// Docker kills the container 10 s after SIGTERM.
 const STOP_TIMEOUT: Duration = Duration::from_secs(8);
+/// For the last kill states and alarms after that.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[tokio::main]
 async fn main() {
@@ -120,6 +136,23 @@ async fn open_venues(planned: &[Planned]) -> Result<Venues, String> {
     Ok(v)
 }
 
+/// Subscribes, again if the clock of the venue could not be measured: without
+/// it no instance would start there. After the last attempt that is what happens.
+async fn subscribe(source: &Arc<dyn MarketData>, sub: &Subscription) -> Result<mpsc::Receiver<MdEvent>, String> {
+    let venue = source.venue();
+    let mut attempt = 1;
+    loop {
+        let rx = retry(&format!("subscription of {venue}"), || source.subscribe(sub.clone())).await?;
+        if source.clock_offset_ms().is_some() || attempt == CLOCK_ATTEMPTS {
+            return Ok(rx);
+        }
+        warn!(%venue, attempt, "clock offset unknown, subscribing again");
+        drop(rx);
+        tokio::time::sleep(Duration::from_secs(2 * u64::from(attempt))).await;
+        attempt += 1;
+    }
+}
+
 /// Capture file of one start; trading never depends on it.
 fn open_capture(section: Option<&CaptureSection>, header: &Header) -> Option<Capture> {
     let section = section.filter(|s| s.instances.contains(&header.instance.id))?;
@@ -143,40 +176,96 @@ struct Host {
     venues: Venues,
     pool: PgPool,
     clock: HostClock,
+    portfolio: Portfolio,
+    desk: Desk,
+    health: Health,
+    db_url: String,
 }
 
 impl Host {
+    /// Feeds the recorded `[from, to)` to the strategy that warms up.
+    async fn warm(&self, p: &Planned, warmup: &mut Warmup, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<(), String> {
+        let subs: Vec<Subscription> = subscriptions([&p.wants]).into_values().collect();
+        let conn = connect_read_only(&self.db_url).await.map_err(|e| format!("{e:#}"))?;
+        warmup.run(PfSource::new(conn, &subs, (from, to), WARMUP_CHUNK).await.map_err(|e| format!("{e:#}"))?).await
+    }
+
+    /// All but the last minute of the warmup; `None` if the instance wants none.
+    async fn warmup(&self, p: &Planned) -> Result<Option<(Warmup, DateTime<Utc>)>, String> {
+        if p.cfg.warmup_mins == 0 {
+            return Ok(None);
+        }
+        let now = self.clock.wall();
+        let (from, until) = (now - chrono::Duration::minutes(p.cfg.warmup_mins.into()), now - WARMUP_TAIL);
+        info!(instance = %p.cfg.id, minutes = p.cfg.warmup_mins, "warming up from history");
+        let account = build_account(&p.cfg, &self.venues.catalog, self.fees.clone(), from).map_err(|e| e.to_string())?;
+        let strategy = registry::build(&p.cfg).map_err(|e| e.to_string())?;
+        let mut warmup = Warmup::new(&p.cfg, account, strategy, from)?;
+        self.warm(p, &mut warmup, from, until.max(from)).await?;
+        Ok(Some((warmup, until.max(from))))
+    }
+
     /// Why this instance must not start, if so. Registers it in any case.
     async fn refusal(&self, p: &Planned) -> Result<Option<String>, String> {
         let now = self.clock.wall();
         if let Some(reason) = admit(&self.pool, &p.cfg, now).await.map_err(|e| db(&e))? {
             return Ok(Some(reason));
         }
+        // The kill file may be newer than what the database says.
+        if let Some(reason) = self.desk.reason(&p.cfg.id) {
+            return Ok(Some(reason));
+        }
+        if p.cfg.warmup_mins > 0 {
+            let from = now - chrono::Duration::minutes(p.cfg.warmup_mins.into());
+            let rows = recorded(&self.pool, &p.wants, from, now).await.map_err(|e| db(&e))?;
+            if let Some(reason) = missing_history(&p.wants, &rows) {
+                return Ok(Some(reason));
+            }
+        }
         Ok(p.refusal(&self.venues.catalog, &self.venues.streams)
             .or_else(|| build_account(&p.cfg, &self.venues.catalog, self.fees.clone(), now).err().map(|e| e.to_string())))
     }
 
-    async fn start(&self, planned: &Planned, now: DateTime<Utc>) -> Result<(Runner, Handle), String> {
+    /// `Ok(Err(reason))`: this instance stays stopped, the others do not care.
+    async fn start(
+        &self,
+        planned: &Planned,
+        warmup: Option<(Warmup, DateTime<Utc>)>,
+        now: DateTime<Utc>,
+    ) -> Result<Result<(Runner, Handle), String>, String> {
         let cfg = &planned.cfg;
-        let generation = store::bump_generation(&self.pool, &cfg.id, now).await.map_err(|e| db(&e))?;
-        if reset_leftovers(&self.pool, &cfg.id, generation, now).await.map_err(|e| db(&e))? {
-            warn!(instance = %cfg.id, "orders or positions of the last run closed: no restore yet (F3-11)");
-        }
+        let strategy = if let Some((mut warmup, from)) = warmup {
+            if let Err(e) = self.warm(planned, &mut warmup, from, now).await {
+                return Ok(Err(e));
+            }
+            match warmup.finish(now) {
+                Ok(strategy) => strategy,
+                Err(e) => return Ok(Err(e)),
+            }
+        } else {
+            registry::build(cfg).map_err(|e| e.to_string())?
+        };
         let account = build_account(cfg, &self.venues.catalog, self.fees.clone(), now).map_err(|e| e.to_string())?;
-        let strategy = registry::build(cfg).map_err(|e| e.to_string())?;
-        let core = InstanceCore::new(cfg, account, strategy, generation, now).map_err(|e| e.to_string())?;
+        let Start { core, generation, stats } = match restore::begin(&self.pool, cfg, account, strategy, &self.desk, now).await.map_err(|e| db(&e))? {
+            Ok(start) => start,
+            Err(reason) => return Ok(Err(reason)),
+        };
         let git_sha = std::env::var("GIT_SHA").unwrap_or_else(|_| "unknown".into());
         let header = Header::new(cfg, generation, now, self.venues.catalog.clone(), self.fees.clone(), &git_sha);
         info!(instance = %cfg.id, strategy = %cfg.strategy, generation, "instance starting (PAPER ONLY)");
-        Ok(launch(Spec {
+        Ok(Ok(launch(Spec {
             planned: planned.clone(),
             core,
             generation,
+            stats,
             storage: Box::new(PgStorage::new(self.pool.clone(), &cfg.id, generation)),
             capture: open_capture(self.cfg.capture.as_ref(), &header),
             clock: self.clock,
             queue: self.cfg.queue,
-        }))
+            portfolio: self.portfolio.clone(),
+            desk: self.desk.clone(),
+            health: self.health.clone(),
+        })))
     }
 
     fn api(&self, jwt_secret: String, control_pin: String, instances: Vec<watch::Receiver<Arc<StInstanceDto>>>) -> Arc<StApiDeps> {
@@ -212,6 +301,19 @@ fn load_config() -> Result<(HostCfg, Vec<Planned>), String> {
     Ok((cfg, planned))
 }
 
+/// The kill switch as stored, with the kill file already looked at.
+async fn open_desk(cfg: &HostCfg, planned: &[Planned], pool: &PgPool) -> Result<Desk, String> {
+    let halts = Halts::load(pool, Utc::now()).await.map_err(|e| db(&e))?;
+    let notifier = Notifier::new(&std::env::var("ST_NOTIFY_CMD").unwrap_or_default());
+    let desk = Desk::new(planned.iter().map(|p| p.cfg.id.clone()).collect(), halts, notifier, Utc::now);
+    desk.check_file(&cfg.risk.kill_file).await;
+    let caps: Decimal = planned.iter().map(|p| p.cfg.limits.max_position_usd * Decimal::from(p.cfg.instruments.len())).sum();
+    if caps > cfg.risk.max_gross_usd {
+        warn!(%caps, max_gross_usd = %cfg.risk.max_gross_usd, "the position caps of the instances add up to more than the host allows");
+    }
+    Ok(desk)
+}
+
 async fn run() -> Result<(), String> {
     let (cfg, planned) = load_config()?;
     let jwt_secret = env("JWT_SECRET")?;
@@ -223,35 +325,58 @@ async fn run() -> Result<(), String> {
     info!(instances = planned.len(), "strategy_host starting (PAPER ONLY)");
 
     let fees = fees::load_dir(Path::new(&cfg.fees_dir)).map_err(|e| e.to_string())?;
-    let (pool, _lock) = open_db(&env("DATABASE_URL")?).await?;
+    let db_url = env("DATABASE_URL")?;
+    let (pool, _lock) = open_db(&db_url).await?;
     let venues = open_venues(&planned).await?;
-    let host = Host { cfg, fees, venues, pool, clock: HostClock::new(Utc::now) };
+    let desk = open_desk(&cfg, &planned, &pool).await?;
+    let portfolio = Portfolio::new(cfg.risk.limits());
+    let health = Health::new(venues.sources.clone(), &venues.catalog, cfg.health.max_clock_offset_ms);
+    let host = Host { cfg, fees, venues, pool, clock: HostClock::new(Utc::now), portfolio, desk, health, db_url };
 
     let mut refusals = Vec::new();
     for p in &planned {
         refusals.push(host.refusal(p).await?);
+    }
+    // It can take minutes: before the subscriptions, whose queues would overflow.
+    let mut warmups = Vec::new();
+    for (p, refusal) in planned.iter().zip(&mut refusals) {
+        let warmed = if refusal.is_none() { host.warmup(p).await } else { Ok(None) };
+        warmups.push(warmed.unwrap_or_else(|e| {
+            *refusal = Some(e);
+            None
+        }));
     }
     // Market data first: a venue that is down must not use up generations.
     let mut feeds = Vec::new();
     let wants = planned.iter().zip(&refusals).filter(|(_, r)| r.is_none()).map(|(p, _)| &p.wants);
     for (venue, sub) in subscriptions(wants) {
         let source = Arc::clone(host.venues.sources.get(&venue).ok_or_else(|| format!("no connector for {venue}"))?);
-        let rx = retry(&format!("subscription of {venue}"), || source.subscribe(sub.clone())).await?;
-        if source.clock_offset_ms().is_none() {
-            warn!(%venue, "clock offset unknown, using the host clock");
-        }
+        let rx = subscribe(&source, &sub).await?;
         feeds.push(VenueFeed { source, rx });
     }
-
-    let now = tick_at(&host.clock, &feeds);
-    let (mut status, mut routes, mut controls, mut runners) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for (p, refusal) in planned.iter().zip(refusals) {
-        if let Some(reason) = refusal {
-            warn!(instance = %p.cfg.id, reason, "instance not started");
-            status.push(watch::channel(Arc::new(blocked(&p.cfg, reason, host.clock.wall()))).1);
-            continue;
+    // Measured by the subscriptions just now.
+    for (p, refusal) in planned.iter().zip(&mut refusals) {
+        if refusal.is_none() {
+            *refusal = host.health.refusal(&p.cfg);
         }
-        let (runner, handle) = host.start(p, now).await?;
+    }
+
+    let (mut status, mut routes, mut controls, mut runners) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for ((p, refusal), warmup) in planned.iter().zip(refusals).zip(warmups) {
+        let started = if let Some(reason) = refusal {
+            Err(reason)
+        } else {
+            let now = tick_at(&host.clock, feeds.iter().map(|f| f.source.venue()), &host.health);
+            host.start(p, warmup, now).await?
+        };
+        let (runner, handle) = match started {
+            Ok(started) => started,
+            Err(reason) => {
+                warn!(instance = %p.cfg.id, reason, "instance not started");
+                status.push(watch::channel(Arc::new(blocked(&p.cfg, reason, host.clock.wall()))).1);
+                continue;
+            }
+        };
         runners.push(runner);
         routes.push(handle.route);
         controls.push(handle.control);
@@ -262,8 +387,17 @@ async fn run() -> Result<(), String> {
     for runner in runners {
         tasks.spawn(runner.run());
     }
-    let feed = tokio::spawn(run_feed(feeds, routes, host.clock));
-    supervise(tasks, controls, feed, api).await
+    let feed = tokio::spawn(run_feed(feeds, routes, host.clock, host.health.clone()));
+    let mut guards = JoinSet::new();
+    guards.spawn(run_switch(host.desk.clone(), host.cfg.risk.kill_file.clone()));
+    guards.spawn(run_health(host.health.clone()));
+    guards.spawn(run_ledger(host.desk.clone(), Box::new(PgLedger(host.pool.clone()))));
+    let result = supervise(tasks, controls, feed, api, &mut guards).await;
+    guards.shutdown().await;
+    if !tokio::time::timeout(FLUSH_TIMEOUT, host.desk.flush(&mut PgLedger(host.pool.clone()))).await.unwrap_or(false) {
+        error!("the last kill states or alarms are not stored");
+    }
+    result
 }
 
 /// Waits for a reason to end, then lets every instance stop cleanly.
@@ -272,6 +406,7 @@ async fn supervise(
     controls: Vec<mpsc::Sender<InputKind>>,
     mut feed: tokio::task::JoinHandle<VenueId>,
     api: tokio::task::JoinHandle<std::io::Result<()>>,
+    guards: &mut JoinSet<()>,
 ) -> Result<(), String> {
     let result = tokio::select! {
         () = shutdown_signal() => {
@@ -280,6 +415,8 @@ async fn supervise(
         }
         venue = &mut feed => Err(venue.map_or_else(|e| format!("feed: {e}"), |v| format!("{v} closed its market data"))),
         r = api => Err(format!("api ended: {r:?}")),
+        // No trading without a kill switch or a look at the venues.
+        Some(r) = guards.join_next() => Err(format!("a guard task ended: {r:?}")),
         Some(r) = tasks.join_next() => Err(format!("an instance task ended by itself: {r:?}")),
     };
     for control in &controls {
