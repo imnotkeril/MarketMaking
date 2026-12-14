@@ -41,7 +41,7 @@ Left by S-04b (2026-12-14), small, before step 11: **S-04c** · FE + BE · (a) t
 `source` ends in ` (partial)`, today a partial answer stays until the symbol changes; (b) depth snapshots and open-interest polls in
 `platform/connectors` stop on 429 / 418 too. A common budget with recorder, platform and bots stays open. check: tsc + lint, mock venue test.
 
-Found by the orchestrator (2026-12-14), **OPS-01** · BE · opus · tier A, next free slot: after a PC restart the services start before the
+Found by the orchestrator (2026-12-14), **OPS-01** (DONE 2026-12-14, e7b081a, not deployed) · BE · opus · tier A, next free slot: after a PC restart the services start before the
 database, give up after 4 attempts (~8 s) and run WITHOUT storage for good, still `healthy`. It cost ~9 h of md_* / pf_* / scr_* / arb_* / pm_*.
 Do: `bot`, `platform`, `screener`, `arb_bot`, `pm_bot` keep retrying the database (or exit so Docker restarts them), health answers
 unhealthy while storage is missing, an alert when the newest row is older than 5 min. A kill store that is unreachable at start still
@@ -52,6 +52,10 @@ drop remembered order ids that are not open in `on_start` (else silent for good 
 (b) start state in `capture::Header`, so a capture of a restored run replays to the same digest (`v01_check.sh`); (c) an instance killed while it
 holds a position stays blocked with it after a restart: decide and document the way out; (d) `pairs` / `grid` must not put an older price history
 over the warmed-up one. check: a failing restart test first for each.
+
+Left by OPS-01 (2026-12-14), small: **OPS-02** · BE + FE · (a) `bin/terminal.rs` has the same give-up code and would run without persistence;
+(b) `TopBar.tsx` ignores a non-200 health answer, so a paused bot can show RUNNING; (c) `main.rs`: a failed load of the fills after connecting
+starts the bot from zero position. After S-04c. check: a failing test first for (a) and (c), the page against a mock API for (b).
 
 **Speed is never dropped (owner, 2026-12-12).** A test that shows no gain only covers the conditions it tested. LAT-05 therefore
 reports where speed pays and where it does not, and is run again when strategy, fees, venue or order size change. It decides the

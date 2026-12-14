@@ -691,7 +691,7 @@ fn emit_health(
     }
     components.push(ComponentHealthDto {
         name: "TimescaleDB".to_string(),
-        status: if deps.db_connected.load(std::sync::atomic::Ordering::Relaxed) {
+        status: if deps.storage.is_up() {
             "OK".to_string()
         } else {
             "DOWN".to_string()
