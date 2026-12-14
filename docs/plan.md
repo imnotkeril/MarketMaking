@@ -57,6 +57,10 @@ Left by OPS-01 (2026-12-14), small: **OPS-02** · BE + FE · (a) `bin/terminal.r
 (b) `TopBar.tsx` ignores a non-200 health answer, so a paused bot can show RUNNING; (c) `main.rs`: a failed load of the fills after connecting
 starts the bot from zero position. After S-04c. check: a failing test first for (a) and (c), the page against a mock API for (b).
 
+Found by F3-12 (2026-12-14), first point of the F3-32 session (call it F3-32 (0)): the live captures probe-a-g1 and probe-a-g4 no longer replay to
+their live digest, with or without F3-12 (g4: 14663dcc47137b13, live cf419f09aeede1cf). Find the commit and say whether the change is intended
+(then captures are evidence only with the build that wrote them, written down and checked by `v01_check.sh`) or a defect.
+
 **Speed is never dropped (owner, 2026-12-12).** A test that shows no gain only covers the conditions it tested. LAT-05 therefore
 reports where speed pays and where it does not, and is run again when strategy, fees, venue or order size change. It decides the
 order of work, not whether the work exists. Money steps (server, keys) still need the owner's yes each time.
