@@ -70,7 +70,8 @@ services:
     healthcheck:
       # bash /dev/tcp probe: the runtime image has bash but no curl/wget. The
       # Host header must be on the bot's allowed_hosts list. Healthy = HTTP 200
-      # (a halted/killed bot still answers 200 and stays healthy by design).
+      # (a halted/killed bot still answers 200 and stays healthy by design;
+      # without its database it answers 503, as the services below do).
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /api/health HTTP/1.0\\r\\nHost: localhost:8080\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
       interval: 15s
       timeout: 5s
@@ -361,9 +362,10 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
-  # Heartbeat watchdog (O-07): polls bot/bot-btc /api/health, writes ONE
-  # CRITICAL alerts row per outage > WATCHDOG_THRESHOLD_S. Notifier hook:
-  # WATCHDOG_NOTIFY_CMD. See docs/RUNBOOK.md section 14.
+  # Heartbeat watchdog (O-07, OPS-01): polls the database, /api/health of the
+  # bots and recorders and the age of their newest rows, writes ONE CRITICAL
+  # alerts row per outage. Notifier hook: WATCHDOG_NOTIFY_CMD. See
+  # docs/RUNBOOK.md section 14.
   watchdog:
     image: timescale/timescaledb:latest-pg16
     entrypoint: ["sh", "/scripts/watchdog.sh"]

@@ -139,13 +139,13 @@ pub async fn login(
     }))
 }
 
-/// `GET /api/health` — unauthenticated liveness probe.
-pub async fn health(State(deps): State<Arc<ApiDeps>>) -> Json<serde_json::Value> {
+/// `GET /api/health` — unauthenticated probe; 503 while the database is
+/// missing (OPS-01). A halted bot with a database answers 200.
+pub async fn health(State(deps): State<Arc<ApiDeps>>) -> (StatusCode, Json<serde_json::Value>) {
     let mode = *deps.mode.read().await;
     let halted = deps.kill_switch.load(std::sync::atomic::Ordering::Acquire);
     let halt = deps.halt.get();
-    Json(serde_json::json!({
-        "status": "ok",
+    deps.storage.health(serde_json::json!({
         "mode": mode_str(mode),
         "halted": halted,
         "halt_reason": halt.as_ref().map(|h| h.reason.clone()),

@@ -26,10 +26,13 @@ use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
 
 use crate::serializers::{PmEventDto, PmFillDto, PmPnlPointDto, PmStateDto, PmWsOut};
+use crate::storage::Storage;
 use crate::{auth, check_host_origin, cors_layer, rest_handlers, ws_handler, ApiConfig};
 
 pub struct PmApiDeps {
     pub cfg: ApiConfig,
+    /// Database state; `/api/health` answers 503 while it is missing (OPS-01).
+    pub storage: Storage,
     pub db: Option<sqlx::PgPool>,
     pub run_id: String,
     pub state: watch::Receiver<Arc<PmStateDto>>,
@@ -57,9 +60,9 @@ fn require_jwt(deps: &PmApiDeps, headers: &HeaderMap) -> Result<(), StatusCode> 
         .map_err(|_| StatusCode::UNAUTHORIZED)
 }
 
-async fn health(State(deps): State<Arc<PmApiDeps>>) -> Json<serde_json::Value> {
+async fn health(State(deps): State<Arc<PmApiDeps>>) -> (StatusCode, Json<serde_json::Value>) {
     let s = deps.state.borrow().clone();
-    Json(serde_json::json!({ "status": "ok", "service": "pm_bot", "paper": true, "run_id": deps.run_id, "ws_connected": s.ws_connected }))
+    deps.storage.health(serde_json::json!({ "service": "pm_bot", "paper": true, "run_id": deps.run_id, "ws_connected": s.ws_connected }))
 }
 
 async fn state(State(deps): State<Arc<PmApiDeps>>, headers: HeaderMap) -> Result<Json<PmStateDto>, StatusCode> {
@@ -267,7 +270,7 @@ mod tests {
     fn deps() -> Arc<PmApiDeps> {
         // A receiver keeps the last value after the sender is dropped.
         let (_, rx) = watch::channel(Arc::new(empty_state()));
-        Arc::new(PmApiDeps { cfg: cfg(), db: None, run_id: "r1".into(), state: rx, out_tx: broadcast::channel(4).0 })
+        Arc::new(PmApiDeps { cfg: cfg(), db: None, run_id: "r1".into(), storage: Storage::disabled(), state: rx, out_tx: broadcast::channel(4).0 })
     }
 
     fn get_req(uri: &str, token: Option<&str>) -> Request<Body> {
@@ -289,6 +292,19 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&body).expect("json");
         assert_eq!(v["run_id"], "r1");
         assert!((v["totals"]["net"].as_f64().expect("net") - 1.0).abs() < 1e-12);
+    }
+
+    #[tokio::test]
+    async fn health_is_503_while_the_database_is_missing() {
+        let mut d = Arc::into_inner(deps()).expect("only handle");
+        d.storage = Storage::missing();
+        let storage = d.storage.clone();
+        let app = router(Arc::new(d));
+        let resp = app.clone().oneshot(get_req("/api/health", None)).await.expect("infallible");
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        storage.set_up(true);
+        let resp = app.oneshot(get_req("/api/health", None)).await.expect("infallible");
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]

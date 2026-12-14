@@ -25,6 +25,7 @@ use tokio::sync::{broadcast, watch};
 use tracing::info;
 
 use crate::serializers::{PfCatalogDto, PfFeeDto, PfStateDto, PfStreamDto, PfWsOut};
+use crate::storage::Storage;
 use crate::{auth, check_host_origin, cors_layer, rest_handlers, ws_handler, ApiConfig};
 
 const DEFAULT_LIMIT: usize = 300;
@@ -32,6 +33,8 @@ const MAX_LIMIT: usize = 10_000;
 
 pub struct PfApiDeps {
     pub cfg: ApiConfig,
+    /// Database state; `/api/health` answers 503 while it is missing (OPS-01).
+    pub storage: Storage,
     pub run_id: String,
     pub state: watch::Receiver<Arc<PfStateDto>>,
     /// Every catalog row, best volume first (the handler filters).
@@ -61,11 +64,11 @@ fn require_jwt(deps: &PfApiDeps, headers: &HeaderMap) -> Result<(), StatusCode> 
         .map_err(|_| StatusCode::UNAUTHORIZED)
 }
 
-async fn health(State(deps): State<Arc<PfApiDeps>>) -> Json<serde_json::Value> {
+async fn health(State(deps): State<Arc<PfApiDeps>>) -> (StatusCode, Json<serde_json::Value>) {
     let s = deps.state.borrow().clone();
     let live = s.streams.iter().filter(|x| x.last_age_s.is_some_and(|a| a < 60.0)).count();
-    Json(serde_json::json!({
-        "status": "ok", "service": "platform", "public_data_only": true, "run_id": deps.run_id,
+    deps.storage.health(serde_json::json!({
+        "service": "platform", "public_data_only": true, "run_id": deps.run_id,
         "db": s.recorder.db, "live_streams": live,
     }))
 }
@@ -235,7 +238,7 @@ mod tests {
         }));
         let (_, catalog) = watch::channel(Arc::new(all()));
         let fee = PfFeeDto { venue: "bybit_linear".into(), tier: "retail".into(), group: "default".into(), maker_bps: 2.0, taker_bps: 5.5, ..PfFeeDto::default() };
-        Arc::new(PfApiDeps { cfg: cfg(), run_id: "r1".into(), state, catalog, fees: Arc::new(vec![fee]), out_tx: broadcast::channel(4).0 })
+        Arc::new(PfApiDeps { cfg: cfg(), run_id: "r1".into(), storage: Storage::disabled(), state, catalog, fees: Arc::new(vec![fee]), out_tx: broadcast::channel(4).0 })
     }
 
     fn get_req(uri: &str, token: Option<&str>) -> Request<Body> {
@@ -278,6 +281,19 @@ mod tests {
         let v = json("/api/pf/catalog?kind=spot&mode=off").await;
         assert_eq!(v["total"], 2);
         assert_eq!(v["refresh_min"], 30);
+    }
+
+    #[tokio::test]
+    async fn health_is_503_while_the_database_is_missing() {
+        let mut d = Arc::into_inner(deps()).expect("only handle");
+        d.storage = Storage::missing();
+        let storage = d.storage.clone();
+        let app = router(Arc::new(d));
+        let resp = app.clone().oneshot(get_req("/api/health", None)).await.expect("infallible");
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        storage.set_up(true);
+        let resp = app.oneshot(get_req("/api/health", None)).await.expect("infallible");
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]
