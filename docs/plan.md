@@ -1327,7 +1327,7 @@ test "same fixture twice = same digest" and test "truncating the future does not
   uses: skill:test-driven-development, rule:api, rule:auth, docs/reviews/F2-V02-security.md
   check: `cargo test -p dashboard_api strategies && cargo test --workspace && cd dashboard && npx tsc --noEmit` (401 without JWT, 403 / 429
   on wrong PIN, trade token refused, repeated kill is a no-op)
-- [ ] F3-23 · FE · Page `/strategies`: table of instances (state, lock / kill reason, uptime, position, equity, day P&L vs limit,
+- [x] F3-23 (2026-12-15) · FE · Page `/strategies`: table of instances (state, lock / kill reason, uptime, position, equity, day P&L vs limit,
   P&L chosen tier and retail tier, fills/h, data health), host exposure vs limits, kill one / kill all / start with
   confirm + PIN, empty / stale / host-down states, "PAPER" label and the research disclaimer.
   owner: frontend-dev · model: sonnet · tier A (risk display) · depends: F3-22
