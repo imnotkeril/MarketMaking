@@ -1426,7 +1426,8 @@ pub struct TmFootprintDto {
     /// Window, ms.
     pub from: i64,
     pub to: i64,
-    /// Prints used; `source` = `recorded+live` / `recorded` / `rest+live` / `rest` (venue aggTrades) / `live` / `none`.
+    /// Prints used; `source` = `recorded+live` / `recorded` / `rest+live` / `rest` (venue aggTrades) / `live` / `none`,
+    /// plus ` (partial)` while REST history of the window is missing.
     pub prints: u64,
     pub source: String,
     pub bars: Vec<TmFpBarDto>,
