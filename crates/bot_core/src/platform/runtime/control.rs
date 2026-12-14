@@ -345,14 +345,14 @@ impl Control {
         let changed = self.desk.clear_all().or_else(|e| conflict("kill_file", e))?;
         let later: Vec<&str> = self.slots.iter().filter(|s| s.outlook().0 != NOW).map(|s| s.cfg.id.as_str()).collect();
         let effect = if later.len() == self.slots.len() { AFTER_RESTART } else { NOW };
-        let mut message = "single kills stay".to_owned();
+        let mut message = vec!["single kills stay".to_owned()];
         if !later.is_empty() {
-            message += &format!("; only after a restart of the host: {}", later.join(", "));
+            message.push(format!("only after a restart of the host: {}", later.join(", ")));
         }
         if let Some(lock) = self.halts.borrow().day.as_ref().and_then(|d| d.lock.as_ref()) {
-            message += &format!("; the daily loss lock holds until {}", lock.until.format("%F %H:%M UTC"));
+            message.push(format!("the daily loss lock holds until {}", lock.until.format("%F %H:%M UTC")));
         }
-        Ok(done(changed, effect, message))
+        Ok(done(changed, effect, message.join("; ")))
     }
 }
 
@@ -630,6 +630,8 @@ mod tests {
         StCommand::Lifecycle { id: id.into(), lifecycle }
     }
 
+    /// What [`Scene::send`] gives.
+    #[allow(clippy::unnecessary_wraps)]
     fn says(changed: bool, effect: &str) -> Result<(bool, String), StError> {
         Ok((changed, effect.to_owned()))
     }

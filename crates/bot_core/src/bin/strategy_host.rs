@@ -24,6 +24,7 @@ use bot_core::persistence::connect;
 use bot_core::platform::connectors::{self, ConnectorConfig};
 use bot_core::platform::fees;
 use bot_core::platform::runtime::capture::{Caps, Capture, Header};
+use bot_core::platform::runtime::control::{run_facts, Control, Part};
 use bot_core::platform::runtime::core::{build_account, InputKind};
 use bot_core::platform::runtime::health::{missing_history, recorded, run_health, Health};
 use bot_core::platform::runtime::host::{
@@ -32,6 +33,7 @@ use bot_core::platform::runtime::host::{
 };
 use bot_core::platform::runtime::kill::{run_ledger, run_switch, Desk, Halts, Notifier, PgLedger};
 use bot_core::platform::runtime::portfolio::Portfolio;
+use bot_core::platform::runtime::records::PgRecords;
 use bot_core::platform::runtime::restore::{self, Start, Warmup};
 use bot_core::platform::runtime::source_pf::{connect_read_only, PfSource};
 use bot_core::platform::runtime::store;
@@ -218,7 +220,7 @@ fn open_capture(section: Option<&CaptureSection>, header: &Header) -> Option<Cap
 
 /// What became of one instance.
 enum Outcome {
-    Running(watch::Receiver<Arc<StInstanceDto>>),
+    Running(watch::Receiver<Arc<StInstanceDto>>, mpsc::Sender<InputKind>),
     /// Until somebody does something about it and restarts the host.
     Blocked(String),
     /// Until its venue is there.
@@ -228,7 +230,8 @@ enum Outcome {
 /// Instances that start together and the market data they share.
 #[derive(Default)]
 struct Batch {
-    runners: Vec<Runner>,
+    /// With the instance id.
+    runners: Vec<(String, Runner)>,
     controls: Vec<mpsc::Sender<InputKind>>,
     routes: Vec<Route>,
     feeds: Vec<VenueFeed>,
@@ -390,10 +393,10 @@ impl Host {
                 let now = tick_at(&self.clock, batch.feeds.iter().map(|f| f.source.venue()), &self.health);
                 match self.start(venues, p, warmup, now).await? {
                     Ok((runner, Handle { route, control, status })) => {
-                        batch.runners.push(runner);
+                        batch.runners.push((p.cfg.id.clone(), runner));
                         batch.routes.push(route);
-                        batch.controls.push(control);
-                        Outcome::Running(status)
+                        batch.controls.push(control.clone());
+                        Outcome::Running(status, control)
                     }
                     Err(reason) => Outcome::Blocked(reason),
                 }
@@ -410,7 +413,7 @@ impl Host {
         Arc::new(blocked(&p.cfg, reason, self.clock.wall()))
     }
 
-    fn api(&self, jwt_secret: String, control_pin: String, instances: Vec<watch::Receiver<Arc<StInstanceDto>>>) -> Arc<StApiDeps> {
+    fn api(&self, jwt_secret: String, control_pin: String, control: Arc<Control>) -> Arc<StApiDeps> {
         let api = &self.cfg.api;
         let cfg = dashboard_api::ApiConfig {
             host: api.host.clone(),
@@ -426,7 +429,7 @@ impl Host {
             allowed_origins: api.allowed_origins.clone(),
             allowed_hosts: api.allowed_hosts.clone(),
         };
-        Arc::new(StApiDeps { cfg, instances })
+        StApiDeps::new(cfg, control)
     }
 }
 
@@ -478,19 +481,23 @@ async fn run() -> Result<(), String> {
     let host = Arc::new(Host { cfg, fees, sources, pool, clock: HostClock::new(Utc::now), portfolio, desk, health, db_url });
 
     let (batch, outcomes) = host.open(&venues, &planned.iter().collect::<Vec<_>>()).await?;
-    let (mut status, mut waiting) = (Vec::new(), Vec::new());
+    let (mut parts, mut waiting) = (Vec::new(), Vec::new());
     for (p, outcome) in planned.into_iter().zip(outcomes) {
-        status.push(match outcome {
-            Outcome::Running(status) => status,
-            Outcome::Blocked(reason) => watch::channel(host.blocked(&p, reason)).1,
+        let cfg = p.cfg.clone();
+        let (status, control) = match outcome {
+            Outcome::Running(status, control) => (status, Some(control)),
+            Outcome::Blocked(reason) => (watch::channel(host.blocked(&p, reason)).1, None),
             Outcome::Waiting(reason) => {
                 let (tx, rx) = watch::channel(host.blocked(&p, reason));
                 waiting.push(Waiting { planned: p, status: tx });
-                rx
+                (rx, None)
             }
-        });
+        };
+        parts.push(Part { cfg, status, control });
     }
-    let api = tokio::spawn(serve(host.api(jwt_secret, control_pin, status)));
+    let records = Arc::new(PgRecords::new(host.pool.clone()));
+    let control = Control::new(parts, host.desk.clone(), host.portfolio.clone(), records, Utc::now);
+    let api = tokio::spawn(serve(host.api(jwt_secret, control_pin, Arc::clone(&control) as _)));
     let mut fleet = Fleet::default();
     fleet.add(batch, &host);
     let (batches, more) = mpsc::channel(1);
@@ -498,8 +505,9 @@ async fn run() -> Result<(), String> {
     guards.spawn(run_switch(host.desk.clone(), host.cfg.risk.kill_file.clone()));
     guards.spawn(run_health(host.health.clone()));
     guards.spawn(run_ledger(host.desk.clone(), Box::new(PgLedger(host.pool.clone()))));
-    guards.spawn(run_late(Arc::clone(&host), venues, waiting, batches, LATE_EVERY));
-    let result = supervise(&host, fleet, more, api, &mut guards).await;
+    guards.spawn(run_facts(Arc::clone(&control)));
+    guards.spawn(run_late(Arc::clone(&host), Arc::clone(&control), venues, waiting, batches, LATE_EVERY));
+    let result = supervise(&host, &control, fleet, more, api, &mut guards).await;
     guards.shutdown().await;
     if !tokio::time::timeout(FLUSH_TIMEOUT, host.desk.flush(&mut PgLedger(host.pool.clone()))).await.unwrap_or(false) {
         error!("the last kill states or alarms are not stored");
@@ -518,6 +526,7 @@ struct Waiting {
 /// another reason; never returns.
 async fn run_late(
     host: Arc<Host>,
+    control: Arc<Control>,
     mut venues: Venues,
     mut waiting: Vec<Waiting>,
     batches: mpsc::Sender<Batch>,
@@ -540,7 +549,9 @@ async fn run_late(
         let mut still = Vec::new();
         for (w, outcome) in waiting.into_iter().zip(outcomes) {
             match outcome {
-                Outcome::Running(status) => {
+                Outcome::Running(status, sender) => {
+                    let since = status.borrow().updated_at;
+                    control.started(&w.planned.cfg.id, sender, since);
                     tokio::spawn(forward(status, w.status));
                 }
                 Outcome::Blocked(reason) => {
@@ -574,15 +585,19 @@ async fn forward(mut from: watch::Receiver<Arc<StInstanceDto>>, to: watch::Sende
 /// Everything that runs.
 #[derive(Default)]
 struct Fleet {
-    tasks: JoinSet<()>,
+    /// Each ends with its instance id.
+    tasks: JoinSet<String>,
     controls: Vec<mpsc::Sender<InputKind>>,
     feeds: JoinSet<VenueId>,
 }
 
 impl Fleet {
     fn add(&mut self, batch: Batch, host: &Host) {
-        for runner in batch.runners {
-            self.tasks.spawn(runner.run());
+        for (id, runner) in batch.runners {
+            self.tasks.spawn(async move {
+                runner.run().await;
+                id
+            });
         }
         self.controls.extend(batch.controls);
         self.feeds.spawn(run_feed(batch.feeds, batch.routes, host.clock, host.health.clone()));
@@ -592,6 +607,7 @@ impl Fleet {
 /// Waits for a reason to end, then lets every instance stop cleanly.
 async fn supervise(
     host: &Host,
+    control: &Control,
     mut fleet: Fleet,
     mut more: mpsc::Receiver<Batch>,
     mut api: tokio::task::JoinHandle<std::io::Result<()>>,
@@ -610,7 +626,9 @@ async fn supervise(
             r = &mut api => break Err(format!("api ended: {r:?}")),
             // No trading without a kill switch or a look at the venues.
             Some(r) = guards.join_next() => break Err(format!("a guard task ended: {r:?}")),
-            Some(r) = fleet.tasks.join_next() => break Err(format!("an instance task ended by itself: {r:?}")),
+            Some(r) = fleet.tasks.join_next() => if let Some(e) = control.unexpected_end(r) {
+                break Err(e);
+            },
             Some(batch) = more.recv() => fleet.add(batch, host),
         }
     };
@@ -648,6 +666,7 @@ mod tests {
 
     use async_trait::async_trait;
     use bot_core::platform::runtime::testkit;
+    use dashboard_api::strategies::{StCommand, StHost};
     use shared_core::types::BotError;
 
     use super::*;
@@ -768,15 +787,23 @@ mod tests {
         let mut fleet = Fleet::default();
         fleet.add(batch, &host);
         let Some(Outcome::Waiting(reason)) = outcomes.pop() else { panic!("the second one waits") };
-        let Some(Outcome::Running(mut first)) = outcomes.pop() else { panic!("the first one runs") };
+        let Some(Outcome::Running(mut first, sender)) = outcomes.pop() else { panic!("the first one runs") };
         wait(&mut first, "first", |s| s.state == "running").await;
 
-        let [_, waiting] = planned;
+        let [running, waiting] = planned;
         let (tx, mut second) = watch::channel(host.blocked(&waiting, reason));
         assert!(second.borrow().reason.as_deref().unwrap().contains("maintenance"), "{:?}", second.borrow());
         let (batches, mut more) = mpsc::channel(1);
+        let parts = vec![
+            Part { cfg: running.cfg.clone(), status: first.clone(), control: Some(sender) },
+            Part { cfg: waiting.cfg.clone(), status: second.clone(), control: None },
+        ];
+        let records = Arc::new(PgRecords::new(host.pool.clone()));
+        let control = Control::new(parts, host.desk.clone(), host.portfolio.clone(), records, Utc::now);
+        let alive = || control.state().instances.iter().map(|i| i.alive).collect::<Vec<_>>();
+        assert_eq!(alive(), [true, false]);
         let waiting = vec![Waiting { planned: waiting, status: tx }];
-        let late = tokio::spawn(run_late(Arc::clone(&host), venues, waiting, batches, Duration::from_millis(200)));
+        let late = tokio::spawn(run_late(Arc::clone(&host), Arc::clone(&control), venues, waiting, batches, Duration::from_millis(200)));
         bad.catalog.store(true, Ordering::SeqCst);
         wait(&mut second, "the catalog alone is not enough", |s| s.reason.as_deref().is_some_and(|r| r.contains("no market data"))).await;
         assert_eq!((second.borrow().generation, second.borrow().state.as_str()), (0, "blocked"), "no generation used up");
@@ -786,9 +813,22 @@ mod tests {
         wait(&mut second, "second", |s| s.state == "running" && s.generation == 1).await;
         assert_eq!(first.borrow().generation, 1, "untouched");
         assert!(!late.is_finished() && fleet.tasks.len() == 2 && fleet.feeds.len() == 2);
+        assert_eq!(alive(), [true, true], "the late one can be stopped as well");
+
+        // The owner stops one: the host goes on, and does not start it again.
+        let stop = |p: &Planned| StCommand::Stop { id: p.cfg.id.clone() };
+        assert!(control.command(stop(&running)).await.unwrap().changed);
+        let ended = tokio::time::timeout(Duration::from_secs(20), fleet.tasks.join_next()).await.expect("ends").unwrap();
+        assert_eq!(control.unexpected_end(ended), None);
+        assert_eq!(alive(), [false, true]);
+        let again = host.refusal(&Venues::default(), &running).await.unwrap();
+        assert!(matches!(&again, Some(Outcome::Blocked(reason)) if reason == "stopped by the owner"));
+        let start = control.command(StCommand::Start { id: running.cfg.id.clone() }).await.unwrap();
+        assert_eq!((start.changed, start.effect.as_str()), (true, "after_restart"));
 
         for control in &fleet.controls {
-            control.send(InputKind::Stop).await.unwrap();
+            // Closed for the one that has ended.
+            let _ = control.send(InputKind::Stop).await;
         }
         while let Some(ended) = fleet.tasks.join_next().await {
             ended.unwrap();
