@@ -19,7 +19,7 @@ use shared_core::fees::FeeSchedule;
 use shared_core::market::Instrument;
 
 use super::config::InstanceCfg;
-use super::core::Input;
+use super::core::{Denials, Input};
 
 /// First bytes of every capture; the digit is the format version.
 pub const MAGIC: &[u8; 8] = b"MMCAP-1\n";
@@ -68,6 +68,9 @@ pub enum Frame {
     Input(Input),
     /// Argument of `InstanceCore::resume`: `None` = stored, else the error.
     Storage(Option<String>),
+    /// Arguments of `InstanceCore::resume_screened`, when the host turned down
+    /// an order itself; `error` like [`Self::Storage`].
+    Screened { refused: Denials, error: Option<String> },
     /// Clean end, with the digest of the live core after the last frame.
     End { digest: String },
 }

@@ -13,7 +13,8 @@
 //! Limits over all instances ([`Portfolio`]) and the kill switch ([`Desk`])
 //! are checked before the write-ahead, so a refused order leaves no row. So is
 //! the [`Health`] of the venues: with a clock that cannot be trusted or an
-//! instrument that does not trade, orders may only reduce.
+//! instrument that does not trade, orders may only reduce. Each order is judged
+//! alone: the closing order of a step passes although its opening one does not.
 //!
 //! PAPER ONLY: [`HostCfg::from_yaml`] refuses any other execution mode.
 
@@ -43,7 +44,7 @@ use tracing::{error, info, warn};
 
 use super::capture::{Capture, Frame};
 use super::config::InstanceCfg;
-use super::core::{Input, InputKind, InstanceCore, State, StepOut};
+use super::core::{Denial, Denials, Input, InputKind, InstanceCore, State, StepOut};
 use super::health::{not_trading, FundingWatch, Health, HealthSection, Trouble};
 use super::kill::{Desk, Enforcer, Halts};
 use super::params::FieldError;
@@ -65,6 +66,13 @@ const STOP_WAIT_MS: i64 = 3_000;
 const PUBLISH_EVERY_MS: i64 = 1_000;
 /// State for a restart; also stored after every execution and at the end.
 const SNAPSHOT_EVERY_MS: i64 = 10_000;
+
+/// Codes of the orders the host turns down itself ([`Denial`]). None of them was
+/// stored, so none has a row to close.
+const KILLED: &str = "killed";
+const HALTED: &str = "halted";
+const CLOCK: &str = "clock";
+const HOST_GROSS: &str = "host_gross";
 
 // ---------------------------------------------------------------- config
 
@@ -893,14 +901,12 @@ impl Runner {
             if out.intents.is_empty() {
                 break;
             }
+            let (passed, refused) = self.screen(out.intents);
             let stored;
-            (stored, rejects) = match self.screen(&out.intents) {
-                Ok(()) => self.write_ahead(&out.intents).await,
-                // Not written yet: no row to close.
-                Err(reason) => (Err(reason), false),
-            };
-            self.capture(&Frame::Storage(stored.clone().err()));
-            step = self.core.resume(stored);
+            (stored, rejects) = if passed.is_empty() { (Ok(()), false) } else { self.write_ahead(&passed).await };
+            let error = stored.clone().err();
+            self.capture(&if refused.is_empty() { Frame::Storage(error) } else { Frame::Screened { refused: refused.clone(), error } });
+            step = self.core.resume_screened(&refused, stored);
         }
         let account = self.core.account();
         if self.risk_day.as_ref() != Some(account.risk_day()) {
@@ -945,7 +951,7 @@ impl Runner {
         }
         for r in &out.refused {
             let has_row = match r.code.as_str() {
-                "warmup" | "stopped" => false,
+                "warmup" | "stopped" | KILLED | HALTED | CLOCK | HOST_GROSS => false,
                 "storage" => rejects,
                 _ => true,
             };
@@ -956,12 +962,39 @@ impl Runner {
         }
     }
 
-    /// Kill switch, health of the venues and limits over all instances.
-    fn screen(&self, orders: &[OrderRequest]) -> Result<(), String> {
+    /// Kill switch, health of the venues and limits over all instances, order by
+    /// order: what may be stored, and why the others may not.
+    fn screen(&self, orders: Vec<OrderRequest>) -> (Vec<OrderRequest>, Denials) {
+        let (mut passed, mut refused) = (Vec::with_capacity(orders.len()), Denials::new());
+        for order in orders {
+            if let Some((code, reason)) = self.denial(&order, &passed) {
+                refused.insert(order.client_id, Denial { code: code.into(), reason });
+            } else {
+                passed.push(order);
+            }
+        }
+        (passed, refused)
+    }
+
+    /// Code and reason if `order` must not follow the orders of its step that
+    /// `passed`.
+    fn denial(&self, order: &OrderRequest, passed: &[OrderRequest]) -> Option<(&'static str, String)> {
         let account = self.core.account();
-        self.enforcer.screen(orders, account, &self.desk)?;
-        self.health.screen(orders, account)?;
-        self.portfolio.admit(account, orders)
+        let one = std::slice::from_ref(order);
+        if let Err(reason) = self.enforcer.screen(one, account, &self.desk) {
+            return Some((KILLED, reason));
+        }
+        if let Err(reason) = self.health.screen(one, account) {
+            let halted = matches!(self.health.trouble(&order.instrument), Some(Trouble::NotTrading(_)));
+            return Some((if halted { HALTED } else { CLOCK }, reason));
+        }
+        // The exposure of a step is that of its orders together. What reduces
+        // passes whatever the others do; the gate looks at their sum again.
+        if account.reduces(order) {
+            return None;
+        }
+        let together: Vec<OrderRequest> = passed.iter().chain(one).cloned().collect();
+        self.portfolio.admit(account, &together).err().map(|reason| (HOST_GROSS, reason))
     }
 
     /// Stores the orders of a step. The flag says whether rows may exist
@@ -1592,6 +1625,32 @@ pub(super) mod tests {
                 }
             }
         })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_host_limit_turns_down_single_orders_of_a_step() {
+        // About 100 USD each at most; 160 are allowed.
+        let sizes = [dec!(1), dec!(1), dec!(0.5)];
+        let mut sent = false;
+        let strategy = Scripted::new(move |ev, ctx: &mut Ctx<'_>| {
+            if is_book(ev) && !std::mem::replace(&mut sent, true) {
+                for qty in sizes {
+                    ctx.submit(limit(Side::Buy, qty, dec!(99.5)));
+                }
+            }
+        });
+        let seen = strategy.seen();
+        let (_, desk) = free();
+        let portfolio = Portfolio::new(HostLimits { max_gross_usd: dec!(160), daily_loss_pct: dec!(1) });
+        let rig = start(testkit::cfg(50), testkit::core(Box::new(strategy), 50), 64, None, Fake::default(), (portfolio, desk));
+        rig.feed(quotes(1)).await;
+        rig.feed(quotes(100)).await;
+        assert_eq!(rig.db.db().rows, BTreeSet::from(["probe-1-1".to_owned(), "probe-1-3".to_owned()]), "what fits is stored");
+        assert_eq!(rig.db.last_status(), Some(OrderStatus::Open), "and rests");
+        let seen = seen.lock().unwrap();
+        let refused: Vec<_> = seen.iter().filter_map(|e| if let Event::Refused { client_id, code, .. } = e { Some((client_id.as_str(), code.as_str())) } else { None }).collect();
+        assert_eq!(refused, [("probe-1-2", "host_gross")]);
+        assert!(rig.db.rejects().is_empty(), "no row, nothing to close");
     }
 
     #[tokio::test(start_paused = true)]

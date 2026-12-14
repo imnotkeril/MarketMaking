@@ -26,7 +26,7 @@ use shared_core::types::Side;
 
 use super::capture::{self, Frame};
 use super::config::InstanceCfg;
-use super::core::{build_account, Input, InputKind, InstanceCore, RecordKind, State, StepOut};
+use super::core::{build_account, Denials, Input, InputKind, InstanceCore, RecordKind, State, StepOut};
 use super::source_md::{Item, MdRow};
 use super::source_pf::Timed;
 use super::stats::{Report, Stats};
@@ -132,7 +132,7 @@ impl Driver {
     fn step(&mut self, input: Input) -> anyhow::Result<()> {
         let mut waiting = self.begin(input)?;
         while waiting {
-            waiting = self.resume(Ok(()))?;
+            waiting = self.resume(&Denials::new(), Ok(()))?;
         }
         Ok(())
     }
@@ -151,8 +151,8 @@ impl Driver {
         self.absorb(&out)
     }
 
-    fn resume(&mut self, stored: Result<(), String>) -> anyhow::Result<bool> {
-        let out = self.core.resume(stored)?;
+    fn resume(&mut self, refused: &Denials, stored: Result<(), String>) -> anyhow::Result<bool> {
+        let out = self.core.resume_screened(refused, stored)?;
         self.absorb(&out)
     }
 
@@ -245,7 +245,10 @@ pub fn replay_capture(path: &Path, expected: Option<&InstanceCfg>, out: &Path) -
                 driver.begin(input)?;
             }
             Frame::Storage(error) => {
-                driver.resume(error.map_or(Ok(()), Err))?;
+                driver.resume(&Denials::new(), error.map_or(Ok(()), Err))?;
+            }
+            Frame::Screened { refused, error } => {
+                driver.resume(&refused, error.map_or(Ok(()), Err))?;
             }
             Frame::End { digest } => {
                 driver.summary.live_digest = Some(digest);

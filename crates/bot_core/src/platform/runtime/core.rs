@@ -18,6 +18,9 @@
 //! while !out.intents.is_empty() { out = core.resume(store(&out.intents))?; }
 //! ```
 //!
+//! A host with limits of its own turns down single orders of the step with
+//! [`InstanceCore::resume_screened`]; the others go on.
+//!
 //! Every order goes through [`Account::place`], i.e. the risk gate; there is
 //! no other path to the paper engine (tested below).
 
@@ -103,10 +106,28 @@ pub enum State {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refusal {
     pub client_id: String,
-    /// Stable: `warmup`, `stopped`, `storage`, `instrument`, `stale`, or the
-    /// limit that refused it ([`RiskCode::as_str`]).
+    /// Stable: `warmup`, `stopped`, `storage`, `instrument`, `stale`, the code of
+    /// a [`Denial`], or the limit that refused it ([`RiskCode::as_str`]).
     pub code: String,
     pub reason: String,
+}
+
+/// Why the host turned down one order before it was stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Denial {
+    /// Stable, see [`super::host`]: `killed`, `halted`, `clock`, `host_gross`.
+    pub code: String,
+    pub reason: String,
+}
+
+/// Orders of one step the host turned down, by client id.
+pub type Denials = BTreeMap<String, Denial>;
+
+/// Decision-log line of a step with [`Denials`].
+#[derive(Serialize)]
+struct Screened<'a> {
+    refused: &'a Denials,
+    stored: &'a Result<(), String>,
 }
 
 /// Kind of a decision-log line, so a host can drop the bulky ones.
@@ -370,10 +391,24 @@ impl InstanceCore {
     /// # Errors
     /// [`ProtocolError::NothingToResume`].
     pub fn resume(&mut self, stored: Result<(), String>) -> Result<StepOut, ProtocolError> {
+        self.resume_screened(&Denials::new(), stored)
+    }
+
+    /// [`Self::resume`] for a host that turned down some of the intents itself:
+    /// `refused` ones were never offered to the storage, `stored` is about the
+    /// others. Without refused ones it is exactly [`Self::resume`].
+    ///
+    /// # Errors
+    /// [`ProtocolError::NothingToResume`].
+    pub fn resume_screened(&mut self, refused: &Denials, stored: Result<(), String>) -> Result<StepOut, ProtocolError> {
         let actions = self.awaiting.take().ok_or(ProtocolError::NothingToResume)?;
-        self.record(RecordKind::Storage, &stored);
+        if refused.is_empty() {
+            self.record(RecordKind::Storage, &stored);
+        } else {
+            self.record(RecordKind::Storage, &Screened { refused, stored: &stored });
+        }
         let refuse = stored.err();
-        self.execute(actions, refuse.as_deref().map(|reason| ("storage", reason)));
+        self.execute(actions, refused, refuse.as_deref().map(|reason| ("storage", reason)));
         Ok(self.run())
     }
 
@@ -446,24 +481,25 @@ impl InstanceCore {
             self.record(RecordKind::Intent, req);
         }
         if self.state == State::Warmup && !host {
-            self.execute(actions, Some(("warmup", "orders are muted during warmup")));
+            self.execute(actions, &Denials::new(), Some(("warmup", "orders are muted during warmup")));
         } else if orders.is_empty() {
-            self.execute(actions, None);
+            self.execute(actions, &Denials::new(), None);
         } else {
             self.out.intents = orders;
             self.awaiting = Some(actions);
         }
     }
 
-    /// Runs actions in call order; `refuse` (code, reason) turns down the orders.
-    fn execute(&mut self, actions: Vec<Action>, refuse: Option<(&str, &str)>) {
+    /// Runs actions in call order; `denied` turns down single orders, `refuse`
+    /// (code, reason) all the others.
+    fn execute(&mut self, actions: Vec<Action>, denied: &Denials, refuse: Option<(&str, &str)>) {
         let now = self.world.now;
         for action in actions {
             if !matches!(action, Action::Submit(_)) {
                 self.record(RecordKind::Action, &action);
             }
             match action {
-                Action::Submit(req) => match refuse {
+                Action::Submit(req) => match denied.get(&req.client_id).map(|d| (d.code.as_str(), d.reason.as_str())).or(refuse) {
                     Some((code, reason)) => self.refuse(req.client_id, code, reason.to_owned()),
                     None => self.submit(req),
                 },
@@ -553,7 +589,7 @@ impl InstanceCore {
                 if matches!(self.state, State::Warmup | State::Running) {
                     // The runtime cleans up; a last-second order would outlive its owner.
                     if let Some(actions) = self.call(|s, ctx| s.on_stop(ctx)) {
-                        self.execute(actions, Some(("stopped", "the instance is stopping")));
+                        self.execute(actions, &Denials::new(), Some(("stopped", "the instance is stopping")));
                         self.halt("stopped by the host".into());
                     }
                 } else if self.state == State::Created {
@@ -742,6 +778,44 @@ mod tests {
         assert!(c.account().exec().open_orders().is_empty());
         assert!(c.account().exec().order("probe-1-2").is_none());
         assert!(seen.lock().unwrap().iter().any(|e| matches!(e, Event::Refused { code, .. } if code == "storage")));
+    }
+
+    #[test]
+    fn should_refuse_single_orders_of_the_host_and_execute_the_others() {
+        let three = || {
+            Scripted::new(|ev, ctx| {
+                if matches!(ev, Some(Event::Fresh(_))) {
+                    for price in [dec!(99.5), dec!(99.4), dec!(99.3)] {
+                        ctx.submit(limit(Side::Buy, dec!(1), price));
+                    }
+                }
+            })
+        };
+        let denied = |id: &str| Denials::from([(id.to_owned(), Denial { code: "host_gross".into(), reason: "full".into() })]);
+        // The books of `running` fill the first pause: rebuild it by hand.
+        let paused = |strategy| {
+            let mut c = core(Box::new(strategy), 0);
+            drive(&mut c, input(0, InputKind::Start { warmup: false }));
+            assert_eq!(c.step(book(1, dec!(100), dec!(100.1))).unwrap().intents.len(), 3);
+            c
+        };
+        let open = |c: &InstanceCore| c.account().exec().open_orders().into_iter().map(|o| o.req.client_id).collect::<Vec<_>>();
+        let codes = |out: &StepOut| out.refused.iter().map(|r| format!("{} {}", r.client_id, r.code)).collect::<Vec<_>>();
+
+        let mut c = paused(three());
+        let out = c.resume_screened(&denied("probe-1-2"), Ok(())).unwrap();
+        assert_eq!((codes(&out), open(&c)), (vec!["probe-1-2 host_gross".to_owned()], vec!["probe-1-1".to_owned(), "probe-1-3".to_owned()]));
+
+        let mut c = paused(three());
+        let out = c.resume_screened(&denied("probe-1-2"), Err("disk full".into())).unwrap();
+        assert_eq!(codes(&out), ["probe-1-1 storage", "probe-1-2 host_gross", "probe-1-3 storage"], "each with its own reason");
+        assert!(open(&c).is_empty());
+
+        // Nothing refused: the same log, so captures of such runs keep their digest.
+        let (mut a, mut b) = (paused(three()), paused(three()));
+        a.resume(Ok(())).unwrap();
+        b.resume_screened(&Denials::new(), Ok(())).unwrap();
+        assert_eq!(a.digest(), b.digest());
     }
 
     #[test]
