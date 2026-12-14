@@ -246,7 +246,7 @@ impl Host {
             registry::build(cfg).map_err(|e| e.to_string())?
         };
         let account = build_account(cfg, &self.venues.catalog, self.fees.clone(), now).map_err(|e| e.to_string())?;
-        let Start { core, generation } = match restore::begin(&self.pool, cfg, account, strategy, &self.desk, now).await.map_err(|e| db(&e))? {
+        let Start { core, generation, stats } = match restore::begin(&self.pool, cfg, account, strategy, &self.desk, now).await.map_err(|e| db(&e))? {
             Ok(start) => start,
             Err(reason) => return Ok(Err(reason)),
         };
@@ -257,6 +257,7 @@ impl Host {
             planned: planned.clone(),
             core,
             generation,
+            stats,
             storage: Box::new(PgStorage::new(self.pool.clone(), &cfg.id, generation)),
             capture: open_capture(self.cfg.capture.as_ref(), &header),
             clock: self.clock,

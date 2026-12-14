@@ -20,7 +20,8 @@ use bot_core::platform::runtime::kill::{Desk, Halts, Notifier, PgLedger};
 use bot_core::platform::runtime::portfolio::{HostLimits, Portfolio};
 use bot_core::platform::runtime::restore::{self, Saved, Start, Warmup};
 use bot_core::platform::runtime::source_pf::{connect_read_only, PfSource};
-use bot_core::platform::runtime::store::{self, EventRow, IntentError};
+use bot_core::platform::runtime::stats::Report;
+use bot_core::platform::runtime::store::{self, EquityPoint, EventRow, IntentError};
 use bot_core::platform::runtime::testkit::{self, schedules, t};
 use bot_core::platform::runtime::{Ctx, Event, InstanceCfg, KillPolicy, NewOrder, Strategy, StrategyMeta};
 use bot_core::platform::strategies::probe;
@@ -353,7 +354,7 @@ impl Lab {
         }
         let begun = restore::begin(&self.pool, &self.cfg, self.account(), strategy, &desk, wall()).await.unwrap();
         assert!(desk.flush(&mut PgLedger(self.pool.clone())).await);
-        let Start { core, generation } = begun?;
+        let Start { core, generation, stats } = begun?;
 
         let venue: Arc<dyn MarketData> = Arc::new(Venue(self.instrument.clone()));
         let sources = BTreeMap::from([(self.instrument.id.venue.clone(), venue)]);
@@ -365,6 +366,7 @@ impl Lab {
             planned: Planned { cfg: self.cfg.clone(), wants },
             core,
             generation,
+            stats,
             storage: Box::new(storage),
             capture: None,
             clock,
@@ -926,5 +928,60 @@ async fn should_give_the_strategy_its_last_state_back() {
     run.stop().await;
     let statuses = lab.statuses().await;
     assert!(statuses.iter().all(|s| s == "filled"), "{statuses:?}");
+    lab.audit().await;
+}
+
+/// Last point of the equity curve and the stats in it.
+async fn last_point(lab: &Lab) -> (EquityPoint, Report) {
+    let point = store::equity(&lab.pool, &lab.cfg.id, DateTime::UNIX_EPOCH, 1).await.unwrap().pop().expect("a point");
+    let report = serde_json::from_value(point.detail.clone()).unwrap();
+    (point, report)
+}
+
+/// Every taker fill is 0.05 away from the mid; the host dies once and stops once.
+#[tokio::test]
+#[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+async fn should_go_on_with_the_stats_after_a_restart() {
+    let lab = Lab::new("stats").await;
+    let run = lab.boot().await;
+    run.trade(lab.market(Side::Buy, dec!(5)), MID).await;
+    run.crash().await;
+    let run = lab.boot().await;
+    run.trade(lab.market(Side::Buy, dec!(1)), dec!(102.05)).await;
+    run.stop().await;
+    let (_, middle) = last_point(&lab).await;
+    assert_eq!((middle.orders, middle.fills, middle.spread), (2, 2, dec!(-0.30)));
+    assert_eq!(middle.inventory, dec!(10), "5 held from 100.05 to 102.05, across the crash");
+
+    let run = lab.boot().await;
+    run.trade(NewOrder { reduce_only: true, ..lab.market(Side::Sell, dec!(6)) }, dec!(101.05)).await;
+    run.stop().await;
+    let (point, end) = last_point(&lab).await;
+    assert_eq!((end.orders, end.fills, end.spread, end.inventory), (3, 3, dec!(-0.60), dec!(4)));
+    assert_eq!((end.unattributed, end.spread + end.inventory - end.fees), (Decimal::ZERO, end.pnl));
+    assert_eq!((point.equity, point.equity_retail), (lab.cfg.deposit + end.pnl, Some(point.equity)));
+    assert_eq!(lab.saved().await.stats.map(|s| s.fills), Some(3));
+    lab.audit().await;
+}
+
+/// The first start of the build that brought the stats.
+#[tokio::test]
+#[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+async fn should_restore_a_snapshot_from_before_the_stats() {
+    let lab = Lab::new("old").await;
+    let run = lab.boot().await;
+    run.trade(lab.market(Side::Buy, dec!(5)), MID).await;
+    run.stop().await;
+    let (before, _) = last_point(&lab).await;
+    lab.sql("UPDATE st_snapshots SET data = data - 'stats' WHERE data ? 'stats' AND 'st:' || instance = $1").await;
+
+    let run = lab.boot().await;
+    assert_eq!(run.start().await.1, dec!(5));
+    run.trade(NewOrder { reduce_only: true, ..lab.market(Side::Sell, dec!(5)) }, MID).await;
+    run.stop().await;
+    let (_, end) = last_point(&lab).await;
+    assert_eq!((end.fills, end.spread), (1, dec!(-0.25)), "only what this build saw");
+    assert_eq!(end.unattributed, before.equity - lab.cfg.deposit + before.fees, "the rest is named, not hidden");
+    assert_eq!(end.spread + end.inventory - end.fees + end.unattributed, end.pnl);
     lab.audit().await;
 }

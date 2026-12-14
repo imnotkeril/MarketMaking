@@ -1451,6 +1451,36 @@ pub(super) mod tests {
         assert!(a.clock.unwrap() > t(350));
     }
 
+    /// Bought 1 at 99.5 after 1.5 s, the mid stays at 100.05.
+    #[tokio::test(start_paused = true)]
+    async fn equity_and_markouts_reach_the_storage() {
+        let rig = rig(buys_at(dec!(99.5)), 64);
+        rig.feed(quotes(1)).await;
+        rig.feed(quotes(1_000)).await;
+        rig.feed(testkit::trade(1_500, dec!(99.4), dec!(5), Side::Sell)).await;
+        rig.feed(quotes(7_000)).await;
+        rig.db.db().down = true;
+        rig.feed(quotes(59_000)).await;
+        rig.feed(quotes(61_000)).await;
+        rig.db.db().down = false;
+        tokio::time::sleep(StdDuration::from_millis(1_100)).await;
+        rig.feed(tick(62_000)).await;
+        let (status, db) = rig.stop().await;
+        assert_eq!((status.fills, status.unsaved_writes), (1, 0));
+
+        let db = db.db();
+        let points: Vec<&EquityPoint> = db.saved.iter().filter_map(|w| if let Write::Equity(p) = w { Some(p) } else { None }).collect();
+        assert_eq!(points.iter().map(|p| p.ts).collect::<Vec<_>>(), [t(0), t(60_000)], "the first minute and the stop");
+        let last = points[1];
+        assert!((last.equity - Decimal::from(10_000)).abs() < Decimal::ONE && last.equity_retail == Some(last.equity), "{last:?}");
+        assert_eq!(last.detail["unattributed"], json!("0"), "{last:?}");
+        let markouts = db.saved.iter().filter_map(|w| if let Write::Markouts(m) = w { Some(m) } else { None }).flatten();
+        let got: Vec<_> = markouts.map(|m| (m.horizon_s, m.fill_no, m.price, m.mid, m.fill_ts)).collect();
+        assert_eq!(got, [5, 30].map(|h| (h, 0, dec!(99.5), dec!(100.05), t(1_500))), "each once, the outage loses none");
+        let state = db.saved.iter().rev().find_map(|w| if let Write::Snapshot { data, .. } = w { Some(data) } else { None }).unwrap();
+        assert_eq!((&state["stats"]["fills"], &state["stats"]["maker_fills"]), (&json!(1), &json!(1)));
+    }
+
     struct FakeVenue(VenueId);
 
     #[async_trait]

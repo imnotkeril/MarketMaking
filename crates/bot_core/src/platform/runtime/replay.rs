@@ -8,7 +8,8 @@
 //!   here from the runtime clock, so the result depends on the rows only.
 //!
 //! Outputs in the chosen directory: `fills.csv`, `decisions.log` (everything
-//! except the market inputs) and `summary.json`.
+//! except the market inputs), `equity.csv` (one row per minute), `markouts.csv`
+//! and `summary.json`.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -28,6 +29,8 @@ use super::config::InstanceCfg;
 use super::core::{build_account, Input, InputKind, InstanceCore, RecordKind, State, StepOut};
 use super::source_md::{Item, MdRow};
 use super::source_pf::Timed;
+use super::stats::{Report, Stats};
+use super::store::{EquityPoint, Markout};
 use crate::platform::strategies::registry;
 
 /// Clock step of a history replay: resolution of strategy timers, paper
@@ -71,6 +74,8 @@ pub struct Summary {
     pub equity: Decimal,
     /// Signed open position per instrument, flat ones left out.
     pub positions: BTreeMap<String, Decimal>,
+    /// The same numbers as a live run stores with its equity curve.
+    pub stats: Report,
 }
 
 /// The core, its output files and the counters of the summary.
@@ -79,6 +84,9 @@ struct Driver {
     dir: PathBuf,
     fills: BufWriter<File>,
     decisions: BufWriter<File>,
+    equity: BufWriter<File>,
+    markouts: BufWriter<File>,
+    stats: Stats,
     summary: Summary,
 }
 
@@ -91,6 +99,11 @@ impl Driver {
         };
         let mut fills = create("fills.csv")?;
         writeln!(fills, "ts,client_id,instrument,side,price,qty,role,fee,remaining")?;
+        let mut equity = create("equity.csv")?;
+        writeln!(equity, "ts,equity,realized,unrealized,fees,funding,equity_retail")?;
+        let mut markouts = create("markouts.csv")?;
+        writeln!(markouts, "fill_ts,client_id,fill_no,horizon_s,instrument,side,price,qty,mid,markout_bps")?;
+        let stats = Stats::new(cfg, &core, None);
         let summary = Summary {
             instance: cfg.id.clone(),
             strategy: cfg.strategy.clone(),
@@ -110,8 +123,9 @@ impl Driver {
             deposit: cfg.deposit,
             equity: cfg.deposit,
             positions: BTreeMap::new(),
+            stats: stats.report(core.account()),
         };
-        Ok(Self { core, dir: dir.to_owned(), fills, decisions: create("decisions.log")?, summary })
+        Ok(Self { core, dir: dir.to_owned(), fills, decisions: create("decisions.log")?, equity, markouts, stats, summary })
     }
 
     /// One input, with a storage that always works.
@@ -126,6 +140,13 @@ impl Driver {
     /// `true`: orders wait for [`Self::resume`].
     fn begin(&mut self, input: Input) -> anyhow::Result<bool> {
         self.summary.inputs += 1;
+        self.stats.before(&input, &self.core);
+        for p in self.stats.take_points() {
+            self.point(&p)?;
+        }
+        for m in self.stats.take_markouts() {
+            self.markout(&m)?;
+        }
         let out = self.core.step(input)?;
         self.absorb(&out)
     }
@@ -136,6 +157,7 @@ impl Driver {
     }
 
     fn absorb(&mut self, out: &StepOut) -> anyhow::Result<bool> {
+        self.stats.after(out, &self.core);
         for r in out.log.iter().filter(|r| r.kind != RecordKind::Input) {
             writeln!(self.decisions, "{}", r.line)?;
         }
@@ -166,9 +188,25 @@ impl Driver {
         Ok(())
     }
 
+    fn point(&mut self, p: &EquityPoint) -> anyhow::Result<()> {
+        let numbers = [p.equity, p.realized, p.unrealized, p.fees, p.funding].map(|d| d.normalize().to_string()).join(",");
+        let retail = p.equity_retail.map(|d| d.normalize().to_string()).unwrap_or_default();
+        writeln!(self.equity, "{},{numbers},{retail}", p.ts.to_rfc3339_opts(SecondsFormat::Secs, true))?;
+        Ok(())
+    }
+
+    fn markout(&mut self, m: &Markout) -> anyhow::Result<()> {
+        let ts = m.fill_ts.to_rfc3339_opts(SecondsFormat::Micros, true);
+        let numbers = [m.price, m.qty, m.mid, m.markout_bps].map(|d| d.normalize().to_string()).join(",");
+        writeln!(self.markouts, "{ts},{},{},{},{},{},{numbers}", m.client_id, m.fill_no, m.horizon_s, m.instrument, m.side)?;
+        Ok(())
+    }
+
     fn finish(mut self) -> anyhow::Result<Summary> {
-        self.fills.flush()?;
-        self.decisions.flush()?;
+        self.point(&self.stats.point(self.core.account()))?;
+        for file in [&mut self.fills, &mut self.decisions, &mut self.equity, &mut self.markouts] {
+            file.flush()?;
+        }
         let mut s = self.summary;
         // `orders` counted every intent so far; `warmup` ones never became intents.
         let turned_down: u64 = s.refused.iter().filter(|(code, _)| !matches!(code.as_str(), "warmup" | "stopped")).map(|(_, n)| n).sum();
@@ -177,6 +215,7 @@ impl Driver {
         s.to = self.core.now();
         s.state = self.core.state().clone();
         s.equity = self.core.account().equity();
+        s.stats = self.stats.report(self.core.account());
         let positions = self.core.account().exec().positions();
         s.positions = positions.into_iter().filter(|p| !p.qty.is_zero()).map(|p| (p.instrument.to_string(), p.qty)).collect();
         let path = self.dir.join("summary.json");
@@ -410,7 +449,7 @@ impl HistoryHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::runtime::testkit::{btc, cfg, instrument, schedules, t};
+    use crate::platform::runtime::testkit::{book, btc, cfg, instrument, schedules, t, trade};
     use rust_decimal_macros::dec;
     use shared_core::market::{Bbo, BookSnapshot};
     use shared_core::types::Regime;
@@ -453,6 +492,40 @@ mod tests {
         let log = fs::read_to_string(out.join("decisions.log")).unwrap();
         fs::remove_dir_all(out).unwrap();
         (summary, log)
+    }
+
+    /// The probe buys 2 at 100 after 30 s, is filled at once and sells at the
+    /// next bid; both fills are 0.05 better or worse than the mid.
+    #[test]
+    fn should_put_the_stats_into_the_outputs() {
+        let window = Window { from: t(0), to: t(90_000), warmup: Duration::zero() };
+        let out = std::env::temp_dir().join(format!("mm-replay-{}-stats", std::process::id()));
+        let mut host = HistoryHost::new(&cfg(0), &[instrument()], schedules(), &window, &out).unwrap();
+        let rows = (0..90).flat_map(|i| [book(i * 1_000, dec!(100), dec!(100.1)), trade(i * 1_000 + 500, dec!(99.9), dec!(5), Side::Sell)]);
+        let rows = rows.map(|input| match input.kind {
+            InputKind::Market(event) => Timed { at: input.at, event },
+            other => panic!("{other:?}"),
+        });
+        host.feed(rows.collect()).unwrap();
+        let s = host.finish().unwrap();
+        let read = |name: &str| fs::read_to_string(out.join(name)).unwrap();
+
+        assert_eq!((s.stats.orders, s.stats.fills, s.stats.maker_fills), (s.orders, s.fills, s.maker_fills));
+        assert!(s.maker_fills > 0, "{s:?}");
+        assert_eq!((s.stats.pnl, s.stats.fees), (s.equity - s.deposit, s.fees));
+        assert_eq!((s.stats.unattributed, s.stats.equity_retail), (Decimal::ZERO, Some(s.equity)));
+        let stored: Summary = serde_json::from_str(&read("summary.json")).unwrap();
+        assert_eq!(stored, s);
+
+        let equity = read("equity.csv");
+        let rows: Vec<Vec<&str>> = equity.lines().skip(1).map(|l| l.split(',').collect()).collect();
+        assert_eq!(rows.iter().map(|r| r[0]).collect::<Vec<_>>(), ["2027-01-15T08:00:00Z", "2027-01-15T08:01:00Z"]);
+        assert_eq!(rows[1][1].parse::<Decimal>().unwrap(), s.equity, "the last row is the end");
+        let markouts = read("markouts.csv");
+        let measured: u64 = s.stats.markouts.values().map(|m| m.fills).sum();
+        assert_eq!(markouts.lines().count() as u64, measured + 1);
+        assert!(markouts.contains(",BUY,100,2,100.05,5\n"), "{markouts}");
+        fs::remove_dir_all(out).unwrap();
     }
 
     /// The only difference is the recorded regime, and a strategy that does not

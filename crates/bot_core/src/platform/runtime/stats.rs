@@ -279,7 +279,7 @@ impl Stats {
         }
         for e in &out.executions {
             match &e.kind {
-                ExecKind::Fill(f) => self.fill(e, f, account),
+                ExecKind::Fill(f) => self.fill(e, f),
                 ExecKind::Cancelled { .. } | ExecKind::Reject { .. } => {
                     self.totals.fill_no.remove(&e.client_id);
                 }
@@ -304,7 +304,7 @@ impl Stats {
         }
     }
 
-    fn fill(&mut self, e: &ExecEvent, f: &FillInfo, account: &Account) {
+    fn fill(&mut self, e: &ExecEvent, f: &FillInfo) {
         let Some(market) = self.markets.get_mut(&e.instrument) else { return };
         let t = &mut self.totals;
         let signed = f.qty * Decimal::from(e.side.sign());
