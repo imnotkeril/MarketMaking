@@ -678,6 +678,16 @@ mod tests {
     }
 
     #[test]
+    fn should_not_measure_with_a_book_that_arrives_at_the_horizon() {
+        let mut r = Rig::started("mm");
+        r.send(limit(Side::Buy, dec!(2), dec!(99.9)), book(1_000, dec!(99.9), dec!(100.1)));
+        r.feed(trade(2_000, dec!(99.8), dec!(2), Side::Sell));
+        r.feed(book(7_000, dec!(101), dec!(101.2)));
+        r.feed(book(8_000, dec!(102), dec!(102.2)));
+        assert_eq!(r.markouts.iter().map(|m| (m.horizon_s, m.mid)).collect::<Vec<_>>(), [(5, dec!(100))]);
+    }
+
+    #[test]
     fn should_not_measure_a_markout_without_a_trusted_book() {
         let stale = |ms| input(ms, InputKind::Stale { instrument: btc(), reason: "test".into() });
         let gap = |ms| market(ms, MdPayload::Gap(StreamGap { stream: Stream::Book, reason: "test".into() }));
