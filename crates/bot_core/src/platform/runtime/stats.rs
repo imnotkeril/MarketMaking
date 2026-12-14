@@ -448,7 +448,7 @@ mod tests {
     use rust_decimal_macros::dec;
     use serde_json::{from_value, to_value};
     use shared_core::fees::FeeSchedule;
-    use shared_core::market::{Funding, Mark, OrderKind, StreamGap, Tif};
+    use shared_core::market::{Funding, Instrument, Mark, OrderKind, StreamGap, Tif};
 
     use super::super::core::build_account;
     use super::super::ctx::NewOrder;
@@ -503,13 +503,22 @@ mod tests {
         }
 
         fn new(tier: &str) -> Self {
+            Self::sized(tier, Decimal::ONE)
+        }
+
+        fn sized(tier: &str, contract_size: Decimal) -> Self {
             let cfg = on_tier(tier);
-            let account = build_account(&cfg, &[instrument()], fees(), t(0)).unwrap();
+            let traded = Instrument { contract_size, ..instrument() };
+            let account = build_account(&cfg, &[traded], fees(), t(0)).unwrap();
             Self::with(cfg, account, 1, t(0), None)
         }
 
         fn started(tier: &str) -> Self {
-            let mut r = Self::new(tier);
+            Self::new(tier).start()
+        }
+
+        fn start(self) -> Self {
+            let mut r = self;
             r.feed(input(0, InputKind::Start { warmup: false }));
             r.feed(book(1, dec!(99.9), dec!(100.1)));
             r
@@ -600,6 +609,20 @@ mod tests {
         assert_eq!(s.equity_retail, Some(r.cfg.deposit + s.pnl - dec!(0.14085)), "0.19146 at retail instead of 0.05061");
         assert_eq!((s.orders, s.fills, s.maker_fills, s.refused), (2, 2, 1, 0));
         assert_eq!(r.core.account().exec().position(&btc()).qty, dec!(-1), "it did flip");
+    }
+
+    /// The same trades in contracts of a tenth of a coin.
+    #[test]
+    fn should_count_contracts_by_their_size() {
+        let [whole, tenth] = [Decimal::ONE, dec!(0.1)].map(|size| {
+            let mut r = Rig::sized("mm", size).start();
+            first_half(&mut r);
+            second_half(&mut r);
+            (r.report(), r.stats.totals().clone())
+        });
+        let parts = |(r, t): &(Report, Totals)| [r.pnl, r.spread, r.inventory, r.fees, r.funding, r.markouts[&5].usd, t.fees_retail, t.notional];
+        assert_eq!(parts(&tenth), parts(&whole).map(|d| d / dec!(10)));
+        assert_eq!((tenth.0.unattributed, tenth.0.markouts[&5].bps), (Decimal::ZERO, whole.0.markouts[&5].bps));
     }
 
     #[test]
