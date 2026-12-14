@@ -16,3 +16,5 @@
    rebuild `platform`, `bot`, `bot-btc`, do not stop `mm-record-recorder-1` or containers of other sessions. The live database is read-only
    for you unless the brief says otherwise. Speed work is never dropped because one test showed no gain.
 7. Report at most 15 lines: branch, commits, check output, problems, what the next worker must know, proposed tick and STATE line.
+
+Build image: use the local image `f332-rust:1.96` (Rust 1.96.0 with clippy inside) and `cargo --offline` instead of `rust:1-bookworm`, which downloads the toolchain in every new container (20+ minutes on a slow link). Only a change of dependencies needs the network.
