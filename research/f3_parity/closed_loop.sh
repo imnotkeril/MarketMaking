@@ -6,6 +6,8 @@
 #   closed_loop.sh one PAIR LABEL WARMUP   one run of both sides, done again if it exists
 #   closed_loop.sh controls [P]            the fill-model controls of the finished runs, what is missing
 # Table and verdict: python agg.py --gate
+# ONLY='eth d23a|btc d23b' limits every mode to these pairs and windows. A new build of `replay` (NEW_TAG) runs again on its own:
+# the old side and the controls stay, the runs of the build before are kept in <run>/new_<tag>.
 #
 # Same conditions on both sides: honest paper profile, recorded regimes, loss limits out of reach, trading from the first
 # minute of the warmup. `replay` mutes orders in its own warmup while `backtest` trades through it, so `replay` starts at
@@ -21,7 +23,7 @@ repo="${MM_REPO:-$(dirname "$(git rev-parse --path-format=absolute --git-common-
 vol="${BT_TARGET_VOL:-mm-t2}"
 # One name per binary: a side keeps its build for all 48 runs.
 old_bin="backtest_${OLD_TAG:-f317}"
-new_bin="replay_${NEW_TAG:-f317b}"
+new_bin="replay_${NEW_TAG:-f334}"
 control_bin="backtest_${CONTROL_TAG:-f317c}"
 image="${RUST_IMAGE:-$(docker image inspect f332-rust:1.96 >/dev/null 2>&1 && echo f332-rust:1.96 || echo rust:1-bookworm)}"
 windows=../s3_backtest/windows.txt
@@ -64,44 +66,50 @@ instances() {
   done
 }
 
-run_one() { # "<pair> <label> <from> <to> <warmup>": both sides; complete only if <dir>/done exists
-  local pair label from to warm dir start symbol=ETH/USDT
+paper_run() { # <dir> <script> <args...>: in the dir of the checkout, with the database; stderr to <dir>/stderr.txt
+  local dir="$1" script="$2"
+  shift 2
+  in_rust --cpus 1 --memory 4g --network marketmaking_default -v "$repo/.env:/run/mm.env:ro" -e OLD="$old_bin" -e NEW="$new_bin" -- bash -c '
+    set -a; . /run/mm.env; set +a
+    unset RUST_LOG
+    db="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}"
+    set -e
+    '"$script" x "$dir" "$@" 2>"$root/$dir/stderr.txt" || { echo "FAILED $dir: $(tail -1 "$root/$dir/stderr.txt")" >&2; return 1; }
+}
+
+run_old() { # "<pair> <label> <from> <to> <warmup>": complete only if <dir>/done exists
+  local pair label from to warm dir symbol=ETH/USDT
   read -r pair label from to warm <<<"$1"
   [ "$pair" = btc ] && symbol=BTC/USDT
   dir="$rel/${pair}_${label}_w$warm"
-  start="$(date -u -d "$from - $warm minutes" +%Y-%m-%dT%H:%M:%SZ)"
   rm -rf "${root:?}/$dir"
   mkdir -p "$root/$dir"
-  if in_rust --cpus 1 --memory 4g --network marketmaking_default -v "$repo/.env:/run/mm.env:ro" -e SYM="$symbol" -e OLD="$old_bin" -e NEW="$new_bin" \
-    -- bash -c '
-      set -a; . /run/mm.env; set +a
-      unset RUST_LOG
-      export MM_SYMBOL="$SYM" MM_PAPER_PROFILE=honest
-      db="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}"
-      dir="$1" pair="$2" from="$3" to="$4" warm="$5" start="$6"
-      set -e
-      t0=$SECONDS
-      PGOPTIONS=-csearch_path=golden "./target/release/$OLD" --db-url "$db" --from "$from" --to "$to" \
-        --warmup-mins "$warm" --loss-halt off --out "$dir/old" >/dev/null
-      told=$((SECONDS - t0))
-      # It loads the full symbol list of the venues with a 10 s timeout and no retry: on a slow line that fails at once.
-      for try in 1 2 3 4 5 6; do
-        t1=$SECONDS
-        "./target/release/$NEW" --db-url "$db" --instance "$(dirname "$dir")/mm-$pair.yaml" --source md --md-schema golden \
-          --from "$start" --to "$to" --warmup-mins 0 --out "$dir/new" >/dev/null 2>"$dir/replay.err" && break
-        cat "$dir/replay.err" >&2
-        [ "$try" -lt 6 ] && grep -q "error decoding response body\|error sending request" "$dir/replay.err" || exit 1
-        sleep $((try * 15))
-      done
-      echo "old $told s, new $((SECONDS - t1)) s, tries $try, peak $(($(cat /sys/fs/cgroup/memory.peak) / 1048576)) MiB" >"$dir/time.txt"
-      # Of the log only what agg.py needs: it is ~100 MB per run.
-      grep -E '"'"'^[^ ]+ (Intent|Refused) |"type":"(ack|reject|cancelled)"'"'"' "$dir/new/decisions.log" | gzip -1 >"$dir/new/orders.log.gz"
-      rm "$dir/new/decisions.log"
-    ' x "$dir" "$pair" "$from" "$to" "$warm" "$start" 2>"$root/$dir/stderr.txt"; then
-    touch "$root/$dir/done"
-  else
-    echo "FAILED $dir: $(tail -1 "$root/$dir/stderr.txt")" >&2
+  paper_run "$dir" '
+    export MM_SYMBOL="$2" MM_PAPER_PROFILE=honest PGOPTIONS=-csearch_path=golden
+    "./target/release/$OLD" --db-url "$db" --from "$3" --to "$4" --warmup-mins "$5" --loss-halt off --out "$1/old" >/dev/null
+  ' "$symbol" "$from" "$to" "$warm" && touch "$root/$dir/done"
+}
+
+run_new() { # the same for `replay`: complete only if <dir>/new/<binary>.done exists
+  local pair label from to warm dir start before
+  read -r pair label from to warm <<<"$1"
+  dir="$rel/${pair}_${label}_w$warm"
+  [ -f "$root/$dir/done" ] || return 0
+  start="$(date -u -d "$from - $warm minutes" +%Y-%m-%dT%H:%M:%SZ)"
+  before="$(cd "$root/$dir" && ls new/*.done 2>/dev/null | head -1)"
+  if [ -n "$before" ]; then
+    before="$(basename "$before" .done)"
+    rm -rf "${root:?}/$dir/new_${before#replay_}"
+    mv "$root/$dir/new" "$root/$dir/new_${before#replay_}"
   fi
+  rm -rf "${root:?}/$dir/new"
+  # Of the log only what agg.py needs: it is ~100 MB per run.
+  paper_run "$dir" '
+    "./target/release/$NEW" --db-url "$db" --instance "$(dirname "$1")/mm-$2.yaml" --source md --md-schema golden \
+      --from "$3" --to "$4" --warmup-mins 0 --out "$1/new" >/dev/null
+    grep -E "^[^ ]+ (Intent|Refused) |\"type\":\"(ack|reject|cancelled)\"" "$1/new/decisions.log" | gzip -1 >"$1/new/orders.log.gz"
+    rm "$1/new/decisions.log"
+  ' "$pair" "$start" "$to" && touch "$root/$dir/new/$new_bin.done"
 }
 
 run_control() { # "<pair> <label> <from> <to> <warmup>": shadow and closed of a finished run, each complete only with its own done
@@ -139,7 +147,7 @@ jobs_of() {
     for warm in $warmups; do
       for pair in eth btc; do echo "$pair $label $from $to $warm"; done
     done
-  done
+  done | grep -E "^(${ONLY:-.*}) "
 }
 
 missing() { # <marker...>: the runs without one of these files
@@ -154,7 +162,7 @@ missing() { # <marker...>: the runs without one of these files
 run_all() { # <P> <function> <marker...>: what is missing; fails if something still is
   local p="$1" run="$2"
   shift 2
-  export -f run_one run_control in_rust
+  export -f run_old run_new run_control paper_run in_rust
   export root repo vol image rel old_bin new_bin control_bin
   missing "$@" | xargs -r -P "$p" -d '\n' -n1 bash -c "$run"' "$1"' _
   echo "closed loop, $run: $(missing "$@" | wc -l) of $(jobs_of | wc -l) runs missing"
@@ -162,7 +170,7 @@ run_all() { # <P> <function> <marker...>: what is missing; fails if something st
 }
 
 controls() { # <P>
-  [ "$(missing done | wc -l)" = 0 ] || echo "controls: only of the finished runs" >&2
+  [ -z "$(missing done)" ] || echo "controls: only of the finished runs" >&2
   # The first run of a pair asks the venues for ticks and lots and keeps them, so it goes alone.
   local pair
   for pair in eth btc; do
@@ -195,14 +203,14 @@ case "${1:-}" in
   one)
     instances
     job="$(jobs_of | grep "^${2:?pair} ${3:?label} .* ${4:?warmup}$")"
-    run_one "$job"
-    cat "$out/${2}_${3}_w$4/time.txt"
+    run_old "$job" && run_new "$job"
     ;;
   '' | [1-9])
     have_binaries || build
     instances
     mids
-    run_all "${1:-3}" run_one done
+    run_all "${1:-3}" run_old done
+    run_all "${1:-3}" run_new "new/$new_bin.done"
     controls "${1:-3}"
     ;;
   controls) controls "${2:-3}" ;;

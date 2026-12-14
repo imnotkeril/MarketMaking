@@ -4,7 +4,9 @@
 //! debouncer, built by the same functions from the same settings
 //! ([`settings`]). This file only translates: market events to books and
 //! prints, engine commands to orders, refusals to the engine's reject backoff.
-//! One net position over all venues, as in the `bot`.
+//! One net position over all venues, as in the `bot`. Unlike the `bot` the
+//! platform also caps the position on each venue; the engine is told the room
+//! that is left there and quotes within it ([`Mm::update_room`], F3-34).
 
 mod settings;
 #[cfg(test)]
@@ -16,14 +18,15 @@ use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use shared_core::market::{BookSnapshot, ExecEvent, ExecKind, InstrumentId, MdEvent, MdPayload, OrderKind, Stream, Subscription, Tif};
+use shared_core::market::{BookSnapshot, ExecEvent, ExecKind, InstrumentId, MdEvent, MdPayload, OrderKind, OrderView, Stream, Subscription, Tif, VenueId};
 use shared_core::types::{OrderCmd, Orderbook, PlaceOrderCmd, Regime, RegimeState, RunMode, Side, SignalState, Trade, Venue};
 use uuid::Uuid;
 
 use crate::bus::PlaceReject;
 use crate::config::RegimeMultipliers;
+use crate::platform::account::RiskCfg;
 use crate::platform::connectors::legacy_spot::venue_name;
-use crate::platform::runtime::{Category, Ctx, Event, FieldError, InstanceCfg, NewOrder, Params, Strategy, StrategyMeta, TimerId};
+use crate::platform::runtime::{Category, Ctx, Event, FieldError, InstanceCfg, LimitsCfg, NewOrder, Params, Strategy, StrategyMeta, TimerId};
 use crate::quoting::{QuoteAction, QuotingCore};
 use crate::regime::debounce::RegimeDebouncer;
 use crate::regime::features::SignalFeatures;
@@ -152,7 +155,9 @@ struct Mm {
     cycle: Duration,
     next_cycle: DateTime<Utc>,
     next_regime: DateTime<Utc>,
-    max_position_usd: Decimal,
+    limits: LimitsCfg,
+    /// Venues where a cancel takes effect at once.
+    instant_cancel: Vec<VenueId>,
     live: BTreeMap<String, Live>,
     /// Actions of the engine, not carried out yet.
     out: Vec<QuoteAction>,
@@ -185,7 +190,8 @@ impl Mm {
             cycle: Duration::milliseconds(i64::try_from(s.quoting.cycle_interval_ms).unwrap_or(i64::MAX)),
             next_cycle: DateTime::UNIX_EPOCH,
             next_regime: DateTime::UNIX_EPOCH,
-            max_position_usd: cfg.limits.max_position_usd,
+            limits: cfg.limits.clone(),
+            instant_cancel: cfg.latency.iter().filter(|(_, l)| l.cancel_ms + l.market_data_ms == 0).map(|(v, _)| v.clone()).collect(),
             live: BTreeMap::new(),
             out: Vec::new(),
             shown: Shown::default(),
@@ -244,7 +250,11 @@ impl Mm {
                 self.core.on_orderbook(book);
                 let mode = Self::mode(ctx);
                 if self.core.has_pulls() {
+                    self.update_rooms(ctx);
                     self.core.flush_pulls(mode, now, &mut self.out);
+                }
+                if self.core.book_event_due(venue, now) {
+                    self.update_rooms(ctx);
                 }
                 self.core.on_book_event(venue, mode, now, &mut self.out);
                 self.act(ctx);
@@ -348,6 +358,42 @@ impl Mm {
         Ok(())
     }
 
+    fn update_rooms(&mut self, ctx: &Ctx<'_>) {
+        for (venue, id) in &self.markets {
+            // Without a book there is no quote either.
+            if let (Some(buy), Some(sell)) = (self.room(id, Side::Buy, ctx), self.room(id, Side::Sell, ctx)) {
+                self.core.on_venue_room(*venue, buy, sell);
+            }
+        }
+    }
+
+    /// The largest order the risk gate lets through (`RiskGate::check` with the
+    /// worst-case position): what only reduces the position, or what fits
+    /// under the caps. Zero below the smallest order of the venue.
+    fn room(&self, id: &InstrumentId, side: Side, ctx: &Ctx<'_>) -> Option<Decimal> {
+        let meta = ctx.instrument(id)?;
+        let mid = ctx.book(id).and_then(BookSnapshot::mid).filter(|m| *m > Decimal::ZERO)?;
+        let unit = mid * meta.contract_size;
+        // A quote is replaced by a cancel and a new order: until the cancel has
+        // arrived the old one can fill, and the gate counts both.
+        let open: Decimal = if self.instant_cancel.contains(&id.venue) {
+            Decimal::ZERO
+        } else {
+            ctx.open_orders().filter(|o| o.req.instrument == *id && o.req.side == side).map(OrderView::remaining).sum()
+        };
+        let toward = ctx.position_qty(id) * Decimal::from(side.sign());
+        let leverage = RiskCfg::default().leverage_cap(&id.symbol);
+        let cap = self.limits.max_position_usd.min(ctx.equity().max(Decimal::ZERO) * leverage);
+        // The gate values an order at its price, which is inside the collar.
+        let collar = self.limits.collar_bps / Decimal::from(10_000);
+        let largest = self.limits.max_order_usd / (unit * (Decimal::ONE + collar));
+        let adding = (cap / unit - toward.max(Decimal::ZERO) - open).min(largest);
+        let reducing = (-toward).max(Decimal::ZERO) - open;
+        let qty = meta.floor_qty(adding.max(reducing).max(Decimal::ZERO));
+        let too_small = meta.min_notional.is_some_and(|least| qty * unit * (Decimal::ONE - collar) < least);
+        Some(if too_small { Decimal::ZERO } else { qty })
+    }
+
     /// Cap of the net position over all venues (`RiskLimits::check` of the
     /// `bot`); the gate of the platform only knows single instruments.
     fn check_net(&self, side: Side, qty: Decimal, mid: Decimal) -> Result<(), String> {
@@ -355,8 +401,8 @@ impl Mm {
         let net = self.shown.net;
         let after = net + (open + qty) * Decimal::from(side.sign());
         let reduces = after.abs() < net.abs() && (after.is_zero() || after.is_sign_positive() == net.is_sign_positive());
-        if after.abs() * mid > self.max_position_usd && !reduces {
-            return Err(format!("net position would be {after} > max {} USD", self.max_position_usd));
+        if after.abs() * mid > self.limits.max_position_usd && !reduces {
+            return Err(format!("net position would be {after} > max {} USD", self.limits.max_position_usd));
         }
         Ok(())
     }
@@ -401,6 +447,7 @@ impl Strategy for Mm {
             Event::Timer(CYCLE) => {
                 self.next_cycle = next_point(self.next_cycle, self.cycle, now);
                 ctx.set_timer(CYCLE, self.next_cycle);
+                self.update_rooms(ctx);
                 self.core.on_cycle(Self::mode(ctx), now, &mut self.out);
                 self.act(ctx);
             }

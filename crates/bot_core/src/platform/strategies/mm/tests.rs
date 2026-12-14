@@ -189,7 +189,8 @@ fn should_back_off_longer_after_every_refusal_of_the_gate() {
 
 #[test]
 fn should_not_send_less_than_one_lot_and_back_off() {
-    let cfg = cfg(&[BINANCE], 0, "");
+    // The limits would allow one lot, the quote is smaller.
+    let cfg = cfg(&[BINANCE], 0, "limits: { max_order_usd: 3000 }\n");
     let mut c = core_of(&cfg, &[Instrument { lot_size: dec!(1), ..meta(BINANCE) }], false);
     let mut logged = Vec::new();
     for ms in (500..=4_000).step_by(500) {
@@ -517,6 +518,95 @@ fn should_accept_its_own_snapshot_only() {
     assert_eq!(snapshot["quotes"]["binance"], json!(["1999.04", "2001.06"]), "{snapshot}");
     c.restore_strategy(&snapshot).unwrap();
     assert!(c.restore_strategy(&json!([1])).is_err());
+}
+
+// ---- position cap of one venue (F3-34) -------------------------------------
+
+/// Recorded regime, a smallest order of 5 USD.
+fn capped(on: &[&str], max_position_usd: u32, cancel_ms: u32) -> InstanceCore {
+    let limits = format!("limits: {{ max_position_usd: {max_position_usd} }}\nparams: {{ regime_source: recorded }}\n");
+    let mut cfg = cfg(on, 0, &limits);
+    cfg.latency.values_mut().for_each(|l| l.cancel_ms = cancel_ms);
+    let catalog: Vec<_> = on.iter().map(|i| Instrument { min_notional: Some(dec!(5)), ..meta(i) }).collect();
+    core_of(&cfg, &catalog, false)
+}
+
+/// Quotes at `ms`, then the bid on Binance and the ask on Coinbase fill: the net position stays 0.
+fn apart(c: &mut InstanceCore, ms: i64) -> StepOut {
+    let out = cycle(c, ms, &[BINANCE, COINBASE], dec!(2000.05));
+    drive(c, print(ms + 100, BINANCE, dec!(1990), Side::Sell));
+    drive(c, print(ms + 110, COINBASE, dec!(2010), Side::Buy));
+    assert_eq!(c.snapshot().unwrap()["net"], json!("0.0000"));
+    out
+}
+
+#[test]
+fn should_not_quote_the_side_that_has_no_room_on_its_venue() {
+    let on = [BINANCE, COINBASE];
+    let mut c = capped(&on, 1_000, 0);
+    for ms in [500, 1_000] {
+        assert!(apart(&mut c, ms).refused.is_empty());
+    }
+    // 0.4998 of 0.49998 on each venue: what is left is worth less than 5 USD.
+    let reducing = [(BINANCE.to_owned(), Side::Sell), (COINBASE.to_owned(), Side::Buy)];
+    for ms in (1_500..=6_000).step_by(500) {
+        let out = cycle(&mut c, ms, &on, dec!(2000.05));
+        assert_eq!((sent(&out), out.refused.len(), cancels(&out)), (Vec::new(), 0, 0), "at {ms}: the other side keeps its place");
+    }
+    let resting: Vec<_> = c.account().exec().open_orders().into_iter().map(|o| (o.req.instrument.to_string(), o.req.side)).collect();
+    assert_eq!(resting, reducing);
+    // Above the cap at the new price: what reduces still follows the market.
+    let out = cycle(&mut c, 6_500, &on, dec!(2003.05));
+    assert_eq!((sent(&out), out.refused.len()), (reducing.to_vec(), 0));
+}
+
+#[test]
+fn should_quote_the_capped_side_on_the_next_cycle_after_a_reducing_fill() {
+    let mut c = capped(&[BINANCE, COINBASE], 1_000, 0);
+    apart(&mut c, 500);
+    apart(&mut c, 1_000);
+    for ms in (1_500..=9_000).step_by(500) {
+        cycle(&mut c, ms, &[BINANCE, COINBASE], dec!(2000.05));
+    }
+    drive(&mut c, print(9_100, BINANCE, dec!(2010), Side::Buy));
+    let out = cycle(&mut c, 9_500, &[BINANCE, COINBASE], dec!(2000.05));
+    assert!(sent(&out).contains(&(BINANCE.into(), Side::Buy)), "{:?}", sent(&out));
+    assert!(out.refused.is_empty());
+}
+
+#[test]
+fn should_cut_the_order_to_the_room_left_on_its_venue() {
+    let mut c = capped(&[BINANCE], 800, 0);
+    cycle(&mut c, 500, &[BINANCE], dec!(2000.05));
+    drive(&mut c, print(600, BINANCE, dec!(1990), Side::Sell));
+    let out = cycle(&mut c, 1_000, &[BINANCE], dec!(2000.05));
+    let sizes: Vec<_> = out.intents.iter().map(|o| (o.side, o.qty)).collect();
+    assert_eq!(sizes, [(Side::Buy, dec!(0.1500)), (Side::Sell, dec!(0.2499))], "800 / 2000.05 - 0.2499 = 0.15009");
+    assert!(out.refused.is_empty());
+}
+
+#[test]
+fn should_count_orders_whose_cancel_is_on_its_way_against_the_room() {
+    // 800 / 2003.05 - 0.2499 = 0.14949; of 500 nothing is left.
+    for (cap, first) in [(800, Some(dec!(0.1494))), (500, None)] {
+        let mut c = capped(&[BINANCE], cap, 100);
+        cycle(&mut c, 500, &[BINANCE], dec!(2000.05));
+        // The quotes move; the old ones can still fill for 100 ms.
+        let out = cycle(&mut c, 1_000, &[BINANCE], dec!(2003.05));
+        assert!(out.refused.is_empty(), "{cap}: {:?}", out.refused);
+        assert_eq!(out.intents.first().map(|o| o.qty), first, "{cap}");
+        assert_eq!(cancels(&out), 1, "{cap}: what is outdated goes either way");
+        let out = cycle(&mut c, 1_500, &[BINANCE], dec!(2006.05));
+        assert_eq!((sent(&out), out.refused.len()), (pairs(&[BINANCE]), 0), "{cap}");
+    }
+}
+
+#[test]
+fn should_cut_the_order_to_the_order_limit_of_the_instance() {
+    // The gate values an ask at its price, so a quote of exactly the limit is above it.
+    let mut c = start(&cfg(&[BINANCE], 0, "limits: { max_order_usd: 500 }\n"));
+    let out = cycle(&mut c, 500, &[BINANCE], dec!(2000.05));
+    assert_eq!((sent(&out), out.refused.len()), (pairs(&[BINANCE]), 0));
 }
 
 /// After a crash the engine starts without a memory of its orders: it must quote
