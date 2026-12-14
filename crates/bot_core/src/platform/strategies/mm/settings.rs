@@ -107,6 +107,8 @@ const ROWS: &[Row] = &[
     ("toxicity_dir_hold_ms", "quoting", "toxicity.dir_hold_ms", Int(0, 60_000), "3000", "How long the hit side stays wide, ms."),
     // Not in config.yaml: where the regime comes from.
     ("regime_source", "", "", Text(&["computed", "recorded"]), "computed", "computed = classify live data; recorded = the regimes stored with md_* data (replay only)."),
+    // Not in config.yaml: the `bot` has no cap per venue.
+    ("venue_room", "", "", Bool, "true", "Cut a quote to the room the risk gate leaves on its venue; false = ask for the full size, the gate still refuses what is above a cap (parity check only)."),
 ];
 
 /// Everything the plugin builds its engine from.
@@ -120,6 +122,9 @@ pub struct Settings {
     pub max_venue_divergence_bps: Decimal,
     /// Regimes arrive as events instead of being computed.
     pub recorded_regime: bool,
+    /// Quotes are cut to what the risk gate would let through. Not a safety
+    /// switch: the gate checks every order either way.
+    pub venue_room: bool,
 }
 
 /// Parameter list of the plug-in.
@@ -221,6 +226,7 @@ impl Settings {
             stale_threshold_ms: params.int("stale_threshold_ms")?.unsigned_abs(),
             max_venue_divergence_bps: params.decimal("max_venue_divergence_bps")?,
             recorded_regime: params.text("regime_source")? == "recorded",
+            venue_room: params.bool("venue_room")?,
         })
     }
 
@@ -314,7 +320,7 @@ mod tests {
             .into_iter()
             .filter_map(|(key, v)| ROWS.iter().find(|r| key == format!("{}.{}", r.1, r.2)).map(|r| (r.0.to_owned(), v)))
             .collect();
-        assert_eq!(raw.len(), ROWS.len() - 1, "all but regime_source");
+        assert_eq!(raw.len(), ROWS.len() - 2, "all but regime_source and venue_room");
         for raw in [raw, Map::new()] {
             let s = settings(&instance(""), &raw).unwrap();
             assert_eq!(format!("{:?}", s.quoting), format!("{:?}", live.get::<QuotingConfig>("quoting").unwrap()));
@@ -334,6 +340,21 @@ mod tests {
         assert_eq!((r.capital_usd, r.max_position_pct), (Decimal::from(20_000), Decimal::new(25, 2)));
         assert_eq!((r.max_orders_per_window, r.order_rate_window_secs), (45, 10), "the window is shared by two venues");
         assert_eq!((r.max_open_orders_per_venue, r.price_collar_bps), (6, Decimal::from(50)));
+    }
+
+    /// Only `mm_parity` compares without the cut (F3-34).
+    #[test]
+    fn should_keep_the_venue_room_on_in_both_configured_instances() {
+        let on = |raw: &Map<String, Value>| Params::validate(&specs(), raw).unwrap().bool("venue_room").unwrap();
+        assert!(on(&Map::new()), "the default");
+        for (name, yaml) in [
+            ("mm-eth", include_str!("../../../../../../config/strategies/mm-eth.yaml")),
+            ("mm-btc", include_str!("../../../../../../config/strategies/mm-btc.yaml")),
+        ] {
+            let cfg = InstanceCfg::from_yaml(yaml).unwrap();
+            assert_eq!(cfg.id, name);
+            assert!(!cfg.params.contains_key("venue_room"), "{name} sets it");
+        }
     }
 
     #[test]

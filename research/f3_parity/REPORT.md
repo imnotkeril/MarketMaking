@@ -157,3 +157,59 @@ The shadow run leaves the fills of the old side unchanged in all 48 runs (checke
 - **Port of `mm` (decisions, orders, edge, markout):** no difference found apart from the venue cap.
 - **Fill model:** different by design, measured above.
 - **Gate L3:** not passed, on orders. It can pass only after the decision of F3-34, or with the difference accepted and written down there.
+
+## F3-34: `mm` quotes within the position cap of each venue (2026-12-14)
+
+The plug-in computes the largest order the risk gate would let through per venue and side (`Mm::room`) and the engine cuts the quote to it;
+a side without room for the smallest order is not quoted. Orders whose cancel is on its way count, as in the gate. The old side and the
+controls are those of F3-17, `replay` is ba1a4c6, 48 of 48 runs, tolerances unchanged.
+
+**Gate L3: PASSED** (`agg.py --gate` exit 0). Refusals of the gate: 12,973 -> 0.
+
+| new against old | limit | BTC before | BTC now | ETH before | ETH now |
+|---|--:|--:|--:|--:|--:|
+| orders | 5 % | -7.43 % | -3.12 +-1.54 % | -8.24 % | -3.22 +-1.16 % |
+| notional | 10 % | -19.47 % | -19.08 +-6.18 % (control) | -24.89 % | -26.25 +-6.29 % (control) |
+| notional, against the shadow | 10 % | -4.07 % | -3.60 +-1.89 % | -5.98 % | -7.68 +-2.99 % |
+| share Binance | 5 pp | +5.28 | +5.23 +-0.95 (control) | +2.36 | +2.06 +-0.74 |
+| edge, bps | 0.3 | +0.10 | +0.09 +-0.02 | +0.20 | +0.20 +-0.05 |
+| markout 5 s, bps | 0.5 | -0.04 | -0.03 +-0.04 | -0.11 | -0.13 +-0.08 |
+| net, bps, not gated | - | +1.17 | +1.14 +-0.23 | +0.34 | +0.27 +-0.22 |
+
+"control" = outside the limit, same gap in the fill-model control. Fills: as in F3-17, outside and explained by the control.
+The notional of ETH did not come back: at the cap the order is smaller or missing, and that is the purpose of the cap.
+
+### The cap apart from a fault of the port
+
+`cap_share.py`, three sides on the same fill model: the old engine (closed control), `replay` built with `nocap.patch` (no venue cap and no
+leverage cap, a diagnostic build only), and `replay` as it is.
+
+| 24 runs each | control | no cap | new | port (no cap / control) | cap (new / no cap) | largest position, no cap / new |
+|---|--:|--:|--:|--:|--:|--:|
+| BTC orders | 3,142,744 | 3,142,645 | 3,045,634 | -0.00 % | -3.09 % | 23,407 / 5,020 USD |
+| ETH orders | 3,894,020 | 3,894,025 | 3,770,760 | +0.00 % | -3.17 % | 20,239 / 5,069 USD |
+| BTC notional | | | | +0.09 % | -3.28 % | |
+| ETH notional | | | | -0.22 % | -5.92 % | |
+
+- The port has no fault of its own in the number of orders: single runs are within 0.10 %. Notional of single runs differs by -2.7 to +3.0 %.
+- This also proves the cause given in F3-17, which had no run without the cap.
+- Most of the cap falls on Coinbase (orders -3.8 % BTC, -6.6 % ETH); ETH on Kraken never reaches it.
+- The largest position is above 5,000 USD only through the price: it is valued at the last fill, the gate at the mid of the order.
+
+### Limits
+
+- The net cap over the venues (`check_net`) still rejects inside the plug-in and then backs off, as the `bot` does.
+- A side left out is not logged. Whoever looks at the dashboard sees a missing quote without a reason (F3-22).
+- A fast market near the cap drops a side for one cycle: the replaced order still counts until its cancel has arrived.
+
+### `mm_parity` compares without the cut
+
+`mm_parity` (F3-16) compares the plug-in with the old engine command by command and saw the cut as a difference: 4 of its 9 tests failed.
+The `bot` has no cap per venue, so there is nothing to compare. The parameter `venue_room` (default `true`) switches the cut off, only
+`mm_parity` sets it to `false`, and its `summary.json` says so in the line `venue_room`. The risk gate does not know the parameter: without
+the cut it refuses what is above a cap, as before F3-34.
+
+- All 9 tests of `mm_parity` pass. A test pins the default and that `mm-eth` and `mm-btc` do not set the parameter.
+- The default behaves as before the parameter: ETH d23a, warmup 15 min, `replay` at ec6550f against ba1a4c6 has the same digest
+  (`961b82eceb7cdcbd`), and fills, equity, markouts and orders are equal byte for byte. The table above needs no new runs.
+- Not run again: `mm_parity` on the golden windows (`decision.sh`).

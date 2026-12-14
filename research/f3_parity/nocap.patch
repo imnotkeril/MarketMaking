@@ -1,0 +1,26 @@
+diff --git a/crates/bot_core/src/platform/runtime/core.rs b/crates/bot_core/src/platform/runtime/core.rs
+index 8b9a4b0..786e3f3 100644
+--- a/crates/bot_core/src/platform/runtime/core.rs
++++ b/crates/bot_core/src/platform/runtime/core.rs
+@@ -244,7 +244,7 @@ pub fn build_account(
+     }
+     let risk = RiskCfg {
+         daily_loss_pct: cfg.limits.daily_loss_pct,
+-        max_position_usd: cfg.limits.max_position_usd,
++        max_position_usd: Decimal::from(1_000_000_000), leverage_major: Decimal::from(1_000_000), leverage_alt: Decimal::from(1_000_000),
+         collar_bps: cfg.limits.collar_bps,
+         max_orders_per_sec: cfg.limits.max_orders_per_sec,
+         worst_case_position: true,
+diff --git a/crates/bot_core/src/platform/strategies/mm/mod.rs b/crates/bot_core/src/platform/strategies/mm/mod.rs
+index 4692640..f0b6741 100644
+--- a/crates/bot_core/src/platform/strategies/mm/mod.rs
++++ b/crates/bot_core/src/platform/strategies/mm/mod.rs
+@@ -383,7 +383,7 @@ impl Mm {
+         };
+         let toward = ctx.position_qty(id) * Decimal::from(side.sign());
+         let leverage = RiskCfg::default().leverage_cap(&id.symbol);
+-        let cap = self.limits.max_position_usd.min(ctx.equity().max(Decimal::ZERO) * leverage);
++        let cap = Decimal::from(1_000_000_000) * leverage / leverage;
+         // The gate values an order at its price, which is inside the collar.
+         let collar = self.limits.collar_bps / Decimal::from(10_000);
+         let largest = self.limits.max_order_usd / (unit * (Decimal::ONE + collar));
