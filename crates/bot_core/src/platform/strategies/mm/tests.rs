@@ -524,7 +524,12 @@ fn should_accept_its_own_snapshot_only() {
 
 /// Recorded regime, a smallest order of 5 USD.
 fn capped(on: &[&str], max_position_usd: u32, cancel_ms: u32) -> InstanceCore {
-    let limits = format!("limits: {{ max_position_usd: {max_position_usd} }}\nparams: {{ regime_source: recorded }}\n");
+    capped_with(on, max_position_usd, cancel_ms, "")
+}
+
+/// `param` is appended to the parameters.
+fn capped_with(on: &[&str], max_position_usd: u32, cancel_ms: u32, param: &str) -> InstanceCore {
+    let limits = format!("limits: {{ max_position_usd: {max_position_usd} }}\nparams: {{ regime_source: recorded{param} }}\n");
     let mut cfg = cfg(on, 0, &limits);
     cfg.latency.values_mut().for_each(|l| l.cancel_ms = cancel_ms);
     let catalog: Vec<_> = on.iter().map(|i| Instrument { min_notional: Some(dec!(5)), ..meta(i) }).collect();
@@ -607,6 +612,21 @@ fn should_cut_the_order_to_the_order_limit_of_the_instance() {
     let mut c = start(&cfg(&[BINANCE], 0, "limits: { max_order_usd: 500 }\n"));
     let out = cycle(&mut c, 500, &[BINANCE], dec!(2000.05));
     assert_eq!((sent(&out), out.refused.len()), (pairs(&[BINANCE]), 0));
+}
+
+/// Without the cut the engine asks for the full size and the gate, unchanged, refuses it.
+#[test]
+fn should_leave_the_cap_to_the_gate_when_the_venue_room_is_off() {
+    let on = [BINANCE, COINBASE];
+    for (param, refused) in [("", 0), (", venue_room: false", 2)] {
+        let mut c = capped_with(&on, 1_000, 0, param);
+        apart(&mut c, 500);
+        apart(&mut c, 1_000);
+        let out = cycle(&mut c, 1_500, &on, dec!(2000.05));
+        assert_eq!(out.refused.len(), refused, "{param:?}: the bid on Binance and the ask on Coinbase");
+        let resting: Vec<_> = c.account().exec().open_orders().into_iter().map(|o| (o.req.instrument.to_string(), o.req.side)).collect();
+        assert_eq!(resting, [(BINANCE.to_owned(), Side::Sell), (COINBASE.to_owned(), Side::Buy)], "{param:?}: only what reduces");
+    }
 }
 
 /// After a crash the engine starts without a memory of its orders: it must quote

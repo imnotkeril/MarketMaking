@@ -6,7 +6,7 @@
 //! prints, engine commands to orders, refusals to the engine's reject backoff.
 //! One net position over all venues, as in the `bot`. Unlike the `bot` the
 //! platform also caps the position on each venue; the engine is told the room
-//! that is left there and quotes within it ([`Mm::update_room`], F3-34).
+//! that is left there and quotes within it ([`Mm::update_rooms`], F3-34).
 
 mod settings;
 #[cfg(test)]
@@ -156,6 +156,8 @@ struct Mm {
     next_cycle: DateTime<Utc>,
     next_regime: DateTime<Utc>,
     limits: LimitsCfg,
+    /// Parameter `venue_room`.
+    venue_room: bool,
     /// Venues where a cancel takes effect at once.
     instant_cancel: Vec<VenueId>,
     live: BTreeMap<String, Live>,
@@ -191,6 +193,7 @@ impl Mm {
             next_cycle: DateTime::UNIX_EPOCH,
             next_regime: DateTime::UNIX_EPOCH,
             limits: cfg.limits.clone(),
+            venue_room: s.venue_room,
             instant_cancel: cfg.latency.iter().filter(|(_, l)| l.cancel_ms + l.market_data_ms == 0).map(|(v, _)| v.clone()).collect(),
             live: BTreeMap::new(),
             out: Vec::new(),
@@ -359,6 +362,9 @@ impl Mm {
     }
 
     fn update_rooms(&mut self, ctx: &Ctx<'_>) {
+        if !self.venue_room {
+            return;
+        }
         for (venue, id) in &self.markets {
             // Without a book there is no quote either.
             if let (Some(buy), Some(sell)) = (self.room(id, Side::Buy, ctx), self.room(id, Side::Sell, ctx)) {
