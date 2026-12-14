@@ -5,7 +5,7 @@
 //! MM_SYMBOL=ETH/USDT mm_parity --instance config/strategies/mm-eth.yaml \
 //!     --from 2026-11-23T03:00:00Z --to 2026-11-23T09:00:00Z --out DIR \
 //!     [--warmup-mins 30] [--md-schema golden|public] [--config config/config.yaml] \
-//!     [--db-url URL] [--param name=value]
+//!     [--db-url URL] [--param name=value] [--old-clock us|ms]
 //! ```
 //!
 //! Open loop, four runs over the same rows ([`MdSource`], recorded regimes):
@@ -18,12 +18,18 @@
 //!    watch as in `HistoryHost`. It gets the fills of run 1 whatever it quotes.
 //!    Ticks and lots are 0, so its orders are the commands before rounding.
 //! 3. *control*: run 2 again, every row handed over at the simulated time and on
-//!    the side of the cycle at which the old engine got it. Tokio timers have a
-//!    resolution of 1 ms, so a row less than 1 ms before a cycle reaches the old
-//!    engine together with the cycle. A mismatch of run 2 that is gone here was
-//!    caused by that and nothing else; one that stays is a real difference.
+//!    the side of the cycle at which the old engine got it. A mismatch of run 2
+//!    that is gone here was caused by the moment of delivery and nothing else;
+//!    one that stays is a real difference.
 //! 4. *rounded*: run 2 with the ticks and lots of the venues, to size the effect
 //!    of the rounding.
+//!
+//! Tokio timers have a resolution of 1 ms, the rows one of 1 us. `--old-clock ms`
+//! runs the old engine as `backtest` does: a row less than 1 ms before a cycle
+//! reaches it together with the cycle, the plug-in before it. That is an error of
+//! the simulated clock, not of the port, so the default `us` stretches the Tokio
+//! time of run 1 by 1000 ([`SimClock`]) and both sides get every row at its own
+//! microsecond.
 //!
 //! One order in about a hundred is refused by the "venue", the same one on every
 //! side, so the reject backoff is compared too.
@@ -44,7 +50,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{anyhow, bail, ensure, Context};
 use bot_core::bus::{Bus, PlaceReject};
-use bot_core::clock::{as_fn, Clock, SharedClock, TokioClock};
+use bot_core::clock::{as_fn, Clock, SharedClock};
 use bot_core::config::{AppConfig, ExecutionMode};
 use bot_core::platform::connectors::legacy_spot::venue_name;
 use bot_core::platform::runtime::replay::{StaleWatch, TICK_MS};
@@ -211,15 +217,49 @@ struct Resting {
     left: Decimal,
 }
 
+/// [`TokioClock`](bot_core::clock::TokioClock) with a finer resolution: `stretch`
+/// Tokio milliseconds are one simulated millisecond. Only the cycle timer of the
+/// engine runs on Tokio time, everything else there reads this clock.
+#[derive(Debug, Clone, Copy)]
+struct SimClock {
+    start_utc: DateTime<Utc>,
+    start: tokio::time::Instant,
+    stretch: u32,
+}
+
+impl SimClock {
+    /// The resolution of `backtest`.
+    const MS: u32 = 1;
+    /// The resolution of the recorded rows.
+    const US: u32 = 1_000;
+
+    fn starting_at(start_utc: DateTime<Utc>, stretch: u32) -> Self {
+        Self { start_utc, start: tokio::time::Instant::now(), stretch }
+    }
+
+    fn instant_at(&self, at: DateTime<Utc>) -> tokio::time::Instant {
+        self.start + (at - self.start_utc).to_std().unwrap_or_default() * self.stretch
+    }
+}
+
+impl Clock for SimClock {
+    fn now(&self) -> DateTime<Utc> {
+        let elapsed = tokio::time::Instant::now().saturating_duration_since(self.start) / self.stretch;
+        self.start_utc + Duration::from_std(elapsed).unwrap_or_else(|_| Duration::zero())
+    }
+}
+
 /// Stands where router and venues are in the `bot`.
 struct OldVenue {
     grid: Grid,
-    clock: TokioClock,
+    clock: SimClock,
     bus: Bus,
     risk: RiskManager,
     stale_ms: u64,
     books: [Option<Orderbook>; 3],
     resting: [[Option<Resting>; 2]; 3],
+    /// Orders the scripted venue refuses, until its answer.
+    unanswered: Vec<PlaceOrderCmd>,
     commands: Commands,
     script: Vec<ScriptFill>,
     idle_cancels: u64,
@@ -265,14 +305,24 @@ impl OldVenue {
             return;
         }
         self.commands.add(self.grid, now, p.venue, Kind::Place(side), (p.price, p.size));
+        // As the router: an order counts against the cap from the moment it is
+        // sent, a refused one until the venue has answered.
+        self.risk.track_open(p.venue, p.side, p.size, &p.client_order_id.to_string());
         if refused_by_venue(self.grid.index(now), p.venue, p.side) {
-            self.reject(p, "scripted refusal");
+            self.unanswered.push(p.clone());
             return;
         }
-        self.risk.track_open(p.venue, p.side, p.size, &p.client_order_id.to_string());
         let slot = &mut self.resting[venue_index(p.venue)][side];
         self.commands.odd += u64::from(slot.is_some());
         *slot = Some(Resting { id: p.client_order_id, price: p.price, left: p.size });
+    }
+
+    /// The refusals of the scripted venue, after the commands of the cycle.
+    fn answer(&mut self) {
+        for p in std::mem::take(&mut self.unanswered) {
+            self.risk.untrack_order(&p.client_order_id.to_string());
+            self.reject(&p, "scripted refusal");
+        }
     }
 
     fn reject(&self, p: &PlaceOrderCmd, reason: &str) {
@@ -333,12 +383,14 @@ fn lock(venue: &Mutex<OldVenue>) -> MutexGuard<'_, OldVenue> {
 }
 
 /// Run 1. Call it on a current-thread runtime with paused time.
-async fn run_old(cfg: &AppConfig, grid: Grid, end: DateTime<Utc>, rows: &[MdRow]) -> OldRun {
+async fn run_old(cfg: &AppConfig, (grid, end): (Grid, DateTime<Utc>), rows: &[MdRow], stretch: u32) -> OldRun {
     let mut cfg = cfg.clone();
+    // Read by the timer of the engine and by nothing else.
+    cfg.quoting.cycle_interval_ms *= u64::from(stretch);
     // As `backtest --loss-halt off`: the script must not stop the comparison.
     cfg.risk.daily_loss_pct = Decimal::ONE;
     cfg.risk.max_drawdown_pct = 1.0;
-    let clock = TokioClock::starting_at(grid.start);
+    let clock = SimClock::starting_at(grid.start, stretch);
     let shared: SharedClock = Arc::new(clock);
     let (bus, mut cmd_rx, _persist) = Bus::new();
     let mut quotes = bus.subscribe_quotes();
@@ -351,6 +403,7 @@ async fn run_old(cfg: &AppConfig, grid: Grid, end: DateTime<Utc>, rows: &[MdRow]
         stale_ms: cfg.market_data.stale_threshold_ms,
         books: [None, None, None],
         resting: [[None; 2]; 3],
+        unanswered: Vec::new(),
         commands: Commands::default(),
         script: Vec::new(),
         idle_cancels: 0,
@@ -360,7 +413,12 @@ async fn run_old(cfg: &AppConfig, grid: Grid, end: DateTime<Utc>, rows: &[MdRow]
         let venue = Arc::clone(&venue);
         async move {
             while let Some(cmd) = cmd_rx.recv().await {
-                lock(&venue).on_cmd(&cmd);
+                let mut venue = lock(&venue);
+                venue.on_cmd(&cmd);
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    venue.on_cmd(&cmd);
+                }
+                venue.answer();
             }
         }
     });
@@ -694,11 +752,11 @@ fn run_plugin(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Cause {
-    /// A row came less than 1 ms before this cycle: the old engine got it
-    /// together with the cycle, the plug-in before it (or the other way round).
-    SameMillisecond,
+    /// A row came at the tick of the old clock at which this cycle ran, and the
+    /// two sides took row and cycle in a different order.
+    SameTick,
     /// No such row at this cycle, but the quotes still differ from an earlier one.
-    FollowsSameMillisecond,
+    FollowsSameTick,
     /// Stays when both get every row at the same moment.
     Unexplained,
 }
@@ -748,9 +806,9 @@ fn explain(old: &Commands, plugin: &Commands, control: &Commands, swapped: &BTre
         let cause = if get(old) != get(control) {
             Cause::Unexplained
         } else if swapped.contains(&key.cycle) {
-            Cause::SameMillisecond
-        } else if swapped.range(..key.cycle).next().is_some() && out.iter().any(|m| m.cause == Cause::SameMillisecond) {
-            Cause::FollowsSameMillisecond
+            Cause::SameTick
+        } else if swapped.range(..key.cycle).next().is_some() && out.iter().any(|m| m.cause == Cause::SameTick) {
+            Cause::FollowsSameTick
         } else {
             Cause::Unexplained
         };
@@ -811,6 +869,10 @@ struct Summary {
     start: DateTime<Utc>,
     to: DateTime<Utc>,
     rows: usize,
+    /// Resolution of the clock of the old engine.
+    old_clock: &'static str,
+    /// Rows and fills that old engine and plug-in took on different sides of a cycle.
+    swapped_cycles: usize,
     compared: usize,
     old_orders: usize,
     matched_pct: f64,
@@ -834,12 +896,19 @@ struct Summary {
 }
 
 /// All runs over `rows`.
-fn compare(cfg: &AppConfig, instance: &InstanceCfg, real: &[Instrument], (grid, end): (Grid, DateTime<Utc>), rows: &[MdRow]) -> anyhow::Result<(Summary, Vec<Mismatch>)> {
+fn compare(
+    cfg: &AppConfig,
+    instance: &InstanceCfg,
+    real: &[Instrument],
+    span: (Grid, DateTime<Utc>),
+    rows: &[MdRow],
+    stretch: u32,
+) -> anyhow::Result<(Summary, Vec<Mismatch>)> {
+    let (grid, end) = span;
     let exact: Vec<Instrument> =
         real.iter().map(|i| Instrument { tick_size: Decimal::ZERO, lot_size: Decimal::ZERO, ..i.clone() }).collect();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build()?;
-    let old = rt.block_on(run_old(cfg, grid, end, rows));
-    let span = (grid, end);
+    let old = rt.block_on(run_old(cfg, span, rows, stretch));
     let plugin = run_plugin(instance, &exact, span, rows, &old.script, Timing::Own)?;
     let control = run_plugin(instance, &exact, span, rows, &old.script, Timing::Old(&old.deliveries))?;
     let rounded = run_plugin(instance, real, span, rows, &old.script, Timing::Own)?;
@@ -863,6 +932,8 @@ fn compare(cfg: &AppConfig, instance: &InstanceCfg, real: &[Instrument], (grid, 
         start: grid.start,
         to: end,
         rows: rows.len(),
+        old_clock: if stretch == SimClock::MS { "ms" } else { "us" },
+        swapped_cycles: swapped.len(),
         compared,
         old_orders: orders(&old.commands),
         matched_pct: matched * 100.0,
@@ -924,7 +995,7 @@ fn catalog(cfg: &InstanceCfg, symbol: &str) -> anyhow::Result<Vec<Instrument>> {
         .collect()
 }
 
-const OPTIONS: [&str; 9] = ["instance", "config", "from", "to", "warmup-mins", "out", "md-schema", "db-url", "param"];
+const OPTIONS: [&str; 10] = ["instance", "config", "from", "to", "warmup-mins", "out", "md-schema", "db-url", "param", "old-clock"];
 
 fn parse(raw: impl Iterator<Item = String>) -> anyhow::Result<BTreeMap<String, String>> {
     let mut raw = raw;
@@ -990,6 +1061,11 @@ fn main() -> anyhow::Result<ExitCode> {
     ensure!(from < to, "--to must be after --from");
     let grid = Grid { start: from - Duration::minutes(warmup.into()), cycle_ms: i64::try_from(cfg.quoting.cycle_interval_ms)? };
     let real = catalog(&instance, &cfg.trading.symbol)?;
+    let stretch = match get("old-clock") {
+        None | Some("us") => SimClock::US,
+        Some("ms") => SimClock::MS,
+        Some(other) => bail!("--old-clock must be us or ms, not {other:?}"),
+    };
     let url = match get("db-url") {
         Some(url) => url.to_owned(),
         None => std::env::var("DATABASE_URL").map_err(|_| anyhow!("--db-url or DATABASE_URL is required"))?,
@@ -997,7 +1073,7 @@ fn main() -> anyhow::Result<ExitCode> {
     let schema = get("md-schema").unwrap_or("golden");
     let rows = tokio::runtime::Runtime::new()?.block_on(load(&url, schema, &cfg.trading.symbol, &instance.instruments, (grid.start, to)))?;
 
-    let (summary, mismatches) = compare(&cfg, &instance, &real, (grid, to), &rows)?;
+    let (summary, mismatches) = compare(&cfg, &instance, &real, (grid, to), &rows, stretch)?;
     let out = PathBuf::from(need("out")?);
     write_out(&out, &summary, &mismatch_csv(grid, &mismatches))?;
     println!("{}", serde_json::to_string_pretty(&summary)?);
@@ -1085,10 +1161,14 @@ mod tests {
         rows
     }
 
-    fn compared(param: Option<&str>, secs: i64, offset_us: i64) -> (Summary, Vec<Mismatch>) {
+    fn on_rows(param: Option<&str>, secs: i64, rows: &[MdRow], stretch: u32) -> (Summary, Vec<Mismatch>) {
         let (cfg, inst) = (app_config(), eth(param));
         let real = catalog(&inst, "ETH/USDT").unwrap();
-        compare(&cfg, &inst, &real, (grid(), t0() + Duration::seconds(secs)), &market(secs, offset_us)).unwrap()
+        compare(&cfg, &inst, &real, (grid(), t0() + Duration::seconds(secs)), rows, stretch).unwrap()
+    }
+
+    fn compared(param: Option<&str>, secs: i64, offset_us: i64) -> (Summary, Vec<Mismatch>) {
+        on_rows(param, secs, &market(secs, offset_us), SimClock::US)
     }
 
     /// Rows 10 ms after the grid never meet a cycle: the decisions must be equal.
@@ -1118,10 +1198,35 @@ mod tests {
     /// engine gets it at the millisecond of the cycle.
     #[test]
     fn should_prove_the_one_millisecond_rows_by_the_control_run() {
-        let (s, mismatches) = compared(None, 900, -500 + 250_000);
+        let (s, mismatches) = on_rows(None, 900, &market(900, 249_500), SimClock::MS);
         assert!((s.control_matched_pct - 100.0).abs() < 1e-9, "{s:#?}");
-        assert!(s.mismatches.get(&Cause::SameMillisecond).is_some_and(|n| *n > 0), "nothing to prove: {s:#?}");
+        assert!(s.mismatches.get(&Cause::SameTick).is_some_and(|n| *n > 0), "nothing to prove: {s:#?}");
         assert!(mismatches.iter().all(|m| m.cause != Cause::Unexplained), "{s:#?}");
+    }
+
+    /// The same rows on the fine clock: both sides get them before the cycle.
+    #[test]
+    fn should_not_differ_on_the_microsecond_clock_when_rows_come_just_before_a_cycle() {
+        for offset_us in [249_500, 249_999, 1] {
+            let (s, mismatches) = compared(None, 900, offset_us);
+            assert!(mismatches.is_empty() && s.swapped_cycles == 0 && s.pass, "{offset_us}: {s:#?}");
+        }
+    }
+
+    /// The cap of the net position is checked by different code on the two sides.
+    /// The real one is never reached on the golden windows, so it is lowered here.
+    #[test]
+    fn should_agree_on_the_orders_refused_by_the_position_cap() {
+        let (mut cfg, mut inst) = (app_config(), eth(None));
+        cfg.risk.max_position_pct = dec!(0.05); // of 10 000 USD
+        inst.limits.max_position_usd = dec!(500);
+        let real = catalog(&inst, "ETH/USDT").unwrap();
+        let span = (grid(), t0() + Duration::seconds(900));
+        let (s, mismatches) = compare(&cfg, &inst, &real, span, &market(900, 10_000), SimClock::US).unwrap();
+        assert!(mismatches.is_empty() && s.pass, "{s:#?}\n{:#?}", &mismatches[..mismatches.len().min(5)]);
+        let (old, plugin) = (s.old_refused.get("max_position_pct"), s.plugin_held_back.get("net position cap"));
+        assert!(old.is_some_and(|n| *n > 50) && old == plugin, "{s:#?}");
+        assert_eq!((s.old_refused.len(), s.plugin_held_back.len()), (1, 1), "{s:#?}");
     }
 
     #[test]
@@ -1138,8 +1243,8 @@ mod tests {
             causes,
             [
                 (1, Cause::Unexplained), // repaired, but nothing happened before it
-                (2, Cause::SameMillisecond),
-                (3, Cause::FollowsSameMillisecond),
+                (2, Cause::SameTick),
+                (3, Cause::FollowsSameTick),
                 (4, Cause::Unexplained), // the control run differs too
                 (5, Cause::Unexplained),
             ]

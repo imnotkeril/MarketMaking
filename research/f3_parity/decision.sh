@@ -2,7 +2,7 @@
 # L2 decision parity (F3-16): old engine and `mm` plug-in on the same golden rows with the same scripted fills.
 #   decision.sh [P]               build mm_parity, run all windows x pairs, print the table (exit 0 only if every run passes)
 #   decision.sh build             build only (volume mm-t, own binary name)
-#   decision.sh run [P]           the runs without the build
+#   decision.sh run [P] [ARGS]    the runs without the build; ARGS go to mm_parity, e.g. --old-clock ms
 #   decision.sh one LABEL PAIR [ARGS]   one run, e.g. the negative control: one d23a eth --param 'requote_threshold_bps="1.5"'
 #   decision.sh table             the table of the last run again
 # A run passes with >= 99.9 % identical commands and no unexplained mismatch (exit code of mm_parity, see its module docs).
@@ -53,19 +53,24 @@ jobs_of() {
   done
 }
 
-run_all() { # <P>; failed runs show in the table
+run_all() { # <P> [args]; failed runs show in the table
+  local p="$1"
+  shift
   rm -rf "$out"
   export -f run_one
   export root repo vol bin rel
-  jobs_of | xargs -P "$1" -d '\n' -n1 bash -c 'read -r pair label _ <<<"$1"; run_one "$1" "$rel/${pair}_$label" || true' _
+  jobs_of | xargs -P "$p" -d '\n' -n1 bash -c '
+    job="${*: -1}"
+    read -r pair label _ <<<"$job"
+    run_one "$job" "$rel/${pair}_$label" "${@:1:$#-1}" || true' _ "$@"
 }
 
 table() { # exit 0 only if every run of windows.txt is there and passed
   jobs_of | python -I -c '
 import json, pathlib, sys
 out, ok = pathlib.Path(sys.argv[1]), True
-cols = "run compared orders fills match% control% same_ms follows unexpl foreign refused old/plugin stale exit".split()
-widths = [9, 9, 8, 7, 9, 9, 8, 8, 7, 8, 8, 10, 6, 5]
+cols = "run compared orders fills match% control% same_tick follows unexpl foreign refused old/plugin stale exit".split()
+widths = [9, 9, 8, 7, 9, 9, 9, 8, 7, 8, 8, 10, 6, 5]
 line = lambda cells: print(" ".join(str(c).rjust(w) for c, w in zip(cells, widths)))
 line(cols)
 compared = bad = 0
@@ -84,7 +89,7 @@ for job in sys.stdin.read().split("\n"):
     compared += s["compared"]
     bad += sum(m.values())
     line([d.name, s["compared"], s["old_orders"], s["fills"], "%.4f" % s["matched_pct"], "%.4f" % s["control_matched_pct"],
-          m.get("same_millisecond", 0), m.get("follows_same_millisecond", 0), m.get("unexplained", 0), s["foreign_fills"],
+          m.get("same_tick", 0), m.get("follows_same_tick", 0), m.get("unexplained", 0), s["foreign_fills"],
           sum(s["old_refused"].values()), sum(s["plugin_held_back"].values()), s["stale_events"], code])
 if compared:
     print(f"all: {bad} of {compared} commands differ, {100 - 100 * bad / compared:.4f} % identical")
@@ -97,7 +102,8 @@ mode="${1:-}"
 case "$mode" in
   build) build ;;
   run)
-    run_all "${2:-2}"
+    shift
+    run_all "${1:-2}" "${@:2}"
     table
     ;;
   one)
