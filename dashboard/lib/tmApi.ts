@@ -13,6 +13,7 @@ import { useEffect } from "react";
 import { decode } from "@msgpack/msgpack";
 import { create } from "zustand";
 import { useAuthStore } from "@/stores/authStore";
+import { HistoryPacer, type HistoryState } from "@/lib/history";
 import { DEFAULT_HOTKEYS, sanitizeHotkeys, type HotkeyMap, type Layout } from "@/lib/workspace";
 import type {
   TmAccount,
@@ -58,6 +59,10 @@ export const DEFAULT_PRESETS = [100, 500, 1000, 5000, 10000];
 const DENS_KEY = "mm_tm_dens_";
 const ICEBERG_KEEP_MS = 120_000;
 const VAP_MINUTES = 360;
+/** How often it is checked whether the rest of a partial profile is due. */
+const VAP_CHECK_MS = 5_000;
+/** Older prints that count as news: half a page of the venue's history. */
+const VAP_NEWS = 500;
 
 /** Ladder density thresholds + iceberg filter (F2-07), per symbol in localStorage. */
 export interface DensCfg {
@@ -85,6 +90,8 @@ function readDens(symbol: string): DensCfg {
 
 /** Session volume at price by ladder row index (`floor(price / step)`): buy / sell volume. */
 export interface Vap {
+  /** Whether older trades of the window are still missing (S-04c). */
+  history: HistoryState;
   symbol: string;
   step: number;
   levels: Map<number, { b: number; s: number }>;
@@ -652,15 +659,42 @@ export function useTmFeed(): void {
   useEffect(() => {
     if (!jwt) return;
     let alive = true;
-    useTmStore.setState({ vap: null });
-    void call<TmProfile>("GET", `/api/tm/profile?symbol=${symbol}&step=${stepMult}&minutes=${VAP_MINUTES}`).then((r) => {
-      if (!alive || !r.data) return;
-      const levels = new Map<number, { b: number; s: number }>();
-      r.data.levels.forEach((l) => levels.set(Math.floor(l.p / r.data!.step + 1e-9), { b: l.a, s: l.b }));
-      useTmStore.setState({ vap: { symbol, step: r.data.step, levels } });
+    let busy = false;
+    const pacer = new HistoryPacer();
+    // A profile does not tell how far back it reaches: more prints than the live ones since the start are older trades.
+    let live = 0;
+    let seen = 0;
+    const offTrades = onTrades((s, trades) => {
+      if (s === symbol) live += trades.filter((t) => !t.liq).length;
     });
+    useTmStore.setState({ vap: null });
+    const load = async () => {
+      busy = true;
+      const r = await call<TmProfile>("GET", `/api/tm/profile?symbol=${symbol}&step=${stepMult}&minutes=${VAP_MINUTES}`);
+      busy = false;
+      if (!alive) return;
+      const d = r.status === 200 ? r.data : null;
+      const older = d ? d.prints - live : 0;
+      // the two counts are cut at slightly different moments
+      if (older >= seen + VAP_NEWS) seen = older;
+      pacer.answer(d?.source ?? null, seen, Date.now());
+      if (!d) {
+        const vap = useTmStore.getState().vap;
+        if (vap) useTmStore.setState({ vap: { ...vap, history: pacer.state } });
+        return;
+      }
+      const levels = new Map<number, { b: number; s: number }>();
+      d.levels.forEach((l) => levels.set(Math.floor(l.p / d.step + 1e-9), { b: l.a, s: l.b }));
+      useTmStore.setState({ vap: { symbol, step: d.step, levels, history: pacer.state } });
+    };
+    void load();
+    const t = window.setInterval(() => {
+      if (!busy && pacer.due(Date.now(), document.hidden)) void load();
+    }, VAP_CHECK_MS);
     return () => {
       alive = false;
+      offTrades();
+      window.clearInterval(t);
     };
   }, [jwt, symbol, stepMult]);
 
