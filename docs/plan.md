@@ -53,7 +53,7 @@ drop remembered order ids that are not open in `on_start` (else silent for good 
 holds a position stays blocked with it after a restart: decide and document the way out; (d) `pairs` / `grid` must not put an older price history
 over the warmed-up one. check: a failing restart test first for each.
 
-Left by OPS-01 (2026-12-14), small: **OPS-02** · BE + FE · (a) `bin/terminal.rs` has the same give-up code and would run without persistence;
+Left by OPS-01 (2026-12-14), small: **OPS-02** (DONE 2026-12-14, a900811) · BE + FE · (a) `bin/terminal.rs` has the same give-up code and would run without persistence;
 (b) `TopBar.tsx` ignores a non-200 health answer, so a paused bot can show RUNNING; (c) `main.rs`: a failed load of the fills after connecting
 starts the bot from zero position. After S-04c. check: a failing test first for (a) and (c), the page against a mock API for (b).
 
