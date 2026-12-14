@@ -301,4 +301,7 @@ On a rate-limit cut or new session: run `/dev-team` (router finance/trading-live
 - [~] F3-12 (2026-12-14): stats shared by live and replay, exact P&L split, markouts 5/30 s, retail fee result, st_equity + st_markouts, equity.csv + markouts.csv; worker: 1226 ok, clippy clean, strategy_restore 19/19, 18 mutations (06e3c3f); merged into integration/f3, full check running; ticked when it reaches develop. Problem found: old live captures replay to another digest, first point of F3-32.
 - [x] integration/f3 151dd3c (with F3-12) full check 2026-12-14: 1267 passed, 0 failed, clippy clean.
 - [~] GO sent: F3-32 (first the digest question) + F3-33 in local_b1c38284-2ff1-4a0d-9d71-c6627b15e2db (mm-w1), F3-17 in local_5da732bb-22ea-4f92-a8ba-94155f7b481c (mm-t2).
+- [x] PR #11 merged into main 2026-12-14 08:58Z (2cf1c0d) on the owner's word ("do everything, merge").
+- [x] integration/f3 (1267 tests ok) merged into develop 2026-12-14: F3-09, 10, 11, 12, 15, 16, 18, 19, 20 ticked. Rollout follows on the same word: strategy-host with all 7 instances, then screener, arb-bot, pm-bot, watchdog. Rollback of strategy-host to `:f3-v01` also needs the new files out of config/strategies (the old build refuses them).
+- [~] OPS-02 running: local_48fbb536-18f4-4262-83cc-a3777b28468a (mm-t).
 - [ ] Next: QUEUE steps 5-7 and 12 in parallel (F3-V01, F3-09, F3-15, F3-18..20); in the background the S3-B04 finalists with the japan profile, LAT-03, S3-R close-out. LAT-02 check not before 2026-12-15 21:37Z (power loss 2026-12-12).
