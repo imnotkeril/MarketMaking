@@ -68,6 +68,8 @@ A larger gross exposure than today is the owner's decision.
 
 **F3-33 (f) (2026-12-14):** the live mm sees stale books about 45 times as often as the old bots (4629 against 99 warnings an hour, same threshold): find the cause by measuring, fix it, say whether replay is affected. Before F3-V03.
 
+**OPS-03 (2026-12-14):** `tm_events` + `tm_orders` grew by about 236 MB in the first 4 h of strategy-host (about 1 million orders a day from mm-eth + mm-btc) and have no retention. Propose compression / retention; anything that deletes rows needs the owner's yes. Before F3-V04.
+
 **Speed is never dropped (owner, 2026-12-12).** A test that shows no gain only covers the conditions it tested. LAT-05 therefore
 reports where speed pays and where it does not, and is run again when strategy, fees, venue or order size change. It decides the
 order of work, not whether the work exists. Money steps (server, keys) still need the owner's yes each time.
