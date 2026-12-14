@@ -174,7 +174,7 @@ impl Commands {
 /// meets it at the same place.
 fn refused_by_venue(cycle: i64, venue: Venue, side: Side) -> bool {
     let n = cycle.unsigned_abs() * 6 + (venue_index(venue) * 2 + side_index(side)) as u64;
-    (n.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) % REFUSE_ONE_IN == 0
+    (n.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32).is_multiple_of(REFUSE_ONE_IN)
 }
 
 /// One fill of the script.
@@ -1103,9 +1103,12 @@ mod tests {
         assert!(s.old_idle_cancels >= 3, "the stale venue is cancelled again every cycle");
     }
 
+    /// Books are 240 ms old at a cycle and 740 ms in the hole: only a stale limit
+    /// outside that range changes a decision here. Quotes follow the market long
+    /// before 20 s, so the quote life has to be short too.
     #[test]
     fn should_fail_when_the_plugin_decides_differently() {
-        for param in ["requote_threshold_bps=\"1.5\"", "max_skew_bps=\"24\"", "stale_threshold_ms=400", "max_quote_life_ms=20000"] {
+        for param in ["requote_threshold_bps=\"1.5\"", "max_skew_bps=\"24\"", "stale_threshold_ms=200", "max_quote_life_ms=500"] {
             let (s, _) = compared(Some(param), 900, 10_000);
             assert!(!s.pass && s.mismatches[&Cause::Unexplained] > 0, "{param}: {s:#?}");
         }
@@ -1117,6 +1120,7 @@ mod tests {
     fn should_prove_the_one_millisecond_rows_by_the_control_run() {
         let (s, mismatches) = compared(None, 900, -500 + 250_000);
         assert!((s.control_matched_pct - 100.0).abs() < 1e-9, "{s:#?}");
+        assert!(s.mismatches.get(&Cause::SameMillisecond).is_some_and(|n| *n > 0), "nothing to prove: {s:#?}");
         assert!(mismatches.iter().all(|m| m.cause != Cause::Unexplained), "{s:#?}");
     }
 
