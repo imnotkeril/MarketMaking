@@ -36,6 +36,7 @@ use super::kill::Desk;
 use super::params::FieldError;
 use super::replay::{StaleWatch, TICK_MS};
 use super::source_pf::{PfSource, Timed};
+use super::stats::Totals;
 use super::store::{self, EventRow, Snapshot};
 use super::strategy::{Strategy, StrategyMeta};
 use crate::platform::account::{Account, RiskDay};
@@ -63,11 +64,14 @@ pub struct Saved {
     /// its entry price until the first quote, and that false profit or loss could
     /// trip a limit.
     pub marks: BTreeMap<String, Decimal>,
+    /// `None` in the snapshots of builds without stats.
+    #[serde(default)]
+    pub stats: Option<Totals>,
 }
 
 impl Saved {
     #[must_use]
-    pub fn new(cfg: &InstanceCfg, version: u32, state: Option<Value>, account: &Account) -> Self {
+    pub fn new(cfg: &InstanceCfg, version: u32, state: Option<Value>, account: &Account, stats: &Totals) -> Self {
         let mark = |id: &InstrumentId| Some((id.to_string(), account.exec().reference_price(id)?));
         Self {
             strategy: cfg.strategy.clone(),
@@ -78,6 +82,7 @@ impl Saved {
             peak_equity: account.peak_equity(),
             drawdown_kill: account.drawdown_kill().is_some(),
             marks: cfg.instruments.iter().filter_map(mark).collect(),
+            stats: Some(stats.clone()),
         }
     }
 }
@@ -96,6 +101,8 @@ pub struct StartState {
     pub equity: Option<Decimal>,
     pub peak_equity: Option<Decimal>,
     pub state: Option<Value>,
+    #[serde(default)]
+    pub stats: Option<Totals>,
 }
 
 impl StartState {
@@ -253,6 +260,7 @@ impl Found {
             // `Account::set_killed` does.
             peak_equity: saved.as_ref().and_then(|s| if s.drawdown_kill { equity } else { Some(s.peak_equity + paid_in) }),
             marks: saved.as_ref().map(|s| s.marks.clone()).unwrap_or_default(),
+            stats: saved.as_ref().and_then(|s| s.stats.clone()),
             state: saved.and_then(|s| s.state),
         };
         Ok((state, closed))
@@ -280,6 +288,8 @@ async fn close(pool: &PgPool, account: &str, closed: Closed, now: DateTime<Utc>)
 pub struct Start {
     pub core: InstanceCore,
     pub generation: u64,
+    /// What the stats go on from.
+    pub stats: Option<Totals>,
 }
 
 /// Turns a fresh account and a (warmed up) strategy into the core of a new
@@ -343,7 +353,7 @@ pub async fn begin(
     }
     close(pool, &store::account_id(&cfg.id), closed, now).await?;
     Ok(InstanceCore::new(cfg, account, strategy, generation, now)
-        .map(|core| Start { core, generation })
+        .map(|core| Start { core, generation, stats: state.stats })
         .map_err(|e: FieldError| e.to_string()))
 }
 
@@ -539,7 +549,19 @@ mod tests {
             peak_equity: dec!(10500),
             drawdown_kill: false,
             marks: BTreeMap::new(),
+            stats: None,
         }
+    }
+
+    #[test]
+    fn should_hand_over_the_stats_and_take_a_snapshot_without_them() {
+        let stats = Totals { fills: 3, spread: dec!(1.25), ..Totals::default() };
+        let start = |data: Value| plan(Found { snapshot: Some(Snapshot { generation: 1, ts: t(0), data }), ..Found::default() }, 0).unwrap().0;
+        assert_eq!(start(json!(Saved { stats: Some(stats.clone()), ..saved() })).stats, Some(stats));
+        let mut old = json!(saved());
+        old.as_object_mut().unwrap().remove("stats").expect("the field of this build");
+        let state = start(old);
+        assert_eq!((state.stats, state.peak_equity), (None, Some(dec!(10500))), "the rest of it still counts");
     }
 
     fn snapshot(saved: &Saved, at: i64) -> Snapshot {
