@@ -47,6 +47,12 @@ Do: `bot`, `platform`, `screener`, `arb_bot`, `pm_bot` keep retrying the databas
 unhealthy while storage is missing, an alert when the newest row is older than 5 min. A kill store that is unreachable at start still
 means halted. check: start each binary with the database down, bring it up 60 s later: rows arrive without a restart.
 
+Found by F3-11 (2026-12-14), one task **F3-33** · BE · opus · tier A, before F3-V02, can run with F3-32 in one session: (a) `mm` and `cvd_div`
+drop remembered order ids that are not open in `on_start` (else silent for good after a crash, as `probe` was), the doc of `Strategy::restore` says so;
+(b) start state in `capture::Header`, so a capture of a restored run replays to the same digest (`v01_check.sh`); (c) an instance killed while it
+holds a position stays blocked with it after a restart: decide and document the way out; (d) `pairs` / `grid` must not put an older price history
+over the warmed-up one. check: a failing restart test first for each.
+
 **Speed is never dropped (owner, 2026-12-12).** A test that shows no gain only covers the conditions it tested. LAT-05 therefore
 reports where speed pays and where it does not, and is run again when strategy, fees, venue or order size change. It decides the
 order of work, not whether the work exists. Money steps (server, keys) still need the owner's yes each time.
