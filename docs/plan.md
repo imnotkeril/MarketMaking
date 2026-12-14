@@ -32,6 +32,11 @@ Found by F3-09 / F3-10 (2026-12-13), one task **F3-32** · BE · opus · tier A,
 order in flight or resting can still fill in paper after a halt; (c) a step of the host wall clock can stop the instance clock for that long,
 so no cancel or closing order lands meanwhile, which also delays the kill switch. check: one failing test first for each; `replay_determinism` green.
 
+Found by S-04 (2026-12-14), one task **S-04b** · BE · opus · tier A, before step 11 · owns `platform/terminal/{backfill,flow}.rs`:
+the aggTrades history walk of an unrecorded symbol costs up to 1200 of the venue's 2400 REST weight a minute (read in the code, not
+measured), with no shared budget and no back-off. Do: one REST budget for the terminal, back-off on 429 / 418, reuse of a recent walk.
+check: tests with a mock venue: two symbols at once stay inside the budget, 429 stops the walk until Retry-After.
+
 **Speed is never dropped (owner, 2026-12-12).** A test that shows no gain only covers the conditions it tested. LAT-05 therefore
 reports where speed pays and where it does not, and is run again when strategy, fees, venue or order size change. It decides the
 order of work, not whether the work exists. Money steps (server, keys) still need the owner's yes each time.
