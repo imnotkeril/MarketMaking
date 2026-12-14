@@ -66,6 +66,8 @@ venue at `max_position_usd` (5,000), the old bot caps only the net position over
 refusals; the runs without a refusal agree within 0.21 %. Decide from the F3-17 report: a separate net cap of the instance, or the difference stays and is documented.
 A larger gross exposure than today is the owner's decision.
 
+**F3-33 (f) (2026-12-14):** the live mm sees stale books about 45 times as often as the old bots (4629 against 99 warnings an hour, same threshold): find the cause by measuring, fix it, say whether replay is affected. Before F3-V03.
+
 **Speed is never dropped (owner, 2026-12-12).** A test that shows no gain only covers the conditions it tested. LAT-05 therefore
 reports where speed pays and where it does not, and is run again when strategy, fees, venue or order size change. It decides the
 order of work, not whether the work exists. Money steps (server, keys) still need the owner's yes each time.
