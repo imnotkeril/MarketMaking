@@ -78,6 +78,8 @@ F3-33 (g), with (c): a single Coinbase print with an old venue time (15 to 43 mi
 
 **F3-34 DONE (2026-12-14):** merged; parameter `venue_room` of `mm`, default on; orders BTC -3.1 %, ETH -3.2 % against the limit of 5 %, refusals 0.
 
+**F3-22 DONE (2026-12-14):** merged. Moved to the F3-33 (c) session, same files: the side `mm` leaves out for lack of room becomes visible as `no_room` in its snapshot (F3-22-handover-2.md, point 2). `start` acts at the next start of the host; a start inside the running process is not planned yet.
+
 **Speed is never dropped (owner, 2026-12-12).** A test that shows no gain only covers the conditions it tested. LAT-05 therefore
 reports where speed pays and where it does not, and is run again when strategy, fees, venue or order size change. It decides the
 order of work, not whether the work exists. Money steps (server, keys) still need the owner's yes each time.
@@ -1314,7 +1316,7 @@ test "same fixture twice = same digest" and test "truncating the future does not
   sums to equity change; 5 fills per plugin have a print or book level at their price)
 
 ### Slice E - API and Strategies page
-- [ ] F3-22 · BE · API of `strategy_host`: `GET /api/st/{strategies,instances}`, `/api/st/instances/{id}/{equity,fills,orders,events}`, WS
+- [x] F3-22 (2026-12-14) · BE · API of `strategy_host`: `GET /api/st/{strategies,instances}`, `/api/st/instances/{id}/{equity,fills,orders,events}`, WS
   `st_state` 1 Hz; `POST /api/st/instances/{id}/{start,stop,kill,clear_kill}`, `/api/st/{kill_all,clear_kill_all}`, lifecycle change
   (candidate | paper | retired, no live value). Reads need the JWT; kill and stop need only the JWT (safe direction); start,
   clear and lifecycle need the PIN with the process-wide wrong-PIN limit. Params are read-only (change = file + restart). `St*`
