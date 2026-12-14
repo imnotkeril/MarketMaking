@@ -284,3 +284,23 @@ Tunables (`.env`, optional): `MM_WATCHDOG_THRESHOLD_S` (180), `MM_WATCHDOG_INTER
 Notifier hook (Telegram later, F-01): set `MM_WATCHDOG_NOTIFY_CMD` to a script mounted into the `watchdog` service. It is called as `<cmd> <SEVERITY> <name> <message>` before the DB write; the default is log-only. Put the bot token in `.env` and read it inside that script; the watchdog itself never handles tokens.
 
 Limits: outage state is in memory (`/tmp`), so restarting the watchdog during an outage restarts the 3-minute count and may alert once more. If the DB itself is down, the notifier runs at once and the `CRITICAL` row is written when the DB is back. A dead host also kills the watchdog; an off-host heartbeat (healthchecks-style URL) is the remaining part of O-07 and needs the owner's choice of service.
+
+## 15. Strategy host (port 8087)
+
+Paper strategy instances. Limits over all of them are in `config/strategies.yaml`, one instance per file in `config/strategies/`.
+
+| Action | Command | Effect |
+|---|---|---|
+| State of the instances | `GET /api/st/instances` on port 8087 with the login token | State, reason of a lock or block, position, equity |
+| Logs | `docker compose logs --tail 100 strategy-host` | |
+| Apply a config change | `docker compose restart strategy-host` | The config folder is mounted, no rebuild needed. Positions and state are restored |
+| Rebuild after a code change | `docker compose up -d --build --no-deps strategy-host` | |
+| Kill all instances | `echo reason > config/KILL` in the repository root | All instances are killed within a second; the first line is the reason |
+
+**After a kill.** `on_kill` of the instance decides: `flatten` (default) closes the position at market, `hold` keeps it. The kill is stored and survives restarts. Removing `config/KILL` does not clear it, and there is no command to clear a kill of this host yet; it comes with the control API (F3-22).
+
+**Daily loss lock.** The loss limit over all instances ends by itself at the next UTC midnight.
+
+**An instance is blocked at the start.** The other instances run. The reason is in the API state and in the log. If the stored position does not equal the stored fills, the instance is killed and nothing is repaired: find the cause first.
+
+**Not watched yet.** The `watchdog` service does not check `strategy-host` or `terminal`. Docker shows their health in `docker compose ps`.
