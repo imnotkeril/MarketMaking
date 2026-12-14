@@ -111,7 +111,7 @@ mod tests {
 
         let v = MockVenue::start(10, 1).await;
         let http = reqwest::Client::new();
-        let b = RestBudget::new(60);
+        let b = RestBudget::isolated(60);
         for _ in 0..6 {
             assert_eq!(fetch(&http, &v.base, &b, "BTCUSDT", "1m", 1500).await.expect("candles").len(), 1);
         }
