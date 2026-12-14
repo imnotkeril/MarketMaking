@@ -51,7 +51,9 @@ thread_local! {
     static SHIFT: Cell<i64> = const { Cell::new(0) };
 }
 
-/// 2027-01-15T08:00Z plus the time since [`Lab::new`] plus every [`pass`].
+/// 08:00Z three days ago plus the time since [`Lab::new`] plus every [`pass`].
+/// In the past: rows of the future would hide those of other tests that read the
+/// newest ones.
 fn wall() -> DateTime<Utc> {
     let start = START.with(Cell::get).expect("a Lab first");
     t(SHIFT.with(Cell::get) + i64::try_from(start.elapsed().as_millis()).unwrap())
@@ -313,7 +315,7 @@ struct Lab {
 impl Lab {
     async fn new(name: &str) -> Self {
         START.with(|s| s.set(Some(Instant::now())));
-        SHIFT.with(|s| s.set(0));
+        SHIFT.with(|s| s.set((Utc::now().date_naive() - t(0).date_naive()).num_days() * 24 * HOUR - 3 * 24 * HOUR));
         let url = std::env::var("ST_TEST_DATABASE_URL").expect("ST_TEST_DATABASE_URL");
         let pool = PgPool::connect(&url).await.unwrap();
         // An instrument of its own: the recorded history is shared by all tests.
@@ -431,7 +433,7 @@ impl Lab {
     }
 
     async fn fills(&self) -> usize {
-        tm::fills(&self.pool, &store::account_id(&self.cfg.id), t(0), 1_000).await.unwrap().len()
+        tm::fills(&self.pool, &store::account_id(&self.cfg.id), DateTime::UNIX_EPOCH, 1_000).await.unwrap().len()
     }
 
     async fn stored(&self) -> tm::Restored {
