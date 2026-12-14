@@ -1,6 +1,7 @@
 #!/bin/sh
 # Test of scripts/watchdog.sh without a network or a database: `wget` and `psql`
-# are stubs on PATH. Run: sh scripts/tests/watchdog_test.sh
+# are stubs on PATH. The SQL rules of strategy-host and terminal are tested by
+# watchdog_sql_test.sh. Run: sh scripts/tests/watchdog_test.sh
 # - wget succeeds unless "$T/down.<port>" exists (service dead or HTTP 503);
 # - psql fails while "$T/db_down" exists, answers `f` to a row check whose table
 #   is listed in "$T/stale", and appends every INSERT to "$T/alerts".
@@ -48,7 +49,7 @@ expect 0 . alerts "all healthy"
 expect 0 . notes "all healthy"
 
 # Every recording service is watched, one alert per outage, shown under both bots.
-for p in 8082 8083 8084 8085; do
+for p in 8082 8083 8084 8085 8086 8087; do
   reset; : > "$T/down.$p"; poll; poll
   expect 2 CRITICAL alerts "port $p down"
   expect 1 "CRITICAL" notes "port $p down"
@@ -60,7 +61,7 @@ expect 1 "CRITICAL.*'ETH/USDT')" alerts "bot down, own symbol"
 expect 1 "CRITICAL.*'BTC/USDT')" alerts "bot down, mirrored"
 
 # No new rows although every health answer is 200.
-for t in md_book pnl_snapshots pf_book scr_samples arb_route_minute pm_pnl; do
+for t in md_book pnl_snapshots pf_book scr_samples arb_route_minute pm_pnl tm_positions st_snapshots; do
   reset; echo "$t" > "$T/stale"; poll; poll
   case "$t" in md_book | pnl_snapshots) n=2 ;; *) n=1 ;; esac
   expect "$n" CRITICAL notes "$t stale"
@@ -72,6 +73,10 @@ done
 # A short gap (service restart) is not an alert yet.
 reset; echo pf_book > "$T/stale"; poll WATCHDOG_STALE_DELAY_S=60
 expect 0 . alerts "stale for less than the delay"
+for t in tm_positions st_snapshots; do
+  reset; echo "$t" > "$T/stale"; poll WATCHDOG_THRESHOLD_S=180
+  expect 0 . alerts "$t stale for less than the threshold"
+done
 
 # Database down: the notifier runs at once, the rows follow when it is back.
 reset; : > "$T/db_down"; poll; poll
