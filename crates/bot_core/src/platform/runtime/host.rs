@@ -345,6 +345,49 @@ fn log_step(step: Duration) {
     }
 }
 
+// ---------------------------------------------------------------- late data
+
+/// Late data of one instrument is one episode until it was in time for so long.
+const LATE_EPISODE: Duration = Duration::minutes(1);
+
+/// Finds market data that comes too late to trade on. A connection that does
+/// not keep up delivers everything, at the usual rate and ever later: judged by
+/// its arrival a book is fresh, and shows the market of half a minute ago.
+#[derive(Debug, Default)]
+struct Late {
+    /// Last late print per instrument. The spot feeds stamp a book with its
+    /// arrival; what they know of the delay is the venue time of the prints on
+    /// the same socket.
+    prints: BTreeMap<InstrumentId, (DateTime<Utc>, Duration)>,
+    last: BTreeMap<InstrumentId, DateTime<Utc>>,
+}
+
+impl Late {
+    /// How far `event`, received at venue time `now`, is behind, if by more than
+    /// `limit`; with `true` for the first one of an episode. A late print stands
+    /// for `limit` or until the next one in time.
+    fn check(&mut self, event: &MdEvent, now: DateTime<Utc>, limit: Duration) -> Option<(Duration, bool)> {
+        let id = &event.instrument;
+        let own = Some(now - event.ts_exchange).filter(|behind| *behind > limit);
+        let behind = match event.payload {
+            MdPayload::Trade(_) => {
+                if let Some(behind) = own {
+                    self.prints.insert(id.clone(), (now, behind));
+                } else {
+                    self.prints.remove(id);
+                }
+                own
+            }
+            MdPayload::Book(_) | MdPayload::Bbo(_) => {
+                own.or_else(|| self.prints.get(id).filter(|(at, _)| now - *at <= limit).map(|(_, behind)| *behind))
+            }
+            _ => None,
+        }?;
+        let first = self.last.insert(id.clone(), now).is_none_or(|last| now - last > LATE_EPISODE);
+        Some((behind, first))
+    }
+}
+
 // ---------------------------------------------------------------- feed
 
 /// One host input, stamped once for all instances.
@@ -661,6 +704,7 @@ pub struct Runner {
     clock: HostClock,
     stale_after: Duration,
     watch: StaleWatch,
+    late: Late,
     capture: CaptureState,
     backlog: VecDeque<Pending>,
     /// Monotonic time of the last failed write of an outage.
@@ -739,6 +783,7 @@ pub fn launch(spec: Spec) -> (Runner, Handle) {
         clock,
         stale_after,
         watch: StaleWatch::new(stale_after),
+        late: Late::default(),
         capture: capture.map_or(CaptureState::Off, CaptureState::On),
         backlog: VecDeque::new(),
         failed_at: None,
@@ -871,6 +916,9 @@ impl Runner {
         for (instrument, status) in self.status_changes() {
             self.input(msg.at, InputKind::Status { instrument, status }).await;
         }
+        if msg.event.as_ref().is_some_and(|event| self.too_late(event)) {
+            return;
+        }
         let kind = if let Some(event) = msg.event {
             self.watch.observe(&event, msg.mono);
             self.funding.observe(&event);
@@ -881,6 +929,22 @@ impl Runner {
             InputKind::Tick
         };
         self.input(msg.at, kind).await;
+    }
+
+    /// Quotes and prints older than `stale_ms` at their arrival are dropped as if
+    /// they had not come; without any in time the instrument goes stale. The
+    /// time of arrival is the one of the event, not the message's: after a step
+    /// back of the wall clock that one runs ahead for a while ([`Stamps`]).
+    fn too_late(&mut self, event: &MdEvent) -> bool {
+        let received = event.ts_local + self.health.offset(&event.instrument.venue);
+        let Some((behind, first)) = self.late.check(event, received, self.stale_after) else { return false };
+        if first {
+            let behind_ms = behind.num_milliseconds();
+            warn!(instance = %self.cfg.id, instrument = %event.instrument, behind_ms, "market data comes too late and is not used");
+            let detail = json!({ "instrument": event.instrument.to_string(), "behind_ms": behind_ms });
+            self.queue(Write::Event { at: self.core.now(), kind: "late".into(), detail });
+        }
+        true
     }
 
     /// Writes trouble to the event log, one line per episode, and funding that
@@ -1197,6 +1261,7 @@ impl Runner {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::sync::atomic::AtomicU64;
     use std::sync::Mutex;
     use std::time::Duration as StdDuration;
 
@@ -1694,6 +1759,64 @@ pub(super) mod tests {
         tokio::time::sleep(StdDuration::from_millis(5_100)).await;
         rig.feed(tick(5_101)).await;
         assert_eq!(rig.stop().await.0.stale_events, 1);
+    }
+
+    /// `input` as a socket delivers it that is `ms` behind the venue.
+    fn behind(ms: i64, mut input: Input) -> Input {
+        let InputKind::Market(event) = &mut input.kind else { panic!("market data") };
+        event.ts_exchange -= Duration::milliseconds(ms);
+        input
+    }
+
+    /// Counts the books it is shown.
+    fn counts_books() -> (Arc<AtomicU64>, Scripted) {
+        let seen = Arc::new(AtomicU64::new(0));
+        let books = Arc::clone(&seen);
+        (seen, Scripted::new(move |ev, _: &mut Ctx<'_>| {
+            books.fetch_add(u64::from(is_book(ev)), Ordering::SeqCst);
+        }))
+    }
+
+    /// 2026-12-14: for hours the books came 34 s late, at the usual rate.
+    #[tokio::test(start_paused = true)]
+    async fn books_that_come_too_late_are_not_shown_and_count_as_a_hole() {
+        let (seen, strategy) = counts_books();
+        let rig = rig(strategy, 64);
+        rig.feed(quotes(1)).await;
+        for ms in (200..=6_000).step_by(200) {
+            tokio::time::sleep(StdDuration::from_millis(200)).await;
+            rig.feed(behind(34_000, quotes(ms))).await;
+        }
+        assert_eq!(seen.load(Ordering::SeqCst), 1, "only the one in time");
+        tokio::time::sleep(StdDuration::from_millis(200)).await;
+        rig.feed(behind(400, quotes(6_200))).await;
+        assert_eq!(seen.load(Ordering::SeqCst), 2, "back in time");
+        let (status, db) = rig.stop().await;
+        assert_eq!(status.stale_events, 1);
+        let db = db.db();
+        let late: Vec<_> = db.saved.iter().filter_map(|w| if let Write::Event { kind, detail, .. } = w { (kind == "late").then_some(detail) } else { None }).collect();
+        // The clock of the fake venue is 7 ms ahead of ours.
+        assert_eq!(late, [&json!({ "instrument": btc().to_string(), "behind_ms": 34_007 })], "told once");
+    }
+
+    /// The spot feeds know no venue time of a book, but that of the prints on
+    /// the same socket.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_print_makes_the_books_of_its_instrument_late() {
+        let (seen, strategy) = counts_books();
+        let rig = rig(strategy, 64);
+        let print = |ms| testkit::trade(ms, dec!(100), dec!(1), Side::Buy);
+        rig.feed(quotes(1)).await;
+        rig.feed(behind(34_000, print(100))).await;
+        rig.feed(quotes(101)).await;
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        rig.feed(print(200)).await;
+        rig.feed(quotes(201)).await;
+        assert_eq!(seen.load(Ordering::SeqCst), 2, "the socket has caught up");
+        rig.feed(behind(34_000, print(300))).await;
+        rig.feed(quotes(5_301)).await;
+        assert_eq!(seen.load(Ordering::SeqCst), 3, "an old sign of it counts no longer than a quote does");
+        rig.stop().await;
     }
 
     /// Rests an order on the first book, cancels it on the third and sends
