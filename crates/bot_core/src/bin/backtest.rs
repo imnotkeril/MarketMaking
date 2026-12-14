@@ -82,7 +82,7 @@ use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use shared_core::fees::{FeeSchedule, Role};
 use shared_core::market::{
-    BookSnapshot, ExecEvent, ExecKind, Execution, Instrument, MdEvent, MdPayload, OrderKind, OrderRequest, OrderStatus, Tif, TradePrint,
+    BookSnapshot, ExecEvent, ExecKind, Execution, Instrument, MdEvent, MdPayload, OrderKind, OrderRequest, Tif, TradePrint,
 };
 use shared_core::math::markout::HORIZONS_S;
 use shared_core::types::{BotError, Fill, Level, OpenOrder, Orderbook, Regime, RegimeState, RunMode, Side, Trade, Venue};
@@ -575,15 +575,85 @@ impl PlatformVenue {
         BotError::VenueError { venue: self.venue, message: message.into() }
     }
 
-    fn step(&self, _act: impl FnOnce(&mut PaperExecution, DateTime<Utc>) -> Vec<ExecEvent>) {}
-
-    fn on_row(&self, _event: &Event) {}
-
-    fn submit(&self, _side: Side, _size: Decimal, _price: Decimal) -> Result<String, BotError> {
-        Err(self.error("stub"))
+    /// One call of the engine at the simulated time; its events are booked here.
+    fn step(&self, act: impl FnOnce(&mut PaperExecution, DateTime<Utc>) -> Vec<ExecEvent>) {
+        let now = self.clock.now();
+        let events = act(lock(&self.account).exec_mut(), now);
+        for e in events {
+            match e.kind {
+                ExecKind::Ack => {
+                    self.stats.orders.fetch_add(1, Ordering::Relaxed);
+                }
+                ExecKind::Reject { reason } => {
+                    lock(&self.decided).remove(&e.client_id);
+                    lock(&self.rejected).insert(e.client_id, reason);
+                }
+                ExecKind::Cancelled { .. } => {
+                    lock(&self.decided).remove(&e.client_id);
+                }
+                ExecKind::Fill(f) => {
+                    let decided = lock(&self.decided).get(&e.client_id).copied().unwrap_or(now);
+                    if f.remaining.is_zero() {
+                        lock(&self.decided).remove(&e.client_id);
+                    }
+                    let fill = ShadowFill { at: e.ts, decided, venue: self.venue, side: e.side, price: f.price, size: f.qty, fee: f.fee };
+                    lock(&self.fills).push(fill);
+                    let _ = self.fill_tx.send(Fill {
+                        fill_id: Uuid::new_v4().to_string(),
+                        venue: self.venue,
+                        side: e.side,
+                        size: f.qty,
+                        price: f.price,
+                        fee: f.fee,
+                        pnl: None,
+                        order_id: e.client_id,
+                        timestamp: e.ts,
+                        mid_at_quote: None,
+                        mid_at_fill: None,
+                    });
+                }
+                ExecKind::Triggered { .. } => {}
+            }
+        }
     }
 
-    fn cancel_everything(&self) {}
+    fn on_row(&self, event: &Event) {
+        let (ts_exchange, payload) = match event {
+            Event::Book(b) if b.venue == self.venue => {
+                (b.timestamp, MdPayload::Book(BookSnapshot { bids: b.bids.clone(), asks: b.asks.clone(), sequence: None }))
+            }
+            Event::Trade(t) if t.venue == self.venue => {
+                let print = TradePrint { price: t.price, qty: t.size, aggressor: t.side, trade_id: t.trade_id.clone() };
+                (t.timestamp, MdPayload::Trade(print))
+            }
+            _ => return,
+        };
+        let instrument = self.meta.id.clone();
+        self.step(|engine, now| engine.on_market(&MdEvent { instrument, ts_exchange, ts_local: now, payload }));
+    }
+
+    /// Sends an order, rounded to ticks and lots as the plug-in does it.
+    fn submit(&self, side: Side, size: Decimal, price: Decimal) -> Result<String, BotError> {
+        let price = match side {
+            Side::Buy => self.meta.floor_price(price),
+            Side::Sell => self.meta.ceil_price(price),
+        };
+        let qty = self.meta.floor_qty(size);
+        if qty <= Decimal::ZERO {
+            return Err(self.error("below one lot"));
+        }
+        let id = format!("{}-{}", self.venue, self.next_id.fetch_add(1, Ordering::Relaxed));
+        lock(&self.decided).insert(id.clone(), self.clock.now());
+        let (client_id, instrument) = (id.clone(), self.meta.id.clone());
+        let kind = OrderKind::Limit { price };
+        let req = OrderRequest { client_id, instrument, side, qty, kind, tif: Tif::PostOnly, reduce_only: false };
+        self.step(|engine, now| engine.submit(req, now));
+        Ok(id)
+    }
+
+    fn cancel_everything(&self) {
+        self.step(|engine, now| engine.cancel_all(None, now));
+    }
 }
 
 #[async_trait]
@@ -1197,8 +1267,11 @@ fn write_outputs(dir: &Path, c: &Collected, rows: &[(String, Attr)], run: &str, 
             let _ = writeln!(shadow, "{at},{decided},{},{:?},{},{},{}", f.venue, f.side, f.price, f.size, f.fee);
         }
         std::fs::write(dir.join("shadow_fills.csv"), shadow)?;
-        let orders: String = c.shadow_orders.iter().map(|(v, n)| format!("{v},{n}\n")).collect();
-        std::fs::write(dir.join("shadow_orders.csv"), format!("venue,orders\n{orders}"))?;
+        let mut orders = String::from("venue,orders\n");
+        for (venue, n) in &c.shadow_orders {
+            let _ = writeln!(orders, "{venue},{n}");
+        }
+        std::fs::write(dir.join("shadow_orders.csv"), orders)?;
     }
     let mut csv = ATTR_HEADER.join(",") + "\n";
     for (name, a) in rows {
