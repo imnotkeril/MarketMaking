@@ -70,7 +70,15 @@ pub trait Strategy: Send {
     /// State for the dashboard and for [`Self::restore`].
     fn snapshot(&self) -> Value;
 
-    /// Loads a [`Self::snapshot`] of the same strategy and version.
+    /// Loads a [`Self::snapshot`] of the same strategy and version. It comes
+    /// before [`Self::on_start`] and can be minutes or days old:
+    /// - Order ids in it may belong to orders that ended since. Nobody will ever
+    ///   report them, so a strategy that waits for one is silent for good. Drop
+    ///   every id that is not in [`Ctx::open_orders`] in [`Self::on_start`], and
+    ///   take the position from [`Ctx`], not from the snapshot.
+    /// - The strategy may have been warmed up over recorded history already. Do
+    ///   not put older prices over newer ones, and do not treat the break as if
+    ///   no time had passed.
     ///
     /// # Errors
     /// Why the snapshot cannot be used; the instance then stays stopped.

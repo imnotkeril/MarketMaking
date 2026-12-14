@@ -15,7 +15,7 @@
 //! Both legs go out together at market. If one is refused, rejected or only
 //! partly filled, or the timeout passes, everything is closed at market.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use chrono::{DateTime, Duration, Utc};
 use rust_decimal::prelude::ToPrimitive;
@@ -580,7 +580,13 @@ impl Strategy for Pairs {
     }
 
     fn restore(&mut self, snapshot: &Value) -> Result<(), String> {
-        self.state = State::deserialize(snapshot).map_err(|e| e.to_string())?;
+        let mut state = State::deserialize(snapshot).map_err(|e| e.to_string())?;
+        // A warmup knows the minutes up to now, the snapshot those before the
+        // stop, which may reach further back.
+        let both = state.bars.drain(..).chain(self.state.bars.drain(..));
+        let by_minute: BTreeMap<i64, Bar> = both.map(|b| (b.minute, b)).collect();
+        state.bars = by_minute.into_values().collect();
+        self.state = state;
         Ok(())
     }
 }
@@ -1138,6 +1144,33 @@ mod tests {
         let orphan = Sim::starting_at(&c, 0.5, sim.minute, Some(&snapshot));
         assert_eq!((orphan.state().phase, orphan.orders.len()), (Phase::Idle, 0));
         assert!(plugin(&[]).restore(&json!({"bars": 1})).is_err());
+    }
+
+    /// The warmup has seen the time the host was down, the snapshot has not.
+    #[test]
+    fn should_not_put_an_older_history_over_the_warmed_up_one() {
+        let mut sim = Sim::warmed(&[], 0.5);
+        let mut old = sim.core.snapshot().unwrap();
+        old["armed"] = json!(false);
+        for _ in 0..30 {
+            sim.drift(0.0);
+        }
+        let warmed = sim.state();
+        sim.core.restore_strategy(&old).unwrap();
+        let restored = sim.state();
+        assert_eq!(restored.bars.back(), warmed.bars.back(), "the last half hour is there");
+        assert!(restored.bars.iter().zip(restored.bars.iter().skip(1)).all(|(a, b)| a.minute < b.minute), "in order, each once");
+        assert!(!restored.armed, "everything else is the snapshot's");
+
+        // Less history than the snapshot has: both together.
+        let mut short = Sim::starting_at(&cfg(&[]), 0.5, 88, None);
+        short.drift(0.0);
+        let own = short.state().bars;
+        assert_eq!(own.len(), 1);
+        short.core.restore_strategy(&json!(warmed)).unwrap();
+        let both = short.state().bars;
+        assert_eq!((both.len(), both.back()), (warmed.bars.len(), warmed.bars.back()));
+        assert_eq!(both.iter().find(|b| b.minute == own[0].minute), own.front(), "its own bar wins");
     }
 
     #[test]
