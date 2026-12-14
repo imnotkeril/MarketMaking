@@ -76,6 +76,8 @@ A larger gross exposure than today is the owner's decision.
 
 F3-33 (g), with (c): a single Coinbase print with an old venue time (15 to 43 minutes, 3 times in 3.5 h on 2026-12-14) raises the `late` alarm. Dropping the print is right and the books are held back for `stale_ms` only; the alarm should wait until the lateness lasts (several prints in a row, or late data over some seconds), otherwise the owner learns to ignore it.
 
+**F3-34 DONE (2026-12-14):** merged; parameter `venue_room` of `mm`, default on; orders BTC -3.1 %, ETH -3.2 % against the limit of 5 %, refusals 0.
+
 **Speed is never dropped (owner, 2026-12-12).** A test that shows no gain only covers the conditions it tested. LAT-05 therefore
 reports where speed pays and where it does not, and is run again when strategy, fees, venue or order size change. It decides the
 order of work, not whether the work exists. Money steps (server, keys) still need the owner's yes each time.
@@ -1258,7 +1260,7 @@ Failure table covered by F3-10 / F3-11:
   owns: crates/bot_core/src/bin/mm_parity.rs, research/f3_parity/decision.sh
   uses: skill:test-driven-development, docs/plan.md F3 parity table
   check: `bash research/f3_parity/decision.sh` exits 0 only if >= 99.9 % match on all 8 windows x 2 pairs and no mismatch is unexplained
-- [~] F3-17 (runs and report done 2026-12-14, gate NOT passed on orders, repeat the gate after F3-34) · QUANT · L3 closed loop: 8 windows x 3 warmups x 2 pairs, honest profile, old `backtest` vs `replay`; plus the old
+- [x] F3-17 (2026-12-14: the first gate failed on orders, passed after F3-34) · QUANT · L3 closed loop: 8 windows x 3 warmups x 2 pairs, honest profile, old `backtest` vs `replay`; plus the old
   command stream through `PaperExecution` to separate the fill model from the port. Report with tolerance table, standard
   errors, verdict per level.
   owner: quant-research · model: opus · tier A · depends: F3-12, F3-16
