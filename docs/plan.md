@@ -37,7 +37,7 @@ the aggTrades history walk of an unrecorded symbol costs up to 1200 of the venue
 measured), with no shared budget and no back-off. Do: one REST budget for the terminal, back-off on 429 / 418, reuse of a recent walk.
 check: tests with a mock venue: two symbols at once stay inside the budget, 429 stops the walk until Retry-After.
 
-Left by S-04b (2026-12-14), small, before step 11: **S-04c** · FE + BE · (a) the dashboard reloads footprint and volume profile while
+Left by S-04b (2026-12-14), small, before step 11: **S-04c** (DONE 2026-12-14, 40c30f8) · FE + BE · (a) the dashboard reloads footprint and volume profile while
 `source` ends in ` (partial)`, today a partial answer stays until the symbol changes; (b) depth snapshots and open-interest polls in
 `platform/connectors` stop on 429 / 418 too. A common budget with recorder, platform and bots stays open. check: tsc + lint, mock venue test.
 

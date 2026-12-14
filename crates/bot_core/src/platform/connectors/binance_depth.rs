@@ -5,7 +5,8 @@
 //! the REST snapshot `/fapi/v1/depth?limit=1000` gives `lastUpdateId`. This
 //! module only parses and transports: continuity and the book itself live in
 //! `platform::terminal::book`, which asks for a fresh snapshot through
-//! [`DepthCtl::resync`] whenever continuity breaks.
+//! [`DepthCtl::resync`] whenever continuity breaks. While the venue has the
+//! process on hold (429 / 418 / 403) the socket stays and the snapshot waits.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,6 +17,8 @@ use serde::Deserialize;
 use tokio::sync::{mpsc, Notify};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
+
+use crate::platform::terminal::rest_budget::{usdm_pause, VenuePause};
 
 const WS_PUBLIC: &str = "wss://fstream.binance.com/public/stream?streams=";
 const REST: &str = "https://fapi.binance.com";
@@ -110,14 +113,33 @@ pub fn parse_snapshot(text: &str) -> Result<DepthSnapshot, String> {
     Ok(DepthSnapshot { last_update_id: r.last_update_id, ts: r.ts, bids: r.bids, asks: r.asks })
 }
 
+/// Where the feed connects to and the pause it obeys.
+struct Host {
+    ws: String,
+    rest: String,
+    pause: Arc<VenuePause>,
+}
+
+impl Host {
+    fn live() -> Self {
+        Self { ws: WS_PUBLIC.to_string(), rest: REST.to_string(), pause: usdm_pause() }
+    }
+}
+
 /// Fetches the REST snapshot.
 ///
 /// # Errors
-/// Transport, HTTP status or decode failure.
+/// The venue has us on hold, transport, HTTP status or decode failure.
 pub async fn fetch_snapshot(http: &reqwest::Client, symbol: &str) -> Result<DepthSnapshot, String> {
-    let url = format!("{REST}/fapi/v1/depth?symbol={symbol}&limit={SNAPSHOT_LIMIT}");
+    snapshot(&Host::live(), http, symbol).await
+}
+
+async fn snapshot(host: &Host, http: &reqwest::Client, symbol: &str) -> Result<DepthSnapshot, String> {
+    host.pause.check().map_err(|e| format!("depth snapshot: {e}"))?;
+    let url = format!("{}/fapi/v1/depth?symbol={symbol}&limit={SNAPSHOT_LIMIT}", host.rest);
     let resp = http.get(&url).send().await.map_err(|e| format!("GET {url}: {e}"))?;
     let status = resp.status();
+    host.pause.observe(status.as_u16(), resp.headers());
     if !status.is_success() {
         return Err(format!("GET {url}: HTTP {status}"));
     }
@@ -127,18 +149,26 @@ pub async fn fetch_snapshot(http: &reqwest::Client, symbol: &str) -> Result<Dept
 /// Socket URL for a symbol.
 #[must_use]
 pub fn ws_url(symbol: &str) -> String {
-    format!("{WS_PUBLIC}{}@depth@100ms", symbol.to_ascii_lowercase())
+    stream_url(WS_PUBLIC, symbol)
+}
+
+fn stream_url(base: &str, symbol: &str) -> String {
+    format!("{base}{}@depth@100ms", symbol.to_ascii_lowercase())
 }
 
 /// Runs the feed until `tx` closes: reconnects with backoff, announces each
 /// session with [`DepthMsg::Reset`], fetches a snapshot after the first diff
 /// of a session and whenever the book task signals `ctl.resync`.
 pub async fn run(symbol: String, http: reqwest::Client, ctl: Arc<DepthCtl>, tx: mpsc::Sender<DepthMsg>) {
+    run_at(&Host::live(), symbol, http, ctl, tx).await;
+}
+
+async fn run_at(host: &Host, symbol: String, http: reqwest::Client, ctl: Arc<DepthCtl>, tx: mpsc::Sender<DepthMsg>) {
     let mut attempt: u32 = 0;
     loop {
         let reason = tokio::select! {
             () = tx.closed() => return,
-            r = session(&symbol, &http, &ctl, &tx) => match r {
+            r = session(host, &symbol, &http, &ctl, &tx) => match r {
                 Ok(()) => return,
                 Err((reason, had_data)) => {
                     if had_data { attempt = 0; }
@@ -158,12 +188,13 @@ pub async fn run(symbol: String, http: reqwest::Client, ctl: Arc<DepthCtl>, tx: 
 
 /// One socket session. `Ok` = consumer gone; `Err((reason, had_data))`.
 async fn session(
+    host: &Host,
     symbol: &str,
     http: &reqwest::Client,
     ctl: &DepthCtl,
     tx: &mpsc::Sender<DepthMsg>,
 ) -> Result<(), (String, bool)> {
-    let (ws, _) = tokio_tungstenite::connect_async(ws_url(symbol)).await.map_err(|e| (format!("connect: {e}"), false))?;
+    let (ws, _) = tokio_tungstenite::connect_async(stream_url(&host.ws, symbol)).await.map_err(|e| (format!("connect: {e}"), false))?;
     let (_write, mut read) = ws.split();
     info!(symbol, "depth socket connected");
     if tx.send(DepthMsg::Reset("new session".into())).await.is_err() {
@@ -190,14 +221,16 @@ async fn session(
             return Ok(());
         }
         // Snapshot after a buffered diff, so the book can bridge the two.
-        if want_snapshot {
-            want_snapshot = false;
-            match fetch_snapshot(http, symbol).await {
+        // On hold the diffs go on (the book keeps the newest ones) until it may be asked.
+        if want_snapshot && host.pause.check().is_ok() {
+            match snapshot(host, http, symbol).await {
                 Ok(s) => {
+                    want_snapshot = false;
                     if tx.send(DepthMsg::Snapshot(s)).await.is_err() {
                         return Ok(());
                     }
                 }
+                Err(e) if host.pause.check().is_err() => warn!(symbol, error = %e, "depth snapshot waits for the venue"),
                 Err(e) => return Err((format!("snapshot: {e}"), had_data)),
             }
         }
@@ -207,7 +240,13 @@ async fn session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use futures_util::SinkExt;
     use rust_decimal_macros::dec;
+    use tokio::net::TcpListener;
+
+    use crate::platform::terminal::mock_venue::MockVenue;
 
     // Recorded 2026-12-07 shape (fstream.binance.com/public, btcusdt@depth@100ms).
     pub(crate) const DIFF: &str = r#"{"stream":"btcusdt@depth@100ms","data":{"e":"depthUpdate","E":1796597495869,"T":1796597495868,"s":"BTCUSDT","U":100,"u":105,"pu":99,"b":[["45672.50","0.393"],["45600.00","0"]],"a":[["45672.60","1.516"]]}}"#;
@@ -219,6 +258,60 @@ mod tests {
         assert_eq!((d.first, d.last, d.prev, d.ts), (100, 105, 99, 1_796_597_495_868));
         assert_eq!(d.bids, vec![(dec!(45672.50), dec!(0.393)), (dec!(45600.00), dec!(0))]);
         assert_eq!(d.asks, vec![(dec!(45672.60), dec!(1.516))]);
+    }
+
+    /// A socket that sends one diff every 10 ms to each client.
+    async fn diff_server() -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("ws://{}/stream?streams=", listener.local_addr().unwrap());
+        let sessions = Arc::new(AtomicUsize::new(0));
+        let n = sessions.clone();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                n.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+                    while ws.send(Message::text(DIFF)).await.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                });
+            }
+        });
+        (base, sessions)
+    }
+
+    #[tokio::test]
+    async fn should_keep_the_socket_and_ask_no_snapshot_until_retry_after() {
+        for status in [429, 418] {
+            let v = MockVenue::start(1, 1).await;
+            let (ws, sessions) = diff_server().await;
+            let host = Host { ws, rest: v.base.clone(), pause: Arc::default() };
+            let ctl = Arc::new(DepthCtl::default());
+            let (tx, mut rx) = mpsc::channel(4096);
+            v.refuse_after(0, status, Some("1"));
+            let c = ctl.clone();
+            let feed = tokio::spawn(async move { run_at(&host, "BTCUSDT".into(), reqwest::Client::new(), c, tx).await });
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                ctl.resync.notify_one(); // a gap does not break the pause
+            }
+            assert_eq!(v.requests(), 1, "{status}");
+            v.recover();
+            let mut diffs = 0;
+            let got = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match rx.recv().await.unwrap() {
+                        DepthMsg::Snapshot(s) => return s,
+                        DepthMsg::Diff(_) => diffs += 1,
+                        DepthMsg::Reset(_) => {}
+                    }
+                }
+            });
+            assert_eq!(got.await.unwrap().last_update_id, 102);
+            assert!(diffs > 20, "the stream went on: {diffs}");
+            assert_eq!((v.requests(), sessions.load(Ordering::SeqCst)), (2, 1), "one more request, the same socket");
+            feed.abort();
+        }
     }
 
     #[test]
