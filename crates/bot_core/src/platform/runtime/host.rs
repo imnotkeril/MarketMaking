@@ -50,7 +50,8 @@ use super::params::FieldError;
 use super::portfolio::{HostLimits, Member, Portfolio};
 use super::replay::{StaleWatch, TICK_MS};
 use super::restore::Saved;
-use super::store::{self, DesiredState, EventRow, IntentError, Lifecycle, Snapshot};
+use super::stats::{Stats, Totals};
+use super::store::{self, DesiredState, EquityPoint, EventRow, IntentError, Lifecycle, Markout, Snapshot};
 use crate::config::ExecutionMode;
 use crate::platform::strategies::registry;
 use crate::platform::terminal::{store as tm, RiskDay};
@@ -392,6 +393,9 @@ pub enum Write {
     RiskDay(RiskDay),
     /// State the next start goes on from ([`Saved`]).
     Snapshot { at: DateTime<Utc>, data: Value },
+    /// One minute of the equity curve.
+    Equity(EquityPoint),
+    Markouts(Vec<Markout>),
     /// Line of the instance's event log.
     Event { at: DateTime<Utc>, kind: String, detail: Value },
 }
@@ -462,6 +466,13 @@ impl PgStorage {
                 let snapshot = Snapshot { generation: self.generation, ts: *at, data: data.clone() };
                 if !store::save_snapshot(&self.pool, &self.instance, &snapshot).await? {
                     error!(instance = %self.instance, generation = self.generation, "snapshot not stored: a newer run owns this instance");
+                }
+                Ok(())
+            }
+            Write::Equity(point) => store::save_equity(&self.pool, &self.instance, point).await,
+            Write::Markouts(all) => {
+                for m in all {
+                    store::save_markout(&self.pool, &self.instance, m).await?;
                 }
                 Ok(())
             }
@@ -560,6 +571,8 @@ pub struct Spec {
     /// Just created, not started.
     pub core: InstanceCore,
     pub generation: u64,
+    /// Stats of the earlier runs, see [`super::restore::Start`].
+    pub stats: Option<Totals>,
     pub storage: Box<dyn Storage>,
     pub capture: Option<Capture>,
     pub clock: HostClock,
@@ -609,6 +622,7 @@ pub struct Runner {
     /// Instruments in trouble, as last written to the event log.
     troubles: BTreeMap<InstrumentId, Trouble>,
     funding: FundingWatch,
+    stats: Stats,
     /// The portfolio has not seen the account as it is now.
     unreported: bool,
     state: State,
@@ -639,7 +653,7 @@ pub fn blocked(cfg: &InstanceCfg, reason: String, now: DateTime<Utc>) -> StInsta
 /// Wires one instance; the caller spawns [`Runner::run`].
 #[must_use]
 pub fn launch(spec: Spec) -> (Runner, Handle) {
-    let Spec { planned: Planned { cfg, wants }, core, generation, storage, capture, clock, queue, portfolio, desk, health } = spec;
+    let Spec { planned: Planned { cfg, wants }, core, generation, stats, storage, capture, clock, queue, portfolio, desk, health } = spec;
     let (tx, rx) = mpsc::channel(queue);
     let (control_tx, control) = mpsc::channel(16);
     let lagged = Arc::new(AtomicBool::new(false));
@@ -656,6 +670,7 @@ pub fn launch(spec: Spec) -> (Runner, Handle) {
         health,
         troubles: BTreeMap::new(),
         funding: FundingWatch::default(),
+        stats: Stats::new(&cfg, &core, stats),
         unreported: true,
         cfg,
         core,
@@ -751,7 +766,7 @@ impl Runner {
         self.remembered = Some(now);
         self.executed = false;
         self.memorize();
-        let saved = Saved::new(&self.cfg, self.version, self.memory.clone(), self.core.account());
+        let saved = Saved::new(&self.cfg, self.version, self.memory.clone(), self.core.account(), self.stats.totals());
         // Only the latest counts: an outage must not pile them up.
         self.backlog.retain(|p| !matches!(p.write, Write::Snapshot { .. }));
         self.queue(Write::Snapshot { at: self.core.now(), data: json!(saved) });
@@ -861,6 +876,7 @@ impl Runner {
         if matches!(self.capture, CaptureState::On(_)) {
             self.capture(&Frame::Input(input.clone()));
         }
+        self.stats.before(&input, &self.core);
         let mut step = self.core.step(input);
         let mut rejects = false;
         loop {
@@ -871,6 +887,7 @@ impl Runner {
                     break;
                 }
             };
+            self.stats.after(&out, &self.core);
             self.collect(&out, rejects);
             self.flush(false).await;
             if out.intents.is_empty() {
@@ -890,6 +907,13 @@ impl Runner {
             let day = account.risk_day().clone();
             self.risk_day = Some(day.clone());
             self.queue(Write::RiskDay(day));
+        }
+        for point in self.stats.take_points() {
+            self.queue(Write::Equity(point));
+        }
+        let markouts = self.stats.take_markouts();
+        if !markouts.is_empty() {
+            self.queue(Write::Markouts(markouts));
         }
         if *self.core.state() != self.state {
             self.state = self.core.state().clone();
@@ -1011,6 +1035,7 @@ impl Runner {
 
     async fn finish(&mut self) {
         self.close_capture();
+        self.queue(Write::Equity(self.stats.point(self.core.account())));
         self.remember(true).await;
         let detail = json!({ "digest": self.core.digest(), "open_orders": self.open_orders() });
         self.queue(Write::Event { at: self.core.now(), kind: "stop".into(), detail });
@@ -1246,7 +1271,7 @@ pub(super) mod tests {
         let clock = HostClock::new(wall);
         let planned = Planned { cfg, wants: wants() };
         let storage = Box::new(db.clone());
-        let spec = Spec { planned, core, generation: 1, storage, capture, clock, queue, portfolio, desk, health: healthy() };
+        let spec = Spec { planned, core, generation: 1, stats: None, storage, capture, clock, queue, portfolio, desk, health: healthy() };
         let (runner, handle) = launch(spec);
         Rig { handle, db, task: tokio::spawn(runner.run()), clock }
     }

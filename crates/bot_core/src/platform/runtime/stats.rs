@@ -124,33 +124,247 @@ pub struct Report {
     pub markouts: BTreeMap<u32, MarkoutMean>,
 }
 
+/// What the stats follow per instrument.
+#[derive(Debug)]
+struct Market {
+    contract_size: Decimal,
+    qty: Decimal,
+    /// Mid of a book that can be trusted.
+    mid: Option<Decimal>,
+    /// Fed by books; then BBO updates no longer count, as in the core.
+    depth: bool,
+    /// Price the position was last valued at.
+    reference: Option<Decimal>,
+}
+
+/// A passive fill that waits for its next horizon.
+#[derive(Debug)]
+struct Waiting {
+    due: DateTime<Utc>,
+    horizon_s: u32,
+    instrument: InstrumentId,
+    side: Side,
+    client_id: String,
+    fill_no: u32,
+    price: Decimal,
+    qty: Decimal,
+    fill_ts: DateTime<Utc>,
+}
+
 /// Collects the stats of one [`InstanceCore`].
 #[derive(Debug)]
 pub struct Stats {
     totals: Totals,
+    deposit: Decimal,
+    /// The account's schedules, every venue at retail.
+    retail: FeeBook,
+    /// The account itself pays retail everywhere.
+    pays_retail: bool,
+    markets: BTreeMap<InstrumentId, Market>,
+    /// Mid of the book the core is being fed. Its fills come first: the engine
+    /// never fills on a book, only on prints and when an order arrives.
+    next_mid: Option<(InstrumentId, Option<Decimal>)>,
+    waiting: Vec<Waiting>,
+    clock: DateTime<Utc>,
+    /// Something happened that can move the equity without a fill or a price.
+    funding: bool,
+    points: Vec<EquityPoint>,
+    measured: Vec<Markout>,
 }
 
 impl Stats {
     /// Starts at `core` as it is now, going on from `saved`.
     #[must_use]
-    pub fn new(_cfg: &InstanceCfg, _core: &InstanceCore, saved: Option<Totals>) -> Self {
-        Self { totals: saved.unwrap_or_default() }
+    pub fn new(cfg: &InstanceCfg, core: &InstanceCore, saved: Option<Totals>) -> Self {
+        let account = core.account();
+        let exec = account.exec();
+        let markets = cfg.instruments.iter().map(|id| {
+            let p = exec.position(id);
+            // As the account does: without a price a position is worth its entry.
+            let reference = exec.reference_price(id).or_else(|| (!p.qty.is_zero()).then_some(p.avg_entry));
+            (id.clone(), Market { contract_size: p.contract_size, qty: p.qty, mid: None, depth: false, reference })
+        });
+        let pnl = account.equity() - cfg.deposit;
+        Self {
+            totals: saved.unwrap_or_else(|| Totals { peak: pnl.max(Decimal::ZERO), ..Totals::default() }),
+            deposit: cfg.deposit,
+            retail: cfg.fee_tier.keys().fold(exec.fees().clone(), |fees, venue| fees.with_venue_tier(venue, RETAIL)),
+            pays_retail: cfg.fee_tier.values().all(|tier| tier == RETAIL),
+            markets: markets.collect(),
+            next_mid: None,
+            waiting: Vec::new(),
+            clock: core.now(),
+            funding: false,
+            points: Vec::new(),
+            measured: Vec::new(),
+        }
     }
 
     /// Call before the core gets `input`.
-    pub fn before(&mut self, _input: &Input, _core: &InstanceCore) {}
+    pub fn before(&mut self, input: &Input, core: &InstanceCore) {
+        let at = input.at.max(self.clock);
+        self.measure(at);
+        if !matches!(core.state(), State::Created | State::Warmup) && minute(at) > minute(self.clock) {
+            self.points.push(self.point(core.account()));
+        }
+        if *core.state() == State::Running {
+            self.totals.running_ms += (at - self.clock).num_milliseconds();
+        }
+        self.clock = at;
+        match &input.kind {
+            InputKind::Market(event) => self.quote(event),
+            InputKind::Stale { instrument, .. } => self.distrust(instrument),
+            _ => {}
+        }
+    }
+
+    fn quote(&mut self, event: &MdEvent) {
+        let Some(market) = self.markets.get_mut(&event.instrument) else { return };
+        match &event.payload {
+            MdPayload::Book(book) => {
+                market.depth = true;
+                self.next_mid = Some((event.instrument.clone(), book.mid()));
+            }
+            MdPayload::Bbo(b) if !market.depth => self.next_mid = Some((event.instrument.clone(), Some((b.bid + b.ask) / Decimal::TWO))),
+            MdPayload::Gap(gap) if matches!(gap.stream, Stream::Book | Stream::Bbo | Stream::Trades) => self.distrust(&event.instrument),
+            MdPayload::Funding(_) => self.funding = true,
+            _ => {}
+        }
+    }
+
+    fn distrust(&mut self, id: &InstrumentId) {
+        if let Some(market) = self.markets.get_mut(id) {
+            market.mid = None;
+        }
+    }
+
+    /// Markouts whose horizon has passed by `at`, with the last mid before it.
+    /// Without one the fill has no markout at that horizon.
+    fn measure(&mut self, at: DateTime<Utc>) {
+        if self.waiting.iter().all(|w| w.due > at) {
+            return;
+        }
+        let (due, waiting) = std::mem::take(&mut self.waiting).into_iter().partition(|w: &Waiting| w.due <= at);
+        self.waiting = waiting;
+        let due: Vec<Waiting> = due;
+        for w in due {
+            let Some(market) = self.markets.get(&w.instrument) else { continue };
+            let Some(mid) = market.mid else { continue };
+            let m = markout(w.side, w.price, w.qty * market.contract_size, mid);
+            let sum = self.totals.markouts.entry(w.horizon_s).or_default();
+            sum.fills += 1;
+            sum.bps += m.bps;
+            sum.usd += m.usd;
+            self.measured.push(Markout {
+                client_id: w.client_id,
+                fill_no: w.fill_no,
+                horizon_s: w.horizon_s,
+                instrument: w.instrument.to_string(),
+                side: if w.side == Side::Buy { "BUY" } else { "SELL" }.to_owned(),
+                price: w.price,
+                qty: w.qty,
+                mid,
+                markout_bps: m.bps,
+                fill_ts: w.fill_ts,
+            });
+        }
+    }
 
     /// Call after every step and resume.
-    pub fn after(&mut self, _out: &StepOut, _core: &InstanceCore) {}
+    pub fn after(&mut self, out: &StepOut, core: &InstanceCore) {
+        let account = core.account();
+        self.totals.intents += out.intents.len() as u64;
+        for r in &out.refused {
+            *self.totals.refused.entry(r.code.clone()).or_default() += 1;
+        }
+        for e in &out.executions {
+            match &e.kind {
+                ExecKind::Fill(f) => self.fill(e, f, account),
+                ExecKind::Cancelled { .. } | ExecKind::Reject { .. } => {
+                    self.totals.fill_no.remove(&e.client_id);
+                }
+                ExecKind::Ack | ExecKind::Triggered { .. } => {}
+            }
+        }
+        if let Some((id, mid)) = self.next_mid.take() {
+            if let Some(market) = self.markets.get_mut(&id) {
+                market.mid = mid;
+            }
+        }
+        let mut moved = !out.executions.is_empty() || std::mem::take(&mut self.funding);
+        for (id, market) in &mut self.markets {
+            let Some(now) = account.exec().reference_price(id) else { continue };
+            if let Some(old) = market.reference.replace(now).filter(|old| *old != now && !market.qty.is_zero()) {
+                self.totals.inventory += market.qty * market.contract_size * (now - old);
+                moved = true;
+            }
+        }
+        if moved {
+            self.drawdown(account.equity() - self.deposit);
+        }
+    }
+
+    fn fill(&mut self, e: &ExecEvent, f: &FillInfo, account: &Account) {
+        let Some(market) = self.markets.get_mut(&e.instrument) else { return };
+        let t = &mut self.totals;
+        let signed = f.qty * Decimal::from(e.side.sign());
+        let mid = market.mid.or(market.reference).unwrap_or(f.price);
+        let reference = *market.reference.get_or_insert(mid);
+        t.spread += signed * market.contract_size * (mid - f.price);
+        t.inventory += signed * market.contract_size * (reference - mid);
+        market.qty += signed;
+
+        let notional = f.qty * market.contract_size * f.price;
+        t.notional += notional;
+        t.fees += f.fee;
+        match self.retail.fee(&e.instrument, f.role, notional) {
+            Some(fee) => t.fees_retail += fee,
+            None => t.no_retail += 1,
+        }
+
+        t.fills += 1;
+        let fill_no = if f.remaining.is_zero() {
+            t.fill_no.remove(&e.client_id).unwrap_or(0)
+        } else {
+            let next = t.fill_no.entry(e.client_id.clone()).or_default();
+            *next += 1;
+            *next - 1
+        };
+        if f.role == Role::Maker {
+            t.maker_fills += 1;
+            self.waiting.extend(HORIZONS_S.map(|horizon_s| Waiting {
+                due: e.ts + Duration::seconds(horizon_s.into()),
+                horizon_s,
+                instrument: e.instrument.clone(),
+                side: e.side,
+                client_id: e.client_id.clone(),
+                fill_no,
+                price: f.price,
+                qty: f.qty,
+                fill_ts: e.ts,
+            }));
+        }
+    }
+
+    fn drawdown(&mut self, pnl: Decimal) {
+        let t = &mut self.totals;
+        t.peak = t.peak.max(pnl);
+        let fall = t.peak - pnl;
+        t.max_drawdown = t.max_drawdown.max(fall);
+        let peak = self.deposit + t.peak;
+        if peak > Decimal::ZERO {
+            t.max_drawdown_pct = t.max_drawdown_pct.max(fall / peak);
+        }
+    }
 
     /// Minutes that ended since the last call.
     pub fn take_points(&mut self) -> Vec<EquityPoint> {
-        Vec::new()
+        std::mem::take(&mut self.points)
     }
 
     /// Markouts measured since the last call.
     pub fn take_markouts(&mut self) -> Vec<Markout> {
-        Vec::new()
+        std::mem::take(&mut self.measured)
     }
 
     /// What has to be saved for a restart.
@@ -161,15 +375,70 @@ impl Stats {
 
     /// The equity curve at this moment.
     #[must_use]
-    pub fn point(&self, _account: &Account) -> EquityPoint {
-        unimplemented!()
+    pub fn point(&self, account: &Account) -> EquityPoint {
+        let report = self.report(account);
+        EquityPoint {
+            ts: minute(self.clock),
+            equity: account.equity(),
+            realized: account.exec().positions().iter().map(|p| p.realized).sum(),
+            unrealized: account.unrealized(),
+            fees: report.fees,
+            funding: report.funding,
+            equity_retail: report.equity_retail,
+            detail: json!(report),
+        }
     }
 
     /// The stats at this moment.
     #[must_use]
-    pub fn report(&self, _account: &Account) -> Report {
-        unimplemented!()
+    pub fn report(&self, account: &Account) -> Report {
+        let t = &self.totals;
+        let positions = account.exec().positions();
+        let fees: Decimal = positions.iter().map(|p| p.fees).sum();
+        let funding: Decimal = positions.iter().map(|p| p.funding).sum();
+        let equity = account.equity();
+        let pnl = equity - self.deposit;
+        let rest = pnl - (t.spread + t.inventory - fees + funding);
+        let retail_fees = if self.pays_retail {
+            Some(fees)
+        } else {
+            (t.no_retail == 0 && (fees - t.fees).abs() <= TOLERANCE).then_some(t.fees_retail)
+        };
+        let hours = Decimal::from(t.running_ms) / Decimal::from(3_600_000);
+        let rate = |n: u64| if hours.is_zero() { Decimal::ZERO } else { (Decimal::from(n) / hours).round_dp(2) };
+        // A muted order never became an intent.
+        let turned_down: u64 = t.refused.iter().filter(|(code, _)| !matches!(code.as_str(), "warmup" | "stopped")).map(|(_, n)| n).sum();
+        let (orders, refused) = (t.intents.saturating_sub(turned_down), t.refused.values().sum());
+        let mean = |m: &MarkoutSum| MarkoutMean {
+            fills: m.fills,
+            bps: (m.bps / Decimal::from(m.fills.max(1))).round_dp(REPORT_DP),
+            usd: m.usd.round_dp(REPORT_DP),
+        };
+        Report {
+            pnl: pnl.round_dp(REPORT_DP),
+            spread: t.spread.round_dp(REPORT_DP),
+            inventory: t.inventory.round_dp(REPORT_DP),
+            fees: fees.round_dp(REPORT_DP),
+            funding: funding.round_dp(REPORT_DP),
+            unattributed: if rest.abs() <= TOLERANCE { Decimal::ZERO } else { rest.round_dp(REPORT_DP) },
+            equity_retail: retail_fees.map(|retail| equity + fees - retail),
+            max_drawdown: t.max_drawdown.round_dp(REPORT_DP),
+            max_drawdown_pct: t.max_drawdown_pct.round_dp(REPORT_DP),
+            hours: hours.round_dp(REPORT_DP),
+            orders,
+            fills: t.fills,
+            maker_fills: t.maker_fills,
+            refused,
+            orders_per_hour: rate(orders),
+            fills_per_hour: rate(t.fills),
+            refused_per_hour: rate(refused),
+            markouts: t.markouts.iter().map(|(h, m)| (*h, mean(m))).collect(),
+        }
     }
+}
+
+fn minute(t: DateTime<Utc>) -> DateTime<Utc> {
+    t.duration_trunc(Duration::minutes(1)).unwrap_or(t)
 }
 
 #[cfg(test)]
