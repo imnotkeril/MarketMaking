@@ -70,6 +70,8 @@ A larger gross exposure than today is the owner's decision.
 
 **OPS-03 (2026-12-14):** `tm_events` + `tm_orders` grew by about 236 MB in the first 4 h of strategy-host (about 1 million orders a day from mm-eth + mm-btc) and have no retention. Propose compression / retention; anything that deletes rows needs the owner's yes. Before F3-V04.
 
+**F3-34, direction (2026-12-14, after the F3-17 report):** keep the cap per venue (the old bot reached 114,407 USD gross on a 10,000 USD deposit); the `mm` core must know the cap and stop quoting the side that would exceed it, with sizes cut to the room left, so that no refusal and no reject backoff (up to 30 s) happens. Closing orders always pass. Then repeat the L3 gate; orders that the cap itself removes must be shown apart from a fault of the port. A looser cap = the owner's decision. After F3-32/33, before F3-V03.
+
 **Speed is never dropped (owner, 2026-12-12).** A test that shows no gain only covers the conditions it tested. LAT-05 therefore
 reports where speed pays and where it does not, and is run again when strategy, fees, venue or order size change. It decides the
 order of work, not whether the work exists. Money steps (server, keys) still need the owner's yes each time.
@@ -1252,7 +1254,7 @@ Failure table covered by F3-10 / F3-11:
   owns: crates/bot_core/src/bin/mm_parity.rs, research/f3_parity/decision.sh
   uses: skill:test-driven-development, docs/plan.md F3 parity table
   check: `bash research/f3_parity/decision.sh` exits 0 only if >= 99.9 % match on all 8 windows x 2 pairs and no mismatch is unexplained
-- [ ] F3-17 · QUANT · L3 closed loop: 8 windows x 3 warmups x 2 pairs, honest profile, old `backtest` vs `replay`; plus the old
+- [~] F3-17 (runs and report done 2026-12-14, gate NOT passed on orders, repeat the gate after F3-34) · QUANT · L3 closed loop: 8 windows x 3 warmups x 2 pairs, honest profile, old `backtest` vs `replay`; plus the old
   command stream through `PaperExecution` to separate the fill model from the port. Report with tolerance table, standard
   errors, verdict per level.
   owner: quant-research · model: opus · tier A · depends: F3-12, F3-16
