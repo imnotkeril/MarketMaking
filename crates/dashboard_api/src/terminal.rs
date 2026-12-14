@@ -51,6 +51,7 @@ use tracing::{info, warn};
 
 use crate::auth::{self, Claims};
 use crate::serializers::{TmAccountDto, TmDayStatsDto, TmJournalNoteDto, TmJournalRowDto, TmSettingDto, TmFillDto, TmClustersDto, TmFootprintDto, TmInstrumentDto, TmKlineDto, TmOrderDto, TmOrderResultDto, TmProfileDto, TmUnlockDto, TmWsOut};
+use crate::storage::Storage;
 use crate::{check_host_origin, cors_layer, rest_handlers, ws_handler, ApiConfig};
 
 const TRADE_SUBJECT: &str = "trade";
@@ -209,6 +210,8 @@ pub fn valid_bar(bar: &str) -> bool {
 
 pub struct TmApiDeps {
     pub cfg: ApiConfig,
+    /// Database state; `/api/health` answers 503 while it is missing (OPS-02).
+    pub storage: Storage,
     pub venue: VenueId,
     pub instruments: Arc<Vec<TmInstrumentDto>>,
     pub account: watch::Receiver<Arc<TmAccountDto>>,
@@ -280,10 +283,10 @@ async fn ask<T>(deps: &TmApiDeps, make: impl FnOnce(Reply<T>) -> TmCommand) -> R
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 
-async fn health(State(deps): State<Arc<TmApiDeps>>) -> Json<serde_json::Value> {
+async fn health(State(deps): State<Arc<TmApiDeps>>) -> (StatusCode, Json<serde_json::Value>) {
     let a = deps.account.borrow().clone();
-    Json(serde_json::json!({
-        "status": "ok", "service": "terminal", "paper_only": true, "account": a.account,
+    deps.storage.health(serde_json::json!({
+        "service": "terminal", "paper_only": true, "account": a.account,
         "instruments": deps.instruments.len(), "watched": a.watched,
     }))
 }
@@ -916,6 +919,7 @@ mod tests {
         c.allowed_hosts.push("localhost:8086".into());
         Arc::new(TmApiDeps {
             cfg: c,
+            storage: Storage::missing(),
             venue: VenueId::new("binance_usdm").expect("venue"),
             instruments: Arc::new(vec![TmInstrumentDto { symbol: "BTCUSDT".into(), ..TmInstrumentDto::default() }]),
             account,
@@ -1010,8 +1014,9 @@ mod tests {
             assert_eq!(call(&d, req(Method::GET, uri, Some(&jwt()), None)).await.0, StatusCode::OK, "{uri}");
         }
         let (s, v) = call(&d, req(Method::GET, "/api/health", None, None)).await;
-        assert_eq!(s, StatusCode::OK);
-        assert_eq!(v["paper_only"], true);
+        assert_eq!((s, &v["storage"], &v["paper_only"]), (StatusCode::SERVICE_UNAVAILABLE, &"missing".into(), &true.into()));
+        d.storage.set_up(true);
+        assert_eq!(call(&d, req(Method::GET, "/api/health", None, None)).await.0, StatusCode::OK);
     }
 
     #[tokio::test]
