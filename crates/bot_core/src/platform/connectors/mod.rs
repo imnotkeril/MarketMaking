@@ -475,6 +475,38 @@ pub(crate) fn requested(sub: &Subscription, supported: &[Stream]) -> HashSet<Str
 mod tests {
     use super::*;
     use rust_decimal_macros::dec;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// `{"symbols":[1,2,3]}`, gzip.
+    const GZIP: &[u8] = &[
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x0a, 0xab, 0x56, 0x2a, 0xae, 0xcc, 0x4d,
+        0xca, 0xcf, 0x29, 0x56, 0xb2, 0x8a, 0x36, 0xd4, 0x31, 0xd2, 0x31, 0x8e, 0xad, 0x05, 0x00, 0x26,
+        0xfd, 0x00, 0x65, 0x13, 0x00, 0x00, 0x00,
+    ];
+
+    /// The catalog of Binance spot is 18 MB plain and 0.3 MB packed: without
+    /// compression it does not fit into the timeout.
+    #[tokio::test]
+    async fn should_ask_for_gzip_and_unpack_the_answer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/exchangeInfo", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(s.read_u8().await.unwrap());
+            }
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", GZIP.len());
+            s.write_all(head.as_bytes()).await.unwrap();
+            s.write_all(GZIP).await.unwrap();
+            String::from_utf8(request).unwrap().to_lowercase()
+        });
+        let http = http_client(&ConnectorConfig::default()).unwrap();
+        let got: Result<serde_json::Value, _> = get_json(&http, &VenueId::new("binance_spot").unwrap(), &url).await;
+        let request = server.await.unwrap();
+        assert!(request.lines().any(|l| l.starts_with("accept-encoding:") && l.contains("gzip")), "{request}");
+        assert_eq!(got.unwrap()["symbols"][2], 3);
+    }
 
     #[test]
     fn should_build_the_connector_of_each_venue_and_refuse_others() {
