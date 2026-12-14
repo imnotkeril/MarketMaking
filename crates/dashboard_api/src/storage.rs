@@ -56,7 +56,6 @@ impl Storage {
 
     /// Health answer: `body` plus `status` and `storage`; 503 while the
     /// storage is missing.
-    #[must_use]
     pub fn health(&self, mut body: serde_json::Value) -> (StatusCode, Json<serde_json::Value>) {
         let label = self.label();
         let (code, status) = if label == "missing" { (StatusCode::SERVICE_UNAVAILABLE, "unhealthy") } else { (StatusCode::OK, "ok") };
