@@ -21,5 +21,6 @@ Each backend service exposes `GET /api/health`. Compose publishes the APIs on lo
 | 8084 | Screener | `/api/scr/status`, `/api/scr/ranking`, `/api/scr/listings` |
 | 8085 | Market-data recorder | `/api/pf/state`, `/api/pf/catalog`, `/api/pf/streams`, `/api/pf/fees` |
 | 8086 | Paper terminal | `/api/tm/instruments`, `/api/tm/footprint`, `/api/tm/profile`, `/api/tm/journal`, `/ws` |
+| 8087 | Strategy host | `/api/st/instances` |
 
 Sign in through the dashboard for authenticated views. Rust handlers and serializers define the API contracts. The corresponding browser types live in [dashboard/types/index.ts](dashboard/types/index.ts).

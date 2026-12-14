@@ -1,5 +1,8 @@
 # MM Bot — System Architecture (MVP / Paper Trading)
 
+> Sections 1-9 describe the original bot. Later services have their own sections: 10 `pm_bot`, 11 `screener`,
+> 12 `arb_bot`, 13 recorder, terminal and strategy host.
+
 > Derived from `MM_BOT_V2.md` (master ТЗ, **§N**) + `docs/SPEC.md` (MVP scope).
 > Master ТЗ is authoritative for structure (§2/§4), modules (§5), types (§6), venue trait
 > (§7), risk (§8), panels (§9), WS protocol (§10), frontend (§11), design (§12), Rust
@@ -462,3 +465,28 @@ S4's 250 ms) and REST trades can be lost on very busy pairs (flag `trades_lost`)
   retention). API `dashboard_api/src/arbitrage.rs` on :8083 (REST + msgpack WS, JWT shared with :8080), page `/arbitrage`.
 - **Consequences.** No keys, no orders, no live mode path at all. Runs in its own compose project (`mm-arb`) with its own
   DB so the main schema is untouched. Findings: `research/s6_arbitrage/NOTES.md`.
+
+## 13. Platform services: recorder, terminal, strategy host
+
+The decisions are in [`docs/platform/BLUEPRINT.md`](platform/BLUEPRINT.md) (ADR-P1 to P9). This is the map. Code: `crates/bot_core/src/platform/`.
+
+| Service | Port | Job | Tables |
+|---|---|---|---|
+| `platform` | 8085 | Records public data of Binance USD-M, Bybit, OKX, Gate and MEXC; instrument catalog; data quality | `pf_*` (migration 021) |
+| `terminal` | 8086 | Manual paper orders on Binance USD-M | `tm_*` (022) |
+| `strategy-host` | 8087 | Strategy instances on public data of spot and perpetual venues | `tm_*` for orders and fills, `st_*` (023) |
+
+**Shared parts.** `connectors/` turns venue messages into one event type. `exec/` is the paper engine (queue position, latency, fees) and the only order execution of these services. `account/` puts a risk gate in front of it.
+
+**Strategy host.**
+- `runtime/core.rs` is a synchronous core per instance. It takes every input with an explicit time and does no I/O, so live and replay run the same code.
+- `runtime/host.rs` feeds the cores, stores an order before it executes it, and cuts off an instance that falls behind.
+- `runtime/portfolio.rs` and `runtime/kill.rs` hold the limits over all instances and the kill switch. The kill state in memory decides; the database keeps it over restarts.
+- `runtime/restore.rs` compares the account with its stored fills at the start. If they differ, the instance is killed and nothing is repaired.
+- `runtime/health.rs` lets orders only reduce while a venue clock cannot be trusted or an instrument does not trade.
+- `runtime/stats.rs` gives live and replay the same statistics.
+- `strategies/` has the plugins: `mm`, `grid`, `pairs`, `cvd_div`, `probe`.
+
+**Replay.** `replay --capture` repeats the exact inputs of a live run and fails unless the digest of the decisions is equal. `replay --from --to` runs an instance over recorded rows.
+
+**Paper only.** None of these binaries has keys, an account login or a venue order call. `strategy_host` refuses any other execution mode.

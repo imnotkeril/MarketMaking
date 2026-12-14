@@ -4,7 +4,27 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+### Added
+- Strategy platform (`strategy-host`, port 8087): paper instances of market making, grid, pairs and CVD divergence, plus two probes. One file per instance in `config/strategies/`.
+- Limits over all instances, a kill switch (breach or kill file) and a health gate for venue clocks and halted instruments.
+- Restore after a restart: positions, orders, strategy state and statistics (migration 023).
+- Statistics shared by live and replay: equity, exact P&L split, markouts after 5 and 30 s, result at retail fees.
+- `replay` binary: a captured live run must give the same decisions; recorded days can be replayed per deposit and fee tier.
+- `mm_parity` and the closed-loop comparison of the new `mm` with the old engine. The closed loop did not meet its tolerance on the number of orders (`research/f3_parity/REPORT.md`).
+- Paper terminal (`terminal`, port 8086) with its own paper engine, and the market-data recorder (`platform`, port 8085).
+
+### Changed
+- Services wait for the database and answer 503 on `/api/health` meanwhile. A run without one needs `MM_NO_DATABASE=1`.
+- The top bar shows UNKNOWN when the bot does not report its state, instead of assuming RUNNING.
+- The terminal asks again for a partial trade history.
+
+### Fixed
+- The bot never starts from a zero position when its fills cannot be loaded.
+- Depth snapshots, open-interest polls and the instrument catalog share one pause after a 429 or 418 from Binance.
+- Spot catalogs load compressed; the Binance one took longer than its timeout and kept the strategy host from starting.
+
 ### Documentation
+- README, architecture, runbook and API index describe the strategy platform.
 - Updated the README, added a local API index and refreshed the social preview and screenshot gallery from the running paper stack.
 
 ## [0.3.0] - 2026-11-23
