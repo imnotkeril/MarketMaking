@@ -203,3 +203,17 @@ export function instrumentShort(id: string): string {
   const [, symbol, kind, ...rest] = id.split(":");
   return symbol && kind && rest.length === 0 ? `${symbol} ${kind}` : id;
 }
+
+/** +1.25 bps; what rounds to zero has no sign. */
+export function signedBps(v: number | null | undefined, digits = 2): string {
+  if (!ok(v)) return DASH;
+  const sign = Number(Math.abs(v).toFixed(digits)) === 0 ? "" : v > 0 ? "+" : "-";
+  return `${sign}${grouped(Math.abs(v), digits)} bps`;
+}
+
+/** RFC3339 -> `12-15 10:00:01`, UTC; anything else as it is. */
+export function utcShort(iso: string | null): string {
+  if (iso === null) return DASH;
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toISOString().slice(5, 19).replace("T", " ");
+}
