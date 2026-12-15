@@ -66,6 +66,10 @@ pub struct ConnectorConfig {
     /// Upper bound of venue topics per socket.
     pub topics_per_socket: usize,
     pub http_timeout: Duration,
+    /// Binance spot only (F3-28): the touch ([`Stream::Bbo`]) also comes from
+    /// `bookTicker`, ordered with the depth book by update id. Off by default,
+    /// so a connector built without it publishes what it always did.
+    pub fast_bbo: bool,
 }
 
 impl Default for ConnectorConfig {
@@ -80,6 +84,7 @@ impl Default for ConnectorConfig {
             book_depth: 20,
             topics_per_socket: 100,
             http_timeout: Duration::from_secs(10),
+            fast_bbo: false,
         }
     }
 }
