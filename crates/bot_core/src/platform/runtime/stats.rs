@@ -117,6 +117,10 @@ pub struct Report {
     pub fills: u64,
     pub maker_fills: u64,
     pub refused: u64,
+    /// `refused` by code (`host_gross`, `max_position`, `warmup`, ...). Most
+    /// refusals leave no order row, so this is the only place that names them.
+    #[serde(default)]
+    pub refused_by: BTreeMap<String, u64>,
     pub orders_per_hour: Decimal,
     pub fills_per_hour: Decimal,
     pub refused_per_hour: Decimal,
@@ -429,6 +433,7 @@ impl Stats {
             fills: t.fills,
             maker_fills: t.maker_fills,
             refused,
+            refused_by: t.refused.clone(),
             orders_per_hour: rate(orders),
             fills_per_hour: rate(t.fills),
             refused_per_hour: rate(refused),
@@ -756,7 +761,8 @@ mod tests {
         assert_eq!(s.hours, dec!(0.5), "neither the warmup nor the time after the stop");
         assert_eq!((s.orders, s.fills, s.refused), (1, 1, 2), "one muted, one over the order limit");
         assert_eq!((s.orders_per_hour, s.fills_per_hour, s.refused_per_hour), (dec!(2), dec!(2), dec!(4)));
-        assert_eq!(r.stats.totals().refused, BTreeMap::from([("max_order".to_owned(), 1), ("warmup".to_owned(), 1)]));
+        let by_code = BTreeMap::from([("max_order".to_owned(), 1), ("warmup".to_owned(), 1)]);
+        assert_eq!((&r.stats.totals().refused, &s.refused_by), (&by_code, &by_code));
     }
 
     #[test]

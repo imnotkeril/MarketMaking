@@ -1363,8 +1363,8 @@ export type TmWsMessage =
 // Strategy host, PAPER ONLY. Mirrors `St*` in crates/dashboard_api/src/serializers.rs; paths, PIN rules
 // and error codes: crates/dashboard_api/src/strategies.rs. Times RFC3339, money in quote units.
 
-/** Open set: show an unknown state as it is. */
-export type StInstanceState = "blocked" | "created" | "warmup" | "running" | "stopped" | (string & {});
+/** Open set: show an unknown state as it is. `closing` and `stuck`: killed, the host only closes its position, or cannot. */
+export type StInstanceState = "blocked" | "created" | "warmup" | "running" | "stopped" | "closing" | "stuck" | (string & {});
 /** There is no live value. */
 export type StLifecycle = "candidate" | "paper" | "retired";
 export type StDesiredState = "running" | "stopped";
@@ -1468,6 +1468,7 @@ export interface StReport {
   fills: number;
   maker_fills: number;
   refused: number;
+  refused_by?: Record<string, number>; // by code (host_gross, max_position, ...); missing before F3-33
   orders_per_hour: string;
   fills_per_hour: string;
   refused_per_hour: string;

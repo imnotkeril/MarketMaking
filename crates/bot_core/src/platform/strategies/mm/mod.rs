@@ -143,6 +143,10 @@ struct Shown {
     net: Decimal,
     /// Bid and ask by venue.
     quotes: BTreeMap<String, (Decimal, Decimal)>,
+    /// Sides left out on a venue because the caps leave no room there (F3-34);
+    /// a venue with room on both sides is not listed.
+    #[serde(default)]
+    no_room: BTreeMap<String, Vec<Side>>,
 }
 
 struct Mm {
@@ -369,6 +373,12 @@ impl Mm {
             // Without a book there is no quote either.
             if let (Some(buy), Some(sell)) = (self.room(id, Side::Buy, ctx), self.room(id, Side::Sell, ctx)) {
                 self.core.on_venue_room(*venue, buy, sell);
+                let none: Vec<Side> = [(Side::Buy, buy), (Side::Sell, sell)].into_iter().filter(|(_, room)| room.is_zero()).map(|(side, _)| side).collect();
+                if none.is_empty() {
+                    self.shown.no_room.remove(&venue.to_string());
+                } else {
+                    self.shown.no_room.insert(venue.to_string(), none);
+                }
             }
         }
     }

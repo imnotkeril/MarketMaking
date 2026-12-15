@@ -13,6 +13,10 @@
 //! generation is used up. Trouble with one instance only blocks that one; the
 //! API says why. A venue that does not answer blocks its own instances until it
 //! does: they are tried again every [`LATE_EVERY`], the others run meanwhile.
+//!
+//! A killed instance that still holds a position starts as well, but only to
+//! close it. What an instance without a task left open is shown, counts in the
+//! limit of the host and is told once per start.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -28,13 +32,13 @@ use bot_core::platform::runtime::control::{run_facts, Control, Part};
 use bot_core::platform::runtime::core::{build_account, InputKind};
 use bot_core::platform::runtime::health::{missing_history, recorded, run_health, Health};
 use bot_core::platform::runtime::host::{
-    admit, blocked, launch, load_instances, run_feed, subscriptions, tick_at, CaptureSection, Handle, HostCfg, HostClock,
-    PgStorage, Planned, Route, Runner, Spec, VenueFeed,
+    blocked, blocked_holding, launch, load_instances, run_feed, subscriptions, tick_at, CaptureSection, Handle, HostCfg, HostClock,
+    PgStorage, Planned, Route, Runner, Spec, VenueFeed, Wants,
 };
 use bot_core::platform::runtime::kill::{run_ledger, run_switch, Desk, Halts, Notifier, PgLedger};
 use bot_core::platform::runtime::portfolio::Portfolio;
 use bot_core::platform::runtime::records::PgRecords;
-use bot_core::platform::runtime::restore::{self, Start, Warmup};
+use bot_core::platform::runtime::restore::{self, Start, Warmup, Way};
 use bot_core::platform::runtime::source_pf::{connect_read_only, PfSource};
 use bot_core::platform::runtime::store;
 use bot_core::platform::strategies::registry;
@@ -43,7 +47,7 @@ use dashboard_api::strategies::{serve, StApiDeps, StInstanceDto};
 use futures_util::future::join_all;
 use rust_decimal::Decimal;
 use shared_core::fees::FeeSchedule;
-use shared_core::market::{Instrument, MarketData, MdEvent, Stream, Subscription, VenueId};
+use shared_core::market::{Instrument, InstrumentId, InstrumentStatus, MarketData, MdEvent, Stream, Subscription, VenueId};
 use sqlx::{PgConnection, PgPool};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -223,8 +227,40 @@ enum Outcome {
     Running(watch::Receiver<Arc<StInstanceDto>>, mpsc::Sender<InputKind>),
     /// Until somebody does something about it and restarts the host.
     Blocked(String),
+    /// Blocked by the kill this start gave it, which is told already.
+    Killed(String),
     /// Until its venue is there.
     Waiting(String),
+}
+
+/// What a start may do, decided before anything is subscribed.
+enum Plan {
+    Trade,
+    /// Only deal with the positions of a killed instance, on this market data.
+    Close(Wants),
+    Not(Outcome),
+}
+
+impl Plan {
+    /// Market data of the instance, if it starts.
+    fn wants<'a>(&'a self, p: &'a Planned) -> Option<&'a Wants> {
+        match self {
+            Self::Trade => Some(&p.wants),
+            Self::Close(wants) => Some(wants),
+            Self::Not(_) => None,
+        }
+    }
+}
+
+/// Of `wants` only what closing `held` needs. A venue may refuse the whole
+/// subscription because of an instrument it does not have any more, and the other
+/// instances share it.
+fn closing_wants(wants: &Wants, held: &BTreeSet<InstrumentId>, catalog: &[Instrument]) -> Wants {
+    let there = |id: &InstrumentId| {
+        let status = catalog.iter().find(|i| i.id == *id).map(|i| i.status);
+        matches!(status, Some(InstrumentStatus::Trading | InstrumentStatus::Halted))
+    };
+    wants.iter().filter(|(id, _)| held.contains(id) && there(id)).map(|(id, s)| (id.clone(), s.clone())).collect()
 }
 
 /// Instances that start together and the market data they share.
@@ -272,44 +308,48 @@ impl Host {
         Ok(Some((warmup, until.max(from))))
     }
 
-    /// Why this instance must not start, if so. Registers it in any case.
-    async fn refusal(&self, venues: &Venues, p: &Planned) -> Result<Option<Outcome>, String> {
+    /// How this instance may start, or why not. Registers it in any case.
+    async fn plan(&self, venues: &Venues, p: &Planned) -> Result<Plan, String> {
         let now = self.clock.wall();
-        if let Some(reason) = admit(&self.pool, &p.cfg, now).await.map_err(|e| db(&e))? {
-            return Ok(Some(Outcome::Blocked(reason)));
-        }
-        // The kill file may be newer than what the database says.
-        if let Some(reason) = self.desk.reason(&p.cfg.id) {
-            return Ok(Some(Outcome::Blocked(reason)));
-        }
+        let close = match restore::way(&self.pool, &p.cfg, &self.desk, now).await.map_err(|e| db(&e))? {
+            Way::Trade => None,
+            Way::Close { reason, held } => Some((reason, held)),
+            Way::Blocked(reason) => return Ok(Plan::Not(Outcome::Blocked(reason))),
+        };
         if let Some(reason) = venues.missing(p) {
-            return Ok(Some(Outcome::Waiting(reason)));
+            return Ok(Plan::Not(Outcome::Waiting(reason)));
+        }
+        let account = || build_account(&p.cfg, &venues.catalog, self.fees.clone(), now).err().map(|e| e.to_string());
+        if let Some((reason, held)) = close {
+            return Ok(match account() {
+                Some(e) => Plan::Not(Outcome::Blocked(format!("{reason}; its position cannot be closed: {e}"))),
+                None => Plan::Close(closing_wants(&p.wants, &held, &venues.catalog)),
+            });
         }
         if p.cfg.warmup_mins > 0 {
             let from = now - chrono::Duration::minutes(p.cfg.warmup_mins.into());
             let rows = recorded(&self.pool, &p.wants, from, now).await.map_err(|e| db(&e))?;
             if let Some(reason) = missing_history(&p.wants, &rows) {
-                return Ok(Some(Outcome::Blocked(reason)));
+                return Ok(Plan::Not(Outcome::Blocked(reason)));
             }
         }
-        let reason = p
-            .refusal(&venues.catalog, &venues.streams)
-            .or_else(|| build_account(&p.cfg, &venues.catalog, self.fees.clone(), now).err().map(|e| e.to_string()));
-        Ok(reason.map(Outcome::Blocked))
+        let reason = p.refusal(&venues.catalog, &venues.streams).or_else(account);
+        Ok(reason.map_or(Plan::Trade, |reason| Plan::Not(Outcome::Blocked(reason))))
     }
 
     /// `Ok(Err(reason))`: this instance stays stopped, the others do not care.
     async fn start(
         &self,
         venues: &Venues,
-        planned: &Planned,
+        planned: Planned,
         warmup: Option<(Warmup, DateTime<Utc>)>,
         now: DateTime<Utc>,
+        only_close: bool,
     ) -> Result<Result<(Runner, Handle), String>, String> {
         let cfg = &planned.cfg;
         let warmed_up = warmup.is_some();
         let strategy = if let Some((mut warmup, from)) = warmup {
-            if let Err(e) = self.warm(planned, &mut warmup, from, now).await {
+            if let Err(e) = self.warm(&planned, &mut warmup, from, now).await {
                 return Ok(Err(e));
             }
             match warmup.finish(now) {
@@ -320,7 +360,8 @@ impl Host {
             registry::build(cfg).map_err(|e| e.to_string())?
         };
         let account = build_account(cfg, &venues.catalog, self.fees.clone(), now).map_err(|e| e.to_string())?;
-        let Start { core, generation, state } = match restore::begin(&self.pool, cfg, account, strategy, &self.desk, now).await.map_err(|e| db(&e))? {
+        let begun = restore::begin(&self.pool, cfg, account, strategy, &self.desk, now, only_close).await.map_err(|e| db(&e))?;
+        let Start { core, generation, state, closing } = match begun {
             Ok(start) => start,
             Err(reason) => return Ok(Err(reason)),
         };
@@ -330,14 +371,15 @@ impl Host {
             warmed_up,
             ..Header::new(cfg, generation, now, venues.catalog.clone(), self.fees.clone(), &git_sha)
         };
-        info!(instance = %cfg.id, strategy = %cfg.strategy, generation, "instance starting (PAPER ONLY)");
+        info!(instance = %cfg.id, strategy = %cfg.strategy, generation, only_close, "instance starting (PAPER ONLY)");
         Ok(Ok(launch(Spec {
-            planned: planned.clone(),
             core,
             generation,
             stats: state.stats,
+            closing,
             storage: Box::new(PgStorage::new(self.pool.clone(), &cfg.id, generation)),
             capture: open_capture(self.cfg.capture.as_ref(), &header),
+            planned,
             clock: self.clock,
             queue: self.cfg.queue,
             portfolio: self.portfolio.clone(),
@@ -348,22 +390,22 @@ impl Host {
 
     /// Starts what of `planned` can start now; one outcome for each.
     async fn open(&self, venues: &Venues, planned: &[&Planned]) -> Result<(Batch, Vec<Outcome>), String> {
-        let mut held = Vec::new();
+        let mut plans = Vec::new();
         for p in planned {
-            held.push(self.refusal(venues, p).await?);
+            plans.push(self.plan(venues, p).await?);
         }
         // It can take minutes: before the subscriptions, whose queues would overflow.
         let mut warmups = Vec::new();
-        for (p, held) in planned.iter().zip(&mut held) {
-            let warmed = if held.is_none() { self.warmup(venues, p).await } else { Ok(None) };
+        for (p, plan) in planned.iter().zip(&mut plans) {
+            let warmed = if matches!(plan, Plan::Trade) { self.warmup(venues, p).await } else { Ok(None) };
             warmups.push(warmed.unwrap_or_else(|e| {
-                *held = Some(Outcome::Blocked(e));
+                *plan = Plan::Not(Outcome::Blocked(e));
                 None
             }));
         }
         // Market data first: a venue that is down must not use up generations.
         let mut batch = Batch::default();
-        let wants = planned.iter().zip(&held).filter(|(_, h)| h.is_none()).map(|(p, _)| &p.wants);
+        let wants = planned.iter().zip(&plans).filter_map(|(p, plan)| plan.wants(p));
         let subscribed = subscriptions(wants).into_iter().map(|(venue, sub)| async move {
             let source = self.sources.get(&venue).ok_or_else(|| format!("no connector for {venue}"));
             let feed = match source {
@@ -376,41 +418,67 @@ impl Host {
             match feed {
                 Ok(feed) => batch.feeds.push(feed),
                 Err(e) => {
-                    let of = |p: &&Planned| p.cfg.instruments.iter().any(|id| id.venue == venue);
-                    for (_, held) in planned.iter().zip(&mut held).filter(|(p, h)| h.is_none() && of(p)) {
-                        *held = Some(Outcome::Waiting(e.clone()));
+                    for (p, plan) in planned.iter().zip(&mut plans) {
+                        if plan.wants(p).is_some_and(|wants| wants.keys().any(|id| id.venue == venue)) {
+                            *plan = Plan::Not(Outcome::Waiting(e.clone()));
+                        }
                     }
                 }
             }
         }
         let mut outcomes = Vec::new();
-        for ((p, held), warmup) in planned.iter().zip(held).zip(warmups) {
+        for ((p, plan), warmup) in planned.iter().zip(plans).zip(warmups) {
             // The clocks were measured by the subscriptions just now.
-            let held = held.or_else(|| self.health.refusal(&p.cfg).map(Outcome::Waiting));
-            let outcome = if let Some(held) = held {
-                held
-            } else {
+            let refusal = match &plan {
+                Plan::Trade => self.health.refusal(&p.cfg),
+                Plan::Close(wants) => self.health.clock_refusal(wants.keys()),
+                Plan::Not(_) => None,
+            };
+            let plan = refusal.map_or(plan, |reason| Plan::Not(Outcome::Waiting(reason)));
+            let (wants, only_close) = match plan {
+                Plan::Trade => (Some(p.wants.clone()), false),
+                Plan::Close(wants) => (Some(wants), true),
+                Plan::Not(outcome) => {
+                    outcomes.push(outcome);
+                    (None, false)
+                }
+            };
+            if let Some(wants) = wants {
                 let now = tick_at(&self.clock, batch.feeds.iter().map(|f| f.source.venue()), &self.health);
-                match self.start(venues, p, warmup, now).await? {
+                let killed = self.desk.is_killed(&p.cfg.id);
+                let part = Planned { cfg: p.cfg.clone(), wants };
+                outcomes.push(match self.start(venues, part, warmup, now, only_close).await? {
                     Ok((runner, Handle { route, control, status })) => {
                         batch.runners.push((p.cfg.id.clone(), runner));
                         batch.routes.push(route);
                         batch.controls.push(control.clone());
                         Outcome::Running(status, control)
                     }
+                    Err(reason) if !killed && self.desk.is_killed(&p.cfg.id) => Outcome::Killed(reason),
                     Err(reason) => Outcome::Blocked(reason),
-                }
-            };
-            if let Outcome::Blocked(reason) | Outcome::Waiting(reason) = &outcome {
+                });
+            }
+            if let Some(Outcome::Blocked(reason) | Outcome::Killed(reason) | Outcome::Waiting(reason)) = outcomes.last() {
                 warn!(instance = %p.cfg.id, reason, "instance not started");
             }
-            outcomes.push(outcome);
         }
         Ok((batch, outcomes))
     }
 
-    fn blocked(&self, p: &Planned, reason: String) -> Arc<StInstanceDto> {
-        Arc::new(blocked(&p.cfg, reason, self.clock.wall()))
+    /// What the API shows of an instance without a task. What it left open takes
+    /// its room in the limit of the host; with `alarm` somebody is told.
+    async fn idle(&self, p: &Planned, reason: String, alarm: bool) -> Arc<StInstanceDto> {
+        let (id, now) = (&p.cfg.id, self.clock.wall());
+        let held = restore::held(&self.pool, &p.cfg, now).await.unwrap_or_else(|e| {
+            error!(instance = %id, error = %e, "what it holds is not known and not counted");
+            None
+        });
+        let Some(held) = held else { return Arc::new(blocked(&p.cfg, reason, now)) };
+        self.portfolio.idle(id, held.gross);
+        if alarm {
+            self.desk.left(id, None, &format!("not started, its position stays open: {reason}"));
+        }
+        Arc::new(blocked_holding(&p.cfg, reason, &held, now))
     }
 
     fn api(&self, jwt_secret: String, control_pin: String, control: Arc<Control>) -> Arc<StApiDeps> {
@@ -486,9 +554,10 @@ async fn run() -> Result<(), String> {
         let cfg = p.cfg.clone();
         let (status, control) = match outcome {
             Outcome::Running(status, control) => (status, Some(control)),
-            Outcome::Blocked(reason) => (watch::channel(host.blocked(&p, reason)).1, None),
+            Outcome::Blocked(reason) => (watch::channel(host.idle(&p, reason, true).await).1, None),
+            Outcome::Killed(reason) => (watch::channel(host.idle(&p, reason, false).await).1, None),
             Outcome::Waiting(reason) => {
-                let (tx, rx) = watch::channel(host.blocked(&p, reason));
+                let (tx, rx) = watch::channel(host.idle(&p, reason, false).await);
                 waiting.push(Waiting { planned: p, status: tx });
                 (rx, None)
             }
@@ -555,10 +624,14 @@ async fn run_late(
                     tokio::spawn(forward(status, w.status));
                 }
                 Outcome::Blocked(reason) => {
-                    w.status.send_replace(host.blocked(&w.planned, reason));
+                    w.status.send_replace(host.idle(&w.planned, reason, true).await);
+                }
+                Outcome::Killed(reason) => {
+                    w.status.send_replace(host.idle(&w.planned, reason, false).await);
                 }
                 Outcome::Waiting(reason) => {
-                    w.status.send_replace(host.blocked(&w.planned, reason));
+                    // What it holds has not changed.
+                    w.status.send_modify(|s| *s = Arc::new(StInstanceDto { reason: Some(reason), updated_at: host.clock.wall(), ..(**s).clone() }));
                     still.push(w);
                 }
             }
@@ -754,21 +827,16 @@ mod tests {
         assert!(seen, "{what}: {:?}", status.borrow());
     }
 
-    /// Scratch database only, with the platform's migrations.
-    #[tokio::test]
-    #[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
-    async fn postgres_a_dead_venue_stops_only_its_own_instances_until_it_is_back() {
+    /// A host on the scratch database with these venues and instances.
+    async fn scratch_host(fakes: &[&Arc<Fake>], planned: &[Planned]) -> (Arc<Host>, Venues) {
         let db_url = std::env::var("ST_TEST_DATABASE_URL").expect("ST_TEST_DATABASE_URL");
         let pool = PgPool::connect(&db_url).await.unwrap();
-        let (good, bad) = (Fake::new("binance_usdm:BTCUSDT:perp", true), Fake::new("bybit_linear:BTCUSDT:perp", false));
-        let unique = Utc::now().timestamp_micros();
-        let planned = [probe(&format!("good-{unique}"), &good), probe(&format!("bad-{unique}"), &bad)];
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let yaml = std::fs::read_to_string(root.join("config/strategies.yaml")).unwrap();
         // Tests run in the directory of the crate.
         let cfg = HostCfg::from_yaml(&yaml.replace("config/KILL", "KILL")).unwrap();
         let desk = Desk::new(planned.iter().map(|p| p.cfg.id.clone()).collect(), Halts::default(), Notifier::default(), Utc::now);
-        let sources = sources(&[&good, &bad]);
+        let sources = sources(fakes);
         let mut venues = Venues::default();
         venues.load(&sources).await;
         let host = Arc::new(Host {
@@ -782,6 +850,17 @@ mod tests {
             desk,
             db_url,
         });
+        (host, venues)
+    }
+
+    /// Scratch database only, with the platform's migrations.
+    #[tokio::test]
+    #[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+    async fn postgres_a_dead_venue_stops_only_its_own_instances_until_it_is_back() {
+        let (good, bad) = (Fake::new("binance_usdm:BTCUSDT:perp", true), Fake::new("bybit_linear:BTCUSDT:perp", false));
+        let unique = Utc::now().timestamp_micros();
+        let planned = [probe(&format!("good-{unique}"), &good), probe(&format!("bad-{unique}"), &bad)];
+        let (host, venues) = scratch_host(&[&good, &bad], &planned).await;
 
         let (batch, mut outcomes) = host.open(&venues, &[&planned[0], &planned[1]]).await.unwrap();
         let mut fleet = Fleet::default();
@@ -791,7 +870,7 @@ mod tests {
         wait(&mut first, "first", |s| s.state == "running").await;
 
         let [running, waiting] = planned;
-        let (tx, mut second) = watch::channel(host.blocked(&waiting, reason));
+        let (tx, mut second) = watch::channel(host.idle(&waiting, reason, false).await);
         assert!(second.borrow().reason.as_deref().unwrap().contains("maintenance"), "{:?}", second.borrow());
         let (batches, mut more) = mpsc::channel(1);
         let parts = vec![
@@ -821,8 +900,8 @@ mod tests {
         let ended = tokio::time::timeout(Duration::from_secs(20), fleet.tasks.join_next()).await.expect("ends").unwrap();
         assert_eq!(control.unexpected_end(ended), None);
         assert_eq!(alive(), [false, true]);
-        let again = host.refusal(&Venues::default(), &running).await.unwrap();
-        assert!(matches!(&again, Some(Outcome::Blocked(reason)) if reason == "stopped by the owner"));
+        let again = host.plan(&Venues::default(), &running).await.unwrap();
+        assert!(matches!(&again, Plan::Not(Outcome::Blocked(reason)) if reason == "stopped by the owner"));
         let start = control.command(StCommand::Start { id: running.cfg.id.clone() }).await.unwrap();
         assert_eq!((start.changed, start.effect.as_str()), (true, "after_restart"));
 
@@ -834,5 +913,55 @@ mod tests {
             ended.unwrap();
         }
         late.abort();
+    }
+
+    /// Scratch database only, with the platform's migrations.
+    #[tokio::test]
+    #[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+    async fn postgres_a_killed_position_is_closed_or_at_least_shown_counted_and_told() {
+        let (venue, gone) = (Fake::new("binance_usdm:BTCUSDT:perp", true), Fake::new("bybit_linear:BTCUSDT:perp", true));
+        let unique = Utc::now().timestamp_micros();
+        let planned = [probe(&format!("close-{unique}"), &venue), probe(&format!("gone-{unique}"), &gone)];
+        // Its venue does not list it any more.
+        let gone_id: InstrumentId = "bybit_linear:ETHUSDT:perp".parse().unwrap();
+        let gone_cfg = bot_core::platform::runtime::InstanceCfg { instruments: vec![gone_id.clone()], ..planned[1].cfg.clone() };
+        let gone_one = Planned { cfg: gone_cfg, wants: [(gone_id.clone(), [Stream::Book].into())].into() };
+        let planned = [planned[0].clone(), gone_one];
+        let (host, venues) = scratch_host(&[&venue, &gone], &planned).await;
+        for (p, id) in planned.iter().zip([&venue.instrument.id, &gone_id]) {
+            sqlx::query(
+                "INSERT INTO tm_positions (account, instrument, qty, avg_entry, realized, fees, funding, contract_size, updated_at) \
+                 VALUES ($1, $2, 2, 100, 0, 0, 0, 1, now())",
+            )
+            .bind(store::account_id(&p.cfg.id))
+            .bind(id.to_string())
+            .execute(&host.pool)
+            .await
+            .unwrap();
+        }
+        // Not yet killed: the mismatch with the fills kills the one that can start.
+        assert!(matches!(host.plan(&venues, &planned[0]).await.unwrap(), Plan::Trade));
+        for p in &planned {
+            host.desk.kill(&p.cfg.id, "test").unwrap();
+        }
+        let Plan::Close(wants) = host.plan(&venues, &planned[0]).await.unwrap() else { panic!("only closes") };
+        assert_eq!(wants.keys().collect::<Vec<_>>(), [&venue.instrument.id]);
+        let Plan::Not(Outcome::Blocked(reason)) = host.plan(&venues, &planned[1]).await.unwrap() else { panic!("cannot") };
+        assert!(reason.contains("kill switch: test") && reason.contains("cannot be closed"), "{reason}");
+
+        let shown = host.idle(&planned[1], reason, true).await;
+        assert_eq!((shown.state.as_str(), shown.positions.len(), shown.equity), ("blocked", 1, 10_000.0));
+        assert_eq!(host.portfolio.totals().gross, Decimal::from(200), "counts in the limit");
+        let (_, outcomes) = host.open(&venues, &[&planned[0]]).await.unwrap();
+        // Its fills do not add up to the position: it is not closed blindly either.
+        assert!(matches!(&outcomes[0], Outcome::Blocked(r) if r.contains("not restored")), "already killed: no second alert");
+        assert!(host.desk.flush(&mut PgLedger(host.pool.clone())).await);
+        let alerts: Vec<String> = sqlx::query_scalar("SELECT message FROM alerts WHERE symbol = ANY($1) ORDER BY ts")
+            .bind(planned.iter().map(|p| p.cfg.id.clone()).collect::<Vec<_>>())
+            .fetch_all(&host.pool)
+            .await
+            .unwrap();
+        assert_eq!(alerts.len(), 3, "two kills and the position left: {alerts:?}");
+        assert!(alerts[2].starts_with("position_left: not started"), "{alerts:?}");
     }
 }

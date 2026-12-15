@@ -119,7 +119,7 @@ pub struct Refusal {
 /// Why the host turned down one order before it was stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Denial {
-    /// Stable, see [`super::host`]: `killed`, `halted`, `clock`, `host_gross`.
+    /// Stable, see [`super::host`]: `killed`, `halted`, `clock`, `host_gross`, `not_ready`.
     pub code: String,
     pub reason: String,
 }
@@ -431,6 +431,12 @@ impl InstanceCore {
             }
         }
         std::mem::take(&mut self.out)
+    }
+
+    /// There is a book of `id`, and no reason to distrust it.
+    #[must_use]
+    pub fn is_fresh(&self, id: &InstrumentId) -> bool {
+        self.world.markets.get(id).is_some_and(|m| m.fresh)
     }
 
     fn next_due_timer(&self) -> Option<TimerId> {

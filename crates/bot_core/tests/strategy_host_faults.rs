@@ -349,6 +349,7 @@ impl Rig {
                 core,
                 generation: 1,
                 stats: None,
+                closing: None,
                 storage: Box::new(store.clone()),
                 capture: None,
                 clock,

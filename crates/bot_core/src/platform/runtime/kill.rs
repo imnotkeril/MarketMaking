@@ -100,6 +100,8 @@ pub enum AlarmKind {
     Cleared,
     /// Market data that cannot be trusted by its time.
     Late,
+    /// A position nobody can close, or that nobody looks after.
+    Left,
 }
 
 impl AlarmKind {
@@ -112,6 +114,7 @@ impl AlarmKind {
             Self::Panic => "panic",
             Self::Cleared => "kill_cleared",
             Self::Late => "late",
+            Self::Left => "position_left",
         }
     }
 
@@ -119,7 +122,7 @@ impl AlarmKind {
     const fn alert(self) -> Option<(&'static str, &'static str)> {
         match self {
             Self::Kill => Some(("CRITICAL", "RiskWarning")),
-            Self::Lock => Some(("WARNING", "RiskWarning")),
+            Self::Lock | Self::Left => Some(("WARNING", "RiskWarning")),
             Self::Panic => Some(("CRITICAL", "System")),
             Self::Late => Some(("WARNING", "System")),
             Self::Cleared => None,
@@ -201,6 +204,14 @@ impl Desk {
     #[must_use]
     pub fn reason(&self, instance: &str) -> Option<String> {
         self.0.halts.borrow().reason(instance)
+    }
+
+    /// `instance` is killed, by itself or with all others; not only locked for
+    /// the day.
+    #[must_use]
+    pub fn is_killed(&self, instance: &str) -> bool {
+        let halts = self.0.halts.borrow();
+        halts.all.is_some() || halts.one.contains_key(instance)
     }
 
     /// Kills one instance. `false`: it was killed already, nothing changed.
@@ -392,6 +403,11 @@ impl Desk {
         self.raise(&mut self.inbox(), AlarmKind::Late, Some(instance), Some(generation), clean(reason));
     }
 
+    /// Tells about a position that stays open without anybody to manage it.
+    pub fn left(&self, instance: &str, generation: Option<u64>, reason: &str) {
+        self.raise(&mut self.inbox(), AlarmKind::Left, Some(instance), generation, clean(reason));
+    }
+
     /// Alarms nobody has stored yet.
     #[cfg(test)]
     pub(super) fn raised(&self) -> Vec<Alarm> {
@@ -571,6 +587,8 @@ pub struct Enforcer {
     drawdown_at: Option<DateTime<Utc>>,
     lock_at: Option<DateTime<Utc>>,
     closing: Closing,
+    /// Positions that cannot be closed right now: no attempt is made for them.
+    held_back: BTreeSet<InstrumentId>,
 }
 
 /// Retries of the closing orders.
@@ -585,10 +603,13 @@ struct Closing {
 
 impl Closing {
     /// Whether to close now. Slows down while nothing changes.
-    fn due(&mut self, account: &Account, mono: DateTime<Utc>) -> bool {
+    fn due(&mut self, account: &Account, held_back: &BTreeSet<InstrumentId>, mono: DateTime<Utc>) -> bool {
         let open = open_positions(account);
         if open.is_empty() {
             *self = Self::default();
+            return false;
+        }
+        if open.iter().all(|(id, _)| held_back.contains(id)) {
             return false;
         }
         // Another attempt would cancel these.
@@ -603,7 +624,7 @@ impl Closing {
     }
 }
 
-fn open_positions(account: &Account) -> Vec<(InstrumentId, Decimal)> {
+pub(super) fn open_positions(account: &Account) -> Vec<(InstrumentId, Decimal)> {
     let mut open: Vec<_> = account.exec().positions().into_iter().filter(|p| !p.qty.is_zero()).map(|p| (p.instrument, p.qty)).collect();
     open.sort_unstable();
     open
@@ -626,7 +647,19 @@ impl Enforcer {
             drawdown_at: None,
             lock_at: None,
             closing: Closing::default(),
+            held_back: BTreeSet::new(),
         }
+    }
+
+    /// What the account brought along from the last run is not told again.
+    pub fn told(&mut self, account: &Account) {
+        self.drawdown_at = account.drawdown_kill().map(|k| k.at);
+        self.lock_at = account.risk_day().lock.as_ref().map(|l| l.at);
+    }
+
+    /// Positions that cannot be closed until this is called without them.
+    pub fn hold_back(&mut self, ids: BTreeSet<InstrumentId>) {
+        self.held_back = ids;
     }
 
     /// Reason of the kill in force.
@@ -668,16 +701,18 @@ impl Enforcer {
             }
             _ => {}
         }
-        (self.must_close() && self.closing.due(core.account(), mono)).then_some(InputKind::Flatten)
+        (self.must_close() && self.closing.due(core.account(), &self.held_back, mono)).then_some(InputKind::Flatten)
     }
 
-    /// `true` while a kill still has a position to close.
+    /// `true` while a kill still has a position to close, and can.
     #[must_use]
     pub fn is_closing(&self, account: &Account) -> bool {
-        self.must_close() && !open_positions(account).is_empty()
+        self.must_close() && open_positions(account).iter().any(|(id, _)| !self.held_back.contains(id))
     }
 
-    const fn must_close(&self) -> bool {
+    /// A kill is in force and wants the position closed.
+    #[must_use]
+    pub const fn must_close(&self) -> bool {
         self.killed.is_some() && matches!(self.policy, KillPolicy::Flatten)
     }
 
