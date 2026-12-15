@@ -90,7 +90,7 @@ Done 2026-12-15 as section "Phase F4" (row 15). Starts before F3 closes: everyth
 before F3-26 and touches no file of F3-25 / F3-26 / F3-V04 / F3-27 except `dashboard_api/src/lib.rs` (one route line, F4-07) and `NavBar.tsx`
 (one link, F4-08), merged by the orchestrator. Heavy replay sweeps (F4-12) never run during F3-V04 or a LAT measurement.
 
-**Code before tests (owner, 2026-12-15).** Finish the functionality first: F3-28..F3-31 fast path, BIG-04, F4 code, then F3-25 review, F3-26 fixes, F3-27 docs, then PUB-01. The run-based checks F3-V02, F3-V03 and F3-V04 wait until the code is done; they do not block PUB-01. Host gross cap set out of the way (1,000,000) for paper testing of many strategies.
+**Code before tests (owner, 2026-12-15).** Finish the functionality first: F3-28..F3-31 fast path, BIG-04, F4 code, then F3-25 review, F3-26 fixes, F3-27 docs, then PUB-01. The run-based checks (F3-V02, F3-V03, F3-V04, LAT-02/05 measurements) keep running in the background, started rarely and cheaply (sonnet, short reports); code tasks never wait for them, so a `depends:` on a V or LAT check is soft. They do not block PUB-01. Host gross cap set out of the way (1,000,000) for paper testing of many strategies.
 
 **Speed is never dropped (owner, 2026-12-12).** A test that shows no gain only covers the conditions it tested. LAT-05 therefore
 reports where speed pays and where it does not, and is run again when strategy, fees, venue or order size change. It decides the
