@@ -1,0 +1,14 @@
+# Lab virtual environment (F4). The host Python is broken (scipy 1.11.4 vs numpy 2.4.6); never install into it.
+#   python -m venv E:/Main/Dev/venvs/mm-lab
+#   E:/Main/Dev/venvs/mm-lab/Scripts/python -m pip install -r research/lab/requirements.txt
+#   E:/Main/Dev/venvs/mm-lab/Scripts/python -m pytest research/lab/tests
+numpy==2.4.6
+scipy==1.17.1
+statsmodels==0.15.0
+arch==9.0.0
+pandas==3.1.2
+patsy==1.0.3
+pytest==9.2.0
+psycopg2-binary==2.9.13
+PyYAML==6.0.5
+zstandard==0.26.0
