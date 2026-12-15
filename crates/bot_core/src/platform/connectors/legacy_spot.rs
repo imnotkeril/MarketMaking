@@ -387,14 +387,13 @@ impl Relay {
                     Err(RecvError::Lagged(n)) => self.gaps(&format!("{n} trades dropped"), Utc::now()),
                     Err(RecvError::Closed) => return,
                 },
-                tick = next_tick(ticks.as_mut()) => match tick {
-                    Some(t) => self.on_tick(t).into_iter().collect(),
-                    // The ticker task is gone; the depth top goes on alone.
-                    None => {
+                tick = next_tick(ticks.as_mut()) => {
+                    if tick.is_none() {
+                        // The ticker task is gone; the depth top goes on alone.
                         ticks = None;
-                        Vec::new()
                     }
-                },
+                    tick.and_then(|t| self.on_tick(t)).into_iter().collect()
+                }
                 () = quiet => {
                     deadline = None;
                     self.gaps("no books", Utc::now())
@@ -824,35 +823,36 @@ mod tests {
     /// book is published whole as before.
     #[test]
     fn should_never_move_the_touch_back_in_update_id_on_recorded_streams() {
-        let mut r = relay(Venue::Binance, &SUPPORTED);
+        let mut relay = relay(Venue::Binance, &SUPPORTED);
         let (mut forwarded, mut books, mut stale_books, mut stale_ticks) = (0, 0, 0, 0);
         let mut last: Option<u64> = None;
         for line in RECORDED.lines() {
-            let v: serde_json::Value = serde_json::from_str(line).unwrap();
-            let (out, update, want) = if let Some(t) = v.get("t") {
-                let u = t["u"].as_u64().unwrap();
-                let want = (t["b"].as_str().unwrap().parse().unwrap(), t["A"].as_str().unwrap().parse().unwrap());
-                let out: Vec<MdEvent> = r.on_tick(tick(&t.to_string())).into_iter().collect();
+            let line: serde_json::Value = serde_json::from_str(line).unwrap();
+            let (out, update, want) = if let Some(raw) = line.get("t") {
+                let update = raw["u"].as_u64().unwrap();
+                let want = (raw["b"].as_str().unwrap().parse().unwrap(), raw["A"].as_str().unwrap().parse().unwrap());
+                let out: Vec<MdEvent> = relay.on_tick(tick(&raw.to_string())).into_iter().collect();
                 stale_ticks += usize::from(out.is_empty());
-                (out, u, want)
+                (out, update, want)
             } else {
-                let k = &v["k"];
-                let u = k["u"].as_u64().unwrap();
+                let top = &line["k"];
+                let update = top["u"].as_u64().unwrap();
                 let level = |side: &str| {
-                    let l = &k[side];
-                    Level::new(l[0].as_str().unwrap().parse().unwrap(), l[1].as_str().unwrap().parse().unwrap())
+                    let pair = &top[side];
+                    Level::new(pair[0].as_str().unwrap().parse().unwrap(), pair[1].as_str().unwrap().parse().unwrap())
                 };
                 let (bid, ask) = (level("b"), level("a"));
-                let book = Orderbook { venue: Venue::Binance, bids: vec![bid], asks: vec![ask], timestamp: Utc::now(), sequence: u };
-                let out = r.on_book(book);
+                let book =
+                    Orderbook { venue: Venue::Binance, bids: vec![bid], asks: vec![ask], timestamp: Utc::now(), sequence: update };
+                let out = relay.on_book(book);
                 books += 1;
                 assert_eq!(kinds(&out).last().map(String::as_str), Some("book"), "the book always goes out");
                 stale_books += usize::from(out.len() == 1);
-                (out, u, (bid.price, ask.size))
+                (out, update, (bid.price, ask.size))
             };
             for ev in out.iter().filter(|e| matches!(e.payload, MdPayload::Bbo(_))) {
                 let MdPayload::Bbo(b) = ev.payload else { unreachable!() };
-                assert!(last.is_none_or(|l| update > l), "touch went back: {last:?} -> {update}");
+                assert!(last.is_none_or(|prev| update > prev), "touch went back: {last:?} -> {update}");
                 assert_eq!((b.bid, b.ask_size), want);
                 last = Some(update);
                 forwarded += 1;
