@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use shared_core::fees::{FeeSchedule, Role};
 use shared_core::market::{
-    BookSnapshot, ExecEvent, Execution, Instrument, InstrumentId, InstrumentStatus, MdEvent, MdPayload, OrderKind, OrderRequest, Stream, Tif,
+    Bbo, BookSnapshot, ExecEvent, Execution, Instrument, InstrumentId, InstrumentStatus, MdEvent, MdPayload, OrderKind, OrderRequest, Stream, Tif,
 };
 use shared_core::types::{Level, Regime, Side};
 
@@ -46,7 +46,7 @@ use super::event::{Event, TimerId};
 use super::params::FieldError;
 use super::strategy::Strategy;
 use crate::platform::account::{Account, RiskCfg, RiskCode};
-use crate::platform::exec::{FeeBook, PaperConfig, PaperExecution, ReplaceMode, VenueLatency};
+use crate::platform::exec::{with_touch, FeeBook, PaperConfig, PaperExecution, ReplaceMode, VenueLatency};
 
 /// Events one input may cause before the instance is stopped: a strategy that
 /// answers every refusal with a new order would otherwise never finish.
@@ -271,6 +271,9 @@ pub struct InstanceCore {
     timers: BTreeMap<TimerId, DateTime<Utc>>,
     /// Instruments with a depth stream: BBO events no longer replace the book.
     has_depth: BTreeSet<InstrumentId>,
+    /// Last touch of instruments with a BBO stream (F3-31): the top of their
+    /// book, which the depth stream may lag (Binance `bookTicker`, F3-28).
+    touch: BTreeMap<InstrumentId, Bbo>,
     kill_reason: Option<String>,
     /// Lock state the strategy was last told about.
     told_locked: bool,
@@ -324,6 +327,7 @@ impl InstanceCore {
             state: State::Created,
             timers: BTreeMap::new(),
             has_depth: BTreeSet::new(),
+            touch: BTreeMap::new(),
             kill_reason: None,
             told_locked: false,
             queue: VecDeque::new(),
@@ -359,6 +363,12 @@ impl InstanceCore {
 
     /// State of the strategy; `None` once it is stopped.
     #[must_use]
+    /// The book the strategy sees.
+    #[cfg(test)]
+    pub(crate) fn book(&self, id: &InstrumentId) -> Option<&BookSnapshot> {
+        self.world.markets.get(id)?.book.as_ref()
+    }
+
     pub fn snapshot(&self) -> Option<Value> {
         self.strategy.as_ref().map(|s| s.snapshot())
     }
@@ -661,13 +671,28 @@ impl InstanceCore {
         match &event.payload {
             MdPayload::Book(book) => {
                 self.has_depth.insert(id.clone());
-                self.set_book(&id, book.clone());
+                let book = match self.touch.get(&id) {
+                    Some(t) => {
+                        let (bids, asks) = with_touch(&book.bids, &book.asks, t);
+                        BookSnapshot { bids, asks, sequence: book.sequence }
+                    }
+                    None => book.clone(),
+                };
+                self.set_book(&id, book);
             }
-            MdPayload::Bbo(b) if !self.has_depth.contains(&id) => {
-                let book = BookSnapshot {
-                    bids: vec![Level::new(b.bid, b.bid_size)],
-                    asks: vec![Level::new(b.ask, b.ask_size)],
-                    sequence: None,
+            MdPayload::Bbo(b) => {
+                self.touch.insert(id.clone(), *b);
+                let book = match self.world.markets.get(&id).and_then(|m| m.book.as_ref()).filter(|_| self.has_depth.contains(&id)) {
+                    // Prefer the touch, keep the depth behind it.
+                    Some(depth) => {
+                        let (bids, asks) = with_touch(&depth.bids, &depth.asks, b);
+                        BookSnapshot { bids, asks, sequence: depth.sequence }
+                    }
+                    None => BookSnapshot {
+                        bids: vec![Level::new(b.bid, b.bid_size)],
+                        asks: vec![Level::new(b.ask, b.ask_size)],
+                        sequence: None,
+                    },
                 };
                 self.set_book(&id, book);
             }
@@ -677,7 +702,11 @@ impl InstanceCore {
                 }
             }
             // Lost prints are as bad as a lost book: fills would be missed.
-            MdPayload::Gap(gap) if matches!(gap.stream, Stream::Book | Stream::Bbo | Stream::Trades) => self.mark_stale(&id),
+            MdPayload::Gap(gap) if matches!(gap.stream, Stream::Book | Stream::Bbo | Stream::Trades) => {
+                // A touch from before the gap may be newer than the depth after it.
+                self.touch.remove(&id);
+                self.mark_stale(&id);
+            }
             _ => {}
         }
         self.queue.push_back(Event::Market(event));

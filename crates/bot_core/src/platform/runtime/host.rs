@@ -54,6 +54,7 @@ use super::core::{Denial, Denials, Input, InputKind, InstanceCore, State, StepOu
 use super::health::{not_trading, FundingWatch, Health, HealthSection, Trouble};
 use super::journal::JournalCfg;
 use super::kill::{open_positions, Desk, Enforcer, Halts};
+use super::latency::{Latency, Sample};
 use super::params::FieldError;
 use super::portfolio::{HostLimits, Member, Portfolio};
 use super::replay::{StaleWatch, TICK_MS};
@@ -807,6 +808,10 @@ pub struct Runner {
     unreported: bool,
     state: State,
     count: Counters,
+    /// Order path latency (F3-31).
+    latency: Latency,
+    /// Monotonic time the feed received the market event being handled.
+    received: Option<DateTime<Utc>>,
     /// Fields that never change are filled once.
     status: StInstanceDto,
     published: Option<DateTime<Utc>>,
@@ -898,6 +903,8 @@ pub fn launch(spec: Spec) -> (Runner, Handle) {
         remembered: None,
         executed: false,
         count: Counters::default(),
+        latency: Latency::default(),
+        received: None,
         status,
         published: None,
         status_tx,
@@ -1109,6 +1116,7 @@ impl Runner {
             return;
         }
         let kind = if let Some(event) = msg.event {
+            self.received = Some(msg.mono);
             self.watch.observe(&event, msg.mono);
             self.funding.observe(&event);
             InputKind::Market(Arc::unwrap_or_clone(event))
@@ -1204,8 +1212,12 @@ impl Runner {
         if matches!(self.capture, CaptureState::On(_)) {
             self.capture(&Frame::Input(input.clone()));
         }
+        // Receive -> decision -> send of a market event that sends orders (F3-31).
+        let received = if matches!(input.kind, InputKind::Market(_)) { self.received.take() } else { None };
         self.stats.before(&input, &self.core);
+        let started = self.clock.mono();
         let mut step = self.core.step(input);
+        let mut timing = received.map(|r| (r, started, self.clock.mono()));
         let mut rejects = false;
         loop {
             let out = match step {
@@ -1227,6 +1239,13 @@ impl Runner {
             let error = stored.clone().err();
             self.capture(&if refused.is_empty() { Frame::Storage(error) } else { Frame::Screened { refused: refused.clone(), error } });
             step = self.core.resume_screened(&refused, stored);
+            if let Some((received, started, decided)) = timing.take() {
+                let sent = self.clock.mono();
+                self.latency.record(Sample::new(received, started, decided, sent), sent);
+            }
+        }
+        if let Some(detail) = self.latency.report(self.clock.mono()) {
+            self.report_latency(detail);
         }
         let account = self.core.account();
         if self.risk_day.as_ref() != Some(account.risk_day()) {
@@ -1410,8 +1429,17 @@ impl Runner {
         }
     }
 
+    fn report_latency(&mut self, detail: Value) {
+        info!(instance = %self.cfg.id, latency = %detail, "order path latency");
+        self.queue(Write::Event { at: self.core.now(), kind: "latency".into(), detail });
+    }
+
     async fn finish(&mut self) {
         self.close_capture();
+        if !self.latency.is_empty() {
+            let detail = self.latency.take(self.clock.mono());
+            self.report_latency(detail);
+        }
         self.queue(Write::Equity(self.stats.point(self.core.account())));
         self.remember(true).await;
         let detail = json!({ "digest": self.core.digest(), "open_orders": self.open_orders() });
@@ -2245,6 +2273,29 @@ pub(super) mod tests {
         assert_eq!(again.stop().await.0.refused, 1);
         let later = db.db().saved.split_off(saved);
         assert!(!later.iter().any(|w| matches!(w, Write::Reject { .. } | Write::Exec { .. })), "{later:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_order_path_latency_is_reported_by_segment() {
+        let rig = rig(buys_at(dec!(99.5)), 64);
+        rig.feed(quotes(1)).await;
+        rig.feed(quotes(2)).await;
+        let (_, db) = rig.stop().await;
+        let reports: Vec<Value> = db
+            .db()
+            .saved
+            .iter()
+            .filter_map(|w| match w {
+                Write::Event { kind, detail, .. } if kind == "latency" => Some(detail.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reports.len(), 1, "one report at the stop: {reports:?}");
+        let r = &reports[0];
+        assert_eq!((r["steps"].as_u64(), r["unit"].as_str()), (Some(1), Some("us")), "only the step that sent an order");
+        for segment in ["queue", "decide", "send", "total"] {
+            assert!(r[segment]["p50"].as_i64().is_some_and(|v| v >= 0) && r[segment]["p99"].is_i64(), "{segment}: {r}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

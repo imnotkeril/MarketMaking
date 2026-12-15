@@ -131,6 +131,11 @@ pub struct RequoteInput {
     pub now: DateTime<Utc>,
 }
 
+/// Milliseconds since the last entry of `venue`; `u64::MAX` without one.
+fn n_since(at: &HashMap<Venue, DateTime<Utc>>, venue: Venue, now: DateTime<Utc>) -> u64 {
+    at.get(&venue).map_or(u64::MAX, |t| u64::try_from((now - *t).num_milliseconds()).unwrap_or(0))
+}
+
 /// Decides which bid/ask should rest on a venue, or `None` if the resting
 /// orders stay as they are.
 ///
@@ -331,6 +336,9 @@ pub struct QuotingCore {
     pub(super) budget: OrderBudget,
     /// Last time a requote was sent per venue (any trigger).
     last_requote: HashMap<Venue, DateTime<Utc>>,
+    /// The cycle keeps `min_requote_ms` after any requote too (F3-31); off by
+    /// default: the cycle requotes whenever its plan says so.
+    paced_cycle: bool,
     /// Last immediate pull per venue, paced by `min_requote_ms` (S3R-05).
     last_pull: HashMap<Venue, DateTime<Utc>>,
     /// Requotes skipped because the order budget was spent.
@@ -466,6 +474,7 @@ impl QuotingCore {
             event: EventRequoteSettings::default(),
             budget: OrderBudget::new(usize::MAX, 10_000),
             last_requote: HashMap::new(),
+            paced_cycle: false,
             last_pull: HashMap::new(),
             budget_skips: 0,
             lead: LeadState::new(LeadSettings::default()),
@@ -529,6 +538,16 @@ impl QuotingCore {
         }
         self.event = settings;
         self.set_budget();
+        self
+    }
+
+    /// The cycle requote of a venue waits `min_requote_ms` after its last
+    /// requote, like the event path (F3-31): with both paths paced the order
+    /// budget is spent evenly instead of in bursts. Stale, divergent and paused
+    /// venues are still cancelled on the cycle.
+    #[must_use]
+    pub const fn with_paced_cycle(mut self, on: bool) -> Self {
+        self.paced_cycle = on;
         self
     }
 
@@ -1178,6 +1197,9 @@ impl QuotingCore {
         now: DateTime<Utc>,
         trigger: RequoteTrigger,
     ) -> bool {
+        if trigger == RequoteTrigger::Cycle && self.paced_cycle && n_since(&self.last_requote, venue, now) < self.event.min_requote_ms {
+            return false;
+        }
         let n = usize::from(sides.0) + usize::from(sides.1);
         let reserve = if trigger == RequoteTrigger::Cycle { 0 } else { EVENT_RESERVE_ORDERS };
         if !self.budget.allows(venue, n, reserve, now) {

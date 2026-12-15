@@ -12,6 +12,7 @@ use shared_core::math::to_f64;
 
 use crate::config::{QuotingConfig, RegimeConfig, RiskConfig, SignalsConfig};
 use crate::platform::runtime::{FieldError, InstanceCfg, ParamKind, ParamSpec, Params};
+use crate::quoting::event_requote::EVENT_RESERVE_ORDERS;
 use crate::supervisor::QuotingInputs;
 
 /// Type and inclusive range of a row.
@@ -109,7 +110,15 @@ const ROWS: &[Row] = &[
     ("regime_source", "", "", Text(&["computed", "recorded"]), "computed", "computed = classify live data; recorded = the regimes stored with md_* data (replay only)."),
     // Not in config.yaml: the `bot` has no cap per venue.
     ("venue_room", "", "", Bool, "true", "Cut a quote to the room the risk gate leaves on its venue; false = ask for the full size, the gate still refuses what is above a cap (parity check only)."),
+    // Not in config.yaml: the fast path (F3-31).
+    ("touch", "", "", Bool, "false", "Subscribe the touch (BBO; Binance bookTicker with the fast feed) and requote a venue on it; needs event_driven."),
+    ("pace_from_budget", "", "", Bool, "false", "Raise min_requote_ms to the order budget (window / ((orders per venue and window - 4) / 2)) and pace the cycle by it too."),
+    ("cancel_replace", "", "", Bool, "false", "Replace a resting quote with one cancel-replace request instead of a cancel and a new order."),
 ];
+
+/// Parameters that are not keys of `config.yaml`.
+#[cfg(test)]
+const PLUGIN_ONLY: usize = 5;
 
 /// Everything the plugin builds its engine from.
 #[derive(Debug, Clone)]
@@ -125,6 +134,32 @@ pub struct Settings {
     /// Quotes are cut to what the risk gate would let through. Not a safety
     /// switch: the gate checks every order either way.
     pub venue_room: bool,
+    /// The fast path (F3-31).
+    pub fast: FastPath,
+}
+
+/// Parameters of the fast path (F3-31); all off in `mm-*`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FastPath {
+    /// Requote on the touch.
+    pub touch: bool,
+    /// `min_requote_ms` was raised to the pace of the order budget, and the
+    /// cycle keeps it too.
+    pub pace_from_budget: bool,
+    /// Requotes are cancel-replace requests.
+    pub cancel_replace: bool,
+}
+
+/// Milliseconds between two two-sided requotes of one venue that spend its
+/// budget evenly over the window: `window / ((orders per window - the cycle's
+/// reserve) / 2)`, rounded up. The event path then never runs into the reserve
+/// it leaves to the cycle, so it is never shut out for the rest of a window.
+#[must_use]
+pub fn budget_pace_ms(risk: &RiskConfig) -> u64 {
+    let window_ms = risk.order_rate_window_secs.saturating_mul(1_000);
+    let event_orders = risk.max_orders_per_window.saturating_sub(EVENT_RESERVE_ORDERS);
+    let requotes = u64::try_from((event_orders / 2).max(1)).unwrap_or(u64::MAX);
+    window_ms.div_ceil(requotes)
 }
 
 /// Parameter list of the plug-in.
@@ -204,7 +239,7 @@ impl Settings {
     /// # Errors
     /// The parameter that contradicts another one or a limit.
     pub fn new(cfg: &InstanceCfg, params: &Params) -> Result<Self, FieldError> {
-        let quoting: QuotingConfig = section("quoting", params)?;
+        let mut quoting: QuotingConfig = section("quoting", params)?;
         let regime: RegimeConfig = section("regime", params)?;
         let fail = |name: &str, message: &str| Err(FieldError::new(format!("params.{name}"), message));
         quoting.toxicity.validate().map_err(|e| FieldError::new("params.toxicity", e.to_string()))?;
@@ -218,15 +253,25 @@ impl Settings {
         if quote > cfg.limits.max_order_usd || quote > cfg.limits.max_position_usd {
             return fail("quote_notional_pct", "one quote is above limits.max_order_usd or limits.max_position_usd");
         }
+        let touch = params.bool("touch")?;
+        if touch && !quoting.event_driven {
+            return fail("touch", "needs event_driven: true");
+        }
+        let risk = risk(cfg);
+        let pace_from_budget = params.bool("pace_from_budget")?;
+        if pace_from_budget {
+            quoting.min_requote_ms = quoting.min_requote_ms.max(budget_pace_ms(&risk));
+        }
         Ok(Self {
             quoting,
             signals: section("signals", params)?,
             regime,
-            risk: risk(cfg),
+            risk,
             stale_threshold_ms: params.int("stale_threshold_ms")?.unsigned_abs(),
             max_venue_divergence_bps: params.decimal("max_venue_divergence_bps")?,
             recorded_regime: params.text("regime_source")? == "recorded",
             venue_room: params.bool("venue_room")?,
+            fast: FastPath { touch, pace_from_budget, cancel_replace: params.bool("cancel_replace")? },
         })
     }
 
@@ -320,7 +365,7 @@ mod tests {
             .into_iter()
             .filter_map(|(key, v)| ROWS.iter().find(|r| key == format!("{}.{}", r.1, r.2)).map(|r| (r.0.to_owned(), v)))
             .collect();
-        assert_eq!(raw.len(), ROWS.len() - 2, "all but regime_source and venue_room");
+        assert_eq!(raw.len(), ROWS.len() - PLUGIN_ONLY, "all but regime_source, venue_room and the fast path");
         for raw in [raw, Map::new()] {
             let s = settings(&instance(""), &raw).unwrap();
             assert_eq!(format!("{:?}", s.quoting), format!("{:?}", live.get::<QuotingConfig>("quoting").unwrap()));

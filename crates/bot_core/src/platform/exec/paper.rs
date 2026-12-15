@@ -76,7 +76,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use shared_core::fees::{FeeSchedule, Role};
 use shared_core::market::{
-    ExecEvent, ExecKind, Execution, FillInfo, Instrument, InstrumentId, InstrumentStatus, MdEvent, MdPayload, OrderKind,
+    Bbo, ExecEvent, ExecKind, Execution, FillInfo, Instrument, InstrumentId, InstrumentStatus, MdEvent, MdPayload, OrderKind,
     OrderRequest, OrderStatus, OrderView, Position, Tif, VenueId,
 };
 use shared_core::types::{Level, Side};
@@ -176,8 +176,25 @@ struct Market {
     asks: Vec<Level>,
     /// A depth stream was seen: BBO events no longer overwrite the book.
     has_depth: bool,
+    /// Last touch (F3-31): laid over the depth book, which may be older.
+    touch: Option<Bbo>,
     last: Option<Decimal>,
     mark: Option<Decimal>,
+}
+
+/// The book with `touch` as its top (F3-31): the touch level on each side,
+/// then the depth levels behind it. A touch and a depth book of the same
+/// update carry the same top, so laying the last touch over every depth book
+/// only changes a book that is older than the touch.
+#[must_use]
+pub fn with_touch(bids: &[Level], asks: &[Level], touch: &Bbo) -> (Vec<Level>, Vec<Level>) {
+    let side = |top: Level, levels: &[Level], behind: &dyn Fn(Decimal) -> bool| {
+        std::iter::once(top).chain(levels.iter().copied().filter(|l| behind(l.price))).collect::<Vec<_>>()
+    };
+    (
+        side(Level::new(touch.bid, touch.bid_size), bids, &|p| p < touch.bid),
+        side(Level::new(touch.ask, touch.ask_size), asks, &|p| p > touch.ask),
+    )
 }
 
 impl Market {
@@ -803,25 +820,38 @@ impl Execution for PaperExecution {
         match &ev.payload {
             MdPayload::Book(b) => {
                 let m = self.markets.entry(id.clone()).or_default();
-                m.bids.clone_from(&b.bids);
-                m.asks.clone_from(&b.asks);
+                if let Some(t) = &m.touch {
+                    (m.bids, m.asks) = with_touch(&b.bids, &b.asks, t);
+                } else {
+                    m.bids.clone_from(&b.bids);
+                    m.asks.clone_from(&b.asks);
+                }
                 m.has_depth = true;
                 self.on_book(id);
             }
             MdPayload::Bbo(b) => {
                 let m = self.markets.entry(id.clone()).or_default();
-                if !m.has_depth {
+                m.touch = Some(*b);
+                if m.has_depth {
+                    (m.bids, m.asks) = with_touch(&m.bids, &m.asks, b);
+                } else {
                     m.bids = vec![Level::new(b.bid, b.bid_size)];
                     m.asks = vec![Level::new(b.ask, b.ask_size)];
-                    self.on_book(id);
                 }
+                self.on_book(id);
             }
             MdPayload::Trade(t) => {
                 self.markets.entry(id.clone()).or_default().last = Some(t.price);
                 out.extend(self.on_trade(id, t.price, t.qty, t.aggressor, ev.ts_local));
             }
             MdPayload::Mark(m) => self.markets.entry(id.clone()).or_default().mark = Some(m.mark),
-            MdPayload::Funding(_) | MdPayload::OpenInterest(_) | MdPayload::Liquidation(_) | MdPayload::Gap(_) => {}
+            // A touch from before a gap may be newer than the depth after it.
+            MdPayload::Gap(_) => {
+                if let Some(m) = self.markets.get_mut(id) {
+                    m.touch = None;
+                }
+            }
+            MdPayload::Funding(_) | MdPayload::OpenInterest(_) | MdPayload::Liquidation(_) => {}
         }
         self.prune();
         out

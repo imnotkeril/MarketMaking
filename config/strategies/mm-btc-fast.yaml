@@ -1,0 +1,34 @@
+# The fast path of `mm` on BTC/USDT (F3-31): `mm-btc` with requotes on the touch.
+# Same engine, parameters, deposit, latency and fees as mm-btc.yaml; only the fast-path parameters and the
+# order window differ, so an A/B against mm-btc measures the fast path alone. Paper only.
+id: mm-btc-fast
+strategy: mm
+instruments: ["binance_spot:BTCUSDT:spot", "coinbase_spot:BTC-USDT:spot", "kraken_spot:BTC/USDT:spot"]
+deposit: "10000"
+fee_tier: { binance_spot: retail_bnb, coinbase_spot: retail, kraken_spot: retail }
+latency:
+  binance_spot: { order_ms: 80, cancel_ms: 80, market_data_ms: 80 }
+  coinbase_spot: { order_ms: 50, cancel_ms: 50, market_data_ms: 50 }
+  kraken_spot: { order_ms: 60, cancel_ms: 60, market_data_ms: 60 }
+params:
+  # Requote a venue on its book and touch updates; the 500 ms cycle stays as the fallback.
+  event_driven: true
+  # Subscribes the BBO stream: the host then opens Binance bookTicker (F3-28).
+  touch: true
+  # min_requote_ms rises to the budget pace, the cycle keeps it too: 10 s / ((23 - 4 for the cycle) / 2) = 1112 ms per venue.
+  pace_from_budget: true
+  # One cancel-replace request per side (F3-29) instead of a cancel and a new order.
+  cancel_replace: true
+limits:
+  max_position_usd: 5000
+  max_order_usd: 1000
+  max_open_orders: 12
+  max_venue_orders: 6
+  max_orders_per_sec: 60
+  # Venue limit 200,000 orders per day: 23 per 10 s and venue (198,720 a day), three venues.
+  # The engine counts it per venue (event path and cycle); cancels never use it.
+  order_window: { max_orders: 69, secs: 10 }
+  collar_bps: 50
+  daily_loss_pct: "0.03"
+  max_drawdown_pct: "0.20"
+stale_ms: 2000

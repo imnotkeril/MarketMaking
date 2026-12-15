@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use rust_decimal_macros::dec;
-use shared_core::market::{Execution, Instrument, OrderRequest, TradePrint};
+use shared_core::market::{Bbo, Execution, Instrument, OrderRequest, StreamGap, TradePrint};
 use shared_core::types::Level;
 
 use super::*;
@@ -700,4 +700,211 @@ fn should_configure_both_instances_like_the_live_bots() {
             assert_eq!(rates.maker_bps, fee.maker_fee_bps, "{id}");
         }
     }
+}
+
+// --- Fast path (F3-31) ---
+
+const FAST: &str = "params: { event_driven: true, touch: true, regime_source: recorded }\n";
+
+/// A touch around `mid`, 0.02 wide.
+fn touch(ms: i64, on: &str, mid: Decimal) -> Input {
+    let bbo = Bbo { bid: mid - dec!(0.01), bid_size: dec!(2), ask: mid + dec!(0.01), ask_size: dec!(2) };
+    event(ms, on, MdPayload::Bbo(bbo))
+}
+
+fn gap(ms: i64, on: &str) -> Input {
+    event(ms, on, MdPayload::Gap(StreamGap { stream: Stream::Book, reason: "feed reconnected".into() }))
+}
+
+fn replaces(out: &StepOut) -> usize {
+    lines(out, RecordKind::Action, "\"cancel_replace\"")
+}
+
+#[test]
+fn should_subscribe_the_touch_only_when_asked() {
+    let streams = |extra: &str| registry::build(&cfg(&[BINANCE], 0, extra)).unwrap().subscriptions()[0].streams.clone();
+    assert_eq!(streams(""), [Stream::Book, Stream::Trades]);
+    assert_eq!(streams(FAST), [Stream::Book, Stream::Bbo, Stream::Trades]);
+    let alone = registry::build(&cfg(&[BINANCE], 0, "params: { touch: true }\n"));
+    assert!(alone.is_err_and(|e| e.to_string().contains("event_driven")), "the touch needs the event path");
+}
+
+#[test]
+fn should_requote_on_the_touch_and_keep_it_over_an_older_depth_book() {
+    let mut c = start(&cfg(&[BINANCE], 0, FAST));
+    cycle(&mut c, 500, &[BINANCE], dec!(2000.05));
+    let out = drive(&mut c, touch(700, BINANCE, dec!(2001.05)));
+    assert_eq!(sent(&out), pairs(&[BINANCE]), "the touch moved: requoted at once");
+    assert!(out.intents.iter().all(|o| (limit_of(o) - dec!(2001.05)).abs() < dec!(1.1)), "around the touch: {:?}", out.intents);
+    // A depth book with the old top arrives after the newer touch.
+    let out = drive(&mut c, book(900, BINANCE, dec!(2000.05)));
+    assert!(out.intents.is_empty(), "the touch stays the top of the book");
+    let top = c.book(&id(BINANCE)).map(|b| (b.bids[0].price, b.asks[0].price, b.bids.len()));
+    assert_eq!(top, Some((dec!(2001.04), dec!(2001.06), 3)), "the depth behind the touch stays");
+    assert_eq!(c.book(&id(BINANCE)).map(|b| b.asks.len()), Some(1), "the old asks in front of the touch are gone");
+    // Without the touch parameter the stream is not wanted and the book is the depth.
+    let mut slow = start(&cfg(&[BINANCE], 0, "params: { event_driven: true, regime_source: recorded }\n"));
+    cycle(&mut slow, 500, &[BINANCE], dec!(2000.05));
+    assert!(drive(&mut slow, touch(700, BINANCE, dec!(2001.05))).intents.is_empty());
+}
+
+#[test]
+fn should_lay_the_touch_over_the_depth_in_the_paper_venue_too() {
+    let (bids, asks) = (vec![Level::new(dec!(99), dec!(1)), Level::new(dec!(98), dec!(1))], vec![Level::new(dec!(101), dec!(1)), Level::new(dec!(102), dec!(1))]);
+    let up = Bbo { bid: dec!(101.5), bid_size: dec!(3), ask: dec!(101.6), ask_size: dec!(4) };
+    let (b, a) = crate::platform::exec::with_touch(&bids, &asks, &up);
+    assert_eq!(b, [Level::new(dec!(101.5), dec!(3)), Level::new(dec!(99), dec!(1)), Level::new(dec!(98), dec!(1))]);
+    assert_eq!(a, [Level::new(dec!(101.6), dec!(4)), Level::new(dec!(102), dec!(1))], "the crossed ask is gone");
+    let same = Bbo { bid: dec!(99), bid_size: dec!(2), ask: dec!(101), ask_size: dec!(1) };
+    let (b, a) = crate::platform::exec::with_touch(&bids, &asks, &same);
+    assert_eq!((b[0], b.len(), a.len()), (Level::new(dec!(99), dec!(2)), 2, 2), "the same top: only its size");
+}
+
+#[test]
+fn should_pace_touch_requotes_to_the_order_budget() {
+    let extra = "params: { event_driven: true, touch: true, pace_from_budget: true, regime_source: recorded }\n\
+                 limits: { max_position_usd: 5000, max_order_usd: 1000, max_open_orders: 12, order_window: { max_orders: 23, secs: 10 } }\n";
+    let s = Settings::new(&cfg(&[BINANCE], 0, extra), &Params::validate(&settings::specs(), &serde_json::Map::new()).unwrap()).unwrap();
+    assert_eq!(s.quoting.min_requote_ms, 100, "the parameters alone");
+    let mut c = start(&cfg(&[BINANCE], 0, extra));
+    let mut places: Vec<i64> = Vec::new();
+    // 400 touches a second for 30 s, each one moving the mid by 2 USD (10 bps) up or down.
+    for ms in (1..=30_000).step_by(5) {
+        let mid = if (ms / 5) % 2 == 0 { dec!(2000.05) } else { dec!(2002.05) };
+        let mut out = drive(&mut c, touch(ms, BINANCE, mid));
+        if ms % 100 == 1 {
+            out.intents.extend(drive(&mut c, book(ms, BINANCE, mid)).intents);
+        }
+        if ms % 500 == 0 {
+            out.intents.extend(tick(&mut c, ms).intents);
+        }
+        places.extend(out.intents.iter().map(|_| ms));
+    }
+    assert!(places.len() >= 50, "it spends the budget: {}", places.len());
+    for pair in places.chunks(2).collect::<Vec<_>>().windows(2) {
+        assert!(pair[1][0] - pair[0][0] >= 1_112, "requotes {} ms apart", pair[1][0] - pair[0][0]);
+    }
+    for (i, at) in places.iter().enumerate() {
+        let in_window = places[i..].iter().take_while(|t| **t < at + 10_000).count();
+        assert!(in_window <= 23, "{in_window} orders in the 10 s from {at} ms");
+    }
+    // 23 orders per 10 s and venue = 198,720 a day, under the 200,000 of the venue.
+    assert!(places.len() <= 3 * 23, "{} orders in 30 s", places.len());
+}
+
+#[test]
+fn should_raise_the_requote_gap_to_the_budget_pace() {
+    let at = |window: &str| {
+        let extra = format!("params: {{ event_driven: true, pace_from_budget: true }}\nlimits: {{ max_position_usd: 5000, max_order_usd: 1000, max_open_orders: 12, order_window: {window} }}\n");
+        let c = cfg(&ALL, 0, &extra);
+        Settings::new(&c, &Params::validate(&settings::specs(), &c.params).unwrap()).unwrap().quoting.min_requote_ms
+    };
+    // 69 orders per 10 s over three venues = 23 per venue, 4 of them left to the cycle = 9 two-sided requotes.
+    assert_eq!(at("{ max_orders: 69, secs: 10 }"), 1_112);
+    assert_eq!(at("{ max_orders: 3000, secs: 10 }"), 100, "never below min_requote_ms");
+}
+
+#[test]
+fn should_not_storm_after_a_reconnect() {
+    let extra = "params: { event_driven: true, touch: true, pace_from_budget: true, cancel_replace: true, regime_source: recorded }\n\
+                 limits: { max_position_usd: 5000, max_order_usd: 1000, max_open_orders: 12, order_window: { max_orders: 69, secs: 10 } }\n";
+    let mut c = start(&cfg(&ALL, 0, extra));
+    cycle(&mut c, 500, &ALL, dec!(2000.05));
+    assert_eq!(open(&c), 6);
+    drive(&mut c, gap(600, BINANCE));
+    assert_eq!(open(&c), 4, "the runtime pulled Binance");
+    // The feed is back: 5 s of 500 touches a second and a depth book every 100 ms, all moving.
+    let mut binance = Vec::new();
+    for ms in (601..=5_600).step_by(2) {
+        // 10 bps up and down: inside the 25 bps the venue may stray from the others.
+        let mid = dec!(2000.05) + Decimal::from(2 * ((ms / 2) % 2));
+        let mut out = drive(&mut c, touch(ms, BINANCE, mid));
+        if ms % 100 == 1 {
+            books(&mut c, ms, &[COINBASE, KRAKEN], dec!(2000.05));
+            out.intents.extend(drive(&mut c, book(ms, BINANCE, mid)).intents);
+        }
+        if ms % 500 == 0 {
+            out.intents.extend(tick(&mut c, ms).intents);
+        }
+        binance.extend(out.intents.iter().filter(|o| o.instrument == id(BINANCE)).map(|_| ms));
+    }
+    // Quoted again within one pace, then one two-sided requote per 1112 ms, whatever the touch does.
+    assert!(binance.first().is_some_and(|at| *at <= 500 + 1_112 + 2), "back at {:?}", binance.first());
+    assert!((8..=10).contains(&binance.len()), "{} Binance orders in the 5 s after the reconnect: {binance:?}", binance.len());
+    for pair in binance.chunks(2).collect::<Vec<_>>().windows(2) {
+        assert!(pair[1][0] - pair[0][0] >= 1_112, "requotes {} ms apart", pair[1][0] - pair[0][0]);
+    }
+    assert_eq!(open(&c), 6, "quoted again on every venue");
+}
+
+#[test]
+fn should_replace_resting_quotes_with_one_request_per_side() {
+    let fast = "params: { event_driven: true, touch: true, cancel_replace: true, regime_source: recorded }\n";
+    let mut c = start(&cfg(&[BINANCE], 0, fast));
+    let first = cycle(&mut c, 500, &[BINANCE], dec!(2000.05));
+    assert_eq!((replaces(&first), first.intents.len()), (0, 2), "nothing rests yet: plain orders");
+    let out = drive(&mut c, touch(700, BINANCE, dec!(2001.05)));
+    assert_eq!((replaces(&out), cancels(&out), out.intents.len()), (2, 0, 2), "one request per side, no cancel-all");
+    assert_eq!(open(&c), 2, "the old pair is gone, the new one rests");
+    // Off: a cancel of the venue and two new orders, as in `mm-*`.
+    let mut slow = start(&cfg(&[BINANCE], 0, FAST));
+    cycle(&mut slow, 500, &[BINANCE], dec!(2000.05));
+    let out = drive(&mut slow, touch(700, BINANCE, dec!(2001.05)));
+    assert_eq!((replaces(&out), cancels(&out), out.intents.len()), (0, 1, 2));
+}
+
+#[test]
+fn should_replace_with_latency_and_still_end_with_one_pair() {
+    let fast = "params: { event_driven: true, touch: true, cancel_replace: true, regime_source: recorded }\n";
+    let mut cfg = cfg(&[BINANCE], 80, fast);
+    cfg.latency.values_mut().for_each(|l| l.cancel_ms = 80);
+    let mut c = start(&cfg);
+    cycle(&mut c, 500, &[BINANCE], dec!(2000.05));
+    tick(&mut c, 600);
+    assert_eq!(open(&c), 2);
+    drive(&mut c, touch(700, BINANCE, dec!(2001.05)));
+    assert_eq!(open(&c), 4, "both pairs count until the request arrives");
+    for ms in (710..=900).step_by(10) {
+        drive(&mut c, touch(ms, BINANCE, dec!(2001.05)));
+    }
+    assert_eq!(open(&c), 2, "one pair after arrival");
+}
+
+/// The fast instances are `mm-*` with the fast-path parameters and the order
+/// window of the venue's daily limit; nothing else differs.
+#[test]
+fn should_configure_the_fast_instances_as_mm_plus_the_fast_path() {
+    const FILES: [(&str, &str); 2] = [
+        (include_str!("../../../../../../config/strategies/mm-eth.yaml"), include_str!("../../../../../../config/strategies/mm-eth-fast.yaml")),
+        (include_str!("../../../../../../config/strategies/mm-btc.yaml"), include_str!("../../../../../../config/strategies/mm-btc-fast.yaml")),
+    ];
+    for (slow, fast) in FILES {
+        let (slow, fast) = (InstanceCfg::from_yaml(slow).unwrap(), InstanceCfg::from_yaml(fast).unwrap());
+        assert_eq!(fast.id, format!("{}-fast", slow.id));
+        assert_eq!((&fast.instruments, fast.deposit, &fast.fee_tier, &fast.latency), (&slow.instruments, slow.deposit, &slow.fee_tier, &slow.latency));
+        assert_eq!((fast.stale_ms, fast.warmup_mins), (slow.stale_ms, slow.warmup_mins));
+        let keys: Vec<&str> = fast.params.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["cancel_replace", "event_driven", "pace_from_budget", "touch"]);
+        assert!(fast.params.values().all(|v| *v == json!(true)));
+        let window = fast.limits.order_window.unwrap();
+        let per_day = window.max_orders / 3 * 86_400 / window.secs as usize;
+        assert!((190_000..200_000).contains(&per_day), "{per_day} orders a day and venue");
+        let same = LimitsCfg { order_window: slow.limits.order_window, ..fast.limits.clone() };
+        assert_eq!(format!("{same:?}"), format!("{:?}", slow.limits), "only the order window differs");
+        let built = registry::build(&fast).unwrap();
+        assert!(built.subscriptions()[0].streams.contains(&Stream::Bbo));
+        let s = Settings::new(&fast, &Params::validate(&settings::specs(), &fast.params).unwrap()).unwrap();
+        assert_eq!(s.quoting.min_requote_ms, 1_112, "about one two-sided requote a second");
+    }
+}
+
+#[test]
+fn should_forget_the_touch_at_a_gap() {
+    let mut c = start(&cfg(&[BINANCE], 0, FAST));
+    cycle(&mut c, 500, &[BINANCE], dec!(2000.05));
+    drive(&mut c, touch(700, BINANCE, dec!(2001.05)));
+    drive(&mut c, gap(800, BINANCE));
+    drive(&mut c, book(900, BINANCE, dec!(2000.05)));
+    let top = c.book(&id(BINANCE)).map(|b| (b.bids[0].price, b.asks[0].price));
+    assert_eq!(top, Some((dec!(2000.01), dec!(2000.09))), "the depth after the gap, not the touch before it");
 }
