@@ -50,7 +50,7 @@
 //! | lot, tick, minimum notional, halt | checked | not checked |
 //! | fees | maker and taker from the venue schedule | one maker rate |
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
@@ -200,8 +200,11 @@ pub struct PaperExecution {
     /// Keys of `orders` that are not terminal. Work per event loops over these,
     /// never over the retained terminal orders.
     open: BTreeSet<u64>,
-    /// Keys of `orders` that are terminal.
-    closed: BTreeSet<u64>,
+    /// Keys of `orders` that are terminal, in the order they ended: the oldest
+    /// to end is retired first. Never by submission order: an order resting
+    /// while many younger ones end would be retired by the fill that closes it
+    /// (F3-35).
+    closed: VecDeque<u64>,
     by_client: HashMap<String, u64>,
     /// Every client id ever accepted or rejected (idempotency).
     seen: HashSet<String>,
@@ -220,7 +223,7 @@ impl PaperExecution {
             markets: HashMap::new(),
             orders: BTreeMap::new(),
             open: BTreeSet::new(),
-            closed: BTreeSet::new(),
+            closed: VecDeque::new(),
             by_client: HashMap::new(),
             seen: HashSet::new(),
             positions: BTreeMap::new(),
@@ -414,8 +417,9 @@ impl PaperExecution {
 
     /// Files an order under the terminal ones.
     fn close(&mut self, seq: u64) {
-        self.open.remove(&seq);
-        self.closed.insert(seq);
+        if self.open.remove(&seq) {
+            self.closed.push_back(seq);
+        }
     }
 
     /// Ends an order; `status` is a terminal one.
@@ -635,10 +639,10 @@ impl PaperExecution {
         self.open.iter().map(|s| (*s, &self.orders[s]))
     }
 
-    /// Forgets the oldest terminal orders above the retention limit.
+    /// Forgets the terminal orders that ended first above the retention limit.
     fn prune(&mut self) {
         while self.closed.len() > self.cfg.retain_terminal {
-            let Some(seq) = self.closed.pop_first() else { return };
+            let Some(seq) = self.closed.pop_front() else { return };
             if let Some(o) = self.orders.remove(&seq) {
                 self.by_client.remove(&o.view.req.client_id);
             }
@@ -1031,5 +1035,26 @@ mod tests {
         let p = e.position(&btc());
         assert_eq!(p.unrealized(e.reference_price(&btc()).unwrap()), dec!(1.0));
         assert_eq!(e.accrue_funding(&btc(), dec!(0.0001), dec!(101.1)), dec!(-0.01011));
+    }
+
+    /// F3-35: an order resting while more than `retain_terminal` younger ones
+    /// end must still be readable after its last fill closes it.
+    #[test]
+    fn should_keep_the_order_its_last_fill_just_closed_when_younger_ones_ended_first() {
+        let mut e = engine(0);
+        std_book(&mut e);
+        e.submit(req("a", Side::Buy, dec!(1), OrderKind::Limit { price: dec!(99.9) }), t(1));
+        for i in 0..=e.cfg.retain_terminal {
+            let id = format!("x{i}");
+            e.submit(req(&id, Side::Buy, dec!(0.1), OrderKind::Limit { price: dec!(99.0) }), t(2));
+            e.cancel(&id, t(2));
+        }
+        let f = fills(&e.on_market(&trade(3, dec!(99.8), dec!(1), Side::Sell)));
+        assert_eq!(f.len(), 1);
+        let a = e.order("a").expect("the order just closed is still kept");
+        assert_eq!(a.status, OrderStatus::Filled);
+        assert_eq!(a.filled_qty, dec!(1));
+        assert!(e.order("x0").is_none(), "the earliest closed order is retired first");
+        assert!(e.order(&format!("x{}", e.cfg.retain_terminal)).is_some());
     }
 }
