@@ -223,6 +223,17 @@ impl Desk {
         Ok(self.kill_one(AlarmKind::Kill, instance, None, reason))
     }
 
+    /// Kills an instance whose task failed outside its strategy (a panic in its
+    /// account, the paper engine or the runner): told like a strategy panic and
+    /// stored like any kill, so a restart keeps it off (F3-25 R-08).
+    ///
+    /// # Errors
+    /// There is no such instance.
+    pub(super) fn task_failed(&self, instance: &str, reason: &str) -> Result<bool, String> {
+        self.known(instance)?;
+        Ok(self.kill_one(AlarmKind::Panic, instance, None, reason))
+    }
+
     /// Ends the kill of one instance. It trades on, unless its strategy is gone
     /// or it never started: then after a restart of the host.
     ///
