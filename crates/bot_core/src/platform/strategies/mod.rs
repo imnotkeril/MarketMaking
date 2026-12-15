@@ -6,6 +6,7 @@
 pub mod cvd_div;
 pub mod grid;
 pub mod mm;
+pub mod mm_pro;
 pub mod pairs;
 pub mod probe;
 pub mod registry;

@@ -1,0 +1,269 @@
+//! `mm_pro` inside a real [`InstanceCore`] (risk gate, paper engine), each
+//! part against `mm` on the same scripted market.
+
+use std::collections::BTreeSet;
+
+use rust_decimal_macros::dec;
+use shared_core::market::{Execution, Instrument, OrderRequest, TradePrint};
+use shared_core::types::Level;
+
+use super::*;
+use crate::platform::runtime::core::{build_account, Input, InputKind, InstanceCore, StepOut};
+use crate::platform::runtime::testkit::{self, drive, input, schedules, t};
+use crate::platform::strategies::registry;
+
+const BINANCE: &str = "binance_spot:ETHUSDT:spot";
+const KRAKEN: &str = "kraken_spot:ETH/USDT:spot";
+const PERP: &str = "binance_usdm:ETHUSDT:perp";
+
+fn id(s: &str) -> InstrumentId {
+    s.parse().unwrap()
+}
+
+fn cfg(strategy: &str, ids: &[&str], params: &str) -> InstanceCfg {
+    let venues: BTreeSet<_> = ids.iter().map(|i| i.split(':').next().unwrap()).collect();
+    let per_venue = |v: &str| venues.iter().map(|n| format!("{n}: {v}")).collect::<Vec<_>>().join(", ");
+    InstanceCfg::from_yaml(&format!(
+        "id: t\nstrategy: {strategy}\ninstruments: {ids:?}\nfee_tier: {{ {} }}\nlatency: {{ {} }}\n\
+         limits: {{ max_open_orders: 40, max_venue_orders: 20 }}\nparams: {{ regime_source: recorded, {params} }}\n",
+        per_venue("retail"),
+        per_venue("{ order_ms: 0, cancel_ms: 0 }"),
+    ))
+    .unwrap()
+}
+
+fn meta(s: &str) -> Instrument {
+    let (tick, lot) = if s == KRAKEN { (dec!(0.1), dec!(0.01)) } else { (dec!(0.01), dec!(0.0001)) };
+    Instrument { id: id(s), base: "ETH".into(), tick_size: tick, lot_size: lot, funding_interval_h: None, ..testkit::instrument() }
+}
+
+fn start(cfg: &InstanceCfg) -> InstanceCore {
+    let catalog: Vec<_> = cfg.instruments.iter().map(|i| meta(&i.to_string())).collect();
+    let account = build_account(cfg, &catalog, schedules(), t(0)).unwrap();
+    let mut core = InstanceCore::new(cfg, account, registry::build(cfg).unwrap(), 1, t(0)).unwrap();
+    drive(&mut core, input(0, InputKind::Start { warmup: false }));
+    core
+}
+
+fn event(ms: i64, on: &str, payload: MdPayload) -> Input {
+    input(ms, InputKind::Market(MdEvent { instrument: id(on), ts_exchange: t(ms), ts_local: t(ms), payload }))
+}
+
+/// Book around `mid`, 0.08 wide, `bid` / `ask` size on the touch.
+fn book_sized(ms: i64, on: &str, mid: Decimal, bid: Decimal, ask: Decimal) -> Input {
+    let side = |sign: Decimal, touch: Decimal| vec![Level::new(mid + sign * dec!(0.04), touch), Level::new(mid + sign * dec!(1), dec!(5.1234))];
+    event(ms, on, MdPayload::Book(BookSnapshot { bids: side(dec!(-1), bid), asks: side(dec!(1), ask), sequence: None }))
+}
+
+fn print(ms: i64, on: &str, price: Decimal, aggressor: Side) -> Input {
+    event(ms, on, MdPayload::Trade(TradePrint { price, qty: dec!(100), aggressor, trade_id: ms.to_string() }))
+}
+
+fn cycle_sized(core: &mut InstanceCore, ms: i64, on: &[&str], mid: Decimal, sizes: (Decimal, Decimal)) -> StepOut {
+    for i in on {
+        drive(core, book_sized(ms - 10, i, mid, sizes.0, sizes.1));
+    }
+    drive(core, input(ms, InputKind::Tick))
+}
+
+fn cycle(core: &mut InstanceCore, ms: i64, on: &[&str], mid: Decimal) -> StepOut {
+    cycle_sized(core, ms, on, mid, (dec!(5.1234), dec!(5.1234)))
+}
+
+fn limit_of(o: &OrderRequest) -> Decimal {
+    match o.kind {
+        OrderKind::Limit { price } => price,
+        _ => Decimal::ZERO,
+    }
+}
+
+/// Open orders as (instrument, side, price, qty), sorted.
+fn book_of(core: &InstanceCore) -> Vec<(String, Side, Decimal, Decimal)> {
+    let mut v: Vec<_> = core.account().exec().open_orders().iter().map(|o| (o.req.instrument.to_string(), o.req.side, limit_of(&o.req), o.remaining())).collect();
+    v.sort_by(|a, b| (&a.0, a.1 as u8, a.2).cmp(&(&b.0, b.1 as u8, b.2)));
+    v
+}
+
+fn ids_of(core: &InstanceCore) -> BTreeSet<String> {
+    core.account().exec().open_orders().iter().map(|o| o.req.client_id.clone()).collect()
+}
+
+/// The same market for both strategies; returns the open orders after each step.
+fn script(core: &mut InstanceCore) -> Vec<Vec<(String, Side, Decimal, Decimal)>> {
+    let on = [BINANCE, KRAKEN];
+    let mut seen = Vec::new();
+    cycle(core, 500, &on, dec!(2000.05));
+    seen.push(book_of(core));
+    drive(core, print(600, BINANCE, dec!(1995), Side::Sell));
+    seen.push(book_of(core));
+    for (ms, mid) in [(1_000, dec!(2000.05)), (1_500, dec!(2001.65)), (2_000, dec!(1998.35)), (31_000, dec!(1998.35)), (31_500, dec!(1998.35))] {
+        cycle(core, ms, &on, mid);
+        seen.push(book_of(core));
+    }
+    seen
+}
+
+#[test]
+fn should_send_what_mm_sends_with_every_part_off() {
+    let mut mm = start(&cfg("mm", &[BINANCE, KRAKEN], ""));
+    let mut pro = start(&cfg("mm_pro", &[BINANCE, KRAKEN], ""));
+    assert_eq!(script(&mut pro), script(&mut mm));
+    assert_eq!(pro.snapshot().unwrap()["net"], mm.snapshot().unwrap()["net"]);
+}
+
+#[test]
+fn should_rest_ladder_levels_behind_each_quote() {
+    let mut c = start(&cfg("mm_pro", &[BINANCE], "ladder_levels: 3, ladder_step_bps: \"10\", ladder_size_mult: \"1.5\""));
+    let out = cycle(&mut c, 500, &[BINANCE], dec!(2000.05));
+    assert!(out.refused.is_empty(), "{:?}", out.refused);
+    // Engine quote 1999.04 / 2001.06 x 0.2499, then 10 and 20 bps further, 1.5 times the size.
+    let fine = vec![
+        (BINANCE.to_owned(), Side::Buy, dec!(1995.04), dec!(0.3748)),
+        (BINANCE.to_owned(), Side::Buy, dec!(1997.04), dec!(0.3748)),
+        (BINANCE.to_owned(), Side::Buy, dec!(1999.04), dec!(0.2499)),
+        (BINANCE.to_owned(), Side::Sell, dec!(2001.06), dec!(0.2499)),
+        (BINANCE.to_owned(), Side::Sell, dec!(2003.07), dec!(0.3748)),
+        (BINANCE.to_owned(), Side::Sell, dec!(2005.07), dec!(0.3748)),
+    ];
+    assert_eq!(book_of(&c), fine);
+}
+
+#[test]
+fn should_send_only_the_ladder_levels_that_fit_the_position_cap() {
+    // 0.25 + 2 x 0.375 ETH a side at 2000 is 2000 USD: over a 1500 USD cap, so the last level stays home.
+    let mut cfg = cfg("mm_pro", &[BINANCE], "ladder_levels: 3, ladder_step_bps: \"10\", ladder_size_mult: \"1.5\"");
+    cfg.limits.max_position_usd = dec!(1500);
+    let mut c = start(&cfg);
+    let out = cycle(&mut c, 500, &[BINANCE], dec!(2000.05));
+    assert!(out.refused.is_empty(), "{:?}", out.refused);
+    assert_eq!(book_of(&c).len(), 4);
+    assert_eq!(c.snapshot().unwrap()["counters"]["ladder_skipped"], json!(2));
+}
+
+#[test]
+fn should_not_take_a_ladder_fill_for_a_hit_of_the_quote() {
+    let mut c = start(&cfg("mm_pro", &[BINANCE], "ladder_levels: 2, ladder_step_bps: \"10\""));
+    cycle(&mut c, 500, &[BINANCE], dec!(2000.05));
+    // A print at 1997 fills the bid at 1999.04 and the level at 1997.04 behind it.
+    drive(&mut c, print(600, BINANCE, dec!(1997), Side::Sell));
+    assert_eq!(c.snapshot().unwrap()["net"], json!("0.4998"));
+    let out = cycle(&mut c, 1_000, &[BINANCE], dec!(2000.05));
+    let bids = out.intents.iter().filter(|o| o.side == Side::Buy).count();
+    assert!(bids <= 2, "one quote and its level at most: {out:?}");
+}
+
+#[test]
+fn should_keep_the_queue_place_where_mm_sends_again() {
+    let on = [BINANCE];
+    let run = |strategy: &str, params: &str| {
+        let mut c = start(&cfg(strategy, &on, params));
+        cycle(&mut c, 500, &on, dec!(2000.05));
+        let first = ids_of(&c);
+        // Past max_quote_life_ms (30 s) the engine re-sends at the same prices.
+        let sent: usize = (1_000..=31_500).step_by(500).map(|ms| cycle(&mut c, ms, &on, dec!(2000.05)).intents.len()).sum();
+        (first, ids_of(&c), sent, book_of(&c))
+    };
+    let (mm_before, mm_after, mm_sent, mm_book) = run("mm", "");
+    let (pro_before, pro_after, pro_sent, pro_book) = run("mm_pro", "keep_queue: true");
+    assert_eq!(mm_sent, 2);
+    assert!(mm_before.is_disjoint(&mm_after), "mm sends new orders");
+    assert_eq!(pro_sent, 0);
+    assert_eq!(pro_before, pro_after, "the same orders rest");
+    assert_eq!(pro_book, mm_book, "at the same prices");
+}
+
+#[test]
+fn should_replace_a_kept_order_once_the_price_leaves_the_band() {
+    let on = [BINANCE];
+    let mut c = start(&cfg("mm_pro", &on, "keep_queue: true, keep_band_bps: \"1\""));
+    cycle(&mut c, 500, &on, dec!(2000.05));
+    let first = ids_of(&c);
+    let out = cycle(&mut c, 1_000, &on, dec!(2001.65)); // 8 bps: both sides move
+    assert_eq!(out.intents.len(), 2);
+    assert!(first.is_disjoint(&ids_of(&c)));
+    assert_eq!(ids_of(&c).len(), 2);
+}
+
+#[test]
+fn should_pull_the_ask_on_buying_flow_and_quote_it_again_later() {
+    let on = [BINANCE];
+    let mut c = start(&cfg("mm_pro", &on, "tox_pull: true, tox_flow_usd: \"100000\", tox_hold_ms: 2000"));
+    cycle(&mut c, 500, &on, dec!(2000.05));
+    // 100 ETH bought between our quotes: 200,005 USD of buying, no fill.
+    drive(&mut c, print(600, BINANCE, dec!(2000.05), Side::Buy));
+    let sides: Vec<Side> = book_of(&c).iter().map(|o| o.1).collect();
+    assert_eq!(sides, [Side::Buy], "the ask is pulled");
+    assert_eq!(c.snapshot().unwrap()["counters"]["pulls"], json!([0, 1]));
+    let out = cycle(&mut c, 1_000, &on, dec!(2000.05));
+    assert!(out.intents.iter().all(|o| o.side == Side::Buy), "held: {out:?}");
+    let mut back = false;
+    for ms in (1_500..=8_000).step_by(500) {
+        cycle(&mut c, ms, &on, dec!(2000.05));
+        back |= book_of(&c).iter().any(|o| o.1 == Side::Sell);
+    }
+    assert!(back, "the ask is quoted again after the hold");
+}
+
+#[test]
+fn should_pull_a_side_after_a_burst_of_own_fills() {
+    let on = [BINANCE];
+    let mut c = start(&cfg("mm_pro", &on, "tox_pull: true, tox_flow_usd: \"0\", tox_fill_burst: 1, tox_hold_ms: 5000"));
+    cycle(&mut c, 500, &on, dec!(2000.05));
+    drive(&mut c, print(600, BINANCE, dec!(1995), Side::Sell));
+    assert_eq!(c.snapshot().unwrap()["counters"]["pulls"], json!([1, 0]));
+    let out = cycle(&mut c, 1_000, &on, dec!(2000.05));
+    assert!(out.intents.iter().all(|o| o.side == Side::Sell), "no new bid while pulled: {out:?}");
+}
+
+#[test]
+fn should_shift_quotes_toward_the_heavy_side() {
+    let on = [BINANCE];
+    let quotes = |strategy: &str, params: &str| {
+        let mut c = start(&cfg(strategy, &on, params));
+        let out = cycle_sized(&mut c, 500, &on, dec!(2000.05), (dec!(15.1234), dec!(5.1234)));
+        out.intents.iter().map(|o| (o.side, limit_of(o), o.qty)).collect::<Vec<_>>()
+    };
+    let mm = quotes("mm", "");
+    let pro = quotes("mm_pro", "imb_enabled: true, imb_levels: 1, imb_shift_bps: \"3\", imb_size_mult: \"0.5\"");
+    assert_eq!(mm, [(Side::Buy, dec!(1999.04), dec!(0.2499)), (Side::Sell, dec!(2001.06), dec!(0.2499))]);
+    let (bid, ask) = (pro[0], pro[1]);
+    assert!(bid.1 > mm[0].1 && ask.1 > mm[1].1, "both quotes move up: {pro:?}");
+    assert!(bid.2 > mm[0].2 && ask.2 < mm[1].2, "the bid grows, the ask shrinks: {pro:?}");
+}
+
+#[test]
+fn should_hedge_the_spot_inventory_on_the_perp() {
+    let ids = [BINANCE, PERP];
+    let mut c = start(&cfg("mm_pro", &ids, "hedge_enabled: true, hedge_band_usd: \"100\""));
+    drive(&mut c, book_sized(400, PERP, dec!(2000.55), dec!(5.1234), dec!(5.1234)));
+    cycle(&mut c, 500, &[BINANCE], dec!(2000.05));
+    assert!(book_of(&c).iter().all(|o| o.0 == BINANCE), "nothing on the perp while flat");
+    drive(&mut c, print(600, BINANCE, dec!(1995), Side::Sell)); // long 0.2499 ETH ~ 500 USD
+    drive(&mut c, book_sized(990, PERP, dec!(2000.55), dec!(5.1234), dec!(5.1234)));
+    let out = cycle(&mut c, 1_000, &[BINANCE], dec!(2000.05));
+    let hedge: Vec<_> = out.intents.iter().filter(|o| o.instrument == id(PERP)).collect();
+    assert_eq!(hedge.len(), 1, "{out:?}");
+    assert_eq!((hedge[0].side, hedge[0].qty, hedge[0].kind), (Side::Sell, dec!(0.2499), OrderKind::Market));
+    let snap = c.snapshot().unwrap();
+    assert_eq!((snap["net"].clone(), snap["hedge"].clone()), (json!("0.2499"), json!("-0.2499")));
+    // Residual zero: nothing more.
+    let out = cycle(&mut c, 1_500, &[BINANCE], dec!(2000.05));
+    assert!(out.intents.iter().all(|o| o.instrument != id(PERP)));
+}
+
+#[test]
+fn should_refuse_a_perp_without_hedge_and_a_hedge_without_perp() {
+    let err = |c: &InstanceCfg| registry::build(c).err().expect("refused").field;
+    assert_eq!(err(&cfg("mm_pro", &[BINANCE, PERP], "")), "instruments");
+    assert_eq!(err(&cfg("mm_pro", &[BINANCE], "hedge_enabled: true")), "instruments");
+    let other = "binance_usdm:BTCUSDT:perp";
+    assert_eq!(err(&cfg("mm_pro", &[BINANCE, other], "hedge_enabled: true")), "instruments");
+}
+
+#[test]
+fn should_list_the_parameters_of_mm_and_of_the_parts() {
+    let names: BTreeSet<_> = super::meta().params.iter().map(|p| p.name).collect();
+    let mm: BTreeSet<_> = crate::platform::strategies::mm::meta().params.iter().map(|p| p.name).collect();
+    assert!(names.is_superset(&mm));
+    assert_eq!(names.len(), mm.len() + pro::specs().len(), "no name used twice");
+}

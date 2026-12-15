@@ -1,0 +1,4 @@
+# label from to: hold-out of BIG-04, fixed 2026-12-15 before any mm_pro replay existed. Read once, for mm and the chosen set only.
+# md_book (main tables) has all three spot venues; pf_book has the perps. Largest book gap 54 s (2026-12-14 08h).
+h14a 2026-12-14T04:00:00Z 2026-12-14T10:00:00Z
+h14b 2026-12-14T10:00:00Z 2026-12-14T16:00:00Z
