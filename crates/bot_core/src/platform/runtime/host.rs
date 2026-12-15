@@ -363,22 +363,54 @@ const LATE_EPISODE: Duration = Duration::minutes(1);
 /// its arrival a book is fresh, and shows the market of half a minute ago. Data
 /// from the future is no better: then our clock or its offset is wrong, and
 /// nobody knows how late the data is.
+///
+/// Every late event is dropped at once. The alarm waits until the lateness has
+/// lasted `limit` (`stale_ms`) by the venue times of the late events themselves,
+/// with no event of the same kind in time between them: a connection that falls
+/// behind delivers everything late, so it lasts; a single old print (Coinbase
+/// sends one with a venue time minutes old several times a day) or a burst of
+/// them at one moment does not. Measured by time and not by count, the rule is
+/// the same for a quiet instrument and a busy one, and it is the time the data
+/// may be stale before an instrument counts as stale anyway.
 #[derive(Debug, Default)]
 struct Late {
     /// Last late print per instrument. The spot feeds stamp a book with its
     /// arrival; what they know of the delay is the venue time of the prints on
     /// the same socket.
     prints: BTreeMap<InstrumentId, (DateTime<Utc>, Duration)>,
-    last: BTreeMap<InstrumentId, DateTime<Utc>>,
+    /// Since when prints (`false`) or books (`true`) of an instrument come late,
+    /// without one of the same kind in time. A spot book is stamped on arrival,
+    /// so it is never late itself, and no sign that the prints are in time again.
+    since: BTreeMap<(InstrumentId, bool), DateTime<Utc>>,
+    /// Last late event of the episode, and whether it was told.
+    last: BTreeMap<InstrumentId, (DateTime<Utc>, bool)>,
 }
 
 impl Late {
     /// How far `event`, received at venue time `now`, is behind (or ahead, below
-    /// zero), if by more than `limit`; with `true` for the first one of an episode. A late print stands
-    /// for `limit` or until the next one in time.
+    /// zero), if by more than `limit`; with `true` when that is to be told now,
+    /// once an episode. A late print stands for `limit` or until the next one in
+    /// time.
     fn check(&mut self, event: &MdEvent, now: DateTime<Utc>, limit: Duration) -> Option<(Duration, bool)> {
         let id = &event.instrument;
         let own = Some(now - event.ts_exchange).filter(|behind| behind.abs() > limit);
+        let books = match event.payload {
+            MdPayload::Trade(_) => false,
+            MdPayload::Book(_) | MdPayload::Bbo(_) => true,
+            _ => return None,
+        };
+        let episode = match self.last.get(id) {
+            Some((last, told)) if now - *last <= LATE_EPISODE => *told,
+            _ => {
+                self.since.retain(|(of, _), _| of != id);
+                false
+            }
+        };
+        if own.is_some() {
+            self.since.entry((id.clone(), books)).or_insert(now);
+        } else {
+            self.since.remove(&(id.clone(), books));
+        }
         let behind = match event.payload {
             MdPayload::Trade(_) => {
                 if let Some(behind) = own {
@@ -393,8 +425,10 @@ impl Late {
             }
             _ => None,
         }?;
-        let first = self.last.insert(id.clone(), now).is_none_or(|last| now - last > LATE_EPISODE);
-        Some((behind, first))
+        let lasted = self.since.get(&(id.clone(), books)).is_some_and(|since| own.is_some() && now - *since >= limit);
+        let tell = lasted && !episode;
+        self.last.insert(id.clone(), (now, episode || tell));
+        Some((behind, tell))
     }
 }
 
@@ -1082,8 +1116,8 @@ impl Runner {
     /// back of the wall clock that one runs ahead for a while ([`Stamps`]).
     fn too_late(&mut self, event: &MdEvent) -> bool {
         let received = event.ts_local + self.health.offset(&event.instrument.venue);
-        let Some((behind, first)) = self.late.check(event, received, self.stale_after) else { return false };
-        if first {
+        let Some((behind, tell)) = self.late.check(event, received, self.stale_after) else { return false };
+        if tell {
             let (ms, id) = (behind.num_milliseconds(), &event.instrument);
             let why = if ms > 0 {
                 format!("{id}: market data comes {ms} ms late and is not used")
@@ -1956,6 +1990,56 @@ pub(super) mod tests {
         let alarms = desk.raised();
         // The clock of the fake venue is 7 ms ahead of ours.
         assert!(alarms.len() == 1 && alarms[0].reason.contains("34007 ms late"), "told once: {alarms:?}");
+    }
+
+    /// Coinbase sends a print with a venue time minutes old several times a
+    /// day. It is dropped, and there is nothing to tell.
+    #[tokio::test(start_paused = true)]
+    async fn a_single_old_print_is_dropped_without_an_alarm() {
+        let (seen, strategy) = counts_books();
+        let (portfolio, desk) = free();
+        let rig = start(testkit::cfg(50), testkit::core(Box::new(strategy), 50), 64, None, Fake::default(), (portfolio, desk.clone()));
+        let print = |ms| testkit::trade(ms, dec!(100), dec!(1), Side::Buy);
+        let mut ms = 0;
+        for old in [15, 43, 5, 30] {
+            for _ in 0..30 {
+                ms += 200;
+                tokio::time::sleep(StdDuration::from_millis(200)).await;
+                rig.feed(if ms % 400 == 0 { quotes(ms) } else { print(ms) }).await;
+            }
+            // Alone, and as a burst within a second.
+            for n in 0..if old == 5 { 4 } else { 1 } {
+                rig.feed(behind(old * 60_000 + n, print(ms + n))).await;
+            }
+        }
+        let shown = seen.load(Ordering::SeqCst);
+        rig.feed(quotes(ms + 1)).await;
+        assert_eq!(seen.load(Ordering::SeqCst), shown, "the book after an old print is not trusted either");
+        rig.stop().await;
+        assert_eq!(desk.raised(), [], "no alarm");
+    }
+
+    /// A spot socket that falls behind: its books carry the time they arrived,
+    /// only the prints say how late they are.
+    #[tokio::test(start_paused = true)]
+    async fn late_prints_that_last_raise_the_alarm_once() {
+        let (seen, strategy) = counts_books();
+        let (portfolio, desk) = free();
+        let rig = start(testkit::cfg(50), testkit::core(Box::new(strategy), 50), 64, None, Fake::default(), (portfolio, desk.clone()));
+        let print = |ms| testkit::trade(ms, dec!(100), dec!(1), Side::Buy);
+        rig.feed(quotes(1)).await;
+        let mut alarms = Vec::new();
+        for ms in (100..=12_000).step_by(100) {
+            tokio::time::sleep(StdDuration::from_millis(100)).await;
+            rig.feed(if ms % 200 == 0 { quotes(ms) } else { behind(34_000, print(ms)) }).await;
+            alarms.push(desk.raised().len());
+        }
+        assert_eq!(seen.load(Ordering::SeqCst), 1, "no book next to a late print is shown");
+        // The first late print came at 100 ms; 5 s after it, the alarm.
+        assert_eq!(alarms.iter().position(|n| *n == 1), Some(50), "{alarms:?}");
+        assert_eq!(alarms.last(), Some(&1), "once");
+        assert!(desk.raised()[0].reason.contains("34007 ms late"), "{:?}", desk.raised());
+        rig.stop().await;
     }
 
     /// The spot feeds know no venue time of a book, but that of the prints on

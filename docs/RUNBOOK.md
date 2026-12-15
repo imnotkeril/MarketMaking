@@ -313,6 +313,8 @@ Once flat it stays killed: nothing in this path clears a kill. The position coun
 
 **Blocked with a position.** An instance that does not start for another reason (daily lock, stopped by the owner, not paper, its position does not equal its fills) does not trade. The API shows it with its last known position and equity, its exposure counts in the gross limit of the host (where position and fills differ, the larger one), and one `position_left` alert is raised per start of the host, unless that start has just killed it with an alert of its own.
 
+**`late` alarm.** Market data whose venue time is more than `stale_ms` (5 s) behind our clock, or ahead of it, is dropped at once; a book next to a late print is dropped too. The alarm (WARNING) waits until the lateness has lasted `stale_ms` by the venue times of the late events, with no event of the same kind in time in between, and comes once per episode (an episode ends after a minute without late data). A single old print, as Coinbase sends several a day, is dropped without an alarm. With the alarm: the socket has fallen behind (2026-12-14: all data 34 s late for hours); the instrument goes stale and its orders are cancelled until data is in time again. A restart of `strategy-host` opens new sockets.
+
 **Daily loss lock.** The loss limit over all instances ends by itself at the next UTC midnight.
 
 **An instance is blocked at the start.** The other instances run. The reason is in the API state and in the log. If the stored position does not equal the stored fills, the instance is killed and nothing is repaired: find the cause first.
