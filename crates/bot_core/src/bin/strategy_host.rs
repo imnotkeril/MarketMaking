@@ -33,8 +33,9 @@ use bot_core::platform::runtime::core::{build_account, InputKind};
 use bot_core::platform::runtime::health::{missing_history, recorded, run_health, Health};
 use bot_core::platform::runtime::host::{
     blocked, blocked_holding, launch, load_instances, run_feed, subscriptions, tick_at, CaptureSection, Handle, HostCfg, HostClock,
-    PgStorage, Planned, Route, Runner, Spec, VenueFeed, Wants,
+    Planned, Route, Runner, Spec, VenueFeed, Wants,
 };
+use bot_core::platform::runtime::journal;
 use bot_core::platform::runtime::kill::{run_ledger, run_switch, Desk, Halts, Notifier, PgLedger};
 use bot_core::platform::runtime::portfolio::Portfolio;
 use bot_core::platform::runtime::records::PgRecords;
@@ -360,7 +361,10 @@ impl Host {
             registry::build(cfg).map_err(|e| e.to_string())?
         };
         let account = build_account(cfg, &venues.catalog, self.fees.clone(), now).map_err(|e| e.to_string())?;
-        let begun = restore::begin(&self.pool, cfg, account, strategy, &self.desk, now, only_close).await.map_err(|e| db(&e))?;
+        let journal_path = self.cfg.journal.as_ref().map(|j| j.path(&cfg.id));
+        let begun = restore::begin_journaled(&self.pool, cfg, account, strategy, &self.desk, now, only_close, journal_path.as_deref())
+            .await
+            .map_err(|e| db(&e))?;
         let Start { core, generation, state, closing } = match begun {
             Ok(start) => start,
             Err(reason) => return Ok(Err(reason)),
@@ -377,7 +381,7 @@ impl Host {
             generation,
             stats: state.stats,
             closing,
-            storage: Box::new(PgStorage::new(self.pool.clone(), &cfg.id, generation)),
+            storage: journal::storage(&self.pool, self.cfg.journal.as_ref(), &cfg.id, generation),
             capture: open_capture(self.cfg.capture.as_ref(), &header),
             planned,
             clock: self.clock,

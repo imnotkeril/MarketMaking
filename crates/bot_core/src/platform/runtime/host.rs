@@ -52,6 +52,7 @@ use super::capture::{Capture, Frame};
 use super::config::InstanceCfg;
 use super::core::{Denial, Denials, Input, InputKind, InstanceCore, State, StepOut};
 use super::health::{not_trading, FundingWatch, Health, HealthSection, Trouble};
+use super::journal::JournalCfg;
 use super::kill::{open_positions, Desk, Enforcer, Halts};
 use super::params::FieldError;
 use super::portfolio::{HostLimits, Member, Portfolio};
@@ -172,6 +173,10 @@ pub struct HostCfg {
     pub health: HealthSection,
     #[serde(default)]
     pub capture: Option<CaptureSection>,
+    /// Write-ahead of the orders to a local file (F3-30); without it each step
+    /// waits for its database write.
+    #[serde(default)]
+    pub journal: Option<JournalCfg>,
 }
 
 impl HostCfg {
@@ -196,6 +201,9 @@ impl HostCfg {
             return Err("health.max_clock_offset_ms must be > 0".into());
         }
         cfg.risk.validate()?;
+        if let Some(journal) = &cfg.journal {
+            journal.validate()?;
+        }
         Ok(cfg)
     }
 }
@@ -1341,8 +1349,9 @@ impl Runner {
         let now = self.core.now();
         let (reason, rows) = match tokio::time::timeout(DB_TIMEOUT, self.storage.write_ahead(orders, now)).await {
             Ok(Ok(())) => return (Ok(()), false),
-            // Somebody else's rows: hands off.
-            Ok(Err(e @ IntentError::ReusedClientId(_))) => (e.to_string(), false),
+            // Somebody else's rows: hands off. The journal took nothing, so
+            // there is no row.
+            Ok(Err(e @ (IntentError::ReusedClientId(_) | IntentError::Journal(_)))) => (e.to_string(), false),
             Ok(Err(e)) => (e.to_string(), true),
             Err(_) => ("database: timeout".to_owned(), true),
         };

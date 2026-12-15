@@ -21,6 +21,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Duration, Utc};
@@ -37,6 +38,7 @@ use super::ctx::Ctx;
 use super::event::Event;
 use super::health::FundingWatch;
 use super::host::admit;
+use super::journal;
 use super::kill::Desk;
 use super::params::FieldError;
 use super::replay::{StaleWatch, TICK_MS};
@@ -413,11 +415,32 @@ pub struct Start {
 pub async fn begin(
     pool: &PgPool,
     cfg: &InstanceCfg,
+    account: Account,
+    strategy: Box<dyn Strategy>,
+    desk: &Desk,
+    now: DateTime<Utc>,
+    closing: bool,
+) -> Result<Result<Start, String>, sqlx::Error> {
+    begin_journaled(pool, cfg, account, strategy, desk, now, closing, None).await
+}
+
+/// [`begin`] of a host with a write-ahead journal (F3-30) at `journal`: its
+/// orders the database does not have are stored first, so the restore closes
+/// them like any order that was never acknowledged. A journal that cannot be
+/// read or disagrees with the database stops the start like a failed audit.
+///
+/// # Errors
+/// On any database error.
+#[allow(clippy::too_many_arguments)]
+pub async fn begin_journaled(
+    pool: &PgPool,
+    cfg: &InstanceCfg,
     mut account: Account,
     mut strategy: Box<dyn Strategy>,
     desk: &Desk,
     now: DateTime<Utc>,
     closing: bool,
+    journal: Option<&Path>,
 ) -> Result<Result<Start, String>, sqlx::Error> {
     let refuse = |why: String| {
         let reason = format!("not restored: {why}");
@@ -426,6 +449,13 @@ pub async fn begin(
             error!(instance = %cfg.id, error = %e, "no alert");
         }
         Ok(Err(reason))
+    };
+    let recovered = match journal {
+        Some(path) => match journal::recover(pool, path, &cfg.id).await? {
+            Ok(ids) => ids,
+            Err(why) => return refuse(why),
+        },
+        None => Vec::new(),
     };
     let found = Found::load(pool, &cfg.id, now).await?;
     let alive = found.alive();
@@ -458,6 +488,9 @@ pub async fn begin(
         snapshot = state.state.is_some(), closing, "restored"
     );
     store::log_event(pool, &log("restore", json!({ "last_seen": alive, "start": state, "closed": ended, "closing_only": closing }))).await?;
+    if !recovered.is_empty() {
+        store::log_event(pool, &log("journal_recovered", json!({ "client_ids": recovered }))).await?;
+    }
     for m in missed {
         warn!(instance = %cfg.id, instrument = %m.instrument, qty = %m.qty, "funding not booked: the host was down");
         let detail = json!({ "instrument": m.instrument.to_string(), "settled_at": m.at, "qty": m.qty, "why": "the host was down" });

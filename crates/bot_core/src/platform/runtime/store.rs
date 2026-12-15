@@ -298,6 +298,9 @@ pub enum IntentError {
     /// These client ids exist already (or appear twice in the batch).
     ReusedClientId(Vec<String>),
     Db(sqlx::Error),
+    /// The write-ahead journal took nothing (F3-30): unwritable, full or given
+    /// up. No row exists for these orders.
+    Journal(String),
 }
 
 impl fmt::Display for IntentError {
@@ -305,6 +308,7 @@ impl fmt::Display for IntentError {
         match self {
             Self::ReusedClientId(ids) => write!(f, "client id already used: {}", ids.join(", ")),
             Self::Db(e) => write!(f, "database: {e}"),
+            Self::Journal(e) => write!(f, "journal: {e}"),
         }
     }
 }
@@ -353,6 +357,57 @@ pub async fn write_intents(pool: &PgPool, account: &str, orders: &[OrderRequest]
         return Err(IntentError::ReusedClientId(reused));
     }
     Ok(tx.commit().await?)
+}
+
+/// [`write_intents`] once more, or from the journal (F3-30): a row that is
+/// there with the same request counts as stored, so an earlier attempt that did
+/// commit is no error. Rows are inserted one statement, not all or none.
+///
+/// # Errors
+/// [`IntentError::ReusedClientId`] for ids whose stored request differs; the
+/// other rows are stored then. [`IntentError::Db`] on any SQL error.
+pub async fn write_intents_again(pool: &PgPool, account: &str, orders: &[OrderRequest], now: DateTime<Utc>) -> Result<(), IntentError> {
+    if orders.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<String> = orders.iter().map(|o| o.client_id.clone()).collect();
+    let instruments: Vec<String> = orders.iter().map(|o| o.instrument.to_string()).collect();
+    let sides: Vec<String> = orders.iter().map(|o| enum_text(&o.side)).collect();
+    let requests = orders.iter().map(json_text).collect::<Result<Vec<_>, _>>()?;
+    let inserted: Vec<String> = sqlx::query_scalar(
+        "INSERT INTO tm_orders (account, client_id, instrument, side, request, status, created_at, updated_at) \
+         SELECT $1, t.client_id, t.instrument, t.side, t.request::jsonb, 'pending', $6, $6 \
+         FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[]) AS t(client_id, instrument, side, request) \
+         ON CONFLICT (account, client_id) DO NOTHING RETURNING client_id",
+    )
+    .bind(account)
+    .bind(&ids)
+    .bind(&instruments)
+    .bind(&sides)
+    .bind(&requests)
+    .bind(now)
+    .fetch_all(pool)
+    .await?;
+    let there: Vec<&OrderRequest> = orders.iter().filter(|o| !inserted.contains(&o.client_id)).collect();
+    if there.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<&str> = there.iter().map(|o| o.client_id.as_str()).collect();
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT client_id, request::text FROM tm_orders WHERE account = $1 AND client_id = ANY($2)")
+            .bind(account)
+            .bind(&ids)
+            .fetch_all(pool)
+            .await?;
+    let same = |o: &OrderRequest| {
+        rows.iter().any(|(id, text)| *id == o.client_id && serde_json::from_str::<OrderRequest>(text).is_ok_and(|r| r == *o))
+    };
+    let reused: Vec<String> = there.into_iter().filter(|o| !same(o)).map(|o| o.client_id.clone()).collect();
+    if reused.is_empty() {
+        Ok(())
+    } else {
+        Err(IntentError::ReusedClientId(reused))
+    }
 }
 
 /// Stores the daily window, its start equity included: the account in memory is

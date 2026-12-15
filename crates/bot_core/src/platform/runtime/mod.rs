@@ -11,6 +11,7 @@ pub mod ctx;
 pub mod event;
 pub mod health;
 pub mod host;
+pub mod journal;
 pub mod kill;
 pub mod params;
 pub mod portfolio;
