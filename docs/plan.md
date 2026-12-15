@@ -80,6 +80,12 @@ F3-33 (g), with (c): a single Coinbase print with an old venue time (15 to 43 mi
 
 **F3-22 DONE (2026-12-14):** merged. Moved to the F3-33 (c) session, same files: the side `mm` leaves out for lack of room becomes visible as `no_room` in its snapshot (F3-22-handover-2.md, point 2). `start` acts at the next start of the host; a start inside the running process is not planned yet.
 
+**PUB-01 (owner, 2026-12-15), right after F3 ends (F3-V04, F3-27):** full polish of the GitHub repository to a current, presentable version (skill `repo-polish`). Scope: README, docs, diagrams and texts match the code; new screenshots from the running app incl. `/strategies`, with data worth showing; folder structure and root files (STATUS.md, MM_BOT_V2.md, LIVE_TRADING.md, python/, scripts/, agent files in docs/) kept, moved or dropped, with a reason each; dead code; CHANGELOG, release, topics, social preview 1280x640 at `docs/img/social-preview.png`. The numbers must be honest: paper only, the market maker loses money after fees.
+Before it can be public: scan the whole git history for secrets, personal data and owner-only notes, and report. The repository is PRIVATE today; making it public is the owner's decision at that moment.
+Then add it as the fifth card of the profile README `imnotkeril/imnotkeril` (same layout: picture, two lines, links; no live demo, so "Screenshots" like APEX). Asked for by the owner 2026-12-15; only after the repository is public, otherwise link and picture are broken. Pinning has no API: the owner does it by hand.
+
+**F4 planning (owner's ok, 2026-12-15):** after F3-21, split F4 Lab into tasks (docs/platform/ROADMAP.md, BLUEPRINT.md section 5), then run it next to BIG-04.
+
 **Speed is never dropped (owner, 2026-12-12).** A test that shows no gain only covers the conditions it tested. LAT-05 therefore
 reports where speed pays and where it does not, and is run again when strategy, fees, venue or order size change. It decides the
 order of work, not whether the work exists. Money steps (server, keys) still need the owner's yes each time.
