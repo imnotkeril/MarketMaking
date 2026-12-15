@@ -2122,14 +2122,14 @@ pub(super) mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_write_of_a_last_fill_carries_an_order_older_than_the_retained_ones() {
         const YOUNGER: usize = 201;
-        let (mut books, mut resting, mut last) = (0, String::new(), None::<String>);
+        let (mut books, mut last) = (0, None::<String>);
         let strategy = Scripted::new(move |ev, ctx: &mut Ctx<'_>| {
             if !is_book(ev) {
                 return;
             }
             books += 1;
             if books == 1 {
-                resting = ctx.submit(limit(Side::Buy, dec!(1), dec!(99.5)));
+                ctx.submit(limit(Side::Buy, dec!(1), dec!(99.5)));
             } else if books <= YOUNGER + 2 {
                 if let Some(id) = last.take() {
                     ctx.cancel(id);
