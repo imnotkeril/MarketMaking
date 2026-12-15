@@ -1569,7 +1569,7 @@ Owner questions (defaults apply until answered; nothing waits):
   uses: stack:python, research/latency/record/README.md, docs/platform/F1-V01.md, research/f3_plugins/check.py
   check: `python -m pytest research/lab/tests/test_data.py` (segments of F3-21 reproduced exactly; LAT-02 rebuilt book = `bookTicker`
   on a sampled hour; no bar uses a print after its close) and `DATA.md` lists rows, holes and size per source
-- [ ] F4-02 [P g1] · BE+QUANT · Hypothesis registry: migration `lab_hypotheses` (id, family, version, statement, data spec, grid,
+- [x] F4-02 [P g1] · BE+QUANT · Hypothesis registry: migration `lab_hypotheses` (id, family, version, statement, data spec, grid,
   objective, exposure, created_at, spec hash), `lab_runs` (hypothesis, params hash, params, fold, window, engine, build commit,
   config hash, digest, status incl. failed / aborted, metrics json, output path), `lab_results` (latest evaluation per hypothesis);
   trigger: hypothesis frozen once a run exists, runs append-only; view of trial counts per family and global. Python `lab.registry`
