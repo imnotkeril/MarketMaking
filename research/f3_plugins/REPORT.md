@@ -95,18 +95,20 @@ rather than -23; grid +0.18 (3 fills), pairs +0.74. Stops are hit hardest: they 
 
 Passive fills: a level deeper than the shown 20 levels starts with no queue ahead (optimistic). For 97 % of the grid's maker notional
 (536 of 547 fills) the price also traded through within 60 s, so those would have filled behind any queue; 3 % depends on the queue
-assumption. Fill sizes are capped by the printed size. Latency 50 ms per order and cancel, retail fees, funding from `pf_funding`.
+assumption. Fill sizes are capped by the printed size. Latency 50 ms per order and cancel, retail fees, funding from `pf_funding` for grid and pairs.
 
 ## What a sample of this length can and cannot say
 
-- 65.7 h (30.7 h for pairs) in 6 pieces of one week, one regime mostly (SOL ranged except F). Hourly P&L standard deviation: grid 14.1,
-  cvd 1.5, pairs 1.4 USD. None of the three totals is more than 0.4 standard errors from zero: **no result here is evidence of an edge
-  or of its absence.** Hourly errors assume independent hours; positions held for hours make the real error larger still.
+- 65.7 h (30.7 h for pairs) in 6 pieces of one week; SOL ended each segment within 1.2 % of its start except F (-3.1 %). Hourly P&L standard deviation: grid 14.1,
+  cvd 1.5, pairs 1.4 USD. Grid +41.89 is 0.36 and pairs -4.30 is 0.55 standard errors from zero: **no evidence of an edge or of its
+  absence.** cvd -22.73 is 1.8 standard errors below zero, -41 after the repricing below 3.2: the only result that leans one way, and it
+  leans negative; with one week, one parameter set and no out-of-sample window that is a reason not to run it longer as it is, not a
+  measured loss rate. Hourly errors assume independent hours; positions held for hours make the real error larger still.
 - What it can say: the plugins run on real data without refusals of the gate in their normal path (grid 0 refusals in 959 orders), they
   trade at the expected rate, their accounting is exact, and the fee load per strategy: grid fees are 44 % of its gross, cvd fees 2.2 x
   its gross, pairs fees 1.6 x its gross.
 - Not checked: other fee tiers as runs (vip3 is a repricing of the same fills, and the plugins' own `maker_fee_bps` / `taker_fee_bps`
-  stayed at retail); funding over days (segments are 2-21 h); cvd's 24 bps-wide stop model with 100 ms books; pairs over more than 3
+  stayed at retail); funding over days (segments are 2-21 h); cvd with 100 ms books; funding of cvd (it does not subscribe to funding, so its 0 is not measured; trades last minutes); pairs over more than 3
   windows; that the live host trades the same as the replay over these days (F3-V03).
 
 ## Ideas for F4 (not tested here, each one a new trial)
