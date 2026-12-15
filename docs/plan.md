@@ -1558,7 +1558,7 @@ Owner questions (defaults apply until answered; nothing waits):
   check: `grep -c "^- \[ \] F4-" docs/plan.md` prints 19
 
 ### Slice A - data, registry, statistics (start now, before F3 closes)
-- [ ] F4-01 [P g1] · QUANT · Data inventory and keeping it: verify the data table above from the database (`pf_*` rows per instrument
+- [x] F4-01 [P g1] · QUANT · Data inventory and keeping it: verify the data table above from the database (`pf_*` rows per instrument
   per hour, holes from timestamps, since `pf_gaps` is empty across downtime) and from the LAT-02 meta files; measure compressed size
   per day of `pf_book` / `pf_bbo`; with Q-F4-1 yes raise their retention, else copy into schema `lab_archive` (compressed, no
   retention). Python data layer: usable segments (book gap > 16 s = hole, as F3-21), 1 s / 1 m bars and prints from `pf_trades`,
@@ -1647,7 +1647,7 @@ Owner questions (defaults apply until answered; nothing waits):
   seeds, a test-fold row never reaches parameter choice, adding trials lowers DSR, eval twice = same numbers)
 
 ### Slice C - leaderboard page (can start once F4-02's schema is merged)
-- [ ] F4-07 · BE · `GET /api/lab/{hypotheses,leaderboard}`, `/api/lab/hypotheses/{id}` (spec, runs, folds, OOS equity, sample trades),
+- [x] F4-07 · BE · `GET /api/lab/{hypotheses,leaderboard}`, `/api/lab/hypotheses/{id}` (spec, runs, folds, OOS equity, sample trades),
   JWT read only, paged; DTOs in `lab.rs` + `dashboard/types/lab.ts` (REST, not the WS contract).
   owner: backend-dev · model: sonnet · tier B · depends: F4-02
   owns: crates/dashboard_api/src/lab.rs, crates/dashboard_api/src/lib.rs (route line only), dashboard/types/lab.ts,
