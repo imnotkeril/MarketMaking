@@ -25,6 +25,22 @@ Everything that resumes trading (`start`, `clear_kill`, `clear_kill_all`, `lifec
 `strategies.rs:450-457`), and the PIN is checked before the instance is looked up (`strategies.rs:412-424`), so an unknown id does
 not leak whether the PIN was right.
 
+S-03 | P3 (hardening, pass 2) | docker-compose.yml:280 + Dockerfile.bot:24-52 | The strategy host connects as `POSTGRES_USER`, the role
+the TimescaleDB image creates, and that role is a superuser (checked read-only: `rolsuper = t` for the session user). Every service
+shares it. The bot image's runtime stage has no `USER`, so the process runs as root, and no service sets `read_only`, `cap_drop` or
+`no-new-privileges`. No defect while everything is local and on 127.0.0.1, but a bug that runs SQL or code in the host reaches the
+whole database and the container as root. Fix: a role per service with rights on its own tables (`st_*`, `tm_*`), a non-root `USER`.
+
+S-04 | P2 (dependency, exploit not tried, pass 2) | Cargo.lock:2519 (serde_json 1.0.154) | `cargo audit` 0.23.0 over the lock file (410
+crates) reports 5 vulnerabilities. Three are in serde_json 1.0.154: RUSTSEC-2026-0650 (parsing a `Value` from untrusted input can
+overflow the stack; fixed in >= 1.0.157), RUSTSEC-2026-0649 (`RawValue` built from a map skips validation; >= 1.0.157) and
+RUSTSEC-2026-0659 (bool map key gives a non-UTF-8 error; >= 1.0.156). serde_json parses request bodies of the strategy API
+(`crates/dashboard_api/src/strategies.rs:373-374`), behind a login JWT and 127.0.0.1, so a stack overflow needs a logged-in caller.
+Fix: `cargo update -p serde_json` to >= 1.0.157. The other two are P3 here: libsqlite3-sys 0.30.1 RUSTSEC-2026-0459 (pulled only by
+`sqlx-sqlite`) and rsa 0.9.10 RUSTSEC-2023-0071 Marvin (pulled only by `sqlx-mysql`, no fix upstream); the project uses Postgres only,
+so trimming sqlx features drops both. Warning: chrono 0.4.45 unmaintained (RUSTSEC-2026-0543, no fix). Further warnings (pin-project-lite
+0.2.18, serde / serde_core / serde_derive 1.0.229) were listed but their titles not read.
+
 ## Checked and found sound
 
 - No live path: `PaperExecution` is the only `impl Execution` (`platform/exec/paper.rs:794`); the host checks its secrets with
@@ -40,10 +56,12 @@ not leak whether the PIN was right.
 
 - STATE "Security note (2026-12-15)": a prefix of `POSTGRES_PASSWORD` from the repo `.env` reached one worker's local transcript through
   the `rtk` wrapper rewriting a masking `sed`. Nothing left the machine. Rotation is the owner's call; tracked in docs/STATE.md.
-- `GET /ws?token=` carries the JWT in the query string (`strategies.rs:17`). Whether any proxy or access log records it was not checked
-  here (no logging layer read); listed as a question, not a finding.
+- `GET /ws?token=` carries the JWT in the query string (`strategies.rs:17`). Pass 2: no request-logging layer in `dashboard_api` (no
+  `TraceLayer`); the Host / Origin rejections log only `req.uri().path()` (`crates/dashboard_api/src/lib.rs:168`, `lib.rs:177`); the
+  browser connects without a proxy. Not a finding while that holds; a proxy added later must not log query strings.
 
 ## Not covered
 
-`terminal` binary and its PIN routes (F2, reviewed in F2-V02), `platform` binary, the dashboard front end, dependency audit
-(`cargo audit` not run), and container / compose hardening.
+`terminal` binary and its PIN routes (F2, reviewed in F2-V02), `platform` binary, the dashboard front end. Pass 2 ran `cargo audit`
+(S-04) and read compose: every published port binds 127.0.0.1 (`docker-compose.yml:17`, `:33`, `:64`, `:110`, `:144`, `:172`, `:200`,
+`:229`, `:258`, `:291`, `:315`, `:333`, `:340`; `docker-compose.ab.yml:49-126`). No exploit of S-04 was tried.
