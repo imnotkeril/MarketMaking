@@ -21,7 +21,9 @@ queue: 8192
 risk:
   # Positions plus resting orders, the worse side per instrument. Keep it above the sum of the instances'
   # position caps: a step that contains one order too many is refused as a whole, its reducing orders included.
-  max_gross_usd: 20000
+  # Owner 2026-12-15: paper testing of many strategies at once, so the host cap is set out of the way;
+  # each instance still has its own position cap.
+  max_gross_usd: 1000000
   # Of the summed day-start equity. Halts every instance (`on_kill`: flatten or hold) until the next UTC midnight.
   daily_loss_pct: 0.03
   # Kills every instance within a second while it exists; the first line is the reason. From the repository root:
