@@ -1,0 +1,94 @@
+# H03 v1 (F4-09). Frozen by its first run; a change is version 2. Format: README.md in this folder.
+id: H03
+version: 1
+family: OF-5-absorption
+kind: event
+statement: |
+  Absorption: fade a one-sided cluster at the end of a wick
+  On the 10 recorded Binance USD-M perps, when a 5-minute bar holds a 2 bps price cluster with 10-20 % of the bar's
+  volume, at least 80 % of it aggressive on one side (imbalance >= 60 %), at the end of the wick on that side, and no
+  print went beyond the cluster afterwards in the bar, a trade against the aggressors (market at the close, or a limit
+  at the cluster) with the stop 2 bps beyond the cluster and a maker target at 2-3 risks earns more than the retail fees
+  per trade, out of sample. Null: mean net bps per trade <= 0.
+sources:
+  - docs/platform/inventory/archive.md D7 (footprint detectors: absorption; Cluster Search presets)
+  - "owner archive, Чужие ТС/VA сделал из менторсов/Cluster Search *.pdf, page 2 'absorption': selling absorption = cluster in the lower wick, Bid x Ask imbalance -60 %; buying absorption = cluster in the upper wick, +60 %; page 1: volume filters 1 / 5 / 10 / 20 %, delta filters 1 / 5 %"
+  - "owner archive, всякие приколы для крипты/ТС Виктор Витальевич.xlsx, tab 'ЛП | Закол': stop beyond the nearest extreme of the cluster; exits from 2 risks; > 3:1 to the nearest resistance; deposit 16,000, risk 1 % per trade"
+  - "plan F4-10: absorption = aggressive volume at a price >= k x average with the price held and the passive side refilled"
+
+data_spec:
+  source: pf_trades (every print with aggressor) and pf_book (1 s, 20 levels) through research/lab/data (F4-01)
+  venue: binance_usdm
+  instruments: [BTCUSDT, ETHUSDT, SOLUSDT, XRPUSDT, DOGEUSDT, LINKUSDT, AVAXUSDT, ADAUSDT, LTCUSDT, SUIUSDT]
+  from: "2026-12-07T01:49:00Z"
+  to: last full UTC day before the first run (stored in lab_runs.window_end)
+  usable: F4-01 usable segments (a book gap > 16 s is a hole); a bar that touches a hole gives no signal; an open position at a hole is marked at the last price before it, not traded
+  bars: 5-minute bars of pf_trades, UTC aligned; footprint = volume per 2 bps price bucket, split by aggressor
+  forward_window: data recorded after this row's created_at, reported in its own column (F4-06)
+
+engine:
+  name: event (research/lab/engine/event.py, F4-04)
+  latency_ms: {value: 50, src: "config/strategies/*.yaml latency order_ms / cancel_ms = 50, as in F3-21"}
+  passive_fill: "plan F4 rule 1: a limit fills only when price trades through it; filled size <= the size printed beyond it"
+  taker_fill: "plan F4 rule 2: worse of the book walk and the first prints of its side at or after signal + latency"
+  fees: {file: config/fees/binance_usdm.yaml, file_git_blob: 828fe9aefeb1c6784c4ce754c0fda4b47b165188, verdict_tier: retail, beside: [vip3]}
+  funding: pf_funding, charged at each funding time a position is open
+  size: {value: "risk 160 USD per trade (notional = 160 / stop distance), notional capped at 80,000 USD on alts and 320,000 on BTC / ETH", src: "ТС sheet: deposit 16,000, risk 0.01; docx: leverage 5-6 on alts, 20-30 on BTC / ETH (lower ends taken)"}
+  positions: one per instrument at a time; a signal during a position or a resting entry limit is skipped and counted as skipped
+
+rules:
+  side: {value: both, src: "Cluster Search page 2: selling absorption (lower wick) -> long, buying absorption (upper wick) -> short"}
+  bar_min: {value: 5, src: "archive B1 / B3: M5 is the working timeframe; ТС sheet: clusters read on 5-30 minutes"}
+  bucket_bps: {value: 2, assumed: true, why: "Cluster Search works on footprint cells whose size the PDF does not give; 2 bps of the bar's open price keeps BTC (tick << 1 bps) and the alts comparable"}
+  imbalance_min: {value: 0.6, src: "Cluster Search page 2: Bid x Ask imbalance -60 % / +60 %, i.e. |ask - bid| / (ask + bid) >= 0.6 in the cell"}
+  location: {value: "the cell holds the bar's low (high), or is the cell next to it, and its top is below min(open, close) (its bottom above max(open, close))", src: "Cluster Search page 2: cluster position = lower / upper wick (the picture puts it at the end of the wick)"}
+  held: {value: "after the cell's last print no print in the bar is beyond the cell's outer edge", assumed: true, why: "'price held' of plan F4-10 read from prints only: 1 s top-20 books cannot show a refill (rule 4)"}
+  bar_activity_x: {value: 1.0, assumed: true, why: "'large aggressive volume' in relative terms: the bar's volume >= the average of the previous 12 bars, so a 10-20 % cell of a dead bar does not count"}
+  activity_bars: {value: 12, assumed: true, why: "one hour of 5-minute bars"}
+  stop_beyond_bps: {value: 2, src: "ТС sheet 'ЛП | Закол': stop beyond the nearest extreme of the cluster; 2 bps = stop_offset_bps of config/strategies/cvd-btc.yaml (owner setup D8, F3-19)"}
+  min_risk_bps: {value: 10, src: "config/strategies/cvd-btc.yaml min_risk_bps 10: a nearer stop is moved out to 10 bps"}
+  max_risk_bps: {value: 50, assumed: true, why: "a cluster further than 50 bps from the entry is not a scalp; the trade is skipped"}
+  limit_life_min: {value: 10, assumed: true, why: "the limit entry rests 2 bars, then is cancelled"}
+  time_exit_min: {value: 30, assumed: true, why: "no time in the sources; 6 bars of M5, then exit at market"}
+
+trigger: >
+  At the close of a 5-minute bar that has a cell with volume >= cluster_share x the bar's volume, |imbalance| >=
+  imbalance_min, at the location rule, held, and bar volume >= bar_activity_x x the average of the previous
+  activity_bars bars; the trade side is against the cell's aggressors.
+entry: >
+  entry_mode market: market order at the first print after the bar close + latency (rule 2 price);
+  entry_mode limit: limit at the cell's inner edge (top of a selling cell for a long), sent at the bar close + latency,
+  rule 1 fill, cancelled after limit_life_min.
+exit:
+  - stop: taker when a print reaches the cell's outer edge -/+ stop_beyond_bps (risk clamped to min_risk_bps; > max_risk_bps = no trade)
+  - target: maker limit at entry +/- target_r x risk, rule 1 fill
+  - time: rules.time_exit_min after the entry, at market
+horizon: {max_hold_min: 40, feature_window_min: 65, note: "limit life 10 + hold 30; 12 bars of 5 min for the activity average plus the signal bar"}
+
+grid:
+  sets: 8
+  axes:
+    cluster_share: {values: [0.10, 0.20], src: "Cluster Search page 1: volume filters 1 / 5 / 10 / 20 %; the two upper ones (a 1-5 % cell of 2 bps is not a cluster that stands out)"}
+    entry_mode: {values: [market, limit], src: "market: ТС sheet 'ЛП | Закол', enter when the bar closes back beyond the cluster; limit: research/f3_plugins/REPORT.md idea 3 (taker fees were 2.2 x the gross of cvd: enter with a limit at the signal price instead), applied here to the cluster"}
+    target_r: {values: [2, 3], src: "ТС sheet 'ЛП | Закол': exits from 2 risks; > 3:1 to the nearest resistance"}
+
+objective: >
+  On the train part of each fold, pick the set with the largest t-statistic of per-trade net bps at the retail tier
+  (mean / standard deviation x sqrt(trades)), pooled over the 10 instruments, among sets with >= 10 train trades;
+  ties go to the lower set index. If no set has 10 train trades the fold's test part is not traded and is reported as
+  skipped. The instrument is not a grid key: one set is chosen for all 10.
+
+exposure:
+  rule1_queue: {exposed: true, effect: "the limit entry at the cell and the target are passive; a fill needs a trade-through, so the limit variant misses the trades that only touch the cell"}
+  rule2_taker_price: {exposed: true, effect: "the market entry comes right after a burst of one-sided volume; priced at the worse of a book up to 1 s old and the prints"}
+  rule3_far_density: {exposed: false, effect: "prints only"}
+  rule4_subsecond: {exposed: true, effect: "'passive side refilled' cannot be seen on 1 s snapshots; v1 reads 'held' from prints only, so iceberg-like refills and a book that was simply deep look the same"}
+  rule5_quoting_latency: {exposed: false, effect: "not quoting; 50 ms latency only"}
+
+kill:
+  - "verdict negative (CI entirely below 0): family OF-5 absorption fade retired on these perps"
+  - "OOS gross (before fees) mean <= 0: no fee tier saves it; no new version on the same bars"
+  - "fewer than 30 OOS trades when evaluated: verdict 'no evidence, too few trades'; the filters are not loosened to make trades"
+  - "engine parity (F4-13) failed: results void until F4-04 is fixed"
+
+prior_look: none; no run of these rules on pf_* before registration.

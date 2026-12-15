@@ -1,0 +1,65 @@
+# H06 v1 (F4-09). Frozen by its first run; a change is version 2. Format: README.md in this folder.
+id: H06
+version: 1
+family: OF-1-cvd-div
+kind: plugin
+statement: |
+  cvd_div taking only larger moves, BTC and ETH perps
+  The cvd_div plugin as committed in config/strategies/cvd-btc.yaml (owner setup D8), run on BTCUSDT and ETHUSDT perps
+  with a swing that needs a 20 or 40 bps bounce and a first target of 30 or 60 bps, earns a positive net P&L per
+  notional at the retail tier (taker 5 bps), pooled over the two, out of sample. Null: net bps of notional <= 0.
+sources:
+  - "research/f3_plugins/REPORT.md, idea 3: fees were 2.2 x the gross; take only signals with a larger expected move than the 30 bps first target"
+  - "docs/plan.md Phase F4 table, H06: bounce_bps {20, 40} x tp1_bps {30, 60}, BTC + ETH"
+  - docs/platform/inventory/archive.md D8 (first third at +0.3 %, second at 3 risks)
+
+data_spec:
+  source: pf_* (pf_book 1 s 20 levels, pf_trades) through replay --source pf
+  venue: binance_usdm
+  instruments: [BTCUSDT, ETHUSDT]
+  from: "2026-12-07T01:49:00Z"
+  to: last full UTC day before the first run (stored in lab_runs.window_end)
+  usable: F4-01 usable segments (a book gap > 16 s is a hole); every replay window ends at a hole and the next one starts cold, as in F3-21
+  forward_window: data recorded after this row's created_at, reported in its own column (F4-06)
+
+plugin:
+  strategy: cvd_div
+  base_config: config/strategies/cvd-btc.yaml
+  base_config_git_blob: 9a0548a02dc0376243538c7f23fcc059f1f9ffe6
+  instance_changes: "only the grid keys under params, and `instruments` set to one of data_spec.instruments (id becomes cvd-<sym>-<set>); every other key as committed: range_bps 5, touch_bps 3, min_cvd_share 0.1, stop_offset_bps 2, min_risk_bps 10, max_risk_bps 20, tp2_r 3, trail_r 2, order_usd 900, default limits (collar 100), fee_tier retail, latency 50 ms"
+  runs: one replay per (set, instrument, fold window), fresh 10,000 USD at every window start, a position open at a window end is marked, not closed (F3-21)
+  warmup_mins: {value: 0, src: "F3-21: cvd_div starts cold, as on the live host"}
+  engine: replay --source pf in image f332-rust:1.96 (F4-05)
+  validity: "every set passes the plugin's own checks: bounce > range + touch (8 bps); tp1 + max_risk <= collar (60 + 20 <= 100); (1 + tp2_r) x max_risk <= collar (80 <= 100)"
+  taker_repricing: "every taker fill (entries, stops, trail) is valued at the worse of its replay price and the first print of its side at or after it (research/f3_plugins/check.py method; F3-21 measured -2.24 bps for cvd), so plan rule 2 holds for both engines; the verdict uses that value"
+  fees: {file: config/fees/binance_usdm.yaml, file_git_blob: 828fe9aefeb1c6784c4ce754c0fda4b47b165188, verdict_tier: retail, beside: [vip3], note: "vip3 is a repricing of the same fills, as in F3-21"}
+  funding: "replay charges none: cvd_div does not subscribe to funding (F3-21); trades last minutes, so the error is below 0.1 bps"
+
+grid:
+  sets: 4
+  axes:
+    bounce_bps: {values: ["20", "40"], src: "plan F4 table H06; 20 is the committed value"}
+    tp1_bps: {values: ["30", "60"], src: "plan F4 table H06; 30 = archive D8 first third at +0.3 %, the committed value"}
+  f3_21_set: {bounce_bps: "20", tp1_bps: "30"}
+  f3_21_result: "BTCUSDT only, segments A-F (65.7 h): -22.73 USD, -2.65 bps of 85,726 USD notional, standard error 12.73 USD; about -41 USD with taker fills repriced; F4-12 must reproduce -22.73 with this set on the same segments (replay value, before repricing)"
+
+objective: >
+  On the train part of each fold, pick the set with the largest Sharpe of hourly net P&L at the retail tier (taker
+  fills repriced), the two instruments summed per hour; ties go to the lower set index. The instrument is not a grid
+  key: one set is chosen for both.
+horizon: {max_hold_min: 120, feature_window_min: 120, note: "trades last minutes (F3-21); a swing and its second test are usually within an hour or two of range bars"}
+
+exposure:
+  rule1_queue: {exposed: true, effect: "targets rest as limits (18 of 132 fills in F3-21); a level deeper than 20 starts with no queue ahead"}
+  rule2_taker_price: {exposed: true, effect: "market entries and stops on a book up to 1 s old: the largest known bias of this plugin (F3-21: -2.24 bps); repriced as in plugin.taker_repricing"}
+  rule3_far_density: {exposed: false, effect: "prints only"}
+  rule4_subsecond: {exposed: false, effect: "CVD and range bars come from every print"}
+  rule5_quoting_latency: {exposed: false, effect: "not quoting; F3-21 idea 4 (100 ms books for BTCUSDT before any decision) stays open and is not tested here"}
+
+kill:
+  - "verdict negative (CI entirely below 0): the D8 fade as coded in cvd_div is retired on BTC / ETH perps"
+  - "OOS gross (before fees) <= 0 for every set: larger moves do not help; no further target grid"
+  - "fewer than 30 OOS round trips: 'no evidence, too few trades'; the filters are not loosened to make trades"
+  - "replay of the same set and window twice gives a different digest: runs void until F4-05 is fixed"
+
+prior_look: "F3-21 ran the set (20, 30) on BTCUSDT over segments A-F (2026-12-07 01:49Z to 2026-12-15 00:00Z) and the idea came from that report: those days are not clean for this grid; the forward-since-registration window is. ETHUSDT was not run."
