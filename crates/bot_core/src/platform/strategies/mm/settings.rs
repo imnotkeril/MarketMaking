@@ -134,12 +134,19 @@ pub struct Settings {
     /// Quotes are cut to what the risk gate would let through. Not a safety
     /// switch: the gate checks every order either way.
     pub venue_room: bool,
-    /// Requote on the touch (F3-31).
+    /// The fast path (F3-31).
+    pub fast: FastPath,
+}
+
+/// Parameters of the fast path (F3-31); all off in `mm-*`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FastPath {
+    /// Requote on the touch.
     pub touch: bool,
     /// `min_requote_ms` was raised to the pace of the order budget, and the
-    /// cycle keeps it too (F3-31).
+    /// cycle keeps it too.
     pub pace_from_budget: bool,
-    /// Requotes are cancel-replace requests (F3-31).
+    /// Requotes are cancel-replace requests.
     pub cancel_replace: bool,
 }
 
@@ -264,9 +271,7 @@ impl Settings {
             max_venue_divergence_bps: params.decimal("max_venue_divergence_bps")?,
             recorded_regime: params.text("regime_source")? == "recorded",
             venue_room: params.bool("venue_room")?,
-            touch,
-            pace_from_budget,
-            cancel_replace: params.bool("cancel_replace")?,
+            fast: FastPath { touch, pace_from_budget, cancel_replace: params.bool("cancel_replace")? },
         })
     }
 

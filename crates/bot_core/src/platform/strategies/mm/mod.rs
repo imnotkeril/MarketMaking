@@ -195,7 +195,7 @@ impl Mm {
         };
         Ok(Self {
             markets: markets(&cfg.instruments)?,
-            core: build_quoting_core(&s.inputs(), DateTime::UNIX_EPOCH, next_id).with_paced_cycle(s.pace_from_budget),
+            core: build_quoting_core(&s.inputs(), DateTime::UNIX_EPOCH, next_id).with_paced_cycle(s.fast.pace_from_budget),
             regimes: (!s.recorded_regime).then(|| Regimes::new(&s)),
             multipliers: s.regime.multipliers.clone(),
             cycle: Duration::milliseconds(i64::try_from(s.quoting.cycle_interval_ms).unwrap_or(i64::MAX)),
@@ -203,8 +203,8 @@ impl Mm {
             next_regime: DateTime::UNIX_EPOCH,
             limits: cfg.limits.clone(),
             venue_room: s.venue_room,
-            touch: s.touch,
-            replace: s.cancel_replace,
+            touch: s.fast.touch,
+            replace: s.fast.cancel_replace,
             instant_cancel: cfg.latency.iter().filter(|(_, l)| l.cancel_ms + l.market_data_ms == 0).map(|(v, _)| v.clone()).collect(),
             live: BTreeMap::new(),
             out: Vec::new(),
