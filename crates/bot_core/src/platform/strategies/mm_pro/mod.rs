@@ -24,7 +24,8 @@
 mod overlay;
 mod pro;
 // The same parameter table as `mm` (its file, owned by the mm session): one source for both plug-ins.
-#[allow(clippy::duplicate_mod)]
+// mm_pro does not use every field of it (`fast` is `mm`'s F3-31 fast path), hence `dead_code`.
+#[allow(clippy::duplicate_mod, dead_code)]
 #[path = "../mm/settings.rs"]
 mod settings;
 #[cfg(test)]
