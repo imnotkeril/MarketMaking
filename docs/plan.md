@@ -1358,7 +1358,7 @@ test "same fixture twice = same digest" and test "truncating the future does not
 ### Slice G - fast path in paper (stage 1 of docs/LATENCY_PLAN.md; after V03, does not block the phase exit)
 Starts only after MM parity is proven: the ported `mm` keeps its 500 ms timer and 100 ms book, the fast path is a separate
 instance. Paper only, no keys: the real order client is LAT-06. Built whatever LAT-05 shows (owner, 2026-12-12).
-- [ ] F3-28 · BE · Binance spot `bookTicker` as a fast `Bbo` stream next to the depth book, ordered by update id so an older depth
+- [x] F3-28 (2026-12-15) · BE · Binance spot `bookTicker` as a fast `Bbo` stream next to the depth book, ordered by update id so an older depth
   batch never overwrites a newer touch. Other plugins see no change unless they subscribe.
   owner: backend-dev · model: sonnet · tier A · depends: F3-V03, LAT-05
   owns: crates/bot_core/src/platform/connectors/{mod,legacy_spot}.rs
@@ -1370,7 +1370,7 @@ instance. Paper only, no keys: the real order client is LAT-06. Built whatever L
   owns: crates/bot_core/src/platform/exec/*, crates/bot_core/src/platform/runtime/core.rs
   uses: skill:test-driven-development, rule:tests
   check: `cargo test -p bot_core --lib platform::exec` (all four cancel / place outcomes; existing tests unedited)
-- [ ] F3-30 · BE · Write-ahead journal: intents are appended to a local file before execution and stored in the database in the
+- [x] F3-30 (2026-12-15) · BE · Write-ahead journal: intents are appended to a local file before execution and stored in the database in the
   background, instead of waiting ~5 ms per disk flush. An unwritable or full journal refuses new orders, cancels still work. Start
   reconciles journal, database and open orders. Changes guarantee G3, so it needs its own review.
   owner: backend-dev · model: opus · tier A · depends: F3-11, F3-V03
