@@ -22,7 +22,7 @@ S-02 | P3 (note, by design) | crates/dashboard_api/src/strategies.rs:9-19, 264-2
 `stop` and `kill` every instance and `kill_all` without the PIN; tokens carry no audience or scope beyond `sub == JWT_SUBJECT`
 (`auth.rs:73-82`). This is the safe direction (kills only stop trading) and matches the plan; listed so the scope is written down.
 Everything that resumes trading (`start`, `clear_kill`, `clear_kill_all`, `lifecycle`) needs the PIN (`strategies.rs:414-421`,
-`strategies.rs:449-457`), and the PIN is checked before the instance is looked up (`strategies.rs:411-424`), so an unknown id does
+`strategies.rs:450-457`), and the PIN is checked before the instance is looked up (`strategies.rs:412-424`), so an unknown id does
 not leak whether the PIN was right.
 
 ## Checked and found sound
