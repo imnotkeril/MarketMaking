@@ -1834,7 +1834,8 @@ pub struct StInstanceDetailDto {
     pub snapshot: serde_json::Value,
     pub snapshot_at: Option<DateTime<Utc>>,
     /// P&L split, markouts and drawdown of the last stored minute, `null` without one.
-    /// Money in it is in decimal strings.
+    /// Money in it is in decimal strings. `refused_by`: refusals by code, missing in
+    /// minutes stored before F3-33.
     pub report: serde_json::Value,
 }
 

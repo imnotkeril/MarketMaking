@@ -1468,6 +1468,7 @@ export interface StReport {
   fills: number;
   maker_fills: number;
   refused: number;
+  refused_by?: Record<string, number>; // by code (host_gross, max_position, ...); missing before F3-33
   orders_per_hour: string;
   fills_per_hour: string;
   refused_per_hour: string;
