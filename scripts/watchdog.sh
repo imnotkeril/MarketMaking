@@ -1,5 +1,5 @@
 #!/bin/sh
-# Heartbeat watchdog (S2-O07 / PROPOSALS O-07, OPS-01). Runs in the `watchdog`
+# Heartbeat watchdog (S2-O07 / PROPOSALS O-07, OPS-01, OPS-04). Runs in the `watchdog`
 # compose service (timescaledb image: busybox wget + psql; PG* come from its env).
 #
 # Three checks per poll; each outage writes ONE CRITICAL row into `alerts` (kind
@@ -18,7 +18,11 @@
 # Host header must be on the service's allowed_hosts list, symbol "-" = none.
 # WATCHDOG_ROWS = space-separated "name|table|symbol|max-age-s"; `table` has a
 # time column `ts`, symbol "-" = any row. The screener stores one row per 600 s
-# window, so 5 minutes without a row is normal there.
+# window, so 5 minutes without a row is normal there. Two tables have their own
+# rule (rows_fresh), because no new row can be normal there: `st_snapshots`
+# (strategy-host) and `tm_positions` (terminal). Their alert waits for
+# WATCHDOG_THRESHOLD_S: after a PC restart the terminal saves its first position
+# only a minute after its start.
 #
 # Notifier hook: if WATCHDOG_NOTIFY_CMD is set, it is run as
 #   $WATCHDOG_NOTIFY_CMD <SEVERITY> <name> <message>
@@ -31,8 +35,8 @@ set -u
 INTERVAL="${WATCHDOG_INTERVAL_S:-15}"
 THRESHOLD="${WATCHDOG_THRESHOLD_S:-180}"
 STALE_DELAY="${WATCHDOG_STALE_DELAY_S:-60}"
-TARGETS="${WATCHDOG_TARGETS:-eth|http://bot:8080|localhost:8080|ETH/USDT btc|http://bot-btc:8080|localhost:8081|BTC/USDT pm-bot|http://pm-bot:8082|localhost:8082|- arb-bot|http://arb-bot:8083|localhost:8083|- screener|http://screener:8084|localhost:8084|- platform|http://platform:8085|localhost:8085|-}"
-ROWS="${WATCHDOG_ROWS:-eth-book|md_book|ETH/USDT|300 eth-pnl|pnl_snapshots|ETH/USDT|300 btc-book|md_book|BTC/USDT|300 btc-pnl|pnl_snapshots|BTC/USDT|300 pm-bot|pm_pnl|-|300 arb-bot|arb_route_minute|-|300 platform|pf_book|-|300 screener|scr_samples|-|1500}"
+TARGETS="${WATCHDOG_TARGETS:-eth|http://bot:8080|localhost:8080|ETH/USDT btc|http://bot-btc:8080|localhost:8081|BTC/USDT pm-bot|http://pm-bot:8082|localhost:8082|- arb-bot|http://arb-bot:8083|localhost:8083|- screener|http://screener:8084|localhost:8084|- platform|http://platform:8085|localhost:8085|- terminal|http://terminal:8086|localhost:8086|- strategy-host|http://strategy-host:8087|localhost:8087|-}"
+ROWS="${WATCHDOG_ROWS:-eth-book|md_book|ETH/USDT|300 eth-pnl|pnl_snapshots|ETH/USDT|300 btc-book|md_book|BTC/USDT|300 btc-pnl|pnl_snapshots|BTC/USDT|300 pm-bot|pm_pnl|-|300 arb-bot|arb_route_minute|-|300 platform|pf_book|-|300 screener|scr_samples|-|1500 terminal|tm_positions|-|300 strategy-host|st_snapshots|-|300}"
 NOTIFY="${WATCHDOG_NOTIFY_CMD:-}"
 STATE_DIR="${WATCHDOG_STATE_DIR:-/tmp/watchdog}"
 POLLS="${WATCHDOG_POLLS:-0}" # stop after n polls (tests); 0 = run forever
@@ -66,9 +70,36 @@ valid_rows() { # table symbol max-age
   [ "$2" = "-" ] || valid_symbol "$2"
 }
 
+# The host upserts the snapshot of every instance whose task runs each 10 s, also
+# while it is locked, killed or without a signal, and behind all its other
+# results. Stale = an instance that fell silent. Not one that has no task:
+# stopped by the owner, or not started again (locked, killed, blocked, waiting
+# for its venue, file removed). The host registers every instance of its config
+# when it starts (updated_at) and logs the start of each task (restore / reset);
+# a last snapshot older than either belongs to an earlier run.
+strategies_fresh() { # max-age
+  [ "$(sql "SELECT NOT EXISTS(SELECT 1 FROM st_snapshots s JOIN st_instances i ON i.id = s.instance
+    WHERE s.ts <= now() - interval '$1 seconds' AND i.desired_state = 'running' AND s.ts >= i.updated_at
+      AND NOT EXISTS(SELECT 1 FROM st_events e WHERE e.kind IN ('restore', 'reset') AND e.ts > s.ts))")" = "t" ]
+}
+
+# The terminal saves its positions every minute, flat ones too, and its risk day
+# right after 00:00 UTC. Before the first trade there are no positions: then only
+# the day counts. Accounts `st:*` in the same tables belong to strategy-host.
+terminal_fresh() { # max-age
+  [ "$(sql "SELECT NOT EXISTS(SELECT 1 FROM tm_positions WHERE account NOT LIKE 'st:%'
+      HAVING max(updated_at) <= now() - interval '$1 seconds')
+    AND EXISTS(SELECT 1 FROM tm_risk_days WHERE account NOT LIKE 'st:%'
+      AND day >= ((now() - interval '$1 seconds') AT TIME ZONE 'UTC')::date)")" = "t" ]
+}
+
 # 0 = the table has a row younger than the limit. A failing query counts as
 # stale: the database was just seen to answer, so the table is not usable.
 rows_fresh() { # table symbol max-age
+  case "$1" in
+    st_snapshots) strategies_fresh "$3"; return ;;
+    tm_positions) terminal_fresh "$3"; return ;;
+  esac
   and=""; [ "$2" = "-" ] || and=" AND symbol = '$2'"
   [ "$(sql "SELECT EXISTS(SELECT 1 FROM $1 WHERE ts > now() - interval '$3 seconds'$and)")" = "t" ]
 }
@@ -180,7 +211,9 @@ while :; do
       if rows_fresh "$table" "$sym" "$age"; then
         passing "rows-$name" "$name" "stores rows in $table again"
       else
-        failing "rows-$name" "$name" "$STALE_DELAY" "no new row in $table for more than ${age}s"
+        delay="$STALE_DELAY"
+        case "$table" in st_snapshots | tm_positions) delay="$THRESHOLD" ;; esac
+        failing "rows-$name" "$name" "$delay" "no new row in $table for more than ${age}s"
       fi
     done
   fi

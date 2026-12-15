@@ -256,7 +256,7 @@ Walked on the running paper stack without killing or restarting anything:
 | Alerts | `SELECT ... FROM alerts ORDER BY ts DESC` | rows present (regime changes, stale-data warnings) |
 | Kill, pause, clear-kill, restart, password rotation | not run here | state-changing; run on paper on 2026-11-22 in the QA drills (`docs/QA.md` section 5: kill, restart still halted, wrong PIN refused, clear-kill, trades again; BTC restart restores state) |
 
-## 14. Health checks and the watchdog (S2-O07, OPS-01)
+## 14. Health checks and the watchdog (S2-O07, OPS-01, OPS-04)
 
 Two layers notice a dead bot or a service without storage. A killed or halted bot still answers `/api/health` with 200 (healthy by design; the halt shows in the JSON).
 
@@ -267,7 +267,7 @@ Two layers notice a dead bot or a service without storage. A killed or halted bo
 | Layer | What | Where |
 |---|---|---|
 | Docker `healthcheck` | `bot`, `bot-btc`: bash `/dev/tcp` GET `/api/health` must return 200 (the image has no curl/wget; `Host: localhost:8080` is on `allowed_hosts`). `dashboard`: busybox `wget` of `/` (the dashboard has no `/api/health` route). Interval 15 s, 3 retries. `restart: unless-stopped` stays: Docker restarts a crashed container, a hung-but-running one is shown `unhealthy` (Docker does not restart it; the watchdog alerts instead). | `docker compose ps` shows `(healthy)` |
-| `watchdog` service | `scripts/watchdog.sh`, every 15 s from inside the compose network: the database answers; `/api/health` of both bots, `pm-bot`, `arb-bot`, `screener`, `platform` is 200; each of them still stores rows. Not answering for >= 180 s, or no row younger than 5 min (seen for 60 s) -> ONE `CRITICAL` row (`kind=System`) per outage in `alerts`; when it is over -> ONE `INFO` row. The screener stores one row per 600 s window, so its limit is 1500 s. Rows are written under both bot symbols, because the dashboard shows alerts of the bot it talks to (a dead bot cannot show its own outage). | `docker compose logs watchdog` |
+| `watchdog` service | `scripts/watchdog.sh`, every 15 s from inside the compose network: the database answers; `/api/health` of both bots, `pm-bot`, `arb-bot`, `screener`, `platform`, `terminal`, `strategy-host` is 200; each of them still stores rows. Not answering for >= 180 s, or no row younger than 5 min (seen for 60 s) -> ONE `CRITICAL` row (`kind=System`) per outage in `alerts`; when it is over -> ONE `INFO` row. The screener stores one row per 600 s window, so its limit is 1500 s. Rows are written under both bot symbols, because the dashboard shows alerts of the bot it talks to (a dead bot cannot show its own outage). | `docker compose logs watchdog` |
 
 Check it:
 
@@ -279,7 +279,14 @@ docker compose exec -T timescaledb psql -U mm_bot -d mm_bot -c \
 docker compose start bot-btc           # INFO recovery row follows within ~15 s
 ```
 
-Tunables (`.env`, optional): `MM_WATCHDOG_THRESHOLD_S` (180), `MM_WATCHDOG_INTERVAL_S` (15), `MM_WATCHDOG_NOTIFY_CMD`. Health targets are `WATCHDOG_TARGETS` (`name|base-url|Host-header|symbol`), row checks `WATCHDOG_ROWS` (`name|table|symbol|max-age-s`), both in `scripts/watchdog.sh` (`-` = no symbol); add a new service there. Test: `sh scripts/tests/watchdog_test.sh` (Linux shell, no network or database).
+**`strategy-host` and `terminal` (OPS-04)** can be fine without new orders or fills, so their row checks have their own rules; the alert comes after 5 min without the expected write, seen for another 180 s.
+
+| Alert | Means | Does not alert |
+|---|---|---|
+| `strategy-host: no new row in st_snapshots` | An instance that ran stopped storing. The host saves the state of every running instance each 10 s, also while it is locked, killed or has no signal. Find it: `select instance, ts from st_snapshots order by ts` | An instance without a task: stopped by the owner; locked, killed or blocked when the host started; waiting for its venue; its file removed. The reason is on the page `/strategies`. So an instance that did not come back after a restart is not reported either |
+| `terminal: no new row in tm_positions` | The terminal no longer saves its positions (every minute, flat ones too), or today's row in `tm_risk_days` is missing | No trades, a daily lock, an account that never traded |
+
+Tunables (`.env`, optional): `MM_WATCHDOG_THRESHOLD_S` (180), `MM_WATCHDOG_INTERVAL_S` (15), `MM_WATCHDOG_NOTIFY_CMD`. Health targets are `WATCHDOG_TARGETS` (`name|base-url|Host-header|symbol`), row checks `WATCHDOG_ROWS` (`name|table|symbol|max-age-s`), both in `scripts/watchdog.sh` (`-` = no symbol); add a new service there. Test: `sh scripts/tests/watchdog_test.sh` (Linux shell, no network or database); the rules of `strategy-host` and `terminal`: `scripts/tests/watchdog_sql_test.sh` (scratch Postgres container, command in its header).
 
 Notifier hook (Telegram later, F-01): set `MM_WATCHDOG_NOTIFY_CMD` to a script mounted into the `watchdog` service. It is called as `<cmd> <SEVERITY> <name> <message>` before the DB write; the default is log-only. Put the bot token in `.env` and read it inside that script; the watchdog itself never handles tokens.
 
@@ -303,4 +310,4 @@ Paper strategy instances. Limits over all of them are in `config/strategies.yaml
 
 **An instance is blocked at the start.** The other instances run. The reason is in the API state and in the log. If the stored position does not equal the stored fills, the instance is killed and nothing is repaired: find the cause first.
 
-**Not watched yet.** The `watchdog` service does not check `strategy-host` or `terminal`. Docker shows their health in `docker compose ps`.
+**Watched** by the `watchdog` service since OPS-04, see section 14.

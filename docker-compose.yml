@@ -363,8 +363,8 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
-  # Heartbeat watchdog (O-07, OPS-01): polls the database, /api/health of the
-  # bots and recorders and the age of their newest rows, writes ONE CRITICAL
+  # Heartbeat watchdog (O-07, OPS-01, OPS-04): polls the database, /api/health of
+  # the bots, recorders, terminal and strategy-host and the age of their newest rows, writes ONE CRITICAL
   # alerts row per outage. Notifier hook: WATCHDOG_NOTIFY_CMD. See
   # docs/RUNBOOK.md section 14.
   watchdog:
