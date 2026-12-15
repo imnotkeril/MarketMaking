@@ -22,6 +22,7 @@ a side branch. If a row conflicts with a `depends:` in a task, the dependency wi
 | 12 | Grid, CVD divergence, pairs | F3-18, F3-19, F3-20, F3-21 |
 | 13 | Review, fixes, 24 h exit run, docs | F3-25, F3-26, F3-V04, F3-27 |
 | 14 | Order client without enabling trading, Tokyo server, tuning | LAT-06, LAT-07, LAT-08, LAT-09 |
+| 15 | F4 Lab: data kept, registry, validation kit, two engines, leaderboard page, first 7 hypotheses; next to BIG-04 | F4-01..F4-03 + F4-14 (now), F4-09, F4-04, F4-05, F4-10, F4-07 -> F4-08, F4-06, F4-11 + F4-12, F4-13 (after F3-26), F4-15 -> F4-16 -> F4-V01 -> F4-17; F4-18 when its data exists |
 
 Added from the S3 review (2026-12-13, docs/review/s3-review.md): **S3-F5** = S3R-13, 15..19, 21..26, after F3-V03 (S3R-26, tests only, needs no wait) (changes the F3-01
 hashes); **S3R-20** = compare the new paper model live with the backtest, after a paper restart; **F2-P2** = S-03, R-04, R-05, R-07..R-11,
@@ -85,6 +86,9 @@ Before it can be public: scan the whole git history for secrets, personal data a
 Then add it as the fifth card of the profile README `imnotkeril/imnotkeril` (same layout: picture, two lines, links; no live demo, so "Screenshots" like APEX). Asked for by the owner 2026-12-15; only after the repository is public, otherwise link and picture are broken. Pinning has no API: the owner does it by hand.
 
 **F4 planning (owner's ok, 2026-12-15):** after F3-21, split F4 Lab into tasks (docs/platform/ROADMAP.md, BLUEPRINT.md section 5), then run it next to BIG-04.
+Done 2026-12-15 as section "Phase F4" (row 15). Starts before F3 closes: everything except F4-13, which waits for F3-26. F4 writes no Rust
+before F3-26 and touches no file of F3-25 / F3-26 / F3-V04 / F3-27 except `dashboard_api/src/lib.rs` (one route line, F4-07) and `NavBar.tsx`
+(one link, F4-08), merged by the orchestrator. Heavy replay sweeps (F4-12) never run during F3-V04 or a LAT measurement.
 
 **Speed is never dropped (owner, 2026-12-12).** A test that shows no gain only covers the conditions it tested. LAT-05 therefore
 reports where speed pays and where it does not, and is run again when strategy, fees, venue or order size change. It decides the
@@ -1429,6 +1433,312 @@ sequential. `docs/QA.md` by V01, V02, V04: sequential. F3-13 and F3-14 share no 
 Later (not F3): retiring `bot` / `bot-btc` (Q3), `pm_bot` and `arb_bot` as plugins (F5), mandatory stop for `ManualTrader`,
 FOK / StopLimit / amend, Kalman hedge and hypothesis registry (F4), funding carry plugin AR-3, shared liquidity between
 instances, retention for `pf_trades` / `pf_mark` (they grow without limit).
+
+## Phase F4 (2026-12-15) - Lab (docs/platform/BLUEPRINT.md ADR-P8 and section 5)
+
+Why: F3-21 tested grid, cvd_div and pairs once each on 65.7 h and could say neither "edge" nor "no edge"; `mm` loses about 3 % a
+day after fees. Each new idea so far was one run with no record of how many variants were looked at. F4 gives one disciplined
+loop: write the hypothesis down first, run it over recorded data, judge it only on out-of-sample windows, and count every variant
+tried, so a good number on the board means what it says.
+Exit (BLUEPRINT): a leaderboard with honest stats for >= 5 hypotheses. "Honest" = every number on the board is from forward
+windows only, carries its trial count, bootstrap CI, deflated Sharpe, PBO (where a grid was tried), BH q across the board, the
+smallest effect the sample could show, retail and chosen fee tier, and was recomputed from the database by F4-V01. Not gated on
+any hypothesis being positive; "no evidence" for all of them is a valid exit.
+**PAPER ONLY**: research over recorded data; no keys, no live venue calls, no `execution.mode: live`. Public REST market data
+(klines) is fine.
+
+What exists (read 2026-12-15):
+- `replay --instance FILE --from --to --source pf|md` runs any registered plugin over `pf_*` / `md_*` and writes summary, fills,
+  equity; byte-equal on a second run (F3-21). It takes the params from the instance file, so a parameter grid needs no Rust change.
+- `research/f3_plugins/{run.sh,check.py}`: segments, P&L split, markouts 5 / 30 / 300 s from the recorded mid, hourly standard
+  error. The lab grows out of this, not out of the owner's old validation code (GQ `strategy_validation`, BacktestJP bootstrap).
+- `research/common/mmdb.py` (DB from `.env`, `research_results`); host Python has numpy, pandas, scipy, pytest, pyarrow.
+- Indicators in Rust (`platform/indicators`: cvd, footprint, density, iceberg, cluster_search, profile) are used by the terminal and
+  plugins; the Python lab needs its own copies for event studies, checked against the Rust ones in F4-13.
+- Live host API (F3-22): equity, fills (role, fee), orders (reason, trigger) and events are paged; markouts only at 5 and 30 s; no
+  prices. So the lab computes its own markouts (5 / 30 / 300 s) from `pf_book`, and a forward check of a live instance needs `pf_*`
+  for prices, not the host API.
+- Reusable outside the repo (read, port, do not import): mfv validation kit (purged walk-forward, moving-block bootstrap, delta-CI,
+  causality perturbation test), Backtester condition interface (trigger, success, horizon; success subset of trigger), SAP screener
+  statistics (BH-FDR, EG, half-life, net-edge cost model). BacktestJP: only the ideas "capped grid" and "trade resampling".
+
+Data that exists (F4-01 verifies every line from the database and the meta files):
+| Source | What | Since | Kept | Use in F4 |
+|---|---|---|---|---|
+| `pf_book` | top 20 levels, **1 s** snapshots, 20 perps (10 Binance USD-M: BTC ETH SOL XRP DOGE LINK AVAX ADA LTC SUI; 5 Bybit; 5 OKX) | 2026-12-07 01:49Z; 65.7 h usable to 12-15 00:00Z (holes in research/f3_plugins/REPORT.md) | **30 days rolling**: 12-07 rows go about 2027-01-06 | book at entry, replay |
+| `pf_bbo` | best bid / ask, up to 15 per venue | same | 30 days rolling | spread filter |
+| `pf_trades` | every print with aggressor, the same 20 perps | same | no retention | bars, CVD, footprint, levels, tape |
+| `pf_mark`, `pf_funding`, `pf_oi`, liquidations | mark, funding, OI, forced orders; no `ts_local` on mark / funding / OI | same | no retention | funding cost, OI / liquidation filters |
+| `md_book`, `md_trades` | spot BTC, ETH on Binance, Coinbase, Kraken, 20 levels, 250 ms | 2026-11-23; empty 12-13 17:51Z - 12-14 03:02Z | 30 days rolling (oldest go about 12-23); schema `golden` keeps the 8 S3 windows | MM hypotheses (BIG, not here) |
+| LAT-02 files (`research/latency/record/data`) | spot BTCUSDT, ETHUSDT: `bookTicker`, every trade, `depth@100ms` diffs + 5000-level snapshots, receive time | 2026-12-12 09:04Z; holes 12-12 (power loss) and 12-13 17:51-21:30Z | files, no retention, stops at 90 GB | **the only deep book with order age**: density on spot BTC / ETH |
+| Binance public klines (REST) | 1 m .. 1 d bars | years | - | level map (H1 / H4 / D1 levels the owner draws) |
+
+What the 1 s top-20 books of `pf_*` rule out (each hypothesis file states which of these it is exposed to):
+1. **Queue position.** No order-level data, 1 s, 20 levels: a resting order cannot be placed in a queue. Passive fills count only
+   when price trades **through** the limit, size capped by the printed volume; the run reports the share of fills that would
+   change under a touch rule.
+2. **Taker price in fast markets.** The book can be up to 1 s old (F3-21: cvd stops -2.24 bps). Taker fills take the worse of the
+   book walk and the first prints of their side at or after signal + latency.
+3. **Densities further out.** 20 levels of BTC / ETH perps span a few bps; a density 0.1-0.5 % away (archive D1, D2) is invisible.
+   Density hypotheses run on LAT-02 (spot BTC / ETH) now and on the perps deep book of F4-14 once it has >= 14 days.
+4. **Sub-second book events.** Eaten vs pulled density, iceberg refills, spoofing, order age under 1 s: not distinguishable.
+   Tape signals are fine (every print is kept).
+5. **Quoting / MM on perps and any latency question below 1 s**: out (MM on spot stays with `md_*`, LAT-02 and BIG).
+
+Power, said now so the board is read right: with 3-5 weeks of data a strategy needs a large per-trade edge to clear a deflated
+Sharpe of 0.95. Most rows will say "no evidence", which means the sample is too short, not that the idea is dead. Each row shows
+the smallest effect its sample could detect (80 % power, 5 %).
+
+Decisions:
+- **Two engines, one cost model** (ADR-P8). Kind `plugin`: an existing Rust plugin with a parameter grid, run through `replay`
+  (fills, latency, gate exactly as in paper). Kind `event`: a Python event study (Backtester pattern) over `pf_*` / LAT-02 with
+  trigger at t, action at the first print after t + latency, stop / target / time exit, rules 1 and 2 above, fees from
+  `config/fees/*.yaml`, funding from `pf_funding`. Rejected: a Rust plugin per owner setup first (slow to iterate, and F3-25 / F3-26
+  review the F3 diff now). F4-13 ports one setup to Rust and compares the engines, so the event engine cannot quietly be optimistic.
+- **Pre-registration is enforced by the database**, not by discipline: a hypothesis row (statement, data spec, parameter grid,
+  objective, exposure to rules 1-5) is frozen by a trigger once its first run exists; a change is a new version in the same family.
+  Runs are append-only, including failed and aborted ones.
+- **True number of trials** = distinct parameter sets ever run in a hypothesis family (failed runs included); the global count
+  = all of them across the board. DSR uses the family count and the variance of the Sharpe ratios of those trials; the board shows
+  both counts. Re-running the same parameters on the same data is not a new trial; a new data window with the same parameters is not
+  either.
+- **Walk-forward**: folds by UTC day over the usable segments, purge = max(feature window - 1, horizon), embargo 1 h, parameters
+  chosen on the train part by the objective written in the hypothesis, stats from test parts only. A hypothesis registered at time T
+  also gets a "forward since registration" column from data recorded after T: the only window nobody could have looked at.
+- **Verdict rule, fixed now** (changing it later needs a line in the F4 report): `evidence` = OOS net bps at retail tier with block
+  bootstrap 95 % CI above 0, DSR >= 0.95, PBO <= 0.2 (if a grid was tried), BH q <= 0.10 across the board, >= 30 OOS trades and
+  engine parity passed (event kind); `negative` = CI entirely below 0; otherwise `no evidence`.
+- **Storage**: tables `lab_hypotheses`, `lab_runs`, `lab_results` in the main TimescaleDB (one migration, number = next free at merge);
+  applied by `strategy_host` at its next deploy, scratch database until then. Raw run outputs stay as files under
+  `research/lab/out/` (git-ignored), referenced by path and digest.
+- **Dashboard**: page `/lab` (+ `/lab/[id]`), read-only REST `GET /api/lab/*` in `dashboard_api`. Lab DTOs live in `lab.rs` and
+  `dashboard/types/lab.ts`; they are REST only, not part of the WS contract in `serializers.rs`.
+- Location: `research/lab/` (Python package `lab`), CLI `python -m lab {new,list,run,eval,board}`.
+
+First hypotheses (registered together in F4-09 before any engine touches data; each <= 12 parameter sets):
+| ID | Setup | Kind | Data | Exposed to |
+|---|---|---|---|---|
+| H01 | Density bounce (OF-2, archive D1): limit entries 0.1-0.2 % before a large, old density, stop behind it, exit if it is eaten | event | v1 LAT-02 spot BTC / ETH; v2 perps deep book (F4-14) | 1, 4 |
+| H02 | Breakout after 1-3 h consolidation at a cascaded level (OF-3, D2): taker on tape acceleration through the level, stop 0.2-0.3 % (0.08-0.10 % BTC / ETH), maker exit at the target | event | `pf_trades`, `pf_book`, klines, 10 Binance perps | 2, 3 (density variant only on LAT-02 / F4-14) |
+| H03 | Absorption (OF-5, D7): large aggressive volume at a price with no move and the passive side holding -> fade | event | `pf_trades`, `pf_book` | 1, 2, 4 |
+| H04 | False breakout (OF-4, D4): stab beyond a level on above-average cluster volume, bar closes back inside -> fade to the other side, >= 3R | event | `pf_trades`, klines | 2 |
+| H05 | Grid, wider spacing (F3-21 idea 1): `spacing_bps` {30, 50, 80} x `trend_stop_bps` {250, 400}, SOL + 2 more perps | plugin | `pf_*` | 1 |
+| H06 | cvd_div, only larger moves (idea 3): `bounce_bps` {20, 40} x `tp1_bps` {30, 60}, BTC + ETH | plugin | `pf_*` | 2 |
+| H07 | pairs, exit level (idea 5): `entry_z` {2, 2.5} x `exit_z` {0, 0.5}, ETH-BTC | plugin | `pf_*` | 2 |
+
+Rules for every task:
+- A test filter that matches 0 tests is a FAIL (cargo and pytest). Python tests: `python -m pytest research/lab/tests/<file>`.
+- Every feature and signal gets the causality test (perturb rows after t, everything up to t unchanged); every statistic gets a
+  known-answer test and a "null must have variance" test (BLUEPRINT F1).
+- The live database is read-only for F4, except: the lab migration (applied by a `strategy_host` deploy) and inserts into `lab_*`.
+- `replay` runs in the image `f332-rust:1.96` with its own target volume (named in the brief), `-j 3`, `--memory 6g`; never during
+  F3-V04 or a LAT measurement; D: below 25 GB free stops runs.
+- Parallel groups `[P gN]` have disjoint `owns`; each task owns its own test file under `research/lab/tests/`.
+
+Owner questions (defaults apply until answered; nothing waits):
+- **Q-F4-1 keep the 1 s books longer**: `pf_book` / `pf_bbo` drop the 12-07 rows about 2027-01-06. Default proposal: raise their
+  retention to 180 days (F4-01 measures the compressed size per day first, expected about 0.1 GB a day). If no: F4-01 copies them into
+  a compressed archive schema instead. Needed before 2027-01-05.
+- **Q-F4-2 deep book for perps (F4-14)**: separate recorder, files on D:, `depth@100ms` + snapshots for SOL, XRP, DOGE, LINK, SUI
+  (Binance USD-M), cap 60 GB, no database, no restart of anything. Default proposal: yes, start now; it is the only way to test
+  density setups on the alts you trade.
+- **Q-F4-3 your setups as written**: F4-09 turns archive D1, D2, D4, D7 into parameter grids from the values written there. Default
+  proposal: you read the four hypothesis files (one screen each) within a day of F4-09; registration freezes them, later changes are
+  new versions and count as new trials.
+- **Q-F4-4 fee tier of the verdict**: default proposal: retail (what you pay today); VIP / MM-program tiers shown beside, never
+  used for the verdict.
+- **Q-F4-5 verdict thresholds** (above): default proposal: as written; changing them after the first evaluation is not allowed.
+
+- [x] F4-00 · PLAN · This section, QUEUE row 15.
+  owner: architect · model: opus · depends: F3-21
+  owns: docs/plan.md (this section and row 15)
+  uses: docs/platform/{ROADMAP,BLUEPRINT,STRATEGIES}.md, docs/platform/inventory/*.md, research/f3_plugins/REPORT.md
+  check: `grep -c "^- \[ \] F4-" docs/plan.md` prints 19
+
+### Slice A - data, registry, statistics (start now, before F3 closes)
+- [ ] F4-01 [P g1] · QUANT · Data inventory and keeping it: verify the data table above from the database (`pf_*` rows per instrument
+  per hour, holes from timestamps, since `pf_gaps` is empty across downtime) and from the LAT-02 meta files; measure compressed size
+  per day of `pf_book` / `pf_bbo`; with Q-F4-1 yes raise their retention, else copy into schema `lab_archive` (compressed, no
+  retention). Python data layer: usable segments (book gap > 16 s = hole, as F3-21), 1 s / 1 m bars and prints from `pf_trades`,
+  book at t, LAT-02 reader (rebuild depth from snapshot + diffs), klines cache from Binance public REST. Median price span of 20
+  levels per instrument, in bps (says where rule 3 bites).
+  owner: quant-research · model: sonnet · tier B · depends: - · deadline 2027-01-05 for the retention part
+  owns: research/lab/data/*, research/lab/DATA.md, research/lab/tests/test_data.py
+  uses: stack:python, research/latency/record/README.md, docs/platform/F1-V01.md, research/f3_plugins/check.py
+  check: `python -m pytest research/lab/tests/test_data.py` (segments of F3-21 reproduced exactly; LAT-02 rebuilt book = `bookTicker`
+  on a sampled hour; no bar uses a print after its close) and `DATA.md` lists rows, holes and size per source
+- [ ] F4-02 [P g1] · BE+QUANT · Hypothesis registry: migration `lab_hypotheses` (id, family, version, statement, data spec, grid,
+  objective, exposure, created_at, spec hash), `lab_runs` (hypothesis, params hash, params, fold, window, engine, build commit,
+  config hash, digest, status incl. failed / aborted, metrics json, output path), `lab_results` (latest evaluation per hypothesis);
+  trigger: hypothesis frozen once a run exists, runs append-only; view of trial counts per family and global. Python `lab.registry`
+  + CLI `new` / `list` from `research/lab/hypotheses/*.yaml`; package skeleton (`__init__`, `__main__`, `conftest`, empty
+  `engine/__init__.py`, `features/__init__.py`); `__main__` dispatches `python -m lab <cmd>` to module `lab.<cmd>`, so later tasks add a
+  module and never edit `__main__`.
+  owner: backend-dev · model: opus · tier A (trial count is what makes the stats honest) · depends: -
+  owns: migrations/<next>_lab.{up,down}.sql, research/lab/{__init__,__main__,registry,new,list}.py, research/lab/{engine,features}/__init__.py,
+  research/lab/tests/{conftest,test_registry}.py
+  uses: skill:test-driven-development, docs/platform/BLUEPRINT.md ADR-P8
+  check: `python -m pytest research/lab/tests/test_registry.py` on a scratch TimescaleDB (UPDATE of a frozen hypothesis refused; DELETE
+  of a run refused; same params twice = 1 trial; a failed run counts; down + up works)
+- [ ] F4-03 [P g1] · QUANT · Validation kit, ported from mfv + SAP, new where noted: purged walk-forward splitter with embargo,
+  moving-block bootstrap (block length by Politis-White) with **null-centred** p-values, delta-CI between two hypotheses, BH-FDR,
+  deflated Sharpe (new: Bailey & Lopez de Prado 2014, per-period Sharpe, skew, raw kurtosis, trial count and trial-Sharpe variance as
+  inputs), PBO via CSCV (new: Bailey et al. 2015), minimum detectable effect at 80 % power, causality test helper.
+  owner: quant-research · model: opus · tier A · depends: -
+  owns: research/lab/validation/*, research/lab/tests/test_validation.py
+  uses: stack:python, docs/platform/knowledge/validation.md, mfv `models/bootstrap.py` + `experiments/compare_variants.py`, SAP `screener.py`
+  check: `python -m pytest research/lab/tests/test_validation.py` (DSR equals the paper's worked example; PBO of pure noise in [0.4, 0.6],
+  of one strong column < 0.05; bootstrap 95 % CI covers the true mean of AR(1) samples in 93-97 % of 1000 draws; BH matches
+  `statsmodels.multipletests`; no train index within the purge of a test index; null bootstrap has variance > 0)
+- [ ] F4-14 [P g1] · DATA · Perps deep-book recorder (Q-F4-2): copy of the LAT-02 recorder pattern for 5 Binance USD-M perps
+  (`depth@100ms` diffs, hourly REST snapshot, trades), files on D:, no database, cap 60 GB and the 25 GB free-disk stop, own
+  container `mm-record-perps`. Nothing else restarts.
+  owner: backend-dev · model: sonnet · tier B · depends: - (Q-F4-2)
+  owns: research/lab/record/*
+  uses: research/latency/record/{recorder.py,check.py,README.md}
+  check: `python research/lab/record/check.py` after 24 h: 0 unexplained depth `U`/`u` gaps, rebuilt top of book = recorded best
+  price on a sampled hour, size per day noted; `docker inspect` StartedAt of `platform`, `bot`, `bot-btc`, `mm-record-recorder-1` unchanged
+
+### Slice B - engines and evaluation
+- [ ] F4-09 · QUANT · Register H01-H07 (table above) as `research/lab/hypotheses/H0*.yaml`: statement, data spec, grid (<= 12 sets),
+  objective for parameter choice, horizon, entry / exit rules in plain numbers taken from archive D1, D2, D4, D7 and F3-21, exposure to
+  rules 1-5, kill criteria. Registered with `python -m lab new` **before** F4-04 / F4-05 run on data. Owner reads them (Q-F4-3).
+  owner: quant-research · model: opus · tier A · depends: F4-02
+  owns: research/lab/hypotheses/*
+  uses: docs/platform/inventory/archive.md D1 D2 D4 D7 D8, docs/platform/STRATEGIES.md section 3, research/f3_plugins/REPORT.md
+  check: `python -m lab list` shows 7 hypotheses, each `created_at` earlier than any `lab_runs` row (empty at that moment)
+- [ ] F4-04 [P g2] · QUANT · Event engine: hypothesis interface (trigger series, entry, stop / target / time exit; success subset of
+  trigger), action at the first print after t + latency, taker price = worse of book walk and prints (rule 2), passive fill only on
+  trade-through with size capped by prints (rule 1), retail and chosen fee tier from `config/fees`, funding from `pf_funding`,
+  markouts 5 / 30 / 300 s, per-trade and per-hour returns; writes `lab_runs`.
+  owner: quant-research · model: opus · tier A (fill honesty) · depends: F4-01, F4-02
+  owns: research/lab/engine/event.py, research/lab/run.py (dispatch by kind), research/lab/tests/test_event_engine.py
+  uses: stack:python, Backtester `conditions/base_condition.py` (pattern), research/f3_plugins/check.py
+  check: `python -m pytest research/lab/tests/test_event_engine.py` (known-answer trade on a synthetic tape incl. a stop gapped through;
+  truncating the future leaves past trades identical; a limit touched but not traded through stays unfilled; fees match the yaml)
+- [ ] F4-05 [P g2] · QUANT · Replay runner: for a `plugin` hypothesis, one instance file per parameter set from the committed base
+  config, `replay --source pf` per fold window in `f332-rust:1.96`, parse summary / fills / equity, markouts from `pf_book`, hourly
+  P&L; one `lab_runs` row per (params, fold) with build commit and digest; a sampled run done twice must give the same digest.
+  owner: quant-research · model: sonnet · tier B · depends: F4-01, F4-02
+  owns: research/lab/engine/replay_runner.py, research/lab/tests/test_replay_runner.py
+  uses: research/f3_plugins/run.sh, crates/bot_core/src/bin/replay.rs (header), docs/WORKER.md (build rules)
+  check: `python -m pytest research/lab/tests/test_replay_runner.py` (generated instance differs from the base only in the grid keys;
+  F3-21 grid-sol segment A reproduces its digest; a failed replay is stored as a failed run)
+- [ ] F4-10 [P g2] · QUANT · Setup features in Python: level map (swing highs / lows from klines, round numbers, touch count),
+  consolidation (range width vs NATR over 1-3 h), density score (size / average 5 min volume, age, touches; LAT-02 and F4-14 books),
+  absorption (aggressive volume at a price >= k x average with the price held and the passive side refilled), false breakout (stab
+  beyond a level on above-average cluster volume, close back inside), tape acceleration. Same definitions as the Rust indicators
+  where those exist (`platform/indicators`), differences listed.
+  owner: quant-research · model: opus · tier A (look-ahead) · depends: F4-01
+  owns: research/lab/features/* (except `__init__.py`), research/lab/tests/test_features.py
+  uses: docs/platform/inventory/archive.md D1 D2 D4 D7, crates/bot_core/src/platform/indicators/{density,footprint,cvd}.rs (read)
+  check: `python -m pytest research/lab/tests/test_features.py` (causality test per feature; synthetic known answers: a level touched
+  3 times, a density that ages and is eaten, an absorption bar, a stab-and-close)
+- [ ] F4-06 · QUANT · Evaluation: `python -m lab eval H`: folds, parameter choice on train, OOS stats on test only, block-bootstrap
+  CI of net bps and Sharpe, DSR with the family trial count, PBO over the grid, BH q across all evaluated hypotheses, minimum
+  detectable effect, forward-since-registration window, retail vs chosen tier, capacity (share of printed volume), verdict by the
+  fixed rule; writes `lab_results`. `python -m lab board` prints the leaderboard as markdown.
+  owner: quant-research · model: opus · tier A · depends: F4-03, F4-04, F4-05
+  owns: research/lab/{eval,board}.py, research/lab/tests/test_evaluate.py
+  uses: research/lab/validation/*, docs/platform/BLUEPRINT.md ADR-P8
+  check: `python -m pytest research/lab/tests/test_evaluate.py` (a synthetic edge is found, pure noise gets `no evidence` in >= 95 % of
+  seeds, a test-fold row never reaches parameter choice, adding trials lowers DSR, eval twice = same numbers)
+
+### Slice C - leaderboard page (can start once F4-02's schema is merged)
+- [ ] F4-07 · BE · `GET /api/lab/{hypotheses,leaderboard}`, `/api/lab/hypotheses/{id}` (spec, runs, folds, OOS equity, sample trades),
+  JWT read only, paged; DTOs in `lab.rs` + `dashboard/types/lab.ts` (REST, not the WS contract).
+  owner: backend-dev · model: sonnet · tier B · depends: F4-02
+  owns: crates/dashboard_api/src/lab.rs, crates/dashboard_api/src/lib.rs (route line only), dashboard/types/lab.ts,
+  crates/dashboard_api/tests/lab_api.rs
+  uses: rule:api, rule:auth, crates/dashboard_api/src/strategies.rs (pattern)
+  check: `cargo test -p dashboard_api --test lab_api && cargo clippy --workspace --all-targets -- -D warnings` (401 without JWT, frozen
+  hypothesis visible with its trial counts, empty board = empty list, not 500)
+- [ ] F4-08 · FE · Page `/lab`: leaderboard (hypothesis, kind, data window, trials family / global, OOS trades, net bps retail and
+  chosen with CI, Sharpe, DSR, PBO, q, smallest detectable effect, forward since registration, engine parity, verdict badge) sorted by
+  verdict then DSR; `/lab/[id]`: statement, grid, exposure to rules 1-5, folds, OOS equity, trades sample; research disclaimer and
+  the power sentence; empty / stale / API-down states.
+  owner: frontend-dev · model: sonnet · tier B · depends: F4-07
+  owns: dashboard/app/lab/**, dashboard/components/lab/*, dashboard/lib/{labApi.ts,labFormat.ts,labFormat.test.mjs},
+  dashboard/components/layout/NavBar.tsx (one link)
+  uses: rule:frontend, stack:nextjs, stack:recharts, existing pattern `/strategies` + `stApi.ts`
+  check: `cd dashboard && node lib/labFormat.test.mjs && npx tsc --noEmit && npx next lint && npm run build`; mock screenshots 1440 / 768
+
+### Slice D - first hypotheses on the board
+- [ ] F4-11 [P g3] · QUANT · Run and evaluate H01 v1, H02, H03, H04 through the event engine; short report per hypothesis (trades,
+  verdict, what rule 1-5 exposure did to the result). No new parameter sets beyond the registered grid; an idea for a change is a new
+  hypothesis version, written down, not run here.
+  owner: quant-research · model: sonnet · tier B · depends: F4-04, F4-06, F4-09, F4-10
+  owns: research/lab/results/event/*
+  uses: research/lab/DATA.md
+  check: `python -m lab board` lists H01-H04 with all columns filled; `lab_runs` trial counts equal the registered grid sizes
+- [ ] F4-12 [P g3] · QUANT · Run and evaluate H05, H06, H07 through the replay runner (one target volume, `-j 3`, not during
+  F3-V04 or LAT runs); same report form.
+  owner: quant-research · model: sonnet · tier B · depends: F4-05, F4-06, F4-09
+  owns: research/lab/results/replay/*
+  uses: research/f3_plugins/REPORT.md (baseline numbers)
+  check: `python -m lab board` lists H05-H07; the F3-21 parameter set inside each grid reproduces the F3-21 P&L on the same segments
+- [ ] F4-13 · BE+QUANT · Engine parity: H04 (false breakout, taker in, maker / stop out) as Rust plugin `fbo`, replayed over the same
+  windows as F4-11; compare trade by trade with the event engine. Tolerance fixed now: >= 95 % of entries matched within 1 s, entry
+  price within 2 bps on matched trades, total net within one standard error; worse in the event engine than in replay is allowed, better
+  is a fail. Fail = event results marked "parity failed" on the board and F4-04 fixed.
+  owner: backend-dev + quant-research · model: opus · tier A (new plugin) · depends: F3-26, F4-04, F4-10, F4-11
+  owns: crates/bot_core/src/platform/strategies/{fbo,registry,mod}.rs, config/strategies/fbo-*.yaml, research/lab/parity/*
+  uses: skill:test-driven-development, crates/bot_core/src/platform/strategies/cvd_div.rs (pattern)
+  check: `cargo test -p bot_core --lib platform::strategies::fbo && cargo clippy --workspace --all-targets -- -D warnings &&
+  python research/lab/parity/compare.py` exits 0
+- [ ] F4-18 · QUANT · H01 v2 on the perps deep book once F4-14 has >= 14 days (registered as a new version in F4-09's family, its
+  trials added).
+  owner: quant-research · model: sonnet · tier B · depends: F4-11, F4-14 (+14 days)
+  owns: research/lab/results/event/H01v2/*
+  uses: research/lab/DATA.md
+  check: `python -m lab board` shows H01 v2 with the family trial count including v1
+
+### Slice E - review, exit, docs
+- [ ] F4-15 · REVIEW · Adversarial review of the lab: look-ahead in features and engines, leakage across folds (purge, embargo, train
+  data in parameter choice), trial count honesty (any run path that skips `lab_runs`), bootstrap / DSR / PBO correctness against the
+  known answers, fill rules 1-2, fee and funding sums, API auth.
+  owner: reviewer · model: opus · depends: F4-06, F4-08, F4-11, F4-12
+  owns: docs/reviews/F4-review.md
+  uses: router finance/_family (integrity checklist), docs/platform/knowledge/validation.md
+  check: every finding has severity and file:line
+- [ ] F4-16 · QUANT+BE · Fix all P0 / P1 with a failing test first; rerun eval of every hypothesis touched (same trials, no new sets).
+  owner: quant-research · model: opus · tier A · depends: F4-15
+  owns: files named in the findings, docs/reviews/F4-review.md (status column)
+  uses: skill:test-driven-development
+  check: `python -m pytest research/lab/tests && cargo test -p dashboard_api --test lab_api`
+- [ ] F4-V01 · QA · Phase exit: >= 5 hypotheses on `/lab` with every column filled; numbers recomputed from `lab_runs` by an independent
+  script equal the board; every hypothesis `created_at` < its first run; family trial counts = distinct params in `lab_runs`; page
+  checked in a browser with screenshots (board, one detail page, empty state).
+  owner: qa-tester · model: sonnet · depends: F4-16 (F4-13 for event-kind rows to show parity)
+  owns: docs/QA.md (section F4), docs/screenshots/lab/*, research/lab/v01_exit.py
+  uses: mcp:playwright
+  check: `python research/lab/v01_exit.py` exits 0
+- [ ] F4-17 · DOCS · RUNBOOK "add a hypothesis in five steps", `knowledge/validation.md` (rules as built), STRATEGIES evidence column
+  from the board, BLUEPRINT ADR-P8 addendum (as built), README lab line.
+  owner: tech-writer · model: sonnet · depends: F4-V01
+  owns: docs/RUNBOOK.md (lab section), docs/platform/{STRATEGIES,BLUEPRINT}.md, docs/platform/knowledge/validation.md, README.md (one line)
+  uses: process/docs.md
+  check: `python -m pytest research/lab/tests && cd dashboard && npm run build`
+
+Order: g1 (F4-01, 02, 03, 14) now -> F4-09 after 02 -> g2 (04, 05, 10) after 01 + 02; F4-07 after 02, then 08 -> F4-06 after 03 + 04 +
+05 -> g3 (11, 12) after 06 + 09 (+ 10 for 11) -> F4-13 after F3-26 + 11 -> 15 -> 16 -> V01 -> 17. F4-18 runs when its data exists and
+does not block the exit. Before F3 closes everything except F4-13 can run; F4-17 waits for F3-27 (same RUNBOOK / STRATEGIES / BLUEPRINT
+files). Shared files: `research/lab/tests/conftest.py` only by 02; `lib.rs` and `NavBar.tsx` one line each (07, 08), merged by the
+orchestrator after any F3-26 change there. F4-13 edits `strategies/{registry,mod}.rs`, which BIG-04 (`mm_pro`) may also edit: F4-13
+starts after BIG-04 is merged, or the orchestrator merges the two one-line registrations by hand. F4-05 calls `lab.run` of F4-04 only through
+the kind dispatch, so it can be written before F4-04 is merged.
+
+| Exit item | Tasks |
+|---|---|
+| hypothesis registry with the true number of trials | F4-02, 09 |
+| validation kit: purged WF, block bootstrap, DSR, PBO, BH | F4-03, 06 |
+| hypotheses run over recorded data (event engine and `replay`) | F4-01, 04, 05, 10, 13, 14 |
+| leaderboard page | F4-07, 08 |
+| >= 5 hypotheses with honest stats, recomputed | F4-11, 12, 15, 16; V01 |
+
+Later (not F4): promoting an `evidence` hypothesis to a paper instance (lifecycle `candidate`, needs its own plugin task); replay warm
+start across holes (F3-21 idea 6, a `replay` change); Kalman hedge for pairs (SA-2); seasonality / TSMOM / cross-sectional (DI-1, 2, 5)
+as further hypotheses; ML meta-labeling over the owner setups (ML-1); `pf_trades` / `pf_mark` retention.
 
 ## Phase BIG (2026-12-12) - large account: size, fee tiers, better quoting (owner request)
 Why: everything so far assumes a $10k deposit, ~$500 orders and the retail fee. A large account gets better fees but moves the
