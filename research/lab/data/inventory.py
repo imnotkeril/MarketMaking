@@ -31,7 +31,8 @@ def t(x):
 def table_rows(conn, until):
     out = []
     for name in PF_TS_LOCAL + PF_OTHER + ("md_book", "md_trades"):
-        r = db.frame(conn, f"SELECT venue, count(DISTINCT symbol) AS instruments, count(*) AS rows, min(ts) AS first, "
+        sym = "0" if name == "pf_clock" else "count(DISTINCT symbol)"  # pf_clock is per venue
+        r = db.frame(conn, f"SELECT venue, {sym} AS instruments, count(*) AS rows, min(ts) AS first, "
                            f"max(ts) AS last FROM {name} WHERE ts < %s GROUP BY venue ORDER BY venue", (until,))
         for row in r.itertuples(index=False):
             out.append({"table": name, "venue": row.venue, "instruments": row.instruments, "rows": row.rows,

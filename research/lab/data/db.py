@@ -13,6 +13,7 @@ import psycopg2
 
 REPO = Path(__file__).resolve().parents[3]
 OPTIONS = "-c default_transaction_read_only=on -c work_mem=32MB -c max_parallel_workers_per_gather=0 -c statement_timeout=900000"
+WRITE_OPTIONS = "-c work_mem=64MB -c max_parallel_workers_per_gather=0 -c statement_timeout=3600000"
 
 
 def main_checkout(repo=REPO):
@@ -41,10 +42,12 @@ def _env():
     return env
 
 
-def connect(dsn=None):
+def connect(dsn=None, *, readonly=True):
+    """Read-only by default. `readonly=False` is for `lab.data.archive` only (it writes into schema lab_archive)."""
     dsn = dsn or os.environ.get("LAB_DATA_DSN")
+    options = OPTIONS if readonly else WRITE_OPTIONS
     if dsn:
-        conn = psycopg2.connect(dsn, options=OPTIONS)
+        conn = psycopg2.connect(dsn, options=options)
     else:
         e = _env()
         if "POSTGRES_PASSWORD" not in e:
@@ -52,9 +55,9 @@ def connect(dsn=None):
         conn = psycopg2.connect(
             host=e.get("MM_TSDB_HOST", "127.0.0.1"), port=int(e.get("MM_TSDB_PORT", "5434")),
             user=e.get("POSTGRES_USER", "mm_bot"), password=e["POSTGRES_PASSWORD"], dbname=e.get("POSTGRES_DB", "mm_bot"),
-            options=OPTIONS,
+            options=options,
         )
-    conn.set_session(readonly=True, autocommit=True)
+    conn.set_session(readonly=readonly, autocommit=readonly)
     return conn
 
 

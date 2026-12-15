@@ -216,3 +216,24 @@ def test_klines_cache_and_closed_bars_only(tmp_path):
                           cache=tmp_path, now=now)
     assert len(calls) == n and len(again) == 24
     pd.testing.assert_frame_equal(again, df.iloc[:24].reset_index(drop=True))
+
+
+# -- lab_archive (Q-F4-1 fallback) ------------------------------------------------------------------------------------------
+
+def test_archived_days_equal_their_source(conn):
+    from lab.data import archive
+
+    days = archive.ledger(conn)
+    if not days:
+        pytest.skip("nothing archived yet (python -m lab.data.archive --oldest)")
+    checked = 0
+    for table, day, n, _, _ in days:
+        diff = archive.verify(conn, table, day)
+        if diff is None:
+            continue  # the source dropped that day already: the copy is all that is left
+        assert diff == [], (table, day, diff[:3])
+        assert db.rows(conn, f"SELECT count(*) FROM lab_archive.{table} WHERE ts >= %s AND ts < %s",
+                       (day, day + timedelta(days=1)))[0][0] == n
+        checked += 1
+    assert not db.rows(conn, "SELECT job_id FROM timescaledb_information.jobs WHERE hypertable_schema = 'lab_archive' "
+                             "AND proc_name = 'policy_retention'"), "the archive must have no retention policy"
