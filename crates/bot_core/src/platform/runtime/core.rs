@@ -21,8 +21,9 @@
 //! A host with limits of its own turns down single orders of the step with
 //! [`InstanceCore::resume_screened`]; the others go on.
 //!
-//! Every order goes through [`Account::place`], i.e. the risk gate; there is
-//! no other path to the paper engine (tested below).
+//! Every order goes through [`Account::place`] or, as the new order of a
+//! cancel-replace (F3-29), [`Account::cancel_replace`], i.e. the risk gate;
+//! there is no other path to the paper engine (tested below).
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -45,7 +46,7 @@ use super::event::{Event, TimerId};
 use super::params::FieldError;
 use super::strategy::Strategy;
 use crate::platform::account::{Account, RiskCfg, RiskCode};
-use crate::platform::exec::{FeeBook, PaperConfig, PaperExecution, VenueLatency};
+use crate::platform::exec::{FeeBook, PaperConfig, PaperExecution, ReplaceMode, VenueLatency};
 
 /// Events one input may cause before the instance is stopped: a strategy that
 /// answers every refusal with a new order would otherwise never finish.
@@ -485,8 +486,13 @@ impl InstanceCore {
     /// Executes actions, or holds them until their orders are stored. `host`
     /// orders (flatten) are not muted by the warmup.
     fn plan(&mut self, actions: Vec<Action>, host: bool) {
-        let orders: Vec<OrderRequest> =
-            actions.iter().filter_map(|a| if let Action::Submit(req) = a { Some(req.clone()) } else { None }).collect();
+        let orders: Vec<OrderRequest> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Submit(req) | Action::CancelReplace { order: req, .. } => Some(req.clone()),
+                _ => None,
+            })
+            .collect();
         for req in &orders {
             self.record(RecordKind::Intent, req);
         }
@@ -513,6 +519,16 @@ impl InstanceCore {
                     Some((code, reason)) => self.refuse(req.client_id, code, reason.to_owned()),
                     None => self.submit(req),
                 },
+                Action::CancelReplace { cancel, order, mode } => {
+                    match denied.get(&order.client_id).map(|d| (d.code.as_str(), d.reason.as_str())).or(refuse) {
+                        Some((code, reason)) => {
+                            self.refuse(order.client_id, code, reason.to_owned());
+                            let events = self.account.cancel(&cancel, now);
+                            self.executed(events);
+                        }
+                        None => self.cancel_replace(&cancel, order, mode),
+                    }
+                }
                 Action::Cancel { client_id } => {
                     let events = self.account.cancel(&client_id, now);
                     self.executed(events);
@@ -545,6 +561,25 @@ impl InstanceCore {
         match self.account.place(req, self.world.now) {
             Ok(events) => self.executed(events),
             Err(r) => self.refuse(id, r.code.as_str(), r.reason),
+        }
+    }
+
+    /// [`Self::submit`] for the new order of a cancel-replace. Refused, the
+    /// old order is still cancelled: the strategy wanted it gone.
+    fn cancel_replace(&mut self, cancel: &str, req: OrderRequest, mode: ReplaceMode) {
+        let id = req.client_id.clone();
+        let refusal = match self.world.markets.get(&req.instrument) {
+            None => Some((RiskCode::Instrument.as_str().to_owned(), format!("{} is not an instrument of this instance", req.instrument))),
+            Some(m) if !m.fresh && !self.account.reduces(&req) => Some(("stale".to_owned(), format!("no fresh market data for {}", req.instrument))),
+            Some(_) => match self.account.cancel_replace(cancel, req, mode, self.world.now) {
+                Ok(events) => return self.executed(events),
+                Err(r) => Some((r.code.as_str().to_owned(), r.reason)),
+            },
+        };
+        if let Some((code, reason)) = refusal {
+            self.refuse(id, &code, reason);
+            let events = self.account.cancel(cancel, self.world.now);
+            self.executed(events);
         }
     }
 
@@ -1257,5 +1292,47 @@ mod tests {
         assert!(a.tick(t(1_024)).is_empty());
         assert_eq!(who(a.tick(t(1_025))), ["binance_usdm"]);
         assert_eq!(who(a.tick(t(1_200))), ["bybit_linear"]);
+    }
+
+    /// On the first fresh book: `a` at 99.5, then a cancel-replace of `a` by
+    /// `b` at 99.4, in one callback.
+    fn replacing() -> Scripted {
+        Scripted::new(|ev, ctx| {
+            if matches!(ev, Some(Event::Fresh(_))) {
+                let a = ctx.submit(limit(Side::Buy, dec!(1), dec!(99.5)));
+                ctx.cancel_replace(a, limit(Side::Buy, dec!(1), dec!(99.4)), ReplaceMode::StopOnFailure);
+            }
+        })
+    }
+
+    #[test]
+    fn should_replace_an_order_with_one_unit_of_the_order_budget_and_without_a_second_open_order_slot() {
+        let limits = LimitsCfg { max_orders_per_sec: 2, max_open_orders: 1, ..LimitsCfg::default() };
+
+        let c = limited(replacing(), limits);
+
+        let exec = c.account().exec();
+        assert_eq!(exec.order("probe-1-1").unwrap().status, shared_core::market::OrderStatus::Cancelled);
+        let open: Vec<String> = exec.open_orders().into_iter().map(|o| o.req.client_id).collect();
+        assert_eq!(open, ["probe-1-2"]);
+    }
+
+    #[test]
+    fn should_still_cancel_the_old_order_when_the_gate_refuses_the_new_one() {
+        let strategy = replacing();
+        let seen = strategy.seen();
+        let limits = LimitsCfg { max_orders_per_sec: 1, ..LimitsCfg::default() };
+
+        let c = limited(strategy, limits);
+
+        let refused: Vec<_> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| if let Event::Refused { client_id, code, .. } = e { Some((client_id.clone(), code.clone())) } else { None })
+            .collect();
+        assert_eq!(refused, [("probe-1-2".to_owned(), "order_rate".to_owned())]);
+        assert_eq!(c.account().exec().order("probe-1-1").unwrap().status, shared_core::market::OrderStatus::Cancelled);
+        assert!(c.account().exec().open_orders().is_empty());
     }
 }

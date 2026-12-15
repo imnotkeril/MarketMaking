@@ -49,11 +49,31 @@
 //! | order types | limit, market, stop, IOC, reduce-only | post-only limit |
 //! | lot, tick, minimum notional, halt | checked | not checked |
 //! | fees | maker and taker from the venue schedule | one maker rate |
+//!
+//! # Cancel-replace (F3-29)
+//!
+//! [`PaperExecution::cancel_replace`] follows Binance `order.cancelReplace`:
+//! one request that cancels one order and places a new one on the same
+//! instrument. It travels with the order latency of the new order's venue; at
+//! arrival the cancel is tried first, then the new order. It is not atomic:
+//! - cancel ok, new order ok: the old order is cancelled, the new one rests;
+//! - cancel ok, new order fails (post-only cross, halt, bad tick, ...): the old
+//!   order is gone all the same;
+//! - cancel fails (the old order already ended or is unknown), with
+//!   [`ReplaceMode::StopOnFailure`]: the new order is rejected, never placed;
+//! - cancel fails with [`ReplaceMode::AllowFailure`]: the new order is placed.
+//!
+//! Until the request arrives both orders are open: the old one can still fill
+//! and the new one is pending, so every exposure count sees both. A new order
+//! that fails its checks at the call is rejected at once; its cancel still goes.
+//! A request whose new order is on another instrument than the old one, or
+//! whose client id was used before, does nothing else.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
 use shared_core::fees::{FeeSchedule, Role};
 use shared_core::market::{
     ExecEvent, ExecKind, Execution, FillInfo, Instrument, InstrumentId, InstrumentStatus, MdEvent, MdPayload, OrderKind,
@@ -76,6 +96,24 @@ impl Default for PaperConfig {
     fn default() -> Self {
         Self { order_latency: Duration::milliseconds(50), cancel_latency: Duration::milliseconds(50), retain_terminal: 2_000 }
     }
+}
+
+/// What a cancel-replace does when its cancel fails (Binance
+/// `cancelReplaceMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplaceMode {
+    /// The new order is not placed.
+    StopOnFailure,
+    /// The new order is placed anyway.
+    AllowFailure,
+}
+
+/// The order a cancel-replace cancels on arrival.
+#[derive(Debug, Clone)]
+struct Replace {
+    client_id: String,
+    mode: ReplaceMode,
 }
 
 /// Simulated one-way latencies of one venue.
@@ -176,6 +214,8 @@ struct Order {
     at_venue: bool,
     /// Sum of fill notional, for the average price.
     notional: Decimal,
+    /// Cancel-replace: the order to cancel when this one arrives.
+    replaces: Option<Replace>,
 }
 
 /// `price` is at least as aggressive as `other` for an order of `side`.
@@ -311,7 +351,7 @@ impl PaperExecution {
         self.open.insert(self.seq);
         self.orders.insert(
             self.seq,
-            Order { view: OrderView { status, queue_ahead: None, updated_at: now, ..view }, activate_at: Some(now), cancel_at: None, at_venue, notional },
+            Order { view: OrderView { status, queue_ahead: None, updated_at: now, ..view }, activate_at: Some(now), cancel_at: None, at_venue, notional, replaces: None },
         );
     }
 
@@ -639,6 +679,90 @@ impl PaperExecution {
         self.open.iter().map(|s| (*s, &self.orders[s]))
     }
 
+    /// Takes a new order: rejected at once by `refuse` or a failed check, else
+    /// on its way to the venue.
+    fn enter(&mut self, req: OrderRequest, now: DateTime<Utc>, replaces: Option<Replace>, refuse: Option<String>) -> Vec<ExecEvent> {
+        if !self.seen.insert(req.client_id.clone()) {
+            return Vec::new();
+        }
+        self.seq += 1;
+        let seq = self.seq;
+        let check = refuse.map_or_else(|| self.validate(&req), Err);
+        let view = OrderView {
+            req,
+            status: OrderStatus::Pending,
+            filled_qty: Decimal::ZERO,
+            avg_price: None,
+            queue_ahead: None,
+            created_at: now,
+            updated_at: now,
+        };
+        self.by_client.insert(view.req.client_id.clone(), seq);
+        let activate_at = Some(now + self.order_delay(&view.req.instrument.venue));
+        self.orders.insert(seq, Order { view, activate_at, cancel_at: None, at_venue: false, notional: Decimal::ZERO, replaces });
+        self.open.insert(seq);
+        if let Err(reason) = check {
+            let replacing = self.orders[&seq].replaces.is_some();
+            if replacing {
+                // The request still reaches the venue: its cancel goes on.
+                self.hand_on_replace(seq, now);
+            }
+            self.orders.get_mut(&seq).expect("inserted").activate_at = None;
+            let mut out = vec![self.finish(seq, OrderStatus::Rejected, now, ExecKind::Reject { reason })];
+            if replacing {
+                out.extend(self.advance(now));
+                self.prune();
+            }
+            return out;
+        }
+        let instrument = self.orders[&seq].view.req.instrument.clone();
+        let mut out = self.advance(now);
+        out.extend(self.sweep_reduce_only(&instrument, now));
+        self.prune();
+        out
+    }
+
+    /// Cancels `cancel_client_id` and places `req` in one request (see the
+    /// module docs). The new order counts as one order; the cancel lands when
+    /// the new order reaches the venue.
+    pub fn cancel_replace(&mut self, cancel_client_id: &str, req: OrderRequest, mode: ReplaceMode, now: DateTime<Utc>) -> Vec<ExecEvent> {
+        if self.seen.contains(&req.client_id) {
+            return Vec::new();
+        }
+        let other = self.by_client.get(cancel_client_id).is_some_and(|s| self.orders[s].view.req.instrument != req.instrument);
+        if other {
+            let reason = format!("cancel-replace: order {cancel_client_id} is not on {}", req.instrument);
+            return self.enter(req, now, None, Some(reason));
+        }
+        self.enter(req, now, Some(Replace { client_id: cancel_client_id.to_owned(), mode }), None)
+    }
+
+    /// The cancel of a cancel-replace that reached the venue. `Some(reason)`:
+    /// it failed and the new order must not be placed.
+    fn replace_cancel(&mut self, seq: u64, at: DateTime<Utc>, out: &mut Vec<ExecEvent>) -> Option<String> {
+        let r = self.orders.get_mut(&seq).expect("order exists").replaces.take()?;
+        let failed = match self.by_client.get(&r.client_id).copied() {
+            Some(old) if self.open.contains(&old) => {
+                out.push(self.finish(old, OrderStatus::Cancelled, at, ExecKind::Cancelled { reason: "cancel-replace".into() }));
+                return None;
+            }
+            Some(old) => format!("order {} is already {:?}", r.client_id, self.orders[&old].view.status),
+            None => format!("unknown order {}", r.client_id),
+        };
+        (r.mode == ReplaceMode::StopOnFailure).then(|| format!("cancel-replace: cancel failed: {failed}"))
+    }
+
+    /// The new order of a cancel-replace ends before it reaches the venue: the
+    /// cancel of the old order still arrives when the request would have.
+    fn hand_on_replace(&mut self, seq: u64, now: DateTime<Utc>) {
+        let o = self.orders.get_mut(&seq).expect("order exists");
+        let Some(r) = o.replaces.take() else { return };
+        let arrival = o.activate_at.unwrap_or(now);
+        if let Some(old) = self.by_client.get(&r.client_id).copied().filter(|s| self.open.contains(s)) {
+            self.orders.get_mut(&old).expect("open order exists").cancel_at.get_or_insert(arrival);
+        }
+    }
+
     /// Forgets the terminal orders that ended first above the retention limit.
     fn prune(&mut self) {
         while self.closed.len() > self.cfg.retain_terminal {
@@ -652,34 +776,7 @@ impl PaperExecution {
 
 impl Execution for PaperExecution {
     fn submit(&mut self, req: OrderRequest, now: DateTime<Utc>) -> Vec<ExecEvent> {
-        if !self.seen.insert(req.client_id.clone()) {
-            return Vec::new();
-        }
-        self.seq += 1;
-        let seq = self.seq;
-        let check = self.validate(&req);
-        let view = OrderView {
-            req,
-            status: OrderStatus::Pending,
-            filled_qty: Decimal::ZERO,
-            avg_price: None,
-            queue_ahead: None,
-            created_at: now,
-            updated_at: now,
-        };
-        self.by_client.insert(view.req.client_id.clone(), seq);
-        let activate_at = Some(now + self.order_delay(&view.req.instrument.venue));
-        self.orders.insert(seq, Order { view, activate_at, cancel_at: None, at_venue: false, notional: Decimal::ZERO });
-        self.open.insert(seq);
-        if let Err(reason) = check {
-            self.orders.get_mut(&seq).expect("inserted").activate_at = None;
-            return vec![self.finish(seq, OrderStatus::Rejected, now, ExecKind::Reject { reason })];
-        }
-        let instrument = self.orders[&seq].view.req.instrument.clone();
-        let mut out = self.advance(now);
-        out.extend(self.sweep_reduce_only(&instrument, now));
-        self.prune();
-        out
+        self.enter(req, now, None, None)
     }
 
     fn cancel(&mut self, client_id: &str, now: DateTime<Utc>) -> Vec<ExecEvent> {
@@ -745,7 +842,10 @@ impl Execution for PaperExecution {
             }
             // At the same time the cancel wins: the order never rests.
             if self.orders[&seq].cancel_at.is_some_and(|c| c <= at) {
+                self.hand_on_replace(seq, at);
                 out.push(self.finish(seq, OrderStatus::Cancelled, at, ExecKind::Cancelled { reason: "cancelled".into() }));
+            } else if let Some(reason) = self.replace_cancel(seq, at, &mut out) {
+                out.push(self.finish(seq, OrderStatus::Rejected, at, ExecKind::Reject { reason }));
             } else {
                 self.activate(seq, at, &mut out);
             }
