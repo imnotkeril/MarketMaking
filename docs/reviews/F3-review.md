@@ -8,6 +8,13 @@ Phase F3 strategy runtime on `develop` at 9cb58f1: `crates/bot_core/src/platform
 `research/f3_parity/REPORT.md`. Read-only review by a session that wrote none of this code; no product file changed, no
 container touched, no DB read or write. Every finding was read in the code at the line given; nothing below is a guess.
 
+Pass 2 (2026-12-16, another session that wrote none of this code, develop 593bdb5 = no product change since 9cb58f1): the
+`host.rs` Runner line by line (`run`, `message`, `input`, `collect`, `screen` / `denial`, `write_ahead`, `flush`, `enforce`,
+closing-only state), `journal.rs`, `capture.rs` and the capture replay, `source_md.rs`, `restore.rs` (closing-only plan, warmup),
+`kill.rs` Enforcer, `portfolio.rs`, the start path of `bin/strategy_host.rs`, and the plug-ins `grid.rs`, `cvd_div.rs`, `pairs.rs`,
+`probe.rs` line by line. Evidence beyond the code: the strategy-host log of its 2026-12-15 14:03:58Z start (`docker logs`, read
+only) and two read-only queries (`default_transaction_read_only = on`). Findings of pass 2 are R-05..R-09 and the R-03 note.
+
 Paper only: `PaperExecution` is the only `impl Execution` in the workspace (`crates/bot_core/src/platform/exec/paper.rs:794`).
 So every "live" gate is judged as "not applicable in paper" plus what the paper build already does for it.
 
@@ -38,6 +45,56 @@ So a strategy can rest reduce-only orders that together exceed the position, and
 (`exec/paper.rs:427`), fills only what reduces (`exec/paper.rs:529`) and sweeps the rest when the position is gone
 (`exec/paper.rs:672-685`). A live connector must keep that guarantee (spot venues have no reduce-only flag at all), or the gate must
 count resting reduce-only size against the position. Covered by G1 below.
+Pass 2: the scope is wider than "while locked". `RiskGate::reduces` is `req.reduce_only || ...` in every state
+(`account/risk.rs:246-249`), so any reduce-only order skips the instrument whitelist, `max_order_usd`, the position and the leverage
+limit (`risk.rs:271`, `risk.rs:287-289`), the host gross screen (`runtime/portfolio.rs:137-139`, `portfolio.rs:196-198`), the health
+screen (`runtime/health.rs:169`) and the stale-book refusal (`runtime/core.rs:568`); only rate and collar / band still apply. A
+plug-in relies on it: `cvd_div` rests a stop of the full entry size, its replacement and two targets at once
+(`strategies/cvd_div.rs:420-423`, `cvd_div.rs:490-505`). The paper clamp holds for all of them (`fillable` =
+min(remaining, reduce capacity) `exec/paper.rs:444-451`, no-capacity cancel `paper.rs:529-531`, sweep `paper.rs:677-692`).
+Same severity, same before-live fix.
+
+R-05 | P3 (stale data at start) | crates/bot_core/src/bin/strategy_host.rs:418-426 + 459 + 677-685, runtime/host.rs:518-521, 1101,
+405 + 1136 | Market data that waits in a connector's channel before the feed task runs is traded on as fresh. `Host::open` subscribes
+(`strategy_host.rs:418-426`), then starts the instances one by one (`:459`: tail warm-up per instance `:358`, restore, journal), and
+only then `Fleet::add` spawns `run_feed` (`:677-685`, `:580`). Meanwhile events queue in the connector channel (capacity 65 536,
+blocking send: `connectors/mod.rs:83`, `mod.rs:368`). `run_feed` stamps `mono` when it reads them (`host.rs:520`), so the age check
+`clock.mono() - msg.mono > stale_after` (`host.rs:1101`) passes, and `Late` compares the venue time with the connector's receive time
+(`host.rs:405`, `host.rs:1136`), which are both old, so it passes too; the core then re-stamps the event with its own later clock
+(`core.rs:395`, `core.rs:659`). Measured on the start of 2026-12-15 14:03:58Z (log): the first runner was built at 14:04:00.39
+(cvd-btc), the last at 14:04:01.35 (probe-b), the feed after that, the subscription somewhere after 14:03:58.46 (not logged): the
+backlog was about 1 to 2.9 s old against `stale_ms: 2000` of the `mm-*` instances (`config/strategies/mm-eth-fast.yaml:34`). It grows
+with every instance that warms up from history and with each restore; the same holds for the batches of `run_late`. Paper effect:
+the first seconds after a start quote on books that are older than the rule "older than `stale_ms` is not traded on" allows
+(`host.rs:1129-1134`). Fix: judge the age by the receive time (`event.ts_local` against the wall clock) in `Runner::message`, or
+drop what the feed reads before its batch started.
+
+R-06 | P3 (paper accuracy) | crates/bot_core/src/platform/runtime/host.rs:1022-1031 + core.rs:568 + exec/paper.rs:540-547 | A
+running instance that is killed with `on_kill: flatten` closes at once, also while its book is stale: `obstacle` makes only a
+closing-only run wait for a fresh book (`host.rs:1029`), the core lets a reducing order through without fresh data (`core.rs:568`),
+and the paper engine fills a market order against its last book whatever its age (`paper.rs:540-547`). After a feed outage the
+paper close price, and the P&L booked with it, can be minutes old. Live would fill at the real price, so this is accounting, not
+safety. Fix: `Obstacle::NoBook` for every run, as the closing-only one has.
+
+R-07 | P3 (before live) | crates/bot_core/src/platform/runtime/host.rs:1364-1367 + kill.rs:606-624 | The closing orders of a kill
+wait for the database like any new order: while earlier results are unsaved (`backlog` not empty) `write_ahead` refuses the
+`Flatten` with `storage`, and the enforcer retries with a backoff up to 10 s (`kill.rs:620`). During a database outage a killed
+instance cancels its opening orders (cancels never wait, test `host.rs:2211`) but keeps its position until the database is back.
+G3 (persist before send) wins over G2 (flatten now); consistent in paper, where the venue is in the same process. A live kill needs a
+decision here (e.g. let reduce-only closing orders pass on the journal alone).
+
+R-08 | P3 (G2 gap) | crates/bot_core/src/bin/strategy_host.rs:711-713 + runtime/control.rs:187-192 + strategy_host.rs:84 | Only a
+panic inside a strategy callback becomes a kill (`core.rs:477`, `kill.rs:672-677`). A panic anywhere else in a runner (account, paper
+engine, e.g. `expect("order exists")` `exec/paper.rs:454`) ends its task; `supervise` then stops the whole host with an error and the
+process exits 1. Nothing is stored on the desk, so after Docker's restart (`docker-compose.yml:301`, `restart: unless-stopped`) every
+instance, the one that failed included, is admitted and trades again. Not seen happening; listed because the plan's "panic -> kill"
+row (G2) covers only half. Fix: on an instance task failure, kill that instance in the desk before the host ends.
+
+R-09 | P3 (guard) | crates/bot_core/src/bin/strategy_host.rs:114-129 + 551 | The host lock that keeps a second host off the same
+instances (and so the journal's known limit 2, `ReusedClientId` with two writers) is taken once on a detached connection and never
+checked again (`_lock` at `:551`). Its own comment says a database restart releases it (`:115-116`); the host then goes on with new
+pool connections, and a second host started after that would also get the lock. Holds while the database stays up and only one
+`strategy-host` service exists (compose). Fix: check the lock connection periodically and stop when it is gone.
 
 R-04 | P3 (look-ahead, small) | crates/bot_core/src/platform/runtime/source_pf.rs:199 | Replay over `pf_*` puts funding, mark and
 open interest at their exchange time, every other stream at receive time + venue offset (`source_pf.rs:200`), i.e. about one
@@ -86,12 +143,12 @@ affected.
 | # | Result in paper | Evidence (file:line) |
 |---|---|---|
 | G1 | pass (pre-trade gate in code) | account/risk.rs:256-343 (rate, window, lock, instrument whitelist, collar + band, max order, max position worst case, leverage, open orders per venue and total); runtime/core.rs:246-258 (limits from config); runtime/portfolio.rs:1-7 (host gross + daily loss); halt cancels opening orders account/mod.rs:250-255, 461-500. Note R-03. |
-| G2 | pass (a, b); c not applicable in paper | automatic: drawdown / daily loss account/mod.rs:468-500, stale cancel runtime/core.rs:726-733, panic -> kill runtime/kill.rs:672-677; manual: API kill without PIN, clear only with PIN dashboard_api/src/strategies.rs:414-421; persists across restart runtime/restore.rs:151-154, host.rs:673-675. Venue-side cancel-on-disconnect: no venue orders in paper. |
+| G2 | pass (a, b); c not applicable in paper | automatic: drawdown / daily loss account/mod.rs:468-500, stale cancel runtime/core.rs:726-733, panic -> kill runtime/kill.rs:672-677; manual: API kill without PIN, clear only with PIN dashboard_api/src/strategies.rs:414-421; persists across restart runtime/restore.rs:151-154, host.rs:673-675. Venue-side cancel-on-disconnect: no venue orders in paper. Pass 2: a runner (not strategy) panic stops the host without a kill (R-08); a kill's flatten waits for the database (R-07). |
 | G3 | pass | generation bumped and stored before the core: runtime/restore.rs:477, store.rs:286-293; intents stored before execution runtime/core.rs:506-507, 514-515; journal write-ahead runtime/journal.rs (F3-30). |
 | G4 | not applicable in paper | no venue submit exists: the only `impl Execution` is exec/paper.rs:794. Before live: unknown outcomes need `PENDING_UNKNOWN` handling (F3-30 note, known limit 1). |
 | G5 | pass for the paper account; venue reconciliation not applicable | runtime/restore.rs:463-468 (reconcile + plan, refuse and kill on mismatch), restore.rs:453-458 (journal recover); the strict check found the real bug of F3-33. |
 | G6 | not applicable in paper | no live path: exec/paper.rs:794 sole Execution; bin/strategy_host.rs:544 runs with `ExecutionMode::Paper`. Stage ledger stays docs/ROLLOUT.md. |
-| G7 | not applicable for orders; market data side pass | no venue orders; order rate below limits in the gate account/risk.rs:257-266; stale / lagged data stops quoting runtime/host.rs:1101-1109, host.rs:1201. REST budget of the terminal backfill is S-04b, not F3. |
+| G7 | not applicable for orders; market data side pass | no venue orders; order rate below limits in the gate account/risk.rs:257-266; stale / lagged data stops quoting runtime/host.rs:1101-1109, host.rs:1201. REST budget of the terminal backfill is S-04b, not F3. Pass 2: the connector backlog of a start passes as fresh (R-05, about 1-3 s measured). |
 | G8 | pass for staleness and ordering | monotonic host clock runtime/host.rs:309-320; never-backwards core clock runtime/core.rs:395; venue offset from pf_clock runtime/source_pf.rs:296. Signed requests / recvWindow not applicable (no keys). |
 | G9 | pass | no exchange keys anywhere in the host; JWT_SECRET and CONTROL_PIN from the environment and checked at start bin/strategy_host.rs:541-544. See F3-security.md. |
 | G10 | pass for the decision log; alert routes not re-tested here | every input, intent, refusal, action and exec is recorded runtime/core.rs:393, 507, 525, 598, 607; kill alerts via the desk runtime/kill.rs:672-685; digest of the decision log runtime/core.rs:360. |
@@ -102,9 +159,41 @@ affected.
 F3-V03 (L4 live parity, waits for the owner's PIN) closes the open part of G11. It does not touch R-01 (a replay run, no PIN needed),
 R-02, R-03 or R-04.
 
-## Not covered by this review (left for F3-26 or a second pass)
+## Checked in pass 2 and found sound
 
-Read only in part: `runtime/host.rs` (2.7k lines: `Runner::run`, `enforce`, the write queue), `runtime/kill.rs` beyond the enforcer,
-`runtime/journal.rs`, `capture.rs` / `replay.rs` byte-exact path, `health.rs`, `records.rs`, the plug-ins `grid.rs`, `cvd_div.rs`,
-`pairs.rs`, `probe.rs` line by line (only the purity guard and a grep were used), and the closing-only double-restart path of F3-33c
-(item 3). No test was run by this review.
+- Runner order: every input, the resumes and the host's denials go through `Runner::input` and are captured there
+  (`host.rs:1207-1270`); `collect` writes rows only for refusals that were written ahead (`host.rs:1300-1309`); `write_ahead` refuses
+  while results are unsaved (`host.rs:1365-1367`); `flush` keeps the backlog in order and only the newest snapshot (`host.rs:995`,
+  `host.rs:1386-1406`). The desk is read per order in `denial`, so a kill holds before the core hears of it (`host.rs:1329-1362`,
+  `kill.rs:725-737`); the host gross reservation covers the step's passed orders together (`portfolio.rs:136-151`, worst side with
+  resting remaining size `portfolio.rs:181-221`).
+- Closing-only restart (F3-33c item 3): the control channel only ever sends `Stop` (`control.rs:99`), so a closing run, which never
+  gets `Start` (`host.rs:921-924`), cannot trade; `denial` refuses whatever does not reduce (`host.rs:1333-1335`); the restore of a
+  closing start closes every order, acknowledged ones too (`restore.rs:336-337`) and keeps the old strategy snapshot
+  (`restore.rs:192-198`). Tests: `tests/strategy_restore.rs:976` (killed position closed, strategy never called, trades again once
+  cleared) and `:1002` (dies after write-ahead or after the fill: no second close, statuses filled / rejected / filled). Ignored
+  tests (scratch Postgres), not run by this review.
+- Journal (F3-30): `recover` (`journal.rs:263`) runs inside `begin_journaled` before the account is loaded (`strategy_host.rs:370`),
+  and the file is truncated only afterwards when the storage is built (`strategy_host.rs:390`, `journal.rs:442`); a torn last line is
+  ignored, a broken earlier one refuses the start (`journal.rs:129-151`); results wait for their rows (`journal.rs:427-433`); a
+  `ReusedClientId` in the background sets a fault that refuses new orders (`journal.rs:386-392`, `journal.rs:415-417`), with no row
+  claimed for it (`host.rs:1373`). Not enabled in `config/strategies.yaml` today. Known limit 2 rests on the host lock, see R-09.
+- Capture replay: frames `Input` / `Storage` / `Screened` map one to one onto `step` / `resume_screened` (`replay.rs:251-268`); the
+  header carries instruments, fees and the start state (`capture.rs:33-55`, `replay.rs:244-248`); a warmed-up run is refused
+  (`replay.rs:243`).
+- `source_md.rs`: books arrive at `md_book.ts`, prints at `recv_ts` (`source_md.rs:116-123`), trades in a total order
+  (`source_md.rs:217`). Read-only query, golden 2026-11-23 03-04Z: `md_book` `recv_ts - ts` = +36..+51 ms per venue, `md_trades` binance
+  -0.367 s (host clock behind): both streams run on the same host clock, books ms-scale early, the class of R-04.
+- Plug-ins, line by line: no look-ahead found. `grid` acts on books, fills and its 1 s timer only (`grid.rs:669-697`); its
+  reduce-only exits are sized against the position (`grid.rs:511`) and its cap counts resting opening orders (`grid.rs:514`).
+  `cvd_div` decides on the print that closes a bar and enters on the next event (`cvd_div.rs:511-530`); the book it reads then is that
+  event's (`core.rs:672-712` applies the book before the event is queued). `pairs` judges a minute in its timer, which the core fires
+  before the input that crossed the minute (`core.rs:431-447`), so the close is the last print before the boundary, and the model is
+  fitted on the bars before it (`pairs.rs:325-357`). `probe` is a single order with cancel and close (`probe.rs:146-190`). After a
+  closing run every plug-in reconciles its restored memory with the account (`grid.rs:350-370`, `cvd_div.rs:627-641`,
+  `pairs.rs:529-544`, `probe.rs:146-158`).
+
+## Not covered by this review
+
+`records.rs` (API read side) and `health.rs` beyond `screen` / `trouble`; the ignored scratch-database tests were read, not run. No test
+was run by either pass.
