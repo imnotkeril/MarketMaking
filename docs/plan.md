@@ -1364,7 +1364,7 @@ instance. Paper only, no keys: the real order client is LAT-06. Built whatever L
   owns: crates/bot_core/src/platform/connectors/{mod,legacy_spot}.rs
   uses: skill:test-driven-development, docs/LATENCY_PLAN.md
   check: `cargo test -p bot_core --lib platform::connectors::legacy_spot` (recorded streams: the touch never goes back in update id)
-- [ ] F3-29 · BE · Paper cancel-replace: one command and one unit of the order budget per side, not atomic (the cancel can succeed while
+- [x] F3-29 (2026-12-15) · BE · Paper cancel-replace: one command and one unit of the order budget per side, not atomic (the cancel can succeed while
   the new order fails), exposure counts both orders until confirmed. Same semantics as `order.cancelReplace`.
   owner: backend-dev · model: opus · tier A · depends: F3-08, F3-V03
   owns: crates/bot_core/src/platform/exec/*, crates/bot_core/src/platform/runtime/core.rs
