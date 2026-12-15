@@ -30,7 +30,7 @@ mod settings;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
@@ -197,6 +197,9 @@ struct Counters {
     /// Engine quotes not sent because their side was pulled.
     pulled_quotes: u64,
     hedge_orders: u64,
+    /// Ladder levels not sent because they would not fit the gates.
+    #[serde(default)]
+    ladder_skipped: u64,
 }
 
 /// What the dashboard sees.
@@ -245,6 +248,11 @@ struct MmPro {
     venue_room: bool,
     instant_cancel: Vec<VenueId>,
     live: BTreeMap<String, Live>,
+    /// Times of the orders sent, `true` for a ladder level: the ladder
+    /// only uses the order-rate room the engine's quotes leave.
+    sent: VecDeque<(DateTime<Utc>, bool)>,
+    /// Ladder levels of this batch, sent after every engine quote.
+    deferred: Vec<(Venue, Side, u32, Decimal, Decimal)>,
     out: Vec<QuoteAction>,
     pulls: Pulls,
     hedge_order: Option<String>,
@@ -285,6 +293,8 @@ impl MmPro {
             venue_room: s.venue_room,
             instant_cancel: cfg.latency.iter().filter(|(_, l)| l.cancel_ms + l.market_data_ms == 0).map(|(v, _)| v.clone()).collect(),
             live: BTreeMap::new(),
+            sent: VecDeque::new(),
+            deferred: Vec::new(),
             out: Vec::new(),
             pulls: Pulls::new(pro.toxic),
             hedge_order: None,
@@ -504,6 +514,13 @@ impl MmPro {
                 QuoteAction::Alert(a) => ctx.log(a.message),
             }
         }
+        for (venue, side, level, price, size) in std::mem::take(&mut self.deferred) {
+            if self.ladder_fits(venue, side, size, ctx) && self.place(venue, side, (price, size), (Uuid::nil(), level), ctx).is_ok() {
+                self.shown.counters.ladder += 1;
+            } else {
+                self.shown.counters.ladder_skipped += 1;
+            }
+        }
         let now = ctx.now();
         self.shown.pulled = [Side::Buy, Side::Sell].into_iter().filter(|s| self.pulls.pulled(*s, now)).collect();
     }
@@ -529,8 +546,8 @@ impl MmPro {
         for &(level, price, size) in want.map_or(&[][..], |w| &w.ladder) {
             if kept.contains_key(&key(p.venue, p.side, level)) {
                 self.shown.counters.kept += 1;
-            } else if self.place(p.venue, p.side, (price, size), (Uuid::nil(), level), ctx).is_ok() {
-                self.shown.counters.ladder += 1;
+            } else {
+                self.deferred.push((p.venue, p.side, level, price, size));
             }
         }
     }
@@ -570,6 +587,7 @@ impl MmPro {
         let mid = ctx.book(&id).and_then(BookSnapshot::mid).filter(|m| *m > Decimal::ZERO).ok_or("no book")?;
         self.check_net(side, qty, mid)?;
         let client_id = ctx.submit(NewOrder { instrument: id, side, qty, kind: OrderKind::Limit { price }, tif: Tif::PostOnly, reduce_only: false });
+        self.sent.push_back((ctx.now(), level > 0));
         self.live.insert(client_id, Live { place, venue, side, level, price, left: qty });
         Ok(())
     }
@@ -593,14 +611,45 @@ impl MmPro {
 
     /// The largest order the risk gate lets through (as in `mm`).
     fn room(&self, id: &InstrumentId, side: Side, ctx: &Ctx<'_>) -> Option<Decimal> {
-        let meta = ctx.instrument(id)?;
-        let mid = ctx.book(id).and_then(BookSnapshot::mid).filter(|m| *m > Decimal::ZERO)?;
-        let unit = mid * meta.contract_size;
         let open: Decimal = if self.instant_cancel.contains(&id.venue) {
             Decimal::ZERO
         } else {
             ctx.open_orders().filter(|o| o.req.instrument == *id && o.req.side == side).map(OrderView::remaining).sum()
         };
+        self.room_with(id, side, open, ctx)
+    }
+
+    /// Whether one more ladder level fits the gates the runtime checks: the
+    /// position cap with every own resting order of that side counted (the
+    /// ones sent in this batch too), and the order rate with room left for
+    /// the engine's quotes (a quarter of their count in the window on top).
+    fn ladder_fits(&mut self, venue: Venue, side: Side, size: Decimal, ctx: &Ctx<'_>) -> bool {
+        let now = ctx.now();
+        let span = self.limits.order_window.map_or(1, |w| w.secs.max(1));
+        while self.sent.front().is_some_and(|(t, _)| *t <= now - Duration::seconds(i64::from(span))) {
+            self.sent.pop_front();
+        }
+        if let Some(w) = self.limits.order_window {
+            let base = self.sent.iter().filter(|(_, ladder)| !ladder).count();
+            if 20 * (self.sent.len() + 1) + 5 * base > 19 * w.max_orders {
+                return false;
+            }
+        }
+        let last_sec = self.sent.iter().filter(|(t, _)| *t > now - Duration::seconds(1)).count();
+        if 5 * (last_sec + 1) > 4 * self.limits.max_orders_per_sec {
+            return false;
+        }
+        let Some(id) = self.instrument(venue) else { return false };
+        let open: Decimal = self.live.values().filter(|o| o.venue == venue && o.side == side).map(|o| o.left).sum();
+        let qty = ctx.instrument(&id).map_or(Decimal::ZERO, |m| m.floor_qty(size));
+        self.room_with(&id, side, open, ctx).is_some_and(|room| qty > Decimal::ZERO && qty <= room)
+    }
+
+    /// The largest order the risk gate lets through with `open` resting.
+    fn room_with(&self, id: &InstrumentId, side: Side, open: Decimal, ctx: &Ctx<'_>) -> Option<Decimal> {
+        let meta = ctx.instrument(id)?;
+        let mid = ctx.book(id).and_then(BookSnapshot::mid).filter(|m| *m > Decimal::ZERO)?;
+        let unit = mid * meta.contract_size;
         let toward = ctx.position_qty(id) * Decimal::from(side.sign());
         let leverage = RiskCfg::default().leverage_cap(&id.symbol);
         let cap = self.limits.max_position_usd.min(ctx.equity().max(Decimal::ZERO) * leverage);

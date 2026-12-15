@@ -129,6 +129,18 @@ fn should_rest_ladder_levels_behind_each_quote() {
 }
 
 #[test]
+fn should_send_only_the_ladder_levels_that_fit_the_position_cap() {
+    // 0.25 + 2 x 0.375 ETH a side at 2000 is 2000 USD: over a 1500 USD cap, so the last level stays home.
+    let mut cfg = cfg("mm_pro", &[BINANCE], "ladder_levels: 3, ladder_step_bps: \"10\", ladder_size_mult: \"1.5\"");
+    cfg.limits.max_position_usd = dec!(1500);
+    let mut c = start(&cfg);
+    let out = cycle(&mut c, 500, &[BINANCE], dec!(2000.05));
+    assert!(out.refused.is_empty(), "{:?}", out.refused);
+    assert_eq!(book_of(&c).len(), 4);
+    assert_eq!(c.snapshot().unwrap()["counters"]["ladder_skipped"], json!(2));
+}
+
+#[test]
 fn should_not_take_a_ladder_fill_for_a_hit_of_the_quote() {
     let mut c = start(&cfg("mm_pro", &[BINANCE], "ladder_levels: 2, ladder_step_bps: \"10\""));
     cycle(&mut c, 500, &[BINANCE], dec!(2000.05));
