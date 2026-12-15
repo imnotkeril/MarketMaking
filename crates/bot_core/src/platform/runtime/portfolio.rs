@@ -53,11 +53,20 @@ struct Book {
     limits: HostLimits,
     /// `None` until the first report.
     slots: Vec<Option<Slot>>,
+    /// Exposure of instances without a task, as it was last known: they have no
+    /// prices and no day, but what they hold takes room all the same.
+    idle: BTreeMap<String, Decimal>,
     /// Last day the loss limit was reached: one breach per day.
     breached: Option<NaiveDate>,
 }
 
 impl Book {
+    /// Exposure of all slots but `except` and of the idle instances.
+    fn gross(&self, except: Option<usize>) -> Decimal {
+        let slots = self.slots.iter().enumerate().filter(|(i, _)| Some(*i) != except).filter_map(|(_, s)| s.as_ref());
+        slots.map(|s| s.gross).chain(self.idle.values().copied()).sum()
+    }
+
     /// Newest day with its start equity and result. Around midnight some
     /// instances are still in the old day: they do not count.
     fn day(&self) -> Option<(NaiveDate, Decimal, Decimal)> {
@@ -77,6 +86,7 @@ pub struct Portfolio(Arc<Mutex<Book>>);
 pub struct Member {
     book: Arc<Mutex<Book>>,
     slot: usize,
+    instance: String,
 }
 
 fn locked(book: &Mutex<Book>) -> MutexGuard<'_, Book> {
@@ -86,15 +96,21 @@ fn locked(book: &Mutex<Book>) -> MutexGuard<'_, Book> {
 impl Portfolio {
     #[must_use]
     pub fn new(limits: HostLimits) -> Self {
-        Self(Arc::new(Mutex::new(Book { limits, slots: Vec::new(), breached: None })))
+        Self(Arc::new(Mutex::new(Book { limits, slots: Vec::new(), idle: BTreeMap::new(), breached: None })))
     }
 
-    /// Adds an instance.
+    /// Adds an instance that has a task from now on.
     #[must_use]
-    pub fn join(&self) -> Member {
+    pub fn join(&self, instance: &str) -> Member {
         let mut book = locked(&self.0);
         book.slots.push(None);
-        Member { book: Arc::clone(&self.0), slot: book.slots.len() - 1 }
+        Member { book: Arc::clone(&self.0), slot: book.slots.len() - 1, instance: instance.to_owned() }
+    }
+
+    /// Counts the exposure of an instance that does not run, until its task
+    /// reports for the first time.
+    pub fn idle(&self, instance: &str, gross: Decimal) {
+        locked(&self.0).idle.insert(instance.to_owned(), gross);
     }
 
     #[must_use]
@@ -102,7 +118,7 @@ impl Portfolio {
         let book = locked(&self.0);
         let (start, pnl) = book.day().map_or((Decimal::ZERO, Decimal::ZERO), |(_, start, pnl)| (start, pnl));
         HostTotals {
-            gross: book.slots.iter().flatten().map(|s| s.gross).sum(),
+            gross: book.gross(None),
             max_gross: book.limits.max_gross_usd,
             start,
             pnl,
@@ -123,8 +139,7 @@ impl Member {
         }
         let (before, after) = (exposure(account, &[]), exposure(account, orders));
         let mut book = locked(&self.book);
-        let others: Decimal = book.slots.iter().enumerate().filter(|(i, _)| *i != self.slot).filter_map(|(_, s)| *s).map(|s| s.gross).sum();
-        let (total, max) = (others + after, book.limits.max_gross_usd);
+        let (total, max) = (book.gross(Some(self.slot)) + after, book.limits.max_gross_usd);
         if after > before && total > max {
             return Err(format!("host gross exposure would be {total:.0} > max {max}"));
         }
@@ -141,6 +156,7 @@ impl Member {
         let slot = Slot { gross: exposure(account, &[]), day: own.day, start: own.start_equity, equity: account.equity() };
         let mut book = locked(&self.book);
         book.slots[self.slot] = Some(slot);
+        book.idle.remove(&self.instance);
         let (day, start, pnl) = book.day()?;
         if book.breached.is_some_and(|d| d >= day) {
             return None;
@@ -251,7 +267,7 @@ mod tests {
 
     #[test]
     fn gross_below_and_exactly_at_the_limit_passes_above_is_refused() {
-        let (a, m) = (account(), portfolio(dec!(1000), dec!(0.5)).join());
+        let (a, m) = (account(), portfolio(dec!(1000), dec!(0.5)).join("a"));
         m.report(&a, t(0));
         for (qty, passes) in [(dec!(9.999), true), (dec!(10), true), (dec!(10.001), false)] {
             let r = m.admit(&a, &[market("x", Side::Buy, qty)]);
@@ -276,7 +292,7 @@ mod tests {
     #[test]
     fn two_instances_cannot_take_the_same_room() {
         let p = portfolio(dec!(1000), dec!(0.5));
-        let (mut a, b, ma, mb) = (account(), account(), p.join(), p.join());
+        let (mut a, b, ma, mb) = (account(), account(), p.join("a"), p.join("b"));
         ma.report(&a, t(0));
         mb.report(&b, t(0));
         let six = [market("x", Side::Buy, dec!(6))];
@@ -295,8 +311,25 @@ mod tests {
     }
 
     #[test]
+    fn a_position_without_a_task_takes_room_until_its_task_reports() {
+        let p = portfolio(dec!(1000), dec!(0.5));
+        let (mut a, b, mb) = (account(), account(), p.join("b"));
+        p.idle("a", dec!(400));
+        mb.report(&b, t(0));
+        assert_eq!((p.totals().gross, p.totals().start), (dec!(400), dec!(10000)), "no day of its own");
+        let six = [market("x", Side::Buy, dec!(6.001))];
+        assert!(mb.admit(&b, &six).is_err());
+        p.idle("a", dec!(300));
+        a.place(market("long", Side::Buy, dec!(4)), t(1)).unwrap();
+        let ma = p.join("a");
+        assert_eq!(p.totals().gross, dec!(300), "joined, but not reported yet");
+        ma.report(&a, t(1));
+        assert_eq!(p.totals().gross, dec!(400), "counted once");
+    }
+
+    #[test]
     fn reducing_orders_pass_above_the_limit() {
-        let (mut a, m) = (account(), portfolio(dec!(1000), dec!(0.5)).join());
+        let (mut a, m) = (account(), portfolio(dec!(1000), dec!(0.5)).join("a"));
         a.place(market("long", Side::Buy, dec!(10)), t(1)).unwrap();
         quote(&mut a, 2, dec!(120));
         m.report(&a, t(2));
@@ -310,7 +343,7 @@ mod tests {
     fn the_daily_loss_counts_all_instances_and_breaches_once() {
         // 10 % of 20,000: 2,000.
         let p = portfolio(dec!(1_000_000), dec!(0.1));
-        let (mut a, mut b, ma, mb) = (account(), account(), p.join(), p.join());
+        let (mut a, mut b, ma, mb) = (account(), account(), p.join("a"), p.join("b"));
         assert_eq!(ma.report(&a, t(0)), None);
         assert_eq!(mb.report(&b, t(0)), None);
         a.place(market("a", Side::Buy, dec!(100)), t(1)).unwrap();
@@ -341,7 +374,7 @@ mod tests {
     #[test]
     fn totals_add_up_all_instances_but_the_day_only_the_newest() {
         let p = portfolio(dec!(5000), dec!(0.1));
-        let (mut a, b, ma, mb) = (account(), account(), p.join(), p.join());
+        let (mut a, b, ma, mb) = (account(), account(), p.join("a"), p.join("b"));
         let zero = HostTotals { gross: dec!(0), max_gross: dec!(5000), start: dec!(0), pnl: dec!(0), loss_limit: dec!(0) };
         assert_eq!(p.totals(), zero, "nobody has reported");
         a.place(market("a", Side::Buy, dec!(10)), t(1)).unwrap();
@@ -363,7 +396,7 @@ mod tests {
 
     #[test]
     fn the_daily_loss_limit_is_inclusive() {
-        let (mut a, m) = (account(), portfolio(dec!(1_000_000), dec!(0.1005)).join());
+        let (mut a, m) = (account(), portfolio(dec!(1_000_000), dec!(0.1005)).join("a"));
         a.place(market("a", Side::Buy, dec!(100)), t(1)).unwrap();
         quote(&mut a, 2, dec!(90.01));
         assert_eq!(m.report(&a, t(2)), None, "-1,004 with the fee of 5");

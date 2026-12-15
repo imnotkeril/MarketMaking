@@ -12,6 +12,10 @@
 //!   instance is killed (which alerts once) and nothing else is written.
 //! - An order that was never acknowledged never reached the venue, so it is
 //!   closed and not sent again: the risk gate may have refused it.
+//! - An instance that is killed and still holds a position is started all the
+//!   same, but only to close it ([`way`], [`Way::Close`]): no warmup, its
+//!   strategy is never called, every stored order ends, and the state of the
+//!   strategy stays in the snapshot for the start after the kill is cleared.
 //! - Resting orders survive only a break shorter than `stale_ms`, like a break
 //!   of the feed. After a longer one nobody knows whether they were filled.
 
@@ -32,12 +36,13 @@ use super::core::{Input, InputKind, InstanceCore, State};
 use super::ctx::Ctx;
 use super::event::Event;
 use super::health::FundingWatch;
+use super::host::admit;
 use super::kill::Desk;
 use super::params::FieldError;
 use super::replay::{StaleWatch, TICK_MS};
 use super::source_pf::{PfSource, Timed};
 use super::stats::Totals;
-use super::store::{self, EventRow, Snapshot};
+use super::store::{self, DesiredState, EventRow, Lifecycle, Snapshot};
 use super::strategy::{Strategy, StrategyMeta};
 use crate::platform::account::{Account, RiskDay};
 use crate::platform::terminal::store as tm;
@@ -119,6 +124,73 @@ impl StartState {
         catch_unwind(AssertUnwindSafe(|| strategy.restore(state)))
             .unwrap_or_else(|_| Err("panic".into()))
             .map_err(|e| format!("the strategy does not take its snapshot: {e}"))
+    }
+}
+
+// ---------------------------------------------------------------- how to start
+
+/// What a start of one instance may do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Way {
+    Trade,
+    /// Killed, and why, with open positions in these: the host only deals with them.
+    Close { reason: String, held: BTreeSet<InstrumentId> },
+    /// Nothing, and why.
+    Blocked(String),
+}
+
+/// Registers the instance ([`admit`]) and decides what its start may do. Only a
+/// kill leads to [`Way::Close`]; an instance the owner stopped, or that is not
+/// a paper one, is left alone even then.
+///
+/// # Errors
+/// On any database error.
+pub async fn way(pool: &PgPool, cfg: &InstanceCfg, desk: &Desk, now: DateTime<Utc>) -> Result<Way, sqlx::Error> {
+    // The kill file may be newer than what the database says.
+    let Some(reason) = admit(pool, cfg, now).await?.or_else(|| desk.reason(&cfg.id)) else { return Ok(Way::Trade) };
+    let row = store::instance(pool, &cfg.id).await?.ok_or(sqlx::Error::RowNotFound)?;
+    if !desk.is_killed(&cfg.id) || row.lifecycle != Lifecycle::Paper || row.desired != DesiredState::Running {
+        return Ok(Way::Blocked(reason));
+    }
+    let stored = tm::load(pool, &store::account_id(&cfg.id), now.date_naive()).await?;
+    let held: BTreeSet<InstrumentId> = stored.positions.into_iter().filter(|p| !p.qty.is_zero()).map(|p| p.instrument).collect();
+    Ok(if held.is_empty() { Way::Blocked(reason) } else { Way::Close { reason, held } })
+}
+
+/// What an instance without a task left open, at the last known prices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    pub positions: Vec<Position>,
+    pub equity: Decimal,
+    pub unrealized: Decimal,
+    /// Exposure. Where position and fills differ, of the larger one.
+    pub gross: Decimal,
+}
+
+/// `None`: the instance holds nothing.
+///
+/// # Errors
+/// On any database error.
+pub async fn held(pool: &PgPool, cfg: &InstanceCfg, now: DateTime<Utc>) -> Result<Option<Held>, sqlx::Error> {
+    Ok(Found::load(pool, &cfg.id, now).await?.held(cfg.deposit))
+}
+
+/// What a start that only closes carries along.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosingOnly {
+    /// The snapshot it found. `None`: there is none, or of an unknown format;
+    /// then none is written either.
+    pub saved: Option<Saved>,
+}
+
+impl ClosingOnly {
+    /// Snapshot of the closing run `new`: the strategy never ran in it, so its
+    /// state is still the one of the run before.
+    #[must_use]
+    pub fn keep(&self, new: Saved) -> Option<Saved> {
+        let old = self.saved.clone()?;
+        let drawdown_kill = old.drawdown_kill || new.drawdown_kill;
+        Some(Saved { strategy: old.strategy, version: old.version, state: old.state, drawdown_kill, ..new })
     }
 }
 
@@ -210,14 +282,46 @@ impl Found {
         Ok(())
     }
 
+    /// The snapshot, of whatever version, if it can be read.
+    fn saved(&self) -> Option<Saved> {
+        serde_json::from_value(self.snapshot.as_ref()?.data.clone()).ok()
+    }
+
+    fn held(&self, deposit: Decimal) -> Option<Held> {
+        let marks = self.saved().map(|s| s.marks).unwrap_or_default();
+        let mut positions = self.account.positions.clone();
+        for (id, sum) in self.fills.iter().filter(|(_, sum)| !sum.qty.is_zero()) {
+            // Only its fills are left of it.
+            let Ok(id) = id.parse::<InstrumentId>() else { continue };
+            if positions.iter().all(|p| p.instrument != id) {
+                positions.push(Position { qty: sum.qty, avg_entry: (sum.cash / sum.qty).abs(), ..Position::flat(id, Decimal::ONE) });
+            }
+        }
+        let (mut equity, mut unrealized, mut gross) = (deposit, Decimal::ZERO, Decimal::ZERO);
+        for p in &positions {
+            let id = p.instrument.to_string();
+            let fills = self.fills.get(&id).cloned().unwrap_or_default();
+            let mark = marks.get(&id).copied().unwrap_or(p.avg_entry);
+            // A flat position has no entry price any more.
+            let paid = || if fills.qty.is_zero() { Decimal::ZERO } else { (fills.cash / fills.qty).abs() };
+            let price = if mark.is_zero() { paid() } else { mark };
+            equity += p.net(mark);
+            unrealized += p.unrealized(mark);
+            gross += p.qty.abs().max(fills.qty.abs()) * p.contract_size * price;
+        }
+        let open = positions.iter().any(|p| !p.qty.is_zero()) || self.fills.values().any(|f| !f.qty.is_zero());
+        open.then_some(Held { positions, equity, unrealized, gross })
+    }
+
     /// Last moment the instance was known to run.
     fn alive(&self) -> Option<DateTime<Utc>> {
         let orders = self.account.open_orders.iter().map(|o| o.updated_at);
         orders.chain(self.snapshot.as_ref().map(|s| s.ts)).max()
     }
 
-    /// Decides what the new run starts with and which orders end here.
-    fn plan(self, cfg: &InstanceCfg, meta: &StrategyMeta, now: DateTime<Utc>) -> Result<(StartState, Closed), String> {
+    /// Decides what the new run starts with and which orders end here. A run that
+    /// only closes keeps no order, so none can fill behind the closing one.
+    fn plan(self, cfg: &InstanceCfg, meta: &StrategyMeta, now: DateTime<Utc>, closing: bool) -> Result<(StartState, Closed), String> {
         let down = self.alive().map_or_else(Duration::zero, |t| now - t);
         let lost = down > Duration::milliseconds(cfg.stale_ms.into());
         if let Some(p) = self.account.positions.iter().find(|p| !p.qty.is_zero() && !cfg.instruments.contains(&p.instrument)) {
@@ -227,6 +331,8 @@ impl Found {
         for o in self.account.open_orders {
             if o.status == OrderStatus::Pending {
                 closed.push((o, "never acknowledged before the restart".to_owned()));
+            } else if closing {
+                closed.push((o, "killed: only the position is closed".to_owned()));
             } else if !cfg.instruments.contains(&o.req.instrument) {
                 closed.push((o, "not an instrument of this instance any more".to_owned()));
             } else if lost {
@@ -236,8 +342,9 @@ impl Found {
             }
         }
         let saved = match self.snapshot.map(|s| serde_json::from_value::<Saved>(s.data)) {
-            Some(Ok(s)) if s.strategy == meta.name && s.version == meta.version => Some(s),
+            Some(Ok(s)) if closing || (s.strategy == meta.name && s.version == meta.version) => Some(s),
             None => None,
+            Some(_) if closing => None,
             Some(other) => {
                 let of = other.map_or_else(|e| format!("an unknown format ({e})"), |s| format!("{} version {}", s.strategy, s.version));
                 let why = format!("the snapshot is of {of}, this is {} version {}", meta.name, meta.version);
@@ -256,12 +363,12 @@ impl Found {
             open_orders,
             day: self.account.day.map(|d| RiskDay { start_equity: d.start_equity + paid_in, ..d }),
             equity,
-            // The kill was cleared, or we would not be here: start over as
+            // The kill was cleared, or we would only close: start over as
             // `Account::set_killed` does.
-            peak_equity: saved.as_ref().and_then(|s| if s.drawdown_kill { equity } else { Some(s.peak_equity + paid_in) }),
+            peak_equity: saved.as_ref().and_then(|s| if s.drawdown_kill && !closing { equity } else { Some(s.peak_equity + paid_in) }),
             marks: saved.as_ref().map(|s| s.marks.clone()).unwrap_or_default(),
             stats: saved.as_ref().and_then(|s| s.stats.clone()),
-            state: saved.and_then(|s| s.state),
+            state: if closing { None } else { saved.and_then(|s| s.state) },
         };
         Ok((state, closed))
     }
@@ -283,17 +390,20 @@ async fn close(pool: &PgPool, account: &str, closed: Closed, now: DateTime<Utc>)
     tm::record(pool, account, &events, &views, &[]).await
 }
 
-/// A core that may trade.
+/// A core that may trade, or only close.
 #[derive(Debug)]
 pub struct Start {
     pub core: InstanceCore,
     pub generation: u64,
     /// What it went on from, for the stats and a capture.
     pub state: StartState,
+    /// Of a start that only closes.
+    pub closing: Option<ClosingOnly>,
 }
 
 /// Turns a fresh account and a (warmed up) strategy into the core of a new
-/// generation that goes on where the last run ended.
+/// generation that goes on where the last run ended, or, with `closing`, only
+/// deals with its position ([`Way::Close`]).
 ///
 /// `Ok(Err(reason))`: the instance must stay stopped. It is killed in `desk`,
 /// so the reason is alerted once and somebody has to clear it.
@@ -307,6 +417,7 @@ pub async fn begin(
     mut strategy: Box<dyn Strategy>,
     desk: &Desk,
     now: DateTime<Utc>,
+    closing: bool,
 ) -> Result<Result<Start, String>, sqlx::Error> {
     let refuse = |why: String| {
         let reason = format!("not restored: {why}");
@@ -318,7 +429,8 @@ pub async fn begin(
     };
     let found = Found::load(pool, &cfg.id, now).await?;
     let alive = found.alive();
-    let planned = found.reconcile().and_then(|()| found.plan(cfg, &strategy.meta(), now));
+    let kept = closing.then(|| ClosingOnly { saved: found.saved() });
+    let planned = found.reconcile().and_then(|()| found.plan(cfg, &strategy.meta(), now, closing));
     let (state, closed) = match planned {
         Ok(plan) => plan,
         Err(why) => return refuse(why),
@@ -343,9 +455,9 @@ pub async fn begin(
     let ended: BTreeMap<&str, &str> = closed.iter().map(|(o, why)| (o.req.client_id.as_str(), why.as_str())).collect();
     info!(
         instance = %cfg.id, generation, positions = state.positions.len(), orders = state.open_orders.len(), closed = ended.len(),
-        snapshot = state.state.is_some(), "restored"
+        snapshot = state.state.is_some(), closing, "restored"
     );
-    store::log_event(pool, &log("restore", json!({ "last_seen": alive, "start": state, "closed": ended }))).await?;
+    store::log_event(pool, &log("restore", json!({ "last_seen": alive, "start": state, "closed": ended, "closing_only": closing }))).await?;
     for m in missed {
         warn!(instance = %cfg.id, instrument = %m.instrument, qty = %m.qty, "funding not booked: the host was down");
         let detail = json!({ "instrument": m.instrument.to_string(), "settled_at": m.at, "qty": m.qty, "why": "the host was down" });
@@ -353,7 +465,7 @@ pub async fn begin(
     }
     close(pool, &store::account_id(&cfg.id), closed, now).await?;
     Ok(InstanceCore::new(cfg, account, strategy, generation, now)
-        .map(|core| Start { core, generation, state })
+        .map(|core| Start { core, generation, state, closing: kept })
         .map_err(|e: FieldError| e.to_string()))
 }
 
@@ -569,7 +681,53 @@ mod tests {
     }
 
     fn plan(found: Found, now: i64) -> Result<(StartState, Closed), String> {
-        found.plan(&cfg(50), &probe::meta(), t(now))
+        found.plan(&cfg(50), &probe::meta(), t(now), false)
+    }
+
+    #[test]
+    fn should_only_close_keep_no_order_and_hand_the_old_state_on() {
+        let old = Saved { drawdown_kill: true, version: 2, marks: [(btc().to_string(), dec!(90))].into(), ..saved() };
+        let mut f = Found { snapshot: Some(snapshot(&old, 1_000)), ..found() };
+        f.account.open_orders = vec![order("a", OrderStatus::Open, 900), order("b", OrderStatus::Pending, 1_000)];
+        let kept = ClosingOnly { saved: f.saved() };
+        let (state, closed) = f.plan(&cfg(50), &probe::meta(), t(1_100), true).unwrap();
+        assert_eq!((state.open_orders.len(), closed.len()), (0, 2), "also after a short break");
+        assert_eq!((state.state, state.peak_equity, state.marks), (None, Some(dec!(10500)), old.marks.clone()), "killed still, so no new peak");
+        assert_eq!(state.positions.len(), 1);
+
+        let new = Saved { version: 1, state: None, drawdown_kill: false, equity: dec!(9000), ..saved() };
+        let next = kept.keep(new.clone()).unwrap();
+        assert_eq!((next.version, next.state, next.drawdown_kill, next.equity), (2, old.state, true, dec!(9000)));
+
+        // Nothing to understand: closing needs no more than the position, and the row stays as it is.
+        let odd = Found { snapshot: Some(Snapshot { generation: 1, ts: t(0), data: json!({ "from": "an older host" }) }), ..found() };
+        let kept = ClosingOnly { saved: odd.saved() };
+        assert_eq!(kept.keep(new), None);
+        assert_eq!(odd.plan(&cfg(50), &probe::meta(), t(0), true).unwrap().0.positions.len(), 1);
+    }
+
+    #[test]
+    fn should_value_what_an_instance_without_a_task_holds() {
+        assert_eq!(Found::default().held(dec!(10000)), None);
+        // 2 contracts of half a coin at 100, realized 5, fees 0.2, funding -7.
+        let held = found().held(dec!(10000)).unwrap();
+        assert_eq!((held.equity, held.unrealized, held.gross), (dec!(9997.8), dec!(0), dec!(100)), "at the entry, no price is known");
+        let marks = [(btc().to_string(), dec!(90))].into();
+        let mut f = Found { snapshot: Some(snapshot(&Saved { marks, ..saved() }, 0)), ..found() };
+        let held = f.held(dec!(10000)).unwrap();
+        assert_eq!((held.equity, held.unrealized, held.gross), (dec!(9987.8), dec!(-10), dec!(90)));
+        // Position and fills differ: the larger one counts.
+        f.fills.get_mut(&btc().to_string()).unwrap().qty = dec!(-4);
+        assert_eq!(f.held(dec!(10000)).unwrap().gross, dec!(180));
+        f.account.positions.clear();
+        f.snapshot = None;
+        f.fills.insert(btc().to_string(), FillSum { qty: dec!(2), fees: dec!(0), cash: dec!(-190) });
+        let held = f.held(dec!(10000)).unwrap();
+        assert_eq!((held.positions[0].qty, held.gross), (dec!(2), dec!(190)), "only the fills are left");
+        let mut flat = found();
+        flat.account.positions[0].qty = Decimal::ZERO;
+        flat.fills.get_mut(&btc().to_string()).unwrap().qty = Decimal::ZERO;
+        assert_eq!(flat.held(dec!(10000)), None);
     }
 
     type Damage = fn(&mut Found);

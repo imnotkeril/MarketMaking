@@ -152,6 +152,14 @@ impl Health {
         cfg.instruments.iter().find_map(|id| self.trouble(id).map(|t| format!("{id}: {t}")))
     }
 
+    /// Like [`Self::refusal`] for a start that only closes: what does not trade
+    /// is no reason to leave the position to itself, a wrong clock is.
+    #[must_use]
+    pub fn clock_refusal<'a>(&self, ids: impl IntoIterator<Item = &'a InstrumentId>) -> Option<String> {
+        let trouble = |venue| self.venues.get(venue).map_or(Some(Trouble::ClockUnknown), |v| self.clock_trouble(v));
+        ids.into_iter().find_map(|id| trouble(&id.venue).map(|t| format!("{id}: {t}")))
+    }
+
     /// Turns down orders that could open something on an instrument in trouble.
     ///
     /// # Errors

@@ -4,8 +4,8 @@
 //! Halts belong to the [`Desk`]: a kill goes straight there and waits for
 //! nothing, least of all for the database. Start, stop and lifecycle are wishes
 //! of the owner, kept in `st_instances`. A stop also ends the task at once.
-//! There is no start inside the running process: what is stopped or blocked
-//! comes back with the next start of the host.
+//! There is no start inside the running process: what is stopped, blocked or only
+//! closing its position comes back with the next start of the host.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,9 +81,16 @@ impl Slot {
     }
 
     /// Trades, as far as nothing halts it. A strategy that panicked is stopped
-    /// while its task goes on.
+    /// while its task goes on, and so is one whose task only closes a position.
     fn runs(&self) -> bool {
-        self.alive() && !self.asked() && self.status.borrow().state != "stopped"
+        self.alive() && !self.asked() && !matches!(self.status.borrow().state.as_str(), "stopped" | "closing" | "stuck")
+    }
+
+    /// Why no order can close what it holds, if so: the instruments do not trade.
+    fn stuck(&self) -> Option<String> {
+        let status = self.status.borrow();
+        // A running instance has no other reason to give one.
+        matches!(status.state.as_str(), "stuck" | "running").then(|| status.reason.clone()).flatten()
     }
 
     /// Stops the task. `false`: there is none any more.
@@ -231,9 +238,12 @@ impl Control {
         dto.equity_retail = facts.equity_retail;
         dto.fills_1h = Some(facts.fills_1h);
         if dto.generation == 0 {
-            // Never started by this process: what the last one left.
+            // Never started by this process: what the last one left. With a
+            // position the host has valued it already.
             dto.generation = facts.generation;
-            dto.equity = facts.equity.unwrap_or(dto.equity);
+            if !slot.holds() {
+                dto.equity = facts.equity.unwrap_or(dto.equity);
+            }
         } else if known.at.date_naive() == (self.wall)().date_naive() {
             dto.day_pnl = facts.day_start.map(|start| dto.equity - start);
             dto.day_loss_limit = facts.day_start.map(|start| start * to_f64(slot.cfg.limits.daily_loss_pct));
@@ -247,7 +257,7 @@ impl Control {
         let id = &slot.cfg.id;
         let holds = slot.holds();
         let closes = slot.cfg.on_kill == KillPolicy::Flatten && self.desk.reason(id).is_some();
-        if slot.alive() && !slot.asked() && holds && closes {
+        if slot.alive() && !slot.asked() && holds && closes && slot.stuck().is_none() {
             return conflict("closing", "the kill switch is still closing its position; stop it when that is done");
         }
         // First what needs no database.
@@ -325,8 +335,15 @@ impl Control {
     fn kill(&self, slot: &Slot, reason: &str) -> StResult<Done> {
         let changed = self.desk.kill(&slot.cfg.id, reason).map_err(|_| StError::UnknownInstance)?;
         let message = match (slot.alive(), slot.cfg.on_kill) {
+            (true, KillPolicy::Flatten) if slot.stuck().is_some() => "its position cannot be closed while its instrument does not trade",
             (true, KillPolicy::Flatten) => "its orders are cancelled and its position is closed",
             (true, KillPolicy::Hold) => "its orders are cancelled, its position stays",
+            (false, KillPolicy::Flatten) if slot.holds() && slot.waiting() => {
+                "it is not running: as soon as its venue answers, its position is closed and nothing else"
+            }
+            (false, KillPolicy::Flatten) if slot.holds() => {
+                "it is not running, so nothing is closed now; the next start of the host closes its position if it is a running paper instance"
+            }
             (false, _) => "it is not running, so nothing is closed; it does not start until the kill is cleared",
         };
         Ok(done(changed, NOW, message))
@@ -334,7 +351,10 @@ impl Control {
 
     fn clear_kill(&self, slot: &Slot) -> StResult<Done> {
         let changed = self.desk.clear(&slot.cfg.id).map_err(|_| StError::UnknownInstance)?;
-        let (effect, message) = slot.outlook();
+        let (effect, mut message) = slot.outlook();
+        if slot.alive() && !slot.runs() && slot.holds() {
+            message = "its position stays and is only valued; it trades again with the next start of the host";
+        }
         Ok(match self.desk.reason(&slot.cfg.id) {
             Some(reason) => done(changed, effect, format!("still halted, {reason}")),
             None => done(changed, effect, message),

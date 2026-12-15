@@ -1727,9 +1727,13 @@ pub struct StInstanceDto {
     pub params_hash: String,
     /// Number of the last start; 0 = never started.
     pub generation: u64,
-    /// `blocked`, `created`, `warmup`, `running`, `stopped`; more may come.
+    /// `blocked`, `created`, `warmup`, `running`, `stopped`; more may come. A
+    /// killed instance that held a position at the start of the host never trades:
+    /// it is `closing`, `stuck` (its instrument does not trade, so the position
+    /// stays) or `stopped`, which can still hold one.
     pub state: String,
-    /// Why it is blocked or stopped.
+    /// Why it is blocked, stopped, closing or stuck; of a running one, why a kill
+    /// cannot close its position.
     pub reason: Option<String>,
     /// Daily loss lock of the account.
     pub locked: bool,

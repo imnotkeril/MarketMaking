@@ -16,6 +16,12 @@
 //! instrument that does not trade, orders may only reduce. Each order is judged
 //! alone: the closing order of a step passes although its opening one does not.
 //!
+//! A killed instance that still holds a position runs closing-only after a
+//! restart ([`Spec::closing`]): its strategy is never called, its core stays in
+//! [`State::Created`], and the only orders are those of the kill. They wait for
+//! a fresh book of an instrument that trades. Once flat it stays stopped;
+//! nothing here ends a kill.
+//!
 //! PAPER ONLY: [`HostCfg::from_yaml`] refuses any other execution mode.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -46,11 +52,11 @@ use super::capture::{Capture, Frame};
 use super::config::InstanceCfg;
 use super::core::{Denial, Denials, Input, InputKind, InstanceCore, State, StepOut};
 use super::health::{not_trading, FundingWatch, Health, HealthSection, Trouble};
-use super::kill::{Desk, Enforcer, Halts};
+use super::kill::{open_positions, Desk, Enforcer, Halts};
 use super::params::FieldError;
 use super::portfolio::{HostLimits, Member, Portfolio};
 use super::replay::{StaleWatch, TICK_MS};
-use super::restore::Saved;
+use super::restore::{ClosingOnly, Held, Saved};
 use super::stats::{Stats, Totals};
 use super::store::{self, DesiredState, EquityPoint, EventRow, IntentError, Lifecycle, Markout, Snapshot};
 use crate::config::ExecutionMode;
@@ -76,6 +82,8 @@ const KILLED: &str = "killed";
 const HALTED: &str = "halted";
 const CLOCK: &str = "clock";
 const HOST_GROSS: &str = "host_gross";
+/// Nobody can close this position right now.
+const NOT_READY: &str = "not_ready";
 
 // ---------------------------------------------------------------- config
 
@@ -676,6 +684,8 @@ pub struct Spec {
     pub generation: u64,
     /// Stats of the earlier runs, see [`super::restore::Start`].
     pub stats: Option<Totals>,
+    /// Only deals with the position of a killed instance, never trades.
+    pub closing: Option<ClosingOnly>,
     pub storage: Box<dyn Storage>,
     pub capture: Option<Capture>,
     pub clock: HostClock,
@@ -693,6 +703,24 @@ pub struct Handle {
     /// Stop, kill and the like; taken before market data.
     pub control: mpsc::Sender<InputKind>,
     pub status: watch::Receiver<Arc<StInstanceDto>>,
+}
+
+/// Why a position cannot be closed right now.
+enum Obstacle {
+    NotTrading(Trouble),
+    /// After a restart nobody knows the price before the first book.
+    NoBook,
+}
+
+/// What keeps a kill from closing.
+#[derive(Debug, Default)]
+struct Hindered {
+    /// Nothing that is left can be closed until its venue trades it again.
+    stuck: Option<String>,
+    /// Instruments without a fresh book.
+    unseen: Vec<String>,
+    /// Told already, until it can be closed.
+    told: BTreeSet<InstrumentId>,
 }
 
 /// The task of one instance.
@@ -722,6 +750,10 @@ pub struct Runner {
     portfolio: Member,
     desk: Desk,
     enforcer: Enforcer,
+    closing: Option<ClosingOnly>,
+    hindered: Hindered,
+    /// State and reason of a run that only closes, as last told.
+    shown: Option<(&'static str, String)>,
     health: Health,
     /// Instruments in trouble, as last written to the event log.
     troubles: BTreeMap<InstrumentId, Trouble>,
@@ -754,22 +786,50 @@ pub fn blocked(cfg: &InstanceCfg, reason: String, now: DateTime<Utc>) -> StInsta
     }
 }
 
+/// Like [`blocked`], with what the instance left open.
+#[must_use]
+pub fn blocked_holding(cfg: &InstanceCfg, reason: String, held: &Held, now: DateTime<Utc>) -> StInstanceDto {
+    StInstanceDto {
+        equity: to_f64(held.equity),
+        unrealized: to_f64(held.unrealized),
+        positions: held.positions.iter().map(position_dto).collect(),
+        ..blocked(cfg, reason, now)
+    }
+}
+
+fn position_dto(p: &Position) -> StPositionDto {
+    StPositionDto {
+        instrument: p.instrument.to_string(),
+        qty: to_f64(p.qty),
+        avg_entry: to_f64(p.avg_entry),
+        realized: to_f64(p.realized),
+        fees: to_f64(p.fees),
+        funding: to_f64(p.funding),
+    }
+}
+
 /// Wires one instance; the caller spawns [`Runner::run`].
 #[must_use]
 pub fn launch(spec: Spec) -> (Runner, Handle) {
-    let Spec { planned: Planned { cfg, wants }, core, generation, stats, storage, capture, clock, queue, portfolio, desk, health } = spec;
+    let Spec { planned: Planned { cfg, wants }, core, generation, stats, closing, storage, capture, clock, queue, portfolio, desk, health } =
+        spec;
     let (tx, rx) = mpsc::channel(queue);
     let (control_tx, control) = mpsc::channel(16);
     let lagged = Arc::new(AtomicBool::new(false));
     let status = StInstanceDto { generation, state: "created".into(), reason: None, ..blocked(&cfg, String::new(), clock.wall()) };
     let (status_tx, status_rx) = watch::channel(Arc::new(status.clone()));
     let stale_after = Duration::milliseconds(cfg.stale_ms.into());
+    let mut enforcer = Enforcer::new(&cfg.id, generation, cfg.on_kill);
+    enforcer.told(core.account());
     let runner = Runner {
         state: core.state().clone(),
         // The config was built once already, see [`Planned::new`].
         version: registry::build(&cfg).map_or(0, |s| s.meta().version),
-        enforcer: Enforcer::new(&cfg.id, generation, cfg.on_kill),
-        portfolio: portfolio.join(),
+        enforcer,
+        closing,
+        hindered: Hindered::default(),
+        shown: None,
+        portfolio: portfolio.join(&cfg.id),
         desk,
         health,
         troubles: BTreeMap::new(),
@@ -807,9 +867,12 @@ impl Runner {
     pub async fn run(mut self) {
         let mut halts = self.desk.subscribe();
         self.enforce().await;
-        self.input(self.core.now(), InputKind::Start { warmup: false }).await;
-        self.enforce().await;
+        if self.closing.is_none() {
+            self.input(self.core.now(), InputKind::Start { warmup: false }).await;
+            self.enforce().await;
+        }
         self.remember(false).await;
+        self.tell().await;
         self.publish(true);
         let mut controlled = true;
         let mut stop_by: Option<DateTime<Utc>> = None;
@@ -846,6 +909,7 @@ impl Runner {
             }
             self.enforce().await;
             self.remember(false).await;
+            self.tell().await;
             self.publish(false);
         }
         self.finish().await;
@@ -871,7 +935,11 @@ impl Runner {
         self.remembered = Some(now);
         self.executed = false;
         self.memorize();
-        let saved = Saved::new(&self.cfg, self.version, self.memory.clone(), self.core.account(), self.stats.totals());
+        let mut saved = Saved::new(&self.cfg, self.version, self.memory.clone(), self.core.account(), self.stats.totals());
+        if let Some(closing) = &self.closing {
+            let Some(kept) = closing.keep(saved) else { return };
+            saved = kept;
+        }
         // Only the latest counts: an outage must not pile them up.
         self.backlog.retain(|p| !matches!(p.write, Write::Snapshot { .. }));
         self.queue(Write::Snapshot { at: self.core.now(), data: json!(saved) });
@@ -892,11 +960,86 @@ impl Runner {
                 }
             }
             self.enforcer.observe(&self.core, &self.desk);
+            self.look_at_positions();
             let Some(kind) = self.enforcer.next(&self.core, &self.desk, self.clock.mono()) else { return };
             info!(instance = %self.cfg.id, input = ?kind, "kill switch");
             self.input(self.core.now(), kind).await;
             self.publish(true);
         }
+    }
+
+    /// Why the kill cannot close its position in `id` right now, if so. A run
+    /// that traded until the kill has prices and does not wait; the engine takes
+    /// its order for an instrument that is only halted.
+    fn obstacle(&self, id: &InstrumentId) -> Option<Obstacle> {
+        let only = self.closing.is_some();
+        match self.health.trouble(id) {
+            Some(t @ Trouble::NotTrading(s)) if only || s != InstrumentStatus::Halted => Some(Obstacle::NotTrading(t)),
+            _ if only && !self.core.is_fresh(id) => Some(Obstacle::NoBook),
+            _ => None,
+        }
+    }
+
+    /// Finds the positions a kill has to leave open for now, so that it does not
+    /// try in vain, and tells once about those no order can close.
+    fn look_at_positions(&mut self) {
+        let open = if self.enforcer.must_close() { open_positions(self.core.account()) } else { Vec::new() };
+        let (mut held_back, mut stuck, mut unseen) = (BTreeSet::new(), Vec::new(), Vec::new());
+        for (id, qty) in &open {
+            match self.obstacle(id) {
+                None => continue,
+                Some(Obstacle::NoBook) => unseen.push(id.to_string()),
+                Some(Obstacle::NotTrading(trouble)) => {
+                    stuck.push(format!("{id}: {trouble}"));
+                    if self.hindered.told.insert(id.clone()) {
+                        let why = format!("killed, but {qty} of {id} cannot be closed: {trouble}");
+                        self.desk.left(&self.cfg.id, Some(self.status.generation), &why);
+                    }
+                }
+            }
+            held_back.insert(id.clone());
+        }
+        self.hindered.told.retain(|id| held_back.contains(id));
+        self.hindered.stuck = (!stuck.is_empty() && stuck.len() == open.len()).then(|| format!("its position cannot be closed, {}", stuck.join(", ")));
+        self.hindered.unseen = unseen;
+        self.enforcer.hold_back(held_back);
+    }
+
+    /// State and reason of a run that only closes.
+    fn closing_state(&self) -> (&'static str, String) {
+        let flat = open_positions(self.core.account()).is_empty();
+        if self.enforcer.killed().is_none() {
+            let left = if flat { "" } else { "its position stays and is only valued; " };
+            return ("stopped", format!("the kill is cleared: {left}it trades again after a restart of the host"));
+        }
+        if flat {
+            return ("stopped", "killed, its position is closed; it trades again once the kill is cleared and the host restarted".into());
+        }
+        if !self.enforcer.must_close() {
+            return ("stopped", "killed, on_kill is hold: its position stays and is only valued".into());
+        }
+        if let Some(why) = &self.hindered.stuck {
+            return ("stuck", why.clone());
+        }
+        let unseen = &self.hindered.unseen;
+        ("closing", if unseen.is_empty() { "killed, closing its position".into() } else { format!("killed, waits for a fresh book of {}", unseen.join(", ")) })
+    }
+
+    /// Writes a change of [`Self::closing_state`] to the log, once.
+    async fn tell(&mut self) {
+        if self.closing.is_none() || *self.core.state() != State::Created {
+            return;
+        }
+        let now = self.closing_state();
+        if self.shown.as_ref() == Some(&now) {
+            return;
+        }
+        let (state, reason) = &now;
+        info!(instance = %self.cfg.id, state, reason, "only closing");
+        self.queue(Write::Event { at: self.core.now(), kind: "state".into(), detail: json!({ "type": state, "reason": reason }) });
+        self.shown = Some(now);
+        self.flush(false).await;
+        self.publish(true);
     }
 
     fn open_orders(&self) -> usize {
@@ -1084,7 +1227,7 @@ impl Runner {
         }
         for r in &out.refused {
             let has_row = match r.code.as_str() {
-                "warmup" | "stopped" | KILLED | HALTED | CLOCK | HOST_GROSS => false,
+                "warmup" | "stopped" | KILLED | HALTED | CLOCK | HOST_GROSS | NOT_READY => false,
                 "storage" => rejects,
                 _ => true,
             };
@@ -1114,8 +1257,22 @@ impl Runner {
     fn denial(&self, order: &OrderRequest, passed: &[OrderRequest]) -> Option<(&'static str, String)> {
         let account = self.core.account();
         let one = std::slice::from_ref(order);
+        // Holds whatever the desk says by now.
+        if self.closing.is_some() && !account.reduces(order) {
+            return Some((KILLED, "this run only closes a position".into()));
+        }
         if let Err(reason) = self.enforcer.screen(one, account, &self.desk) {
             return Some((KILLED, reason));
+        }
+        if self.enforcer.must_close() {
+            let wait = match self.obstacle(&order.instrument) {
+                Some(Obstacle::NotTrading(trouble)) => Some(trouble.to_string()),
+                Some(Obstacle::NoBook) => Some("no fresh book".into()),
+                None => None,
+            };
+            if let Some(reason) = wait {
+                return Some((NOT_READY, format!("{}: {reason}", order.instrument)));
+            }
         }
         if let Err(reason) = self.health.screen(one, account) {
             let halted = matches!(self.health.trouble(&order.instrument), Some(Trouble::NotTrading(_)));
@@ -1222,18 +1379,10 @@ impl Runner {
         let account = self.core.account();
         let exec = account.exec();
         let (state, reason) = match self.core.state() {
-            State::Created => ("created", None),
+            State::Created => self.shown.as_ref().map_or(("created", None), |(state, reason)| (*state, Some(reason.clone()))),
             State::Warmup => ("warmup", None),
-            State::Running => ("running", None),
+            State::Running => ("running", self.hindered.stuck.clone()),
             State::Stopped { reason } => ("stopped", Some(reason.clone())),
-        };
-        let position = |p: &Position| StPositionDto {
-            instrument: p.instrument.to_string(),
-            qty: to_f64(p.qty),
-            avg_entry: to_f64(p.avg_entry),
-            realized: to_f64(p.realized),
-            fees: to_f64(p.fees),
-            funding: to_f64(p.funding),
         };
         let dto = StInstanceDto {
             state: state.into(),
@@ -1246,7 +1395,7 @@ impl Runner {
                 .or_else(|| account.risk_day().lock.as_ref().map(|l| l.reason.clone())),
             equity: to_f64(account.equity()),
             unrealized: to_f64(account.unrealized()),
-            positions: exec.positions().iter().map(position).collect(),
+            positions: exec.positions().iter().map(position_dto).collect(),
             open_orders: exec.open_orders().len(),
             orders: self.count.orders,
             fills: self.count.fills,
@@ -1271,14 +1420,17 @@ pub(super) mod tests {
     use std::time::Duration as StdDuration;
 
     use rust_decimal_macros::dec;
-    use shared_core::market::{Bbo, OrderStatus, StreamGap};
+    use shared_core::market::{Bbo, OrderKind, OrderStatus, StreamGap, Tif};
     use shared_core::types::{BotError, Side};
 
     use super::super::capture::{Caps, Header};
+    use super::super::config::KillPolicy;
+    use super::super::core::build_account;
     use super::super::ctx::Ctx;
     use super::super::event::Event;
-    use super::super::kill::Notifier;
+    use super::super::kill::{AlarmKind, Notifier};
     use super::super::replay::replay_capture;
+    use super::super::restore::StartState;
     use super::super::strategy::Strategy;
     use super::super::testkit::{self, book, btc, instrument, limit, schedules, t, Scripted};
     use super::*;
@@ -1461,7 +1613,7 @@ pub(super) mod tests {
         let clock = HostClock::new(wall);
         let planned = Planned { cfg, wants: wants() };
         let storage = Box::new(db.clone());
-        let spec = Spec { planned, core, generation: 1, stats: None, storage, capture, clock, queue, portfolio, desk, health: healthy() };
+        let spec = Spec { planned, core, generation: 1, stats: None, closing: None, storage, capture, clock, queue, portfolio, desk, health: healthy() };
         let (runner, handle) = launch(spec);
         Rig { handle, db, task: tokio::spawn(runner.run()), clock }
     }
@@ -1983,6 +2135,314 @@ pub(super) mod tests {
         assert_eq!(status.capture, "done");
         let summary = replay_capture(&path, Some(&cfg), &dir.0.join("out")).unwrap();
         assert_eq!(summary.live_digest.as_deref(), Some(status.digest.as_str()));
+        assert_eq!(summary.digest, status.digest);
+    }
+
+    // ------------------------------------------------------------ closing only
+
+    /// Venue whose one instrument has the status the test gives it.
+    struct Moody(VenueId, Mutex<InstrumentStatus>);
+
+    #[async_trait]
+    impl MarketData for Moody {
+        fn venue(&self) -> &VenueId {
+            &self.0
+        }
+        fn supported_streams(&self) -> &[Stream] {
+            &Stream::ALL
+        }
+        async fn instruments(&self) -> Result<Vec<Instrument>, BotError> {
+            Ok(vec![Instrument { status: *self.1.lock().unwrap(), ..instrument() }])
+        }
+        async fn server_time(&self) -> Result<DateTime<Utc>, BotError> {
+            Ok(t(0))
+        }
+        fn clock_offset_ms(&self) -> Option<i64> {
+            Some(0)
+        }
+        async fn subscribe(&self, _sub: Subscription) -> Result<mpsc::Receiver<MdEvent>, BotError> {
+            Ok(mpsc::channel(1).1)
+        }
+    }
+
+    /// A killed instance after a restart, long 1 from 100.
+    struct Closer {
+        rig: Rig,
+        venue: Arc<Moody>,
+        health: Health,
+        desk: Desk,
+        portfolio: Portfolio,
+        seen: Arc<Mutex<Vec<Event>>>,
+        /// 100 ms each.
+        step: i64,
+    }
+
+    fn held_start() -> StartState {
+        let position = Position { qty: dec!(1), avg_entry: dec!(100), ..Position::flat(btc(), Decimal::ONE) };
+        StartState {
+            positions: vec![position],
+            open_orders: Vec::new(),
+            marks: [(btc().to_string(), dec!(99))].into(),
+            day: None,
+            equity: Some(dec!(9999)),
+            peak_equity: Some(dec!(10000)),
+            state: None,
+            stats: None,
+        }
+    }
+
+    fn old_snapshot() -> Saved {
+        Saved {
+            strategy: "older".into(),
+            version: 9,
+            state: Some(json!({ "entry": 1 })),
+            deposit: dec!(10000),
+            equity: dec!(9999),
+            peak_equity: dec!(10000),
+            drawdown_kill: true,
+            marks: BTreeMap::new(),
+            stats: None,
+        }
+    }
+
+    fn closing_parts(on_kill: KillPolicy, status: InstrumentStatus, capture: Option<Capture>) -> (Runner, Closer) {
+        let cfg = InstanceCfg { on_kill, ..testkit::cfg(50) };
+        // Would buy at every book, if it was ever asked.
+        let mut strategy = Scripted::new(|ev, ctx: &mut Ctx<'_>| {
+            if is_book(ev) {
+                ctx.submit(limit(Side::Buy, dec!(1), dec!(100.1)));
+            }
+        });
+        let seen = strategy.seen();
+        let mut account = build_account(&cfg, &[instrument()], schedules(), t(0)).unwrap();
+        held_start().apply(&mut account, &mut strategy, t(0)).unwrap();
+        let core = InstanceCore::new(&cfg, account, Box::new(strategy), 2, t(0)).unwrap();
+        let venue = Arc::new(Moody(btc().venue, Mutex::new(status)));
+        let source: Arc<dyn MarketData> = Arc::clone(&venue) as _;
+        let listed = Instrument { status, ..instrument() };
+        let health = Health::new(BTreeMap::from([(btc().venue, source)]), &[listed], 30_000);
+        let (portfolio, desk) = free();
+        desk.kill("probe", "test").unwrap();
+        let (db, clock) = (Fake::default(), HostClock::new(wall));
+        let (runner, handle) = launch(Spec {
+            planned: Planned { cfg, wants: wants() },
+            core,
+            generation: 2,
+            stats: None,
+            closing: Some(ClosingOnly { saved: Some(old_snapshot()) }),
+            storage: Box::new(db.clone()),
+            capture,
+            clock,
+            queue: 64,
+            portfolio: portfolio.clone(),
+            desk: desk.clone(),
+            health: health.clone(),
+        });
+        // Set when it runs.
+        let task = tokio::spawn(std::future::ready(()));
+        (runner, Closer { rig: Rig { handle, db, task, clock }, venue, health, desk, portfolio, seen, step: 0 })
+    }
+
+    impl Closer {
+        fn start(on_kill: KillPolicy, status: InstrumentStatus, capture: Option<Capture>) -> Self {
+            let (runner, mut closer) = closing_parts(on_kill, status, capture);
+            closer.rig.task = tokio::spawn(runner.run());
+            closer
+        }
+
+        async fn go(&mut self, steps: i64, input: fn(i64) -> Input) {
+            for _ in 0..steps {
+                self.step += 1;
+                self.rig.feed(input(self.step * 100)).await;
+                tokio::time::sleep(StdDuration::from_millis(100)).await;
+            }
+        }
+
+        async fn set(&self, status: InstrumentStatus) {
+            *self.venue.1.lock().unwrap() = status;
+            self.health.refresh().await;
+        }
+
+        fn shows(&self) -> (String, String, f64) {
+            let status = self.rig.status();
+            (status.state.clone(), status.reason.clone().unwrap_or_default(), status.positions[0].qty)
+        }
+
+        fn sent(&self) -> Vec<String> {
+            self.rig.db.db().rows.iter().cloned().collect()
+        }
+
+        /// Kinds of the alarms after the kill itself.
+        fn alarms(&self) -> Vec<(AlarmKind, String)> {
+            self.desk.raised().into_iter().skip(1).map(|a| (a.kind, a.reason)).collect()
+        }
+
+        /// States written to the event log.
+        fn told(&self) -> Vec<String> {
+            let db = self.rig.db.db();
+            let state = |w: &Write| if let Write::Event { kind, detail, .. } = w { (kind == "state").then(|| detail["type"].as_str().unwrap().to_owned()) } else { None };
+            db.saved.iter().filter_map(state).collect()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_killed_position_is_closed_at_the_first_fresh_book_and_nothing_else_happens() {
+        let mut c = Closer::start(KillPolicy::Flatten, InstrumentStatus::Trading, None);
+        c.go(100, tick).await;
+        let (state, reason, qty) = c.shows();
+        assert!(state == "closing" && reason.contains("fresh book of") && qty > 0.0, "{state} {reason}");
+        assert_eq!((c.sent(), c.rig.status().refused), (vec![], 0), "no price, no attempt");
+        assert_eq!(c.portfolio.totals().gross, dec!(99), "counts in the limits of the host");
+
+        c.go(1, quotes).await;
+        assert_eq!(c.sent(), ["probe-2-1"]);
+        c.go(100, quotes).await;
+        let (state, reason, qty) = c.shows();
+        assert!(state == "stopped" && reason.contains("position is closed") && qty.abs() < f64::EPSILON, "{state} {reason} {qty}");
+        assert_eq!((c.sent().len(), c.rig.db.fills()), (1, 1), "once");
+        assert!(c.seen.lock().unwrap().is_empty(), "the strategy is never called");
+        assert_eq!(c.told(), ["closing", "closing", "stopped"], "waits, closes, is done");
+        assert_eq!(c.desk.reason("probe").as_deref(), Some("kill switch: test"), "still killed");
+        assert_eq!(c.alarms(), []);
+
+        // The state of the strategy is still that of the run before.
+        let saved = {
+            let db = c.rig.db.db();
+            let last = db.saved.iter().rev().find_map(|w| if let Write::Snapshot { data, .. } = w { Some(data.clone()) } else { None });
+            serde_json::from_value::<Saved>(last.unwrap()).unwrap()
+        };
+        let old = old_snapshot();
+        assert_eq!((saved.strategy, saved.version, saved.state, saved.drawdown_kill), (old.strategy, old.version, old.state, true));
+        assert_eq!(saved.equity, dec!(9999.95), "sold at 100.0 with a fee of 5 bp");
+
+        c.desk.clear("probe").unwrap();
+        c.go(20, quotes).await;
+        assert!(c.shows().1.contains("after a restart"), "{:?}", c.shows());
+        assert_eq!(c.sent().len(), 1, "trades nothing in this run");
+        assert_eq!(c.rig.stop().await.0.state, "stopped");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_position_in_an_instrument_that_does_not_trade_waits_and_is_told_once() {
+        for status in [InstrumentStatus::Halted, InstrumentStatus::Delisted, InstrumentStatus::PreLaunch] {
+            let mut c = Closer::start(KillPolicy::Flatten, status, None);
+            c.go(600, quotes).await;
+            let (state, reason, qty) = c.shows();
+            assert!(state == "stuck" && reason.contains("not trading") && qty > 0.0, "{state} {reason}");
+            assert_eq!((c.sent(), c.rig.status().refused), (vec![], 0), "no retries");
+            assert_eq!(c.told(), ["stuck"], "one line");
+            let alarms = c.alarms();
+            assert!(alarms.len() == 1 && alarms[0].0 == AlarmKind::Left && alarms[0].1.contains("cannot be closed"), "{alarms:?}");
+            // An end does not have to wait for it.
+            let before = tokio::time::Instant::now();
+            if status == InstrumentStatus::Delisted {
+                c.rig.stop().await;
+                assert!(before.elapsed() < StdDuration::from_secs(1));
+                continue;
+            }
+            c.set(InstrumentStatus::Trading).await;
+            c.go(30, quotes).await;
+            assert_eq!((c.shows().0.as_str(), c.rig.db.fills()), ("stopped", 1), "{status:?}: trades again");
+            assert_eq!(c.alarms().len(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hold_and_a_cleared_kill_leave_the_position_and_value_it() {
+        for policy in [KillPolicy::Hold, KillPolicy::Flatten] {
+            let mut c = Closer::start(policy, InstrumentStatus::Trading, None);
+            let cleared = policy == KillPolicy::Flatten;
+            if cleared {
+                c.go(3, tick).await;
+                c.desk.clear("probe").unwrap();
+            }
+            c.go(30, |ms| book(ms, dec!(109.9), dec!(110.1))).await;
+            c.go(1, tick).await;
+            let (state, reason, qty) = c.shows();
+            assert!(state == "stopped" && reason.contains("only valued") && qty > 0.0, "{state} {reason}");
+            assert_eq!((c.sent().len(), c.seen.lock().unwrap().len()), (0, 0));
+            assert!((c.rig.status().unrealized - 10.0).abs() < 1e-9, "{:?}", c.rig.status());
+            assert_eq!(c.portfolio.totals().gross, dec!(110));
+            // Killed again: closes, if it may.
+            if cleared {
+                c.desk.kill("probe", "again").unwrap();
+                c.go(20, quotes).await;
+                assert_eq!((c.shows().2.abs() < f64::EPSILON, c.rig.db.fills()), (true, 1));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_book_stops_the_closing_until_the_next_one() {
+        let mut c = Closer::start(KillPolicy::Flatten, InstrumentStatus::Trading, None);
+        c.rig.db.db().down = true;
+        c.go(3, quotes).await;
+        c.go(80, tick).await;
+        assert!(c.shows().1.contains("fresh book"), "{:?}", c.shows());
+        c.rig.db.db().down = false;
+        c.go(30, tick).await;
+        assert_eq!(c.sent().len(), 0);
+        c.go(40, quotes).await;
+        assert_eq!((c.shows().0.as_str(), c.rig.db.fills()), ("stopped", 1));
+    }
+
+    /// Whatever the desk says and whoever sends it.
+    #[tokio::test]
+    async fn a_closing_run_refuses_everything_that_does_not_reduce() {
+        let (runner, closer) = closing_parts(KillPolicy::Flatten, InstrumentStatus::Trading, None);
+        let order = |side, reduce_only| OrderRequest {
+            client_id: "x".into(),
+            instrument: btc(),
+            side,
+            qty: dec!(1),
+            kind: OrderKind::Market,
+            tif: Tif::Ioc,
+            reduce_only,
+        };
+        for killed in [true, false] {
+            if !killed {
+                closer.desk.clear("probe").unwrap();
+            }
+            let opening = runner.denial(&order(Side::Buy, false), &[]).expect("refused");
+            assert_eq!((opening.0, opening.1.contains("only closes")), (KILLED, true), "killed: {killed}");
+            assert!(runner.denial(&order(Side::Sell, true), &[]).is_none(), "killed: {killed}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_delisted_position_of_a_running_instance_is_not_tried_for_ever() {
+        let mut c = {
+            let (mut runner, mut closer) = closing_parts(KillPolicy::Flatten, InstrumentStatus::Trading, None);
+            runner.closing = None;
+            closer.desk.clear("probe").unwrap();
+            closer.rig.task = tokio::spawn(runner.run());
+            closer
+        };
+        c.go(1, tick).await;
+        assert_eq!((c.shows().0.as_str(), c.shows().1.as_str()), ("running", ""));
+        c.set(InstrumentStatus::Delisted).await;
+        c.desk.kill("probe", "test").unwrap();
+        c.go(50, tick).await;
+        let (state, reason, _) = c.shows();
+        assert!(state == "running" && reason.contains("cannot be closed"), "{state} {reason}");
+        assert!(c.sent().is_empty());
+        let left = c.desk.raised().iter().filter(|a| a.kind == AlarmKind::Left).count();
+        assert_eq!(left, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_capture_of_a_closing_run_replays_to_the_same_digest() {
+        let dir = TempDir::new();
+        let path = dir.0.join("probe-g2.mmcap");
+        let cfg = testkit::cfg(50);
+        let header = Header { start: Some(held_start()), ..Header::new(&cfg, 2, t(0), vec![instrument()], schedules(), "test") };
+        let capture = Capture::create(&path, &header, Caps { max_bytes: 1 << 20, max_time: Duration::hours(1) }).unwrap();
+        let mut c = Closer::start(KillPolicy::Flatten, InstrumentStatus::Trading, Some(capture));
+        c.go(5, tick).await;
+        c.go(30, quotes).await;
+        let (status, db) = c.rig.stop().await;
+        assert_eq!((db.fills(), status.capture.as_str()), (1, "done"));
+        let summary = replay_capture(&path, Some(&cfg), &dir.0.join("out")).unwrap();
         assert_eq!(summary.digest, status.digest);
     }
 

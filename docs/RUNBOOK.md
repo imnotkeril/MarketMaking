@@ -297,7 +297,21 @@ Paper strategy instances. Limits over all of them are in `config/strategies.yaml
 | Rebuild after a code change | `docker compose up -d --build --no-deps strategy-host` | |
 | Kill all instances | `echo reason > config/KILL` in the repository root | All instances are killed within a second; the first line is the reason |
 
-**After a kill.** `on_kill` of the instance decides: `flatten` (default) closes the position at market, `hold` keeps it. The kill is stored and survives restarts. Removing `config/KILL` does not clear it, and there is no command to clear a kill of this host yet; it comes with the control API (F3-22).
+**After a kill.** `on_kill` of the instance decides: `flatten` (default) closes the position at market, `hold` keeps it. The kill is stored and survives restarts. Removing `config/KILL` does not clear it. Only the owner clears a kill, with the PIN: `POST /api/st/instances/{id}/clear_kill`, or `POST /api/st/clear_kill_all` for the kill of all instances (remove `config/KILL` first). An instance that was not running when it was killed trades again only after a restart of the host.
+
+**Killed with an open position, then restarted.** A killed instance that still holds a position starts all the same, but only to close it, if it is a running paper instance (not stopped by the owner, not retired). Its strategy is never called, there is no warmup, every stored order is closed first and the size comes from the stored fills, so a second restart in the middle cannot close twice. API states:
+
+| `state` | Meaning |
+|---|---|
+| `closing` | `flatten`: waits for a fresh book and a trading instrument, then closes at market. `reason` says what it waits for |
+| `stuck` | Every position left is in an instrument that does not trade (halted, delisted, prelaunch). Nothing is tried until it trades again; one `position_left` alert. A stop is allowed and leaves the position as it is |
+| `stopped` | Flat, and still killed; or `hold`: the position is only valued; or the kill was cleared meanwhile: the position stays until the next start of the host |
+
+Once flat it stays killed: nothing in this path clears a kill. The position counts in the gross limit of the host. Ways out of `hold`: set `on_kill: flatten` in the file of the instance and restart the host (it closes, then stays killed), or clear the kill and restart (it trades again with the position, and its strategy decides).
+
+**A kill cannot close a position in a delisted or prelaunch instrument.** The paper engine rejects every order there, reduce-only ones too. The instance says so in `reason` (`stuck`, or `running` with a reason) and raises one `position_left` alert per instrument and run. The position stays at its last price until the venue trades it again or somebody books it out by hand. An instrument the venue no longer lists at all blocks the instance at the start; the alert and the reason say so.
+
+**Blocked with a position.** An instance that does not start for another reason (daily lock, stopped by the owner, not paper, its position does not equal its fills) does not trade. The API shows it with its last known position and equity, its exposure counts in the gross limit of the host (where position and fills differ, the larger one), and one `position_left` alert is raised per start of the host, unless that start has just killed it with an alert of its own.
 
 **Daily loss lock.** The loss limit over all instances ends by itself at the next UTC midnight.
 
