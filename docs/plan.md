@@ -1378,7 +1378,7 @@ instance. Paper only, no keys: the real order client is LAT-06. Built whatever L
   uses: skill:test-driven-development, router trading-live G3 + G5
   check: `cargo test -p bot_core --test strategy_journal` (killed between append and execution, and before the database write: one order
   per client id after restart)
-- [ ] F3-31 · BE+QUANT · Instances `mm-eth-fast`, `mm-btc-fast`: quote on `Bbo` events, timer as fallback, pacing from the order budget
+- [x] F3-31 (2026-12-15) · BE+QUANT · Instances `mm-eth-fast`, `mm-btc-fast`: quote on `Bbo` events, timer as fallback, pacing from the order budget
   (venue limit 200,000 orders per day = ~1 two-sided requote per second), cancels never need budget. Host exports p50 / p99 of
   receive -> decision -> send. A/B against `mm-*` for >= 6 h.
   owner: backend-dev + quant-research · model: opus · tier A · depends: F3-28, F3-29, F3-30
@@ -1768,7 +1768,7 @@ alone (0.2-1 bps, docs/platform/FEES.md) does not fix it. Paper only. Every repo
   numbers), then draw net bps and $/day against order size per venue and pair.
   owner: quant-research · model: opus · depends: BIG-01 (>= 7 days of data), BIG-02
   check: option off gives the same 16 hashes of `baseline.sh verify`; capacity curve with its error band; size where net = 0
-- [ ] BIG-04 · QUANT+BE · `mm_pro` plugin on the F3 runtime: ladder of several levels, queue-aware keep / cancel (do not give up a
+- [x] BIG-04 (2026-12-15) · QUANT+BE · `mm_pro` plugin on the F3 runtime: ladder of several levels, queue-aware keep / cancel (do not give up a
   good place), size and skew from book imbalance and microprice, side pull on toxic flow, hedge of residual inventory on perps
   (2 bps maker / 5 bps taker retail). Each part is switchable and measured on its own.
   owner: quant-research + backend-dev · model: opus · depends: F3-15 (mm plugin), BIG-02
