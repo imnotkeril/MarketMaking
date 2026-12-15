@@ -1582,7 +1582,7 @@ Owner questions (defaults apply until answered; nothing waits):
   uses: skill:test-driven-development, docs/platform/BLUEPRINT.md ADR-P8
   check: `python -m pytest research/lab/tests/test_registry.py` on a scratch TimescaleDB (UPDATE of a frozen hypothesis refused; DELETE
   of a run refused; same params twice = 1 trial; a failed run counts; down + up works)
-- [ ] F4-03 [P g1] · QUANT · Validation kit, ported from mfv + SAP, new where noted: purged walk-forward splitter with embargo,
+- [x] F4-03 [P g1] · QUANT · Validation kit, ported from mfv + SAP, new where noted: purged walk-forward splitter with embargo,
   moving-block bootstrap (block length by Politis-White) with **null-centred** p-values, delta-CI between two hypotheses, BH-FDR,
   deflated Sharpe (new: Bailey & Lopez de Prado 2014, per-period Sharpe, skew, raw kurtosis, trial count and trial-Sharpe variance as
   inputs), PBO via CSCV (new: Bailey et al. 2015), minimum detectable effect at 80 % power, causality test helper.
