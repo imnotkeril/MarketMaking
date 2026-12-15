@@ -1,0 +1,2 @@
+mm-h14|mm|
+toxkeep-h14|mm_pro|tox_pull: true, tox_window_ms: 2000, tox_flow_usd: "{40000/100000}", tox_hold_ms: 3000, keep_queue: true
