@@ -1341,7 +1341,7 @@ test "same fixture twice = same digest" and test "truncating the future does not
   dashboard/components/layout/NavBar.tsx
   uses: rule:frontend, stack:nextjs, stack:zustand, existing pattern `/data` + `pfApi.ts`
   check: `cd dashboard && node lib/stFormat.test.mjs && npx tsc --noEmit && npx next lint && npm run build`
-- [ ] F3-24 · FE · Instance page `/strategies/[id]`: equity curve with drawdown, P&L split, price chart with fills, markouts, open
+- [x] F3-24 (2026-12-15) · FE · Instance page `/strategies/[id]`: equity curve with drawdown, P&L split, price chart with fills, markouts, open
   orders, events, params, and the plugin's `snapshot()` (generic key-value view; small custom views for grid levels, pair
   z-score, CVD extremes, MM quotes).
   owner: frontend-dev · model: sonnet · tier C · depends: F3-23
