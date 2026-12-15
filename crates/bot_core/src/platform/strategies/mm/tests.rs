@@ -517,6 +517,8 @@ fn should_accept_its_own_snapshot_only() {
     let snapshot = c.snapshot().unwrap();
     assert_eq!(snapshot["quotes"]["binance"], json!(["1999.04", "2001.06"]), "{snapshot}");
     c.restore_strategy(&snapshot).unwrap();
+    // Written before F3-33 had `no_room`.
+    c.restore_strategy(&json!({ "regime": null, "net": "0", "quotes": {} })).unwrap();
     assert!(c.restore_strategy(&json!([1])).is_err());
 }
 
@@ -560,6 +562,7 @@ fn should_not_quote_the_side_that_has_no_room_on_its_venue() {
     }
     let resting: Vec<_> = c.account().exec().open_orders().into_iter().map(|o| (o.req.instrument.to_string(), o.req.side)).collect();
     assert_eq!(resting, reducing);
+    assert_eq!(c.snapshot().unwrap()["no_room"], json!({ "binance": ["BUY"], "coinbase": ["SELL"] }), "the dashboard sees why");
     // Above the cap at the new price: what reduces still follows the market.
     let out = cycle(&mut c, 6_500, &on, dec!(2003.05));
     assert_eq!((sent(&out), out.refused.len()), (reducing.to_vec(), 0));
@@ -576,6 +579,7 @@ fn should_quote_the_capped_side_on_the_next_cycle_after_a_reducing_fill() {
     drive(&mut c, print(9_100, BINANCE, dec!(2010), Side::Buy));
     let out = cycle(&mut c, 9_500, &[BINANCE, COINBASE], dec!(2000.05));
     assert!(sent(&out).contains(&(BINANCE.into(), Side::Buy)), "{:?}", sent(&out));
+    assert_eq!(c.snapshot().unwrap()["no_room"], json!({ "coinbase": ["SELL"] }), "room again on binance");
     assert!(out.refused.is_empty());
 }
 
