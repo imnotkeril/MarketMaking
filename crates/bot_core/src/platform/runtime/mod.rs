@@ -13,6 +13,7 @@ pub mod health;
 pub mod host;
 pub mod journal;
 pub mod kill;
+pub mod latency;
 pub mod params;
 pub mod portfolio;
 pub mod records;

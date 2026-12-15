@@ -10,4 +10,4 @@ mod replace_tests;
 #[cfg(test)]
 mod venue_tests;
 
-pub use paper::{FeeBook, PaperConfig, PaperExecution, ReplaceMode, VenueLatency};
+pub use paper::{with_touch, FeeBook, PaperConfig, PaperExecution, ReplaceMode, VenueLatency};

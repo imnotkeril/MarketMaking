@@ -26,6 +26,7 @@ use crate::bus::PlaceReject;
 use crate::config::RegimeMultipliers;
 use crate::platform::account::RiskCfg;
 use crate::platform::connectors::legacy_spot::venue_name;
+use crate::platform::exec::ReplaceMode;
 use crate::platform::runtime::{Category, Ctx, Event, FieldError, InstanceCfg, LimitsCfg, NewOrder, Params, Strategy, StrategyMeta, TimerId};
 use crate::quoting::{QuoteAction, QuotingCore};
 use crate::regime::debounce::RegimeDebouncer;
@@ -164,6 +165,10 @@ struct Mm {
     venue_room: bool,
     /// Venues where a cancel takes effect at once.
     instant_cancel: Vec<VenueId>,
+    /// Parameter `touch` (F3-31): requote on the BBO stream too.
+    touch: bool,
+    /// Parameter `cancel_replace` (F3-31).
+    replace: bool,
     live: BTreeMap<String, Live>,
     /// Actions of the engine, not carried out yet.
     out: Vec<QuoteAction>,
@@ -190,7 +195,7 @@ impl Mm {
         };
         Ok(Self {
             markets: markets(&cfg.instruments)?,
-            core: build_quoting_core(&s.inputs(), DateTime::UNIX_EPOCH, next_id),
+            core: build_quoting_core(&s.inputs(), DateTime::UNIX_EPOCH, next_id).with_paced_cycle(s.pace_from_budget),
             regimes: (!s.recorded_regime).then(|| Regimes::new(&s)),
             multipliers: s.regime.multipliers.clone(),
             cycle: Duration::milliseconds(i64::try_from(s.quoting.cycle_interval_ms).unwrap_or(i64::MAX)),
@@ -198,6 +203,8 @@ impl Mm {
             next_regime: DateTime::UNIX_EPOCH,
             limits: cfg.limits.clone(),
             venue_room: s.venue_room,
+            touch: s.touch,
+            replace: s.cancel_replace,
             instant_cancel: cfg.latency.iter().filter(|(_, l)| l.cancel_ms + l.market_data_ms == 0).map(|(v, _)| v.clone()).collect(),
             live: BTreeMap::new(),
             out: Vec::new(),
@@ -254,17 +261,20 @@ impl Mm {
                 if let Some(r) = &mut self.regimes {
                     r.on_book(&book, now);
                 }
-                self.core.on_orderbook(book);
-                let mode = Self::mode(ctx);
-                if self.core.has_pulls() {
-                    self.update_rooms(ctx);
-                    self.core.flush_pulls(mode, now, &mut self.out);
-                }
-                if self.core.book_event_due(venue, now) {
-                    self.update_rooms(ctx);
-                }
-                self.core.on_book_event(venue, mode, now, &mut self.out);
-                self.act(ctx);
+                // With the touch the runtime's book carries it on top (F3-31).
+                let book = match ctx.book(&ev.instrument) {
+                    Some(seen) if self.touch => Orderbook { bids: seen.bids.clone(), asks: seen.asks.clone(), ..book },
+                    _ => book,
+                };
+                self.on_book(venue, book, ctx);
+            }
+            // The signals keep to the depth stream; the engine quotes on the
+            // touch laid over it (F3-31).
+            MdPayload::Bbo(_) if self.touch => {
+                let Some(seen) = ctx.book(&ev.instrument) else { return };
+                let sequence = seen.sequence.unwrap_or(0);
+                let book = Orderbook { venue, bids: seen.bids.clone(), asks: seen.asks.clone(), timestamp: now, sequence };
+                self.on_book(venue, book, ctx);
             }
             MdPayload::Trade(t) => {
                 let trade = Trade {
@@ -283,6 +293,22 @@ impl Mm {
             }
             _ => {}
         }
+    }
+
+    /// A new book of `venue`: pulls, then the event requote.
+    fn on_book(&mut self, venue: Venue, book: Orderbook, ctx: &mut Ctx<'_>) {
+        let now = ctx.now();
+        self.core.on_orderbook(book);
+        let mode = Self::mode(ctx);
+        if self.core.has_pulls() {
+            self.update_rooms(ctx);
+            self.core.flush_pulls(mode, now, &mut self.out);
+        }
+        if self.core.book_event_due(venue, now) {
+            self.update_rooms(ctx);
+        }
+        self.core.on_book_event(venue, mode, now, &mut self.out);
+        self.act(ctx);
     }
 
     fn on_exec(&mut self, e: &ExecEvent, ctx: &mut Ctx<'_>) {
@@ -316,15 +342,21 @@ impl Mm {
 
     /// Carries out what the engine asked for, in order.
     fn act(&mut self, ctx: &mut Ctx<'_>) {
-        for action in std::mem::take(&mut self.out) {
+        let mut actions = std::mem::take(&mut self.out).into_iter().peekable();
+        while let Some(action) = actions.next() {
             match action {
-                QuoteAction::Order(OrderCmd::CancelAllVenue(venue)) => self.cancel(venue, ctx),
-                QuoteAction::Order(OrderCmd::Place(p)) => {
-                    if let Err(reason) = self.place(&p, ctx) {
-                        ctx.log(format!("{} {:?} not sent: {reason}", p.venue, p.side));
-                        self.reject(p.client_order_id, p.venue, p.side, &reason, ctx.now());
+                // A cancel of the venue and the new quotes that follow it (F3-31).
+                QuoteAction::Order(OrderCmd::CancelAllVenue(venue)) if self.replace => {
+                    let mut places = Vec::new();
+                    while let Some(QuoteAction::Order(OrderCmd::Place(p))) =
+                        actions.next_if(|a| matches!(a, QuoteAction::Order(OrderCmd::Place(p)) if p.venue == venue))
+                    {
+                        places.push(p);
                     }
+                    self.replace(venue, &places, ctx);
                 }
+                QuoteAction::Order(OrderCmd::CancelAllVenue(venue)) => self.cancel(venue, ctx),
+                QuoteAction::Order(OrderCmd::Place(p)) => self.send(&p, None, ctx),
                 QuoteAction::Order(OrderCmd::Cancel(_)) => {} // the engine cancels whole venues only
                 QuoteAction::Quote(q) => {
                     self.shown.quotes.insert(q.venue.to_string(), (q.bid, q.ask));
@@ -346,7 +378,48 @@ impl Mm {
         }
     }
 
-    fn place(&mut self, p: &PlaceOrderCmd, ctx: &mut Ctx<'_>) -> Result<(), String> {
+    /// Places `p`, as a cancel-replace of `old` when given; what cannot be sent
+    /// backs the side off, and `old` is then cancelled alone.
+    fn send(&mut self, p: &PlaceOrderCmd, old: Option<String>, ctx: &mut Ctx<'_>) {
+        if let Err(reason) = self.place(p, old.clone(), ctx) {
+            if let Some(old) = old {
+                ctx.cancel(old);
+            }
+            ctx.log(format!("{} {:?} not sent: {reason}", p.venue, p.side));
+            self.reject(p.client_order_id, p.venue, p.side, &reason, ctx.now());
+        }
+    }
+
+    /// The venue's quotes replaced by `places` (F3-31): each new order replaces
+    /// a resting one of its side in one request, which costs one order of the
+    /// budget like a new order and spares the separate cancel; what has no
+    /// successor is cancelled. Orders of the instrument the plug-in does not
+    /// know, or no new order at all, take the plain way: cancel all, then place.
+    fn replace(&mut self, venue: Venue, places: &[PlaceOrderCmd], ctx: &mut Ctx<'_>) {
+        let Some(id) = self.instrument(venue) else { return };
+        let unknown = ctx.open_orders().any(|o| o.req.instrument == id && !self.live.contains_key(&o.req.client_id));
+        if unknown || places.is_empty() {
+            self.cancel(venue, ctx);
+            for p in places {
+                self.send(p, None, ctx);
+            }
+            return;
+        }
+        let mut resting: Vec<(String, Side)> = self.live.iter().filter(|(_, o)| o.venue == venue).map(|(k, o)| (k.clone(), o.side)).collect();
+        for (old, _) in &resting {
+            self.live.remove(old);
+        }
+        self.shown.quotes.remove(venue.as_str());
+        for p in places {
+            let old = resting.iter().position(|(_, side)| *side == p.side).map(|i| resting.remove(i).0);
+            self.send(p, old, ctx);
+        }
+        for (old, _) in resting {
+            ctx.cancel(old);
+        }
+    }
+
+    fn place(&mut self, p: &PlaceOrderCmd, old: Option<String>, ctx: &mut Ctx<'_>) -> Result<(), String> {
         let id = self.instrument(p.venue).ok_or("no instrument on this venue")?;
         let meta = ctx.instrument(&id).ok_or("unknown instrument")?;
         // The engine rounds to the steps it sees in the book; the catalog decides.
@@ -360,7 +433,13 @@ impl Mm {
         }
         let mid = ctx.book(&id).and_then(BookSnapshot::mid).filter(|m| *m > Decimal::ZERO).ok_or("no book")?;
         self.check_net(p.side, qty, mid)?;
-        let client_id = ctx.submit(NewOrder { instrument: id, side: p.side, qty, kind: OrderKind::Limit { price }, tif: Tif::PostOnly, reduce_only: false });
+        let order = NewOrder { instrument: id, side: p.side, qty, kind: OrderKind::Limit { price }, tif: Tif::PostOnly, reduce_only: false };
+        // The same as a cancel followed by a new order: when the old one has
+        // filled before the request arrives, the new one is placed all the same.
+        let client_id = match old {
+            Some(old) => ctx.cancel_replace(old, order, ReplaceMode::AllowFailure),
+            None => ctx.submit(order),
+        };
         self.live.insert(client_id, Live { place: p.client_order_id, venue: p.venue, side: p.side, left: qty });
         Ok(())
     }
@@ -431,7 +510,8 @@ impl Strategy for Mm {
 
     fn subscriptions(&self) -> Vec<Subscription> {
         let instruments = self.markets.iter().map(|(_, id)| id.clone()).collect();
-        vec![Subscription { instruments, streams: vec![Stream::Book, Stream::Trades] }]
+        let streams = if self.touch { vec![Stream::Book, Stream::Bbo, Stream::Trades] } else { vec![Stream::Book, Stream::Trades] };
+        vec![Subscription { instruments, streams }]
     }
 
     fn on_start(&mut self, ctx: &mut Ctx<'_>) {

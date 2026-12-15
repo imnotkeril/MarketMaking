@@ -133,10 +133,15 @@ async fn open_db(url: &str) -> Result<(PgPool, PgConnection), String> {
 /// Connectors of the configured venues.
 type Sources = BTreeMap<VenueId, Arc<dyn MarketData>>;
 
-/// Connects to nothing yet.
+/// Connects to nothing yet. A venue whose touch some instance wants gets the
+/// fast touch (F3-28, Binance `bookTicker`; F3-31); the others connect as before.
 fn build_sources(planned: &[Planned]) -> Result<Sources, String> {
     let ids: BTreeSet<&VenueId> = planned.iter().flat_map(|p| &p.cfg.instruments).map(|id| &id.venue).collect();
-    let build = |id: &VenueId| Ok((id.clone(), connectors::build(id, ConnectorConfig::default()).map_err(|e| e.to_string())?));
+    let touch = |venue: &VenueId| planned.iter().flat_map(|p| &p.wants).any(|(id, streams)| id.venue == *venue && streams.contains(&Stream::Bbo));
+    let build = |id: &VenueId| {
+        let cfg = ConnectorConfig { fast_bbo: touch(id), ..ConnectorConfig::default() };
+        Ok((id.clone(), connectors::build(id, cfg).map_err(|e| e.to_string())?))
+    };
     ids.into_iter().map(build).collect()
 }
 
