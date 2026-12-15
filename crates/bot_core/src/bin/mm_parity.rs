@@ -599,7 +599,7 @@ impl PluginHost {
             }
             Action::Log { message } => self.held_back(&message),
             // The plug-in cancels whole venues only.
-            Action::Cancel { .. } => self.commands.odd += 1,
+            Action::Cancel { .. } | Action::CancelReplace { .. } => self.commands.odd += 1,
             Action::Metric { .. } => {}
         }
     }
