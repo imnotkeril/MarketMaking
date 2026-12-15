@@ -1,0 +1,63 @@
+# H07 v1 (F4-09). Frozen by its first run; a change is version 2. Format: README.md in this folder.
+id: H07
+version: 1
+family: SA-1-pairs
+kind: plugin
+statement: |
+  pairs ETH-BTC: entry 2 or 2.5 z, exit at 0 or 0.5 z
+  The pairs plugin as committed in config/strategies/pairs-eth-btc.yaml (ETHUSDT against BTCUSDT perps, 1-minute
+  closes, 480-minute window) with entry at 2 or 2.5 standard deviations and exit at 0 or 0.5 earns a positive net
+  P&L per notional at the retail tier (taker 5 bps), out of sample. Null: net bps of notional <= 0.
+sources:
+  - "research/f3_plugins/REPORT.md, idea 5: pairs needs weeks of data, and a check whether exit_z 0.5 leaves enough of the move after 4 x 6 bps of costs"
+  - "docs/plan.md Phase F4 table, H07: entry_z {2, 2.5} x exit_z {0, 0.5}, ETH-BTC"
+
+data_spec:
+  source: pf_* (pf_book 1 s 20 levels, pf_trades, pf_funding) through replay --source pf
+  venue: binance_usdm
+  instruments: [ETHUSDT, BTCUSDT]
+  from: "2026-12-07T01:49:00Z"
+  to: last full UTC day before the first run (stored in lab_runs.window_end)
+  usable: F4-01 usable segments (a book gap > 16 s is a hole); every replay window ends at a hole and the next one starts with a fresh warmup, as in F3-21
+  forward_window: data recorded after this row's created_at, reported in its own column (F4-06)
+
+plugin:
+  strategy: pairs
+  base_config: config/strategies/pairs-eth-btc.yaml
+  base_config_git_blob: c28c24f2ffa7dd4d2cfe9c9071a1a9e245230c37
+  instance_changes: "only the grid keys under params (id becomes pairs-eth-btc-<set>); every other key as committed: window_mins 480, stop_z 4, half-life 5-120 min, time stop 3 half-lives, gross_usd 2000, taker_fee_bps 5, slippage_bps 1, leg_timeout_ms 3000, limits 2000 / 2000, fee_tier retail, latency 50 ms"
+  runs: one replay per (set, fold window), fresh 10,000 USD at every window start, a position open at a window end is marked, not closed (F3-21)
+  warmup_mins: {value: 480, src: "F3-21 / research/f3_plugins/run.sh: 480 min with muted orders (replay --warmup-mins 480); a window with less than 1 h left after it is skipped. Where the warmup sits relative to a fold window is F4-05's rule; no order is ever placed before the window start"}
+  engine: replay --source pf in image f332-rust:1.96 (F4-05)
+  validity: "every set passes the plugin's own checks: exit_z < entry_z < stop_z (0 or 0.5 < 2 or 2.5 < 4)"
+  taker_repricing: "every taker fill (both legs are market orders) is valued at the worse of its replay price and the first print of its side at or after it (research/f3_plugins/check.py method), so plan rule 2 holds for both engines; the verdict uses that value"
+  fees: {file: config/fees/binance_usdm.yaml, file_git_blob: 828fe9aefeb1c6784c4ce754c0fda4b47b165188, verdict_tier: retail, beside: [vip3], note: "taker_fee_bps stays 5 (a test ties it to the retail tier; the plugin's own edge filter uses it); vip3 is a repricing of the same fills, as in F3-21"}
+  funding: pf_funding, as replay charges it
+
+grid:
+  sets: 4
+  axes:
+    entry_z: {values: ["2", "2.5"], src: "plan F4 table H07; 2 is the committed value"}
+    exit_z: {values: ["0", "0.5"], src: "plan F4 table H07; REPORT.md idea 5; 0.5 is the committed value"}
+  f3_21_set: {entry_z: "2", exit_z: "0.5"}
+  f3_21_result: "segments A, E, F after the warmup (30.7 h): -4.30 USD, -1.83 bps of 23,552 USD notional, 5 round trips, standard error 7.85 USD; F4-12 must reproduce it with this set on the same segments"
+
+objective: >
+  On the train part of each fold, pick the set with the largest Sharpe of hourly net P&L at the retail tier (taker
+  fills repriced); ties go to the lower set index (so with no train trades the committed entry 2 is kept).
+horizon: {max_hold_min: 360, feature_window_min: 480, note: "time stop 3 half-lives of at most 120 min; the z-score uses 480 one-minute closes"}
+
+exposure:
+  rule1_queue: {exposed: false, effect: "both legs are market orders"}
+  rule2_taker_price: {exposed: true, effect: "two taker legs per side of a trade on books up to 1 s old; repriced as in plugin.taker_repricing"}
+  rule3_far_density: {exposed: false, effect: "1-minute closes only"}
+  rule4_subsecond: {exposed: false, effect: "1-minute closes only"}
+  rule5_quoting_latency: {exposed: false, effect: "the leg timeout is 3 s; 50 ms latency does not decide a trade"}
+
+kill:
+  - "verdict negative (CI entirely below 0): static-hedge ETH-BTC pairs retired; a Kalman hedge (SA-2) is a different family"
+  - "OOS gross (before fees) <= 0 for every set: the exit level is not the lever"
+  - "fewer than 30 OOS round trips when evaluated (F3-21 had 5 in 30.7 h): 'no evidence, too few trades'; parked and re-evaluated as the data grows, with no new sets"
+  - "replay of the same set and window twice gives a different digest: runs void until F4-05 is fixed"
+
+prior_look: "F3-21 ran the set (2, 0.5) over segments A, E, F (2026-12-07 to 2026-12-15) and the idea came from that report: those days are not clean for this grid; the forward-since-registration window is."

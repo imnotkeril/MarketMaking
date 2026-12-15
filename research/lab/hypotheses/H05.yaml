@@ -1,0 +1,65 @@
+# H05 v1 (F4-09). Frozen by its first run; a change is version 2. Format: README.md in this folder.
+id: H05
+version: 1
+family: GR-1-grid
+kind: plugin
+statement: |
+  Grid with wider spacing (30-80 bps) on SOL, XRP, DOGE perps
+  The grid plugin as committed in config/strategies/grid-sol.yaml, run on SOLUSDT, XRPUSDT and DOGEUSDT perps with
+  spacing 30, 50 or 80 bps and a trend stop 250 or 400 bps from the average entry, earns a positive net P&L per
+  notional at the retail tier (maker 2 bps), pooled over the three, out of sample. Null: net bps of notional <= 0.
+sources:
+  - "research/f3_plugins/REPORT.md, idea 1: 30 bps spacing earned +2.6 bps of notional after fees, carried by 300 s markouts of +2.5 bps while 5-30 s ones were negative; test wider spacing"
+  - "docs/plan.md Phase F4 table, H05: spacing_bps {30, 50, 80} x trend_stop_bps {250, 400}, SOL + 2 more perps"
+
+data_spec:
+  source: pf_* (pf_book 1 s 20 levels, pf_trades, pf_mark, pf_funding) through replay --source pf
+  venue: binance_usdm
+  instruments: [SOLUSDT, XRPUSDT, DOGEUSDT]
+  instruments_note: {value: "SOL + XRP + DOGE", assumed: true, why: "the plan says 'SOL + 2 more perps' without names; XRP and DOGE are large, liquid alts among the 10 recorded and are also in the F4-14 deep book, so a later version can check fills there"}
+  from: "2026-12-07T01:49:00Z"
+  to: last full UTC day before the first run (stored in lab_runs.window_end)
+  usable: F4-01 usable segments (a book gap > 16 s is a hole); every replay window ends at a hole and the next one starts cold, as in F3-21
+  forward_window: data recorded after this row's created_at, reported in its own column (F4-06)
+
+plugin:
+  strategy: grid
+  base_config: config/strategies/grid-sol.yaml
+  base_config_git_blob: 0c7a1edcad6f2b62491ea813e3d0b36ffbc6aecd
+  instance_changes: "only the grid keys under params, and `instruments` set to one of data_spec.instruments (id becomes grid-<sym>-<set>); every other key as committed: levels 6, order_usd 500, max_inventory_usd 3300, exit_bps 50, cooldown 60 min, limits collar 250 / max_order 600 / max_position 3500 / 40 open orders, fee_tier retail, latency 50 ms"
+  runs: one replay per (set, instrument, fold window), fresh 10,000 USD at every window start, a position open at a window end is marked, not closed (F3-21)
+  warmup_mins: {value: 0, src: "F3-21: grid starts cold, as on the live host"}
+  engine: replay --source pf in image f332-rust:1.96 (F4-05)
+  gate_note: "the gate's collar of 250 bps lets the grid rest levels only within 225 bps of the mid (band = 0.9 x collar): at 80 bps 2 levels a side rest, at 50 bps 4, at 30 bps all 6; the others wait. This is the committed behaviour, not changed here"
+  taker_repricing: "every taker fill (trend stop, close) is valued at the worse of its replay price and the first print of its side at or after it (research/f3_plugins/check.py method), so plan rule 2 holds for both engines; the verdict uses that value"
+  fees: {file: config/fees/binance_usdm.yaml, file_git_blob: 828fe9aefeb1c6784c4ce754c0fda4b47b165188, verdict_tier: retail, beside: [vip3], note: "maker_fee_bps stays 2.0 (a unit test ties it to the retail tier); vip3 is a repricing of the same fills, as in F3-21"}
+  funding: pf_funding, as replay charges it
+
+grid:
+  sets: 6
+  axes:
+    spacing_bps: {values: ["30", "50", "80"], src: "plan F4 table H05; REPORT.md idea 1"}
+    trend_stop_bps: {values: ["250", "400"], src: "plan F4 table H05; 250 is the committed value"}
+  f3_21_set: {spacing_bps: "30", trend_stop_bps: "250"}
+  f3_21_result: "SOLUSDT only, segments A-F (65.7 h): +41.89 USD, +2.57 bps of 163,208 USD notional, standard error 116.95 USD; F4-12 must reproduce it with this set on the same segments"
+
+objective: >
+  On the train part of each fold, pick the set with the largest Sharpe of hourly net P&L at the retail tier (taker
+  fills repriced), the three instruments summed per hour; ties go to the lower set index. The instrument is not a grid
+  key: one set is chosen for all three.
+horizon: {max_hold_min: 1440, feature_window_min: 60, note: "positions can stay open for hours (F3-21: up to 26 SOL at segment ends); volatility window 60 min; cooldown 60 min"}
+
+exposure:
+  rule1_queue: {exposed: true, effect: "every grid order rests; replay fills a level deeper than the shown 20 with no queue ahead. F3-21: 97 % of maker notional also traded through within 60 s, 3 % depends on the queue rule; F4-12 reports that share per set"}
+  rule2_taker_price: {exposed: true, effect: "trend stops close at market on a book up to 1 s old; repriced as in plugin.taker_repricing"}
+  rule3_far_density: {exposed: false, effect: "the grid does not read densities"}
+  rule4_subsecond: {exposed: false, effect: "levels 30-80 bps apart; sub-second book events do not decide a fill"}
+  rule5_quoting_latency: {exposed: false, effect: "levels are tens of bps from the touch, so the 50 ms latency and 1 s books barely move a fill; not market making at the touch"}
+
+kill:
+  - "verdict negative (CI entirely below 0): wider spacing retired; the family goes on only with a different rebuild / trend logic (F3-21 idea 1, second half), as a new version"
+  - "OOS gross (before fees) <= 0 for every set: spacing is not the lever; no further spacing grid"
+  - "if trend stops lose more than the spread earns OOS on 2 of 3 instruments, the next version changes the stop logic, not the spacing"
+  - "replay of the same set and window twice gives a different digest: runs void until F4-05 is fixed"
+
+prior_look: "F3-21 ran the set (30, 250) on SOLUSDT over segments A-F (2026-12-07 01:49Z to 2026-12-15 00:00Z) and the idea of wider spacing came from that report: those days are not clean for this grid; the forward-since-registration window is."

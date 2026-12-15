@@ -1,0 +1,98 @@
+# H01 v1 (F4-09). Frozen by its first run; a change is version 2 (F4-18 registers v2 on the perps deep book of F4-14).
+# Format: README.md in this folder.
+id: H01
+version: 1
+family: OF-2-density
+kind: event
+statement: |
+  Density bounce: limits in front of a big, old spot density
+  On Binance spot BTCUSDT and ETHUSDT, two limit clips, the outer one 0.1 or 0.2 % in front of a resting order and
+  the other at half that distance, where the order is at least 1.5-2 x the average 5-minute traded volume, has stood
+  for 15 minutes or more and was touched at most 3 times, with the stop 3 bps behind the order and one maker target
+  0.5-0.7 % from the average entry, earn more than the retail fees (10 bps a side) per trade, out of sample.
+  Null: mean net bps per trade <= 0.
+sources:
+  - docs/platform/inventory/archive.md D1
+  - "owner archive, всякие приколы для крипты/ТС Виктор Витальевич.xlsx, tab 'Отскок от плотности': limits within 0.1-0.2 % of the density; risks dropped at 0.5-0.7 %; stop right behind the density; exit if the tape spikes in front of it, it is eaten, or price presses under it"
+  - "owner archive, всякие приколы для крипты/Отскоки от плотностей.xmind: 2-3 limits (top of the pile, half, close to the density); targets 'by potential, usually 0.5-1 %', '0.5-0.7 max'; truth factors"
+  - "owner archive, Чужие ТС/Scalping ТС/торговая система.docx: density against the average 5-minute volume of the last 5-6 five-minute clusters; 1.5-2 x of it = a density a breakout must wait for"
+
+data_spec:
+  source: LAT-02 files, research/latency/record/data, read through research/lab/data (F4-01 LAT-02 reader)
+  streams: ["depth@100ms diffs + 5000-level REST snapshots (book rebuilt per F4-01)", trade, bookTicker]
+  venue: binance_spot
+  instruments: [BTCUSDT, ETHUSDT]
+  from: "2026-12-12T09:04:00Z"
+  to: last full UTC day before the first run (stored in lab_runs.window_end)
+  usable: hours with a rebuilt book and no depth U/u gap (F4-01 marks the holes); a hole ends every open order and position at the last price before it, marked, not traded
+  known_holes: ["2026-12-12 power loss (meta files)", "2026-12-13T17:51Z to 2026-12-13T21:30Z"]
+  bars: 5-minute bars of the trade stream, UTC aligned
+  forward_window: data recorded after this row's created_at, reported in its own column (F4-06)
+
+engine:
+  name: event (research/lab/engine/event.py, F4-04)
+  latency_ms: {value: 50, src: "config/strategies/*.yaml latency order_ms / cancel_ms = 50, as in F3-21"}
+  passive_fill: "plan F4 rule 1: a limit fills only when price trades through it; filled size <= the size printed beyond it"
+  taker_fill: "plan F4 rule 2: worse of the book walk and the first prints of its side at or after signal + latency"
+  fees: {file: config/fees/binance_spot.yaml, file_git_blob: cbedc0712c48e9f3f085174bc83c7bd1a011dfa9, verdict_tier: retail, beside: [retail_bnb]}
+  funding: none (spot)
+  short_side: {value: "spot margin sell, borrow interest left out", assumed: true, why: "the setup is symmetric in D1; holds are <= 60 min, so interest is far below 0.1 bps"}
+  notional_usd: {value: 16000, assumed: true, why: "the owner's deposit (ТС sheet, Депо = 16000) without leverage on spot; size only matters for the print cap of rule 1 and for capacity"}
+  positions: one per instrument at a time; a signal during a position or while clips rest is skipped and counted as skipped
+
+rules:
+  side: {value: both, src: "D1; long at a bid density below the price, short at an ask density above it (mirror image)"}
+  vol5m_bars: {value: 6, src: "docx: the last 5-6 five-minute clusters give the average passing volume"}
+  density_price: {value: "one price level of the rebuilt book", assumed: true, why: "D1 says 'a large resting order'; on a 100 ms book a level is the finest unit that can be seen"}
+  density_min_age_min: {value: 15, assumed: true, why: "D1 'stands for a long time' with no number; 3 bars of the owner's M5 timeframe. Age = time since the level's size last rose from below to at or above the size threshold"}
+  max_touches: {value: 3, src: "ТС sheet: 'already touched, but not more than 2-3 times'"}
+  touch: {value: "a print within 5 bps of the density after price was more than 20 bps away from it", assumed: true, why: "D1 counts touches without defining one"}
+  distance_from_mid_bps: {value: {min: "entry_offset_bps + 5", max: 100}, assumed: true, why: "beyond 100 bps from the mid a density is rarely reached within the hold time; nearer than the offset + 5 bps the outer clip would be marketable"}
+  clips: {value: "2 equal clips, at entry_offset_bps and at entry_offset_bps / 2 in front of the density", src: "xmind: 2-3 limits from the top of the pile to close to the density; sheet: within 0.1-0.2 %. The third clip (only for a GIANT density) is left out"}
+  stop_behind_bps: {value: 3, assumed: true, why: "sheet says 'stop-loss right behind the density' with no number; 3 bps keeps one stray print through a pulled level from stopping the trade"}
+  eaten_exit_share: {value: 0.5, src: "D2 / docx take the breakout when the density is 1/2-1/3 left; for the bounce that is the failure, so a density that lost half its size at the signal to prints at its price ends the trade"}
+  pulled_rule: {value: "the density's size drops below half its size at the signal without prints that explain the drop: unfilled clips are cancelled, a position is closed at market", assumed: true, why: "D1 truth factor 'does not pull on touch'; no number given"}
+  tape_spike_exit: {value: "before the fill only: 1-minute traded volume within 0.2 % of the density >= 3 x its average of the last 30 minutes cancels the clips", assumed: true, why: "sheet exit 'strong tape activity in front of the density' with no number"}
+  order_life_min: {value: 60, assumed: true, why: "clips not filled within 60 min, or price more than 100 bps away, are cancelled; no number in D1"}
+  target: {value: "one maker limit at the average entry +/- target_bps for the whole position", src: "sheet: risks dropped at 0.5-0.7 %. The runner part ('take the rest after 1 % or pull it') is left out"}
+  time_exit_min: {value: 60, assumed: true, why: "D1 'if the bounce does not come and price presses under the density, exit' with no time; 12 bars of M5 after the first fill, then exit at market"}
+  one_trade_per_density: {value: true, assumed: true, why: "the sheet's 'add again on the return, and so on' is left out of v1 so every trade is a fresh density"}
+
+trigger: >
+  At the 100 ms book update when a level (bid below / ask above the mid) first has size >= density_min_x_vol5m x the
+  average 5-minute traded volume of the last vol5m_bars complete bars, age >= density_min_age_min, touches <= max_touches,
+  and lies within distance_from_mid_bps.
+entry: two limit clips (rules.clips) sent at trigger + latency; each fills only by rule 1.
+exit:
+  - target: maker limit (rules.target) after the first fill, re-sized when the second clip fills
+  - stop: taker when a print reaches density price -/+ stop_behind_bps (rule 2 price)
+  - eaten / pulled: rules.eaten_exit_share, rules.pulled_rule, at market
+  - time: rules.time_exit_min after the first fill, at market
+horizon: {max_hold_min: 120, feature_window_min: 30, note: "order life 60 + hold 60; average volume over 6 bars of 5 min"}
+
+grid:
+  sets: 8
+  axes:
+    entry_offset_bps: {values: [10, 20], src: "sheet: limits within 0.1-0.2 % of the density"}
+    target_bps: {values: [50, 70], src: "sheet: risks dropped at 0.5-0.7 %; xmind: '0.5-0.7 max'"}
+    density_min_x_vol5m: {values: [1.5, 2], src: "docx: a density 1.5-2 x the average 5-minute volume is the large one"}
+
+objective: >
+  On the train part of each fold, pick the set with the largest t-statistic of per-trade net bps at the retail tier
+  (mean / standard deviation x sqrt(trades)), among sets with >= 10 train trades; ties go to the lower set index.
+  If no set has 10 train trades the fold's test part is not traded and is reported as skipped.
+
+exposure:
+  rule1_queue: {exposed: true, effect: "entries and targets are limits; LAT-02 has no order ids, so queue place is unknown and a fill needs a trade-through, which makes fills at the density itself rare and late (pessimistic)"}
+  rule2_taker_price: {exposed: false, effect: "stops and early exits are takers, but the LAT-02 book is at most 100 ms old, not 1 s; rule 2 pricing is still applied"}
+  rule3_far_density: {exposed: false, effect: "5000-level snapshots + diffs see densities 1 % away"}
+  rule4_subsecond: {exposed: true, effect: "eaten vs pulled is read from prints against 100 ms size changes; a level pulled and re-placed inside 100 ms looks like it stood; order age is the age of the level's size, not of one order"}
+  rule5_quoting_latency: {exposed: false, effect: "not quoting; 50 ms latency only"}
+
+kill:
+  - "verdict negative (CI entirely below 0): family OF-2 is retired on spot BTC / ETH; v2 (perps deep book) still runs as registered"
+  - "OOS gross (before fees) mean <= 0: no fee tier saves it; no new version on the same data"
+  - "fewer than 30 OOS trades when evaluated: verdict 'no evidence, too few trades'; the filters are not loosened to make trades, the data grows instead"
+  - "engine parity (F4-13) failed: results void until F4-04 is fixed"
+
+prior_look: none; no run of these rules on LAT-02 before registration. The owner's rules come from years of discretionary trading, not from this window.
