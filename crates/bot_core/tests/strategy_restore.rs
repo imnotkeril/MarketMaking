@@ -1118,3 +1118,39 @@ async fn should_restore_a_snapshot_from_before_the_stats() {
     assert_eq!(end.spread + end.inventory - end.fees + end.unattributed, end.pnl);
     lab.audit().await;
 }
+
+/// F3-35: an order rests while more younger orders end than the engine keeps,
+/// then its last fill closes it. Its row must follow, and the next run restores.
+#[tokio::test]
+#[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+async fn should_store_the_last_fill_of_an_order_older_than_the_retained_ones() {
+    const YOUNGER: usize = 201;
+    let lab = Lab::new("retained").await;
+    let run = lab.boot().await;
+    run.trade(lab.limit(Side::Buy, dec!(1), dec!(99.9)), MID).await;
+    run.print(dec!(99.8), dec!(0.4));
+    run.sync().await;
+    assert_eq!(lab.statuses().await, ["partially_filled"]);
+    // Each one arrives, does not cross and ends at once.
+    let gone = NewOrder { tif: Tif::Ioc, ..lab.limit(Side::Buy, dec!(0.1), dec!(99.5)) };
+    hub(&run.hub).orders.extend(std::iter::repeat_n(gone, YOUNGER));
+    for _ in 0..=YOUNGER {
+        run.book(MID);
+    }
+    run.sync().await;
+    run.print(dec!(99.8), dec!(0.6));
+    run.sync().await;
+    let statuses = lab.statuses().await;
+    assert_eq!(statuses.len(), YOUNGER + 1);
+    assert_eq!(statuses[0], "filled", "the row of the resting order follows its last fill");
+    assert!(statuses[1..].iter().all(|s| s == "cancelled"), "{statuses:?}");
+    assert!(lab.events("lost_order_view").await.is_empty());
+    run.stop().await;
+    lab.audit().await;
+
+    let run = lab.boot().await;
+    assert_eq!(run.start().await.1, dec!(1), "restored with the whole fill");
+    run.stop().await;
+    assert!(lab.alerts().await.is_empty());
+    lab.audit().await;
+}

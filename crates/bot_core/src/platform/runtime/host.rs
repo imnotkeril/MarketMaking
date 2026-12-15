@@ -708,6 +708,8 @@ struct Counters {
     refused: u64,
     stale: u64,
     lags: u64,
+    /// Touched orders whose view the engine no longer had (F3-35).
+    lost_views: u64,
 }
 
 /// What [`launch`] needs for one instance.
@@ -1252,12 +1254,21 @@ impl Runner {
             self.executed = true;
             let exec = self.core.account().exec();
             let touched: BTreeSet<&str> = out.executions.iter().map(|e| e.client_id.as_str()).collect();
-            let write = Write::Exec {
-                events: out.executions.clone(),
-                orders: touched.into_iter().filter_map(|id| exec.order(id)).collect(),
-                positions: exec.positions(),
-            };
+            let (mut orders, mut lost) = (Vec::with_capacity(touched.len()), Vec::new());
+            for id in touched {
+                match exec.order(id) {
+                    Some(view) => orders.push(view),
+                    None => lost.push(id.to_owned()),
+                }
+            }
+            let write = Write::Exec { events: out.executions.clone(), orders, positions: exec.positions() };
             self.queue(write);
+            if !lost.is_empty() {
+                // Its row keeps an older state and the restore audit will refuse it.
+                self.count.lost_views += lost.len() as u64;
+                error!(instance = %self.cfg.id, ?lost, total = self.count.lost_views, "order views gone before their write: rows lag their events");
+                self.queue(Write::Event { at, kind: "lost_order_view".into(), detail: json!({ "client_ids": lost }) });
+            }
         }
         for r in &out.refused {
             let has_row = match r.code.as_str() {
@@ -2104,6 +2115,59 @@ pub(super) mod tests {
         let refused: Vec<_> = seen.iter().filter_map(|e| if let Event::Refused { client_id, code, .. } = e { Some((client_id.as_str(), code.as_str())) } else { None }).collect();
         assert_eq!(refused, [("probe-1-2", "host_gross")]);
         assert!(rig.db.rejects().is_empty(), "no row, nothing to close");
+    }
+
+    /// F3-35: an order resting while more than the retained number of
+    /// younger ones end is closed by its last fill; that write must carry it.
+    #[tokio::test(start_paused = true)]
+    async fn the_write_of_a_last_fill_carries_an_order_older_than_the_retained_ones() {
+        const YOUNGER: usize = 201;
+        let (mut books, mut resting, mut last) = (0, String::new(), None::<String>);
+        let strategy = Scripted::new(move |ev, ctx: &mut Ctx<'_>| {
+            if !is_book(ev) {
+                return;
+            }
+            books += 1;
+            if books == 1 {
+                resting = ctx.submit(limit(Side::Buy, dec!(1), dec!(99.5)));
+            } else if books <= YOUNGER + 2 {
+                if let Some(id) = last.take() {
+                    ctx.cancel(id);
+                }
+                if books <= YOUNGER + 1 {
+                    last = Some(ctx.submit(limit(Side::Buy, dec!(0.1), dec!(99.3))));
+                }
+            }
+        });
+        let rig = rig(strategy, 1024);
+        let mut ms = 1;
+        for _ in 0..YOUNGER + 2 {
+            rig.feed(quotes(ms)).await;
+            ms += 1_000;
+        }
+        rig.feed(testkit::trade(ms, dec!(99.4), dec!(1), Side::Sell)).await;
+        rig.feed(quotes(ms + 1_000)).await;
+        let (_, db) = rig.stop().await;
+        let db = db.db();
+        let cancelled = db
+            .saved
+            .iter()
+            .filter_map(|w| if let Write::Exec { events, .. } = w { Some(events) } else { None })
+            .flatten()
+            .filter(|e| matches!(e.kind, ExecKind::Cancelled { .. }))
+            .count();
+        assert_eq!(cancelled, YOUNGER, "every younger order ended before the fill");
+        let filled = db
+            .saved
+            .iter()
+            .rev()
+            .find_map(|w| match w {
+                Write::Exec { events, orders, .. } if events.iter().any(|e| e.client_id == "probe-1-1" && matches!(e.kind, ExecKind::Fill(_))) => Some(orders),
+                _ => None,
+            })
+            .expect("the fill was written");
+        let row = filled.iter().find(|o| o.req.client_id == "probe-1-1").expect("the order row goes with its last fill");
+        assert_eq!((row.status, row.filled_qty), (OrderStatus::Filled, dec!(1)));
     }
 
     #[tokio::test(start_paused = true)]
