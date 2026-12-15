@@ -38,7 +38,7 @@ def run_metrics(d, horizon):
             counters = json.loads(line[line.index("{"):])
     return {
         "net": net, "fees": fees, "gross": net + fees, "notional": float(s["notional"]), "fills": int(s["fills"]),
-        "maker": int(s["maker_fills"]), "refused": sum(s.get("refused", {}).values()), "mk_num": m_num, "mk_den": m_den,
+        "maker": int(s["maker_fills"]), "refused": sum(v for k, v in s.get("refused", {}).items() if k != "warmup"), "mk_num": m_num, "mk_den": m_den,
         "digest": s.get("digest"), "counters": counters,
     }
 
@@ -75,7 +75,7 @@ def main():
     base = data.get(a.base, {})
     rows, missing = [], []
     head = ("| config | runs | net $ | net bps | gross bps | fees bps | markout bps | notional $ | fills (maker) | refused "
-            "| Δnet $ (SE) | better | Δgross bps (SE) | rep sd $ |")
+            "| dnet $ (SE) | better | dgross bps (SE) | rep sd $ |")
     rows.append(head)
     rows.append("|---" + "|---:" * 13 + "|")
     for cfg in [a.base] + [c for c in data if c != a.base]:
@@ -120,7 +120,7 @@ def main():
         text += "\n\nwithout a base run: " + ", ".join(missing[:20])
     print(text)
     if a.md:
-        open(a.md, "w").write(text + "\n")
+        open(a.md, "w", encoding="utf-8").write(text + "\n")
 
 
 if __name__ == "__main__":
