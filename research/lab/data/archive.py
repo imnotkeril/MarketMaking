@@ -40,21 +40,26 @@ def setup(conn, table):
 
 
 def copied(conn, table, day):
+    """Rows the ledger holds for (table, day), else None (also before the first copy made the ledger). Reads only."""
     with conn, conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('lab_archive.copied_days') IS NOT NULL")
+        if not cur.fetchone()[0]:
+            return None
         cur.execute("SELECT rows FROM lab_archive.copied_days WHERE tbl = %s AND day = %s", (table, day))
         row = cur.fetchone()
     return row[0] if row else None
 
 
 def copy_day(conn, table, day):
-    """Copies one UTC day; returns (status, rows, seconds, compressed bytes of the archive chunk)."""
+    """Copies one UTC day; returns (status, rows, seconds, compressed bytes of the archive chunk).
+    A day already in the ledger is skipped before any DDL, so a rerun writes nothing."""
     assert table in TABLES
     if day + timedelta(days=1) > datetime.now(timezone.utc).date():
         raise ValueError(f"{day} is not a whole past UTC day")
-    setup(conn, table)
     done = copied(conn, table, day)
     if done is not None:
         return "skipped", done, 0.0, chunk_bytes(conn, table, day)
+    setup(conn, table)
     lo, hi = day, day + timedelta(days=1)
     t0 = time.monotonic()
     conn.set_isolation_level(extensions.ISOLATION_LEVEL_REPEATABLE_READ)
@@ -127,10 +132,15 @@ def main():
         return
     if not (a.day or a.oldest):
         ap.error("give --day, --oldest or --verify")
-    conn = db.connect(readonly=False)
+    ro, rw = db.connect(), None  # the writable session is opened only when a day really has to be copied
     for table in tables:
-        day = a.day or oldest_day(conn, table)
-        status, n, secs, size = copy_day(conn, table, day)
+        day = a.day or oldest_day(ro, table)
+        done = copied(ro, table, day)
+        if done is not None:
+            status, n, secs, size = "skipped", done, 0.0, chunk_bytes(ro, table, day)
+        else:
+            rw = rw or db.connect(readonly=False)
+            status, n, secs, size = copy_day(rw, table, day)
         print(f"{table} {day}: {status}, {n} rows, {secs:.1f} s, archive chunk {size / 1e6:.1f} MB compressed")
 
 

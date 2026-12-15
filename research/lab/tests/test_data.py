@@ -237,3 +237,15 @@ def test_archived_days_equal_their_source(conn):
         checked += 1
     assert not db.rows(conn, "SELECT job_id FROM timescaledb_information.jobs WHERE hypertable_schema = 'lab_archive' "
                              "AND proc_name = 'policy_retention'"), "the archive must have no retention policy"
+
+
+def test_archive_rerun_writes_nothing(conn):
+    """A copied day is skipped before any DDL: in this read-only session any write would raise."""
+    from lab.data import archive
+
+    days = archive.ledger(conn)
+    if not days:
+        pytest.skip("nothing archived yet (python -m lab.data.archive --oldest)")
+    for table, day, n, _, _ in days:
+        status, rows, secs, size = archive.copy_day(conn, table, day)
+        assert (status, rows, secs) == ("skipped", n, 0.0) and size > 0
