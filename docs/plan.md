@@ -1388,7 +1388,7 @@ instance. Paper only, no keys: the real order client is LAT-06. Built whatever L
   against the A/A noise floor
 
 ### Slice F - review, exit run, docs
-- [ ] F3-25 · REVIEW · Adversarial review + security review of the F3 diff: any path around the gate, double order after restart,
+- [x] F3-25 · REVIEW · Adversarial review + security review of the F3 diff: any path around the gate, double order after restart,
   trading while killed / stale / warming up, position above limit via resting orders or partial fills, hidden wall clock or map
   order in a strategy, look-ahead in plugins and replay, P&L sums, honesty of the parity report, PIN / JWT scope, any live path.
   G1-G11 table: pass / not applicable in paper, with file:line.
