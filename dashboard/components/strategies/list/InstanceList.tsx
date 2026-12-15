@@ -4,6 +4,7 @@
  */
 "use client";
 
+import Link from "next/link";
 import { Badge } from "@/components/ui/Badge";
 import { ProgressBar } from "@/components/ui/ProgressBar";
 import {
@@ -34,7 +35,9 @@ const NOTE = "text-xs text-text-secondary";
 function Name({ i }: { i: StInstance }) {
   return (
     <>
-      <div className="text-text-primary font-semibold">{i.id}</div>
+      <Link href={`/strategies/${encodeURIComponent(i.id)}`} className="text-text-primary font-semibold underline decoration-text-muted underline-offset-2 hover:text-info hover:decoration-info">
+        {i.id}
+      </Link>
       <div className={NOTE}>
         {i.strategy}
         {i.lifecycle !== "" && i.lifecycle !== "paper" && `, ${i.lifecycle}`}

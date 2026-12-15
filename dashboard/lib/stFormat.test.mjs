@@ -18,9 +18,11 @@ import {
   resultText,
   rowActions,
   sharePct,
+  signedBps,
   signedMoney,
   stateBadges,
   uptime,
+  utcShort,
 } from "./stFormat.ts";
 
 const inst = (over = {}) => ({
@@ -151,4 +153,15 @@ test("formats", () => {
   assert.deepEqual([45, 720, 18_720, 273_600, null].map(uptime), ["45s", "12m", "5h 12m", "3d 4h", "–"]);
   assert.equal(instrumentShort("binance_usdm:ETHUSDT:perp"), "ETHUSDT perp");
   assert.equal(instrumentShort("odd"), "odd");
+});
+
+test("formats of the instance page (F3-24)", () => {
+  assert.equal(signedBps(1.254), "+1.25 bps");
+  assert.equal(signedBps(-0.5, 1), "-0.5 bps");
+  assert.equal(signedBps(-0.001), "0.00 bps");
+  assert.equal(signedBps(null), "–");
+  assert.equal(utcShort("2026-12-15T10:00:01.5Z"), "12-15 10:00:01");
+  assert.equal(utcShort("2026-12-15T10:00:01+09:00"), "12-15 01:00:01");
+  assert.equal(utcShort(null), "–");
+  assert.equal(utcShort("soon"), "soon");
 });
