@@ -6,6 +6,7 @@
 pub mod auth;
 pub mod halt;
 pub mod history;
+pub mod lab;
 pub mod markouts;
 pub mod arbitrage;
 pub mod platform;
@@ -201,6 +202,7 @@ pub fn router(deps: Arc<ApiDeps>) -> Router {
         .route("/api/history/attribution", get(markouts::history_attribution))
         .route("/api/config", get(rest_handlers::config))
         .route("/api/research/{kind}", get(research::research_result))
+        .merge(lab::routes())
         .route("/ws", get(ws_handler::ws_upgrade))
         .layer(cors)
         .layer(middleware::from_fn_with_state(Arc::clone(&deps), guard))
