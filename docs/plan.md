@@ -1312,7 +1312,7 @@ test "same fixture twice = same digest" and test "truncating the future does not
   uses: skill:test-driven-development, docs/platform/knowledge/stat-arb.md, docs/platform/inventory/code-projects.md 3.1
   check: `cargo test -p bot_core --lib platform::strategies::pairs` (OLS + half-life known-answer; no look-ahead; one leg refused or partly
   filled -> flat within the timeout; funding booked on both legs; no flapping around the exit level)
-- [ ] F3-21 · QUANT · Replay each plugin over the recorded `pf_*` days (holes excluded and listed) with the committed params: fills,
+- [x] F3-21 (2026-12-15) · QUANT · Replay each plugin over the recorded `pf_*` days (holes excluded and listed) with the committed params: fills,
   P&L split, chosen and retail tier, drawdown, markouts, number of parameter sets tried (1 unless stated), grid vs buy-and-hold.
   States plainly that 1 s books limit fill realism. No tuning, no profit gate; hypotheses go to F4.
   owner: quant-research · model: sonnet · tier B · depends: F3-12, F3-18, F3-19, F3-20
