@@ -1396,7 +1396,7 @@ instance. Paper only, no keys: the real order client is LAT-06. Built whatever L
   owns: docs/reviews/F3-review.md, docs/reviews/F3-security.md
   uses: router trading-live (gates), router finance/_family (integrity checklist)
   check: `grep -c "^| G" docs/reviews/F3-review.md` prints 11 and both files list every finding with severity and file:line
-- [ ] F3-26 · BE+FE · Fix all P0 / P1 with a failing test first; P2 fixed or listed as deferred with a reason. Single writer. If a fix
+- [x] F3-26 · BE+FE · Fix all P0 / P1 with a failing test first; P2 fixed or listed as deferred with a reason. Single writer. If a fix
   touches `quoting`, `exec`, `account` or `runtime/core`, rerun L1, L2 and the determinism test.
   owner: backend-dev · model: opus · tier A · depends: F3-25
   owns: files named in the findings, docs/reviews/F3-*.md (status column)
@@ -1609,7 +1609,7 @@ Owner questions (defaults apply until answered; nothing waits):
   owns: research/lab/hypotheses/*
   uses: docs/platform/inventory/archive.md D1 D2 D4 D7 D8, docs/platform/STRATEGIES.md section 3, research/f3_plugins/REPORT.md
   check: `python -m lab list` shows 7 hypotheses, each `created_at` earlier than any `lab_runs` row (empty at that moment)
-- [ ] F4-04 [P g2] · QUANT · Event engine: hypothesis interface (trigger series, entry, stop / target / time exit; success subset of
+- [x] F4-04 [P g2] · QUANT · Event engine: hypothesis interface (trigger series, entry, stop / target / time exit; success subset of
   trigger), action at the first print after t + latency, taker price = worse of book walk and prints (rule 2), passive fill only on
   trade-through with size capped by prints (rule 1), retail and chosen fee tier from `config/fees`, funding from `pf_funding`,
   markouts 5 / 30 / 300 s, per-trade and per-hour returns; writes `lab_runs`.
@@ -1626,7 +1626,7 @@ Owner questions (defaults apply until answered; nothing waits):
   uses: research/f3_plugins/run.sh, crates/bot_core/src/bin/replay.rs (header), docs/WORKER.md (build rules)
   check: `python -m pytest research/lab/tests/test_replay_runner.py` (generated instance differs from the base only in the grid keys;
   F3-21 grid-sol segment A reproduces its digest; a failed replay is stored as a failed run)
-- [ ] F4-10 [P g2] · QUANT · Setup features in Python: level map (swing highs / lows from klines, round numbers, touch count),
+- [x] F4-10 [P g2] · QUANT · Setup features in Python: level map (swing highs / lows from klines, round numbers, touch count),
   consolidation (range width vs NATR over 1-3 h), density score (size / average 5 min volume, age, touches; LAT-02 and F4-14 books),
   absorption (aggressive volume at a price >= k x average with the price held and the passive side refilled), false breakout (stab
   beyond a level on above-average cluster volume, close back inside), tape acceleration. Same definitions as the Rust indicators
