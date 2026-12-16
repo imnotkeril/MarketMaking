@@ -4,7 +4,9 @@ Feature (F4-10): `false_breakout.false_breakouts` over `footprint.footprint_bars
 unbroken levels of `levels.TimedLevels` (15-minute klines, >= 1 touch, a close beyond the level itself breaks it). The signal is
 the bar's close; stop = the bar's extreme +/- 2 bps (risk moved out to 10 bps, > 100 bps no trade); target r3 = 3 risks, or
 the far side of the 12 h range (outermost opposite confirmed swing beyond the entry) when it is >= 3 risks away, else no trade.
-One trade per level. The time exit is capped so the trade ends >= 30 s before the end of its usable segment.
+Bars run on exchange time made non-decreasing in recorded order (as the Rust twin `fbo`); the signal is stated on that
+clock (`Signal.clock = "ts"`: the engine decides at the bar-closing print). Stop, target and size are planned from the
+bar close (F4-13b, as `fbo`). One trade per level. The time exit is capped so the trade ends >= 30 s before the end of its usable segment.
 """
 from __future__ import annotations
 
@@ -26,7 +28,7 @@ TIME_EXIT_S = 14_400.0
 
 class H04(P.PerpHypothesis):
     def signals(self, data, params):
-        p, nh = P.all_prints(data)
+        p, nh = _exchange_prints(data)
         if len(p) == nh or data.kl.empty:
             return []
         bar_ms = int(params["bar_min"]) * 60_000
@@ -48,10 +50,9 @@ class H04(P.PerpHypothesis):
             if seg_end is None:
                 continue
             used.add(key)
-            ia = int(np.searchsorted(p.ts, t + LAT_MS, side="left"))
-            if ia >= len(p) or ia < nh:
-                continue
-            ref = float(p.px[ia])
+            if int(np.searchsorted(p.ts, t, side="left")) >= len(p):
+                continue  # no print closes the bar
+            ref = float(bar.close)
             long = fb.side > 0
             stop0 = fb.extreme * (1 - STOP_BEYOND) if long else fb.extreme * (1 + STOP_BEYOND)
             risk = (ref - stop0) / ref if long else (stop0 - ref) / ref
@@ -69,11 +70,23 @@ class H04(P.PerpHypothesis):
             left_s = (seg_end - t) / 1000 - P.HOLE_MARGIN_S
             if left_s < P.MIN_LEFT_S:
                 continue
-            out.append(Signal(t=pd.Timestamp(t, unit="ms", tz="UTC"), side=fb.side, entry="market", stop_px=stop,
+            out.append(Signal(t=pd.Timestamp(t, unit="ms", tz="UTC"), clock="ts", side=fb.side, entry="market", stop_px=stop,
                               target_px=target, time_exit_s=min(TIME_EXIT_S, left_s),
                               qty=P.size_usd(data.symbol, risk) / ref,
                               tag=f"lvl={fb.level:.8g}|touches={fb.touches}|stab={fb.stab_bps:.1f}"))
         return out
+
+
+def _exchange_prints(md):
+    """History + window prints in recorded (ts_local) order, exchange ms made non-decreasing; window rows from n_hist."""
+    h, w = P.prints_ms(md.hist), P.prints_ms(md.tape.sort_values("ts_local", kind="stable"))
+    frames = [f.sort_values("ts_local", kind="stable") for f in (md.hist, md.tape) if f is not None and not f.empty]
+    if not frames:
+        return h, 0
+    ts = np.concatenate([f["ts"].astype("datetime64[ms, UTC]").astype("int64").to_numpy() for f in frames])
+    ts = np.maximum.accumulate(ts)
+    return P.Prints.of(ts, np.concatenate([h.px, w.px]), np.concatenate([h.qty, w.qty]),
+                       np.concatenate([h.buy, w.buy])), len(h)
 
 
 def _far_side(tl, kl_close, t, long, ref):

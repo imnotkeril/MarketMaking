@@ -162,12 +162,14 @@ def run_replays(jobs, bin_name, *, workers=3):
 
 # -- event side ----------------------------------------------------------------------------------------------------------
 
-def event_trades(conn, symbol, start, trade_from, end, params, setup="h04"):
+def event_trades(conn, symbol, start, trade_from, end, params, setup="h04", clock=None):
     md = ev.load_pf(conn, VENUE, symbol, start, end)
+    gaps = h04_setup.trades_gaps(conn, VENUE, symbol, start, end)  # fbo starts anew at each (Flow::new)
     if setup == "h04":
-        sigs = h04_setup.signals(md, start, end, params, trade_from)
+        sigs = h04_setup.signals(md, start, end, params, trade_from, gaps)
     else:
-        sigs = H04Local().signals(md, {**params, "trade_from": trade_from})
+        sigs = [x for part, _, _ in h04_setup.split(md, start, end, gaps)
+                for x in H04Local().signals(part, {**params, "trade_from": trade_from})]
     cfg = ev.Config(venue=VENUE, symbol=symbol, latency_ms=50.0, fee_tiers=("retail",))
     trades, cnt = ev.simulate(md, sigs, cfg)
     rows = []
@@ -177,12 +179,47 @@ def event_trades(conn, symbol, start, trade_from, end, params, setup="h04"):
         closed = r["exit_reason"] != "end" and not (
             r["exit_reason"] == "time" and pd.Timestamp(r["exit_t"]) >= pd.Timestamp(end) - timedelta(seconds=90))
         net = r["net_usd"] + r["funding_bps"] / 1e4 * notional  # without funding, as the replay fills
-        rows.append({"entry_t": r["entry_t"], "side": int(r["side"]), "entry_px": float(r["entry_px"]),
-                     "qty": float(r["qty"]), "exit_t": r["exit_t"], "exit_px": float(r["exit_px"]),
+        rt = (lambda x: runtime_clock(clock, x)) if clock is not None else (lambda x: x)
+        rows.append({"entry_t": rt(r["entry_t"]), "side": int(r["side"]), "entry_px": float(r["entry_px"]),
+                     "qty": float(r["qty"]), "exit_t": rt(r["exit_t"]), "exit_px": float(r["exit_px"]),
                      "exit_reason": r["exit_reason"], "net_usd": net if closed else math.nan,
                      "net_bps": net / notional * 1e4 if closed else math.nan, "closed": closed,
                      "funding_bps": float(r["funding_bps"])})
     return rows, cnt, len(sigs)
+
+
+# -- clocks --------------------------------------------------------------------------------------------------------------
+
+JUMP_MS = 250  # source_pf.rs: neighbouring offsets further apart are a clock jump
+
+
+def load_clock(conn, start, end):
+    """`pf_clock` (ts, offset_ms = exchange - host) of the venue around [start, end)."""
+    df = db.frame(conn, "SELECT ts, offset_ms FROM pf_clock WHERE venue = %s AND ts >= %s AND ts < %s ORDER BY ts",
+                  (VENUE, pd.Timestamp(start) - timedelta(days=1), pd.Timestamp(end) + timedelta(days=1)))
+    return (pd.to_datetime(df["ts"], utc=True).astype("int64").to_numpy() // 1_000_000,
+            df["offset_ms"].to_numpy(dtype=np.int64))
+
+
+def runtime_clock(clock, t):
+    """The replay's runtime clock of a row received at `t` (`Offsets::runtime_clock`): local + the measured offset,
+    interpolated between two measurements, across a jump the one closer to the exchange time (taken = local here: the
+    recorded ts_local is within ~50 ms of exchange time)."""
+    ts, off = clock
+    t = pd.Timestamp(t)
+    if not len(ts):
+        return t
+    ms = t.value // 1_000_000
+    nxt = int(np.searchsorted(ts, ms, side="right"))
+    if nxt == 0 or nxt == len(ts):
+        add = float(off[min(nxt, len(ts) - 1)])
+    else:
+        (t0, a), (t1, b) = (ts[nxt - 1], off[nxt - 1]), (ts[nxt], off[nxt])
+        if abs(a - b) <= JUMP_MS:
+            add = a + (b - a) * (ms - t0) / max(t1 - t0, 1)
+        else:
+            add = float(a if abs(a) <= abs(b) else b)
+    return t + pd.Timedelta(milliseconds=add)
 
 
 # -- comparison ----------------------------------------------------------------------------------------------------------
@@ -313,6 +350,7 @@ def main(argv=None):
                 jobs.append(((n, sym, k), inst, p_from, p_to, wu, out))
                 keys.append((n, sym, k))
     outs = run_replays(jobs, bin_name, workers=a.workers)
+    clock = load_clock(conn, start, end)  # replay stamps are on the runtime clock, event ones on ts_local
 
     per_set = {}
     for n, params in chosen:
@@ -325,7 +363,7 @@ def main(argv=None):
                 rp = replay_trades(fills, r.time_exit_min * 60_000)
                 p_start = pd.Timestamp(p_from) - timedelta(minutes=wu)
                 et, cnt, nsig = event_trades(conn, sym, p_start, pd.Timestamp(p_from), pd.Timestamp(p_to), params,
-                                             a.setup)
+                                             a.setup, clock)
                 for t in rp:
                     t.update(symbol=sym, piece=k)
                 for t in et:
