@@ -36,7 +36,7 @@ MarketMaking/
 │   └── requirements.txt
 ├── dashboard/                     # Next.js 14 App Router (§11)
 │   ├── app/ components/ stores/ hooks/ types/
-│   └── lib/mockWsServer.ts        # NEW: mock WS data generator (ADR-009)
+│   └── lib/mock/server.ts        # NEW: mock WS data generator (ADR-009)
 ├── migrations/                    # sqlx migrations (§6.3 + MVP additions §6 below)
 ├── config/config.yaml             # runtime config (paper latencies/fees, risk limits)
 ├── docker-compose.yml             # tsdb + redis + prometheus + grafana (dev: DB/Redis only)
@@ -160,7 +160,7 @@ WS upgrade takes the token as `?token=` query param (browser WS can't set header
 **Why:** Matches SPEC §3 exactly; argon2 (not bcrypt) per current Rust crypto guidance.
 
 ### ADR-009 — Frontend buildable against a mock WS generator before backend exists
-**Decision:** `dashboard/lib/mockWsServer.ts` is a client-side generator that emits the exact
+**Decision:** `dashboard/lib/mock/server.ts` is a client-side generator that emits the exact
 `WsMessage` union (§10.1) shapes on the same cadences, fed into the same `useWebSocket` decode
 path via a `NEXT_PUBLIC_WS_MODE=mock|live` env switch. In `mock` mode `useWebSocket` swaps the
 real `WebSocket` for an in-browser emitter producing plausible random-walk market data + periodic
@@ -529,7 +529,7 @@ All of it is `crates/bot_core/src/platform/runtime/`; the binary is `bin/strateg
 
 | Table | Migration | Content | Retention |
 |---|---|---|---|
-| `pf_book`, `pf_bbo`, `pf_trades`, `pf_funding`, `pf_mark`, `pf_oi`, `pf_liquidations`, `pf_gaps`, `pf_clock`, `platform_instruments` | 021 | Recorded public data (hypertables), measured clock offsets, holes, instrument catalog | `pf_book`, `pf_bbo`: 30 days in the migration (a 180 day window for `pf_book` is planned in `research/lab/DATA.md` and not applied by the migration); others none |
+| `pf_book`, `pf_bbo`, `pf_trades`, `pf_funding`, `pf_mark`, `pf_oi`, `pf_liquidations`, `pf_gaps`, `pf_clock`, `platform_instruments` | 021 | Recorded public data (hypertables), measured clock offsets, holes, instrument catalog | `pf_book`, `pf_bbo`: 30 days in the migration; on the live database the `pf_book` window was raised to 180 days on 2026-12-16 (TimescaleDB job 1028, `alter_job`, not part of the migration; details in `research/lab/DATA.md`), `pf_bbo` stays at 30 days; others none |
 | `tm_accounts`, `tm_orders`, `tm_fills`, `tm_positions`, `tm_risk_days`, `tm_events`, `tm_journal`, ... | 022, index in 024 | Paper accounts, orders, fills, positions and risk days. The strategy host uses the account `st:<instance>` (`st-host` for the daily window of all instances) | none yet |
 | `st_instances` | 023 | One row per instance: config, `params_hash`, `lifecycle` (candidate / paper / retired), `desired_state`, `generation`, `killed`, `kill_reason` | |
 | `st_snapshots` | 023 | Latest strategy state per instance (restore) | one row each |
