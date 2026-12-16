@@ -181,14 +181,22 @@ impl Control {
         }
     }
 
-    /// Why the end of an instance task must end the host, if so. Only the owner
-    /// may stop a single one.
+    /// Why the end of the task of instance `id` must end the host, if so. Only
+    /// the owner may stop a single one. A task that failed (a panic outside the
+    /// strategy) kills its instance first: the host stores the kill on its way
+    /// out, and a restart does not trade that instance again.
     #[must_use]
-    pub fn unexpected_end(&self, ended: Result<String, JoinError>) -> Option<String> {
+    pub fn unexpected_end(&self, id: &str, ended: Result<(), JoinError>) -> Option<String> {
         match ended {
-            Ok(id) if self.slot(&id).is_ok_and(Slot::asked) => None,
-            Ok(id) => Some(format!("instance {id} ended by itself")),
-            Err(e) => Some(format!("an instance task failed: {e}")),
+            Ok(()) if self.slot(id).is_ok_and(Slot::asked) => None,
+            Ok(()) => Some(format!("instance {id} ended by itself")),
+            Err(e) => {
+                let reason = format!("its task failed: {e}");
+                if let Err(unknown) = self.desk.task_failed(id, &reason) {
+                    warn!(id, unknown, "a failed task without its instance");
+                }
+                Some(format!("instance {id}: {reason}"))
+            }
         }
     }
 
@@ -480,7 +488,7 @@ mod tests {
 
     use super::super::host::blocked;
     use super::super::host::tests::{is_book, quotes, settle, start, tick, Fake, Rig, TempDir};
-    use super::super::kill::Notifier;
+    use super::super::kill::{AlarmKind, Notifier};
     use super::super::portfolio::HostLimits;
     use super::super::records::Stored;
     use super::super::testkit::{self, limit, t, Scripted};
@@ -668,14 +676,14 @@ mod tests {
     async fn a_stop_ends_one_instance_and_is_remembered() {
         let mut s = scene(false, KillPolicy::Flatten).await;
         assert_eq!((s.show("probe").open_orders, s.show("probe").alive), (1, true));
-        assert_eq!(s.control.unexpected_end(Ok("probe".into())).as_deref(), Some("instance probe ended by itself"));
+        assert_eq!(s.control.unexpected_end("probe", Ok(())).as_deref(), Some("instance probe ended by itself"));
 
         assert_eq!(s.send(stop("probe")).await, says(true, NOW));
         s.go(5).await;
         let shown = s.show("probe");
         assert_eq!((shown.state.as_str(), shown.open_orders, shown.alive), ("stopped", 0, false));
         assert_eq!((shown.desired_state.as_str(), s.records.of("probe").desired), ("stopped", DesiredState::Stopped));
-        assert_eq!(s.control.unexpected_end(Ok("probe".into())), None, "the host goes on");
+        assert_eq!(s.control.unexpected_end("probe", Ok(())), None, "the host goes on");
 
         assert_eq!(s.send(stop("probe")).await, says(false, NOW), "repeated");
         assert_eq!(s.send(stop("other")).await, says(true, NOW), "a blocked one must not start either");
@@ -837,10 +845,34 @@ mod tests {
         assert_eq!(rx.recv().await, Some(InputKind::Stop));
         let shown = control.state().instances.remove(0);
         assert_eq!((shown.alive, shown.started_at), (true, Some(t(5))));
-        assert_eq!(control.unexpected_end(Ok("probe".into())), None);
+        assert_eq!(control.unexpected_end("probe", Ok(())), None);
         drop((rx, status_tx));
         assert!(!control.state().instances[0].alive);
         assert_eq!(send(go("probe")).await, says(true, AFTER_RESTART));
+    }
+
+    /// R-08 (F3-25): a panic outside the strategy (account, paper engine) ends
+    /// the task; its instance is killed in the desk, which the host stores on
+    /// its way out, so a restart does not trade it again.
+    #[tokio::test]
+    async fn a_failed_task_kills_its_instance_before_the_host_ends() {
+        let desk = Desk::new(["probe".to_owned()].into(), Halts::default(), Notifier::default(), wall);
+        let portfolio = Portfolio::new(HostLimits { max_gross_usd: dec!(1), daily_loss_pct: dec!(1) });
+        let cfg = named("probe", KillPolicy::Flatten);
+        let (_status_tx, status) = watch::channel(Arc::new(blocked(&cfg, "maintenance".into(), wall())));
+        let control = Control::new(vec![Part { cfg, status, control: None }], desk.clone(), portfolio, Arc::new(FakeRecords::default()), wall);
+        let failed = tokio::spawn(async { panic!("order exists") }).await.unwrap_err();
+
+        let end = control.unexpected_end("probe", Err(failed)).expect("the host ends");
+        assert!(end.contains("probe") && end.contains("order exists"), "{end}");
+        assert!(desk.is_killed("probe"));
+        assert!(desk.reason("probe").is_some_and(|r| r.contains("order exists")), "{:?}", desk.reason("probe"));
+        let alarms = desk.raised();
+        assert_eq!(alarms.iter().map(|a| (a.kind, a.instance.as_deref())).collect::<Vec<_>>(), [(AlarmKind::Panic, Some("probe"))]);
+
+        let unknown = tokio::spawn(async { panic!("lost") }).await.unwrap_err();
+        assert!(control.unexpected_end("", Err(unknown)).is_some(), "still ends the host");
+        assert_eq!(desk.raised().len(), 1, "nothing killed without an instance");
     }
 
     #[tokio::test(start_paused = true)]

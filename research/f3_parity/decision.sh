@@ -5,6 +5,7 @@
 #   decision.sh run [P] [ARGS]    the runs without the build; ARGS go to mm_parity, e.g. --old-clock ms
 #   decision.sh one LABEL PAIR [ARGS]   one run, e.g. the negative control: one d23a eth --param 'requote_threshold_bps="1.5"'
 #   decision.sh table             the table of the last run again
+# Env: BT_TARGET_VOL (target volume), BT_BIN (binary name), BT_IMAGE (build and run image, default rust:1-bookworm).
 # A run passes with >= 99.9 % identical commands and no unexplained mismatch (exit code of mm_parity, see its module docs).
 # Outputs: research/s3_backtest/out/decision/<pair>_<label>/ (git-ignored). P = parallel runs, default 2: a run holds all
 # rows of its window in memory. Reads the database only.
@@ -14,13 +15,14 @@ root="$(git rev-parse --show-toplevel)"
 repo="${MM_REPO:-$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")}"
 vol="${BT_TARGET_VOL:-mm-t}"
 bin="${BT_BIN:-mm_parity_f316}"
+img="${BT_IMAGE:-rust:1-bookworm}" # f332-rust:1.96 has the toolchain of rust-toolchain.toml
 windows=../s3_backtest/windows.txt
 rel=research/s3_backtest/out/decision
 out="$root/$rel"
 
 build() {
   MSYS_NO_PATHCONV=1 docker run --rm --memory 6g -v "$root:/src" -v mm-cargo-reg:/usr/local/cargo/registry -v "$vol:/src/target" \
-    -w /src -e SQLX_OFFLINE=true -e CARGO_INCREMENTAL=0 -e BIN="$bin" rust:1-bookworm \
+    -w /src -e SQLX_OFFLINE=true -e CARGO_INCREMENTAL=0 -e BIN="$bin" "$img" \
     bash -c 'cargo build --release --quiet -j 3 -p bot_core --bin mm_parity && cp target/release/mm_parity "target/release/$BIN"'
 }
 
@@ -33,7 +35,7 @@ run_one() { # "<pair> <label> <from> <to>" <dir> [args]: exit code of mm_parity,
   rm -rf "${root:?}/$dir"
   mkdir -p "$root/$dir"
   MSYS_NO_PATHCONV=1 docker run --rm --memory 6g --network marketmaking_default -v "$root:/src" -v "$vol:/src/target" \
-    -v "$repo/.env:/run/mm.env:ro" -w /src -e SYM="$symbol" -e BIN="$bin" rust:1-bookworm bash -c '
+    -v "$repo/.env:/run/mm.env:ro" -w /src -e SYM="$symbol" -e BIN="$bin" "$img" bash -c '
       set -a; . /run/mm.env; set +a
       unset RUST_LOG
       export MM_SYMBOL="$SYM"
@@ -58,7 +60,7 @@ run_all() { # <P> [args]; failed runs show in the table
   shift
   rm -rf "$out"
   export -f run_one
-  export root repo vol bin rel
+  export root repo vol bin rel img
   jobs_of | xargs -P "$p" -d '\n' -n1 bash -c '
     job="${*: -1}"
     read -r pair label _ <<<"$job"

@@ -18,7 +18,7 @@
 //! close it. What an instance without a task left open is shown, counts in the
 //! limit of the host and is told once per start.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,9 +49,9 @@ use futures_util::future::join_all;
 use rust_decimal::Decimal;
 use shared_core::fees::FeeSchedule;
 use shared_core::market::{Instrument, InstrumentId, InstrumentStatus, MarketData, MdEvent, Stream, Subscription, VenueId};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{Connection, PgConnection, PgPool};
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinSet;
+use tokio::task::{self, JoinError, JoinSet};
 use tracing::{error, info, warn};
 
 /// Postgres advisory lock of the one running host ("mm-strat" in ASCII).
@@ -71,6 +71,8 @@ const WARMUP_CHUNK: chrono::Duration = chrono::Duration::minutes(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(8);
 /// For the last kill states and alarms after that.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+/// How often the connection that holds the host lock is checked.
+const LOCK_EVERY: Duration = Duration::from_secs(10);
 
 #[tokio::main]
 async fn main() {
@@ -128,6 +130,38 @@ async fn open_db(url: &str) -> Result<(PgPool, PgConnection), String> {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     Err("another strategy_host is running on this database".into())
+}
+
+/// The connection that holds the host lock.
+#[async_trait::async_trait]
+trait Alive: Send {
+    async fn alive(&mut self) -> Result<(), String>;
+}
+
+#[async_trait::async_trait]
+impl Alive for PgConnection {
+    async fn alive(&mut self) -> Result<(), String> {
+        self.ping().await.map_err(|e| db(&e))
+    }
+}
+
+/// Ends when the connection that holds the host lock is gone: the lock went
+/// with it (a restart of the database), and a second host could take it now.
+async fn hold_lock(mut lock: impl Alive, every: Duration) {
+    loop {
+        tokio::time::sleep(every).await;
+        match tokio::time::timeout(every, lock.alive()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                error!(error = %e, "the host lock is lost");
+                return;
+            }
+            Err(_) => {
+                error!("the connection with the host lock does not answer");
+                return;
+            }
+        }
+    }
 }
 
 /// Connectors of the configured venues.
@@ -548,7 +582,7 @@ async fn run() -> Result<(), String> {
 
     let fees = fees::load_dir(Path::new(&cfg.fees_dir)).map_err(|e| e.to_string())?;
     let db_url = env("DATABASE_URL")?;
-    let (pool, _lock) = open_db(&db_url).await?;
+    let (pool, lock) = open_db(&db_url).await?;
     let sources = build_sources(&planned)?;
     let mut venues = Venues::default();
     venues.load(&sources).await;
@@ -580,6 +614,7 @@ async fn run() -> Result<(), String> {
     fleet.add(batch, &host);
     let (batches, more) = mpsc::channel(1);
     let mut guards = JoinSet::new();
+    guards.spawn(hold_lock(lock, LOCK_EVERY));
     guards.spawn(run_switch(host.desk.clone(), host.cfg.risk.kill_file.clone()));
     guards.spawn(run_health(host.health.clone()));
     guards.spawn(run_ledger(host.desk.clone(), Box::new(PgLedger(host.pool.clone()))));
@@ -667,8 +702,10 @@ async fn forward(mut from: watch::Receiver<Arc<StInstanceDto>>, to: watch::Sende
 /// Everything that runs.
 #[derive(Default)]
 struct Fleet {
-    /// Each ends with its instance id.
-    tasks: JoinSet<String>,
+    /// One per instance, named in `names`.
+    tasks: JoinSet<()>,
+    /// Instance id of each task, also of one that panicked.
+    names: HashMap<task::Id, String>,
     controls: Vec<mpsc::Sender<InputKind>>,
     feeds: JoinSet<VenueId>,
 }
@@ -676,13 +713,24 @@ struct Fleet {
 impl Fleet {
     fn add(&mut self, batch: Batch, host: &Host) {
         for (id, runner) in batch.runners {
-            self.tasks.spawn(async move {
-                runner.run().await;
-                id
-            });
+            self.spawn(id, runner.run());
         }
         self.controls.extend(batch.controls);
         self.feeds.spawn(run_feed(batch.feeds, batch.routes, host.clock, host.health.clone()));
+    }
+
+    fn spawn(&mut self, id: String, task: impl std::future::Future<Output = ()> + Send + 'static) {
+        let handle = self.tasks.spawn(task);
+        self.names.insert(handle.id(), id);
+    }
+
+    /// The instance of a task that ended, and the failure if it panicked.
+    fn ended(&mut self, ended: Result<(task::Id, ()), JoinError>) -> (String, Result<(), JoinError>) {
+        let (task, ended) = match ended {
+            Ok((task, ())) => (task, Ok(())),
+            Err(e) => (e.id(), Err(e)),
+        };
+        (self.names.remove(&task).unwrap_or_default(), ended)
     }
 }
 
@@ -708,9 +756,12 @@ async fn supervise(
             r = &mut api => break Err(format!("api ended: {r:?}")),
             // No trading without a kill switch or a look at the venues.
             Some(r) = guards.join_next() => break Err(format!("a guard task ended: {r:?}")),
-            Some(r) = fleet.tasks.join_next() => if let Some(e) = control.unexpected_end(r) {
-                break Err(e);
-            },
+            Some(r) = fleet.tasks.join_next_with_id() => {
+                let (id, ended) = fleet.ended(r);
+                if let Some(e) = control.unexpected_end(&id, ended) {
+                    break Err(e);
+                }
+            }
             Some(batch) = more.recv() => fleet.add(batch, host),
         }
     };
@@ -830,6 +881,56 @@ mod tests {
         assert_eq!(venues.missing(&b), None);
     }
 
+    /// R-08 (F3-25): a task that panics outside its strategy is still known by
+    /// its instance, so the host can kill that one before it ends.
+    #[tokio::test]
+    async fn should_name_the_instance_of_a_failed_task() {
+        let mut fleet = Fleet::default();
+        fleet.spawn("calm".into(), async {});
+        fleet.spawn("broken".into(), async { panic!("order exists") });
+        let mut ends = BTreeMap::new();
+        while let Some(ended) = fleet.tasks.join_next_with_id().await {
+            let (id, ended) = fleet.ended(ended);
+            ends.insert(id, ended.map_err(|e| e.is_panic()));
+        }
+        assert_eq!(ends, BTreeMap::from([("broken".to_owned(), Err(true)), ("calm".to_owned(), Ok(()))]));
+        assert!(fleet.names.is_empty());
+    }
+
+    /// A lock connection that answers `answers` times, then fails or hangs.
+    struct Lock {
+        answers: u32,
+        hangs: bool,
+    }
+
+    #[async_trait]
+    impl Alive for Lock {
+        async fn alive(&mut self) -> Result<(), String> {
+            if self.answers > 0 {
+                self.answers -= 1;
+                return Ok(());
+            }
+            if self.hangs {
+                std::future::pending::<()>().await;
+            }
+            Err("connection closed".into())
+        }
+    }
+
+    /// R-09 (F3-25): the host lock is watched; a lost or silent connection ends
+    /// the guard and with it the host.
+    #[tokio::test(start_paused = true)]
+    async fn should_end_when_the_connection_with_the_host_lock_is_gone() {
+        for hangs in [false, true] {
+            let every = Duration::from_secs(10);
+            let guard = tokio::spawn(hold_lock(Lock { answers: 3, hangs }, every));
+            tokio::time::sleep(Duration::from_secs(35)).await;
+            assert!(!guard.is_finished(), "kept while it answers (hangs: {hangs})");
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            assert!(guard.is_finished(), "ended (hangs: {hangs})");
+        }
+    }
+
     /// Waits until the API would show `state`.
     async fn wait(status: &mut watch::Receiver<Arc<StInstanceDto>>, what: &str, ok: impl Fn(&StInstanceDto) -> bool) {
         let seen = tokio::time::timeout(Duration::from_secs(20), status.wait_for(|s| ok(s))).await.is_ok();
@@ -906,8 +1007,10 @@ mod tests {
         // The owner stops one: the host goes on, and does not start it again.
         let stop = |p: &Planned| StCommand::Stop { id: p.cfg.id.clone() };
         assert!(control.command(stop(&running)).await.unwrap().changed);
-        let ended = tokio::time::timeout(Duration::from_secs(20), fleet.tasks.join_next()).await.expect("ends").unwrap();
-        assert_eq!(control.unexpected_end(ended), None);
+        let ended = tokio::time::timeout(Duration::from_secs(20), fleet.tasks.join_next_with_id()).await.expect("ends").unwrap();
+        let (id, ended) = fleet.ended(ended);
+        assert_eq!(id, running.cfg.id);
+        assert_eq!(control.unexpected_end(&id, ended), None);
         assert_eq!(alive(), [false, true]);
         let again = host.plan(&Venues::default(), &running).await.unwrap();
         assert!(matches!(&again, Plan::Not(Outcome::Blocked(reason)) if reason == "stopped by the owner"));

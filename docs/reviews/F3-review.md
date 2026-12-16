@@ -22,6 +22,20 @@ So every "live" gate is judged as "not applicable in paper" plus what the paper 
 
 Severity: P0 money / safety bug, P1 bug, P2 risk or missing evidence, P3 minor / before-live note.
 
+### Status (F3-26, 2026-12-16)
+
+| Finding | Severity | Status | Evidence / reason |
+|---|---|---|---|
+| R-01 | P2 | fixed (evidence) | `decision.sh` rerun on the 8 golden windows x 2 pairs with `venue_room: false` (F3-26, 6958560): 61 of 3,223,040 commands differ, 99.9981 % identical, 0 unexplained, L2 PASSED, the same as F3-16; table in `research/f3_parity/REPORT.md` "F3-26". `decision.sh` takes `BT_IMAGE` now (default unchanged). |
+| R-02 | P3 | fixed | `runtime/strategy.rs` tests: the purity guard also scans `signals`, `regime`, `quoting`, `platform/indicators` (no test items, no comment lines); 15 reviewed places with their reason, any new clock, hash map, id, I/O or `on_trade` call there fails; plug-ins may not call `signals.on_trade(` nor hold a `HashSet`; every `classify(` in a plug-in overwrites the stamp on the next line. No product code changed. |
+| R-03 | P3 | deferred (before live) | The paper clamps hold (`exec/paper.rs:444-451`, `:529-531`, `:677-692`). Counting resting reduce-only size in the gate changes what `cvd_div` may rest: a decision for the live connector (G1, gates G0-G11), not a paper fix. |
+| R-04 | P3 | accepted | Known limit, documented (`source_pf.rs:4-5`); ms scale; capture replay is not affected. |
+| R-05 | P3 | deferred | The fix changes the staleness rule of every runner (`host.rs:1101`, `:1136`) on the hot path and needs a measured start (receive time against the wall clock; trap: the Docker VM clock drifts). Its own task, with L1 / L2 and a live start log. |
+| R-06 | P3 | deferred | `NoBook` for every run makes a kill's flatten wait for a fresh book: G2 "flatten now" against paper P&L accuracy is the owner's call, not a fix. |
+| R-07 | P3 | deferred (before live) | G3 (persist before send) against G2 (flatten now) for a live kill; consistent in paper. |
+| R-08 | P3 | fixed | `bin/strategy_host.rs` `Fleet` names every task (`join_next_with_id`), `Control::unexpected_end` kills the instance of a failed task in the desk (`Desk::task_failed`, alarm `panic`), the final `desk.flush` stores it, a restart keeps it off. Tests `control.rs` `a_failed_task_kills_its_instance_before_the_host_ends`, `strategy_host.rs` `should_name_the_instance_of_a_failed_task`. |
+| R-09 | P3 | fixed | `bin/strategy_host.rs` `hold_lock`: a guard pings the connection with the host lock every 10 s and ends the host when it fails or does not answer in 10 s (Docker restarts it, the lock is taken again). Test `should_end_when_the_connection_with_the_host_lock_is_gone`. |
+
 R-01 | P2 (evidence) | research/f3_parity/REPORT.md:215 | L2 parity on the golden windows was not run again after F3-34. F3-34
 added the `venue_room` cut to `mm` and a switch that turns it off only in `mm_parity`; the report says "Not run again: `mm_parity` on the
 golden windows (`decision.sh`)". The L2 claim (>= 99.9 % identical commands) since F3-34 rests on the 9 unit tests of `mm_parity`
@@ -143,7 +157,7 @@ affected.
 | # | Result in paper | Evidence (file:line) |
 |---|---|---|
 | G1 | pass (pre-trade gate in code) | account/risk.rs:256-343 (rate, window, lock, instrument whitelist, collar + band, max order, max position worst case, leverage, open orders per venue and total); runtime/core.rs:246-258 (limits from config); runtime/portfolio.rs:1-7 (host gross + daily loss); halt cancels opening orders account/mod.rs:250-255, 461-500. Note R-03. |
-| G2 | pass (a, b); c not applicable in paper | automatic: drawdown / daily loss account/mod.rs:468-500, stale cancel runtime/core.rs:726-733, panic -> kill runtime/kill.rs:672-677; manual: API kill without PIN, clear only with PIN dashboard_api/src/strategies.rs:414-421; persists across restart runtime/restore.rs:151-154, host.rs:673-675. Venue-side cancel-on-disconnect: no venue orders in paper. Pass 2: a runner (not strategy) panic stops the host without a kill (R-08); a kill's flatten waits for the database (R-07). |
+| G2 | pass (a, b); c not applicable in paper | automatic: drawdown / daily loss account/mod.rs:468-500, stale cancel runtime/core.rs:726-733, panic -> kill runtime/kill.rs:672-677; manual: API kill without PIN, clear only with PIN dashboard_api/src/strategies.rs:414-421; persists across restart runtime/restore.rs:151-154, host.rs:673-675. Venue-side cancel-on-disconnect: no venue orders in paper. Pass 2: a runner (not strategy) panic stops the host without a kill (R-08); a kill's flatten waits for the database (R-07). F3-26: R-08 fixed, the failed instance is killed and stored before the host ends. |
 | G3 | pass | generation bumped and stored before the core: runtime/restore.rs:477, store.rs:286-293; intents stored before execution runtime/core.rs:506-507, 514-515; journal write-ahead runtime/journal.rs (F3-30). |
 | G4 | not applicable in paper | no venue submit exists: the only `impl Execution` is exec/paper.rs:794. Before live: unknown outcomes need `PENDING_UNKNOWN` handling (F3-30 note, known limit 1). |
 | G5 | pass for the paper account; venue reconciliation not applicable | runtime/restore.rs:463-468 (reconcile + plan, refuse and kill on mismatch), restore.rs:453-458 (journal recover); the strict check found the real bug of F3-33. |
@@ -152,7 +166,7 @@ affected.
 | G8 | pass for staleness and ordering | monotonic host clock runtime/host.rs:309-320; never-backwards core clock runtime/core.rs:395; venue offset from pf_clock runtime/source_pf.rs:296. Signed requests / recvWindow not applicable (no keys). |
 | G9 | pass | no exchange keys anywhere in the host; JWT_SECRET and CONTROL_PIN from the environment and checked at start bin/strategy_host.rs:541-544. See F3-security.md. |
 | G10 | pass for the decision log; alert routes not re-tested here | every input, intent, refusal, action and exec is recorded runtime/core.rs:393, 507, 525, 598, 607; kill alerts via the desk runtime/kill.rs:672-685; digest of the decision log runtime/core.rs:360. |
-| G11 | partial: L1, L2 (unit), L3 pass; L4 open | research/f3_parity/REPORT.md:167 (L3 passed, tolerances unchanged REPORT.md:165); L2 golden rerun missing R-01; L4 live needs F3-V03 (owner's PIN). |
+| G11 | partial: L1, L2 (unit + golden, F3-26), L3 pass; L4 open | research/f3_parity/REPORT.md:167 (L3 passed, tolerances unchanged REPORT.md:165); L2 golden rerun done in F3-26 (99.9981 %, PASSED, R-01); L4 live needs F3-V03 (owner's PIN). |
 
 ## What F3-V03 would cover
 

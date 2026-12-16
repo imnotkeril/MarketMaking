@@ -11,6 +11,15 @@ no container touched. Every finding was read in the code at the line given.
 
 Severity: P0 exploitable now, P1 serious, P2 risk, P3 hardening / note.
 
+### Status (F3-26, 2026-12-16)
+
+| Finding | Severity | Status | Evidence / reason |
+|---|---|---|---|
+| S-01 | P3 | deferred | A shared throttle (DB row or Redis key) or a longer PIN is the owner's choice; both hosts stay on 127.0.0.1 behind the Host / Origin guard. |
+| S-02 | P3 | accepted (by design) | Kills without the PIN, everything that resumes trading with it. |
+| S-03 | P3 | deferred | A role per service and a non-root `USER` need a migration and new images of every service: an ops task with a rollout (F3-26 has none). |
+| S-04 | P2 | fixed in the source | `Cargo.lock` serde_json 1.0.154 -> 1.0.157, floor `1.0.157` in `Cargo.toml`; yanked serde / serde_core / serde_derive 1.0.229 -> 1.0.230 and pin-project-lite 0.2.18 -> 0.2.19 (the warnings of pass 2 are "yanked"). `cargo audit` 0.23.0: 5 vulnerabilities -> 2. The 2 left (libsqlite3-sys RUSTSEC-2026-0459, rsa RUSTSEC-2023-0071) are not built: `cargo tree -i` prints nothing for them, `sqlx-sqlite` or `sqlx-mysql`; they sit in the lock file only through sqlx's optional features, so trimming features cannot drop them. chrono unmaintained (RUSTSEC-2026-0543): no fix upstream. The running `strategy-host` and `dashboard` images keep 1.0.154 until their next rebuild (no rollout here). |
+
 S-01 | P3 (hardening) | crates/dashboard_api/src/auth.rs:102-135 + crates/bot_core/src/bin/strategy_host.rs:542 | The wrong-PIN throttle
 (5 per rolling minute) is a `static` of one process. `strategy_host` (:8087) and the main API (:8080) are separate processes that read
 the same `CONTROL_PIN`, so a holder of a login token gets 5 wrong tries a minute on each, at least 10 a minute together, and every
