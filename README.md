@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/img/social-preview.png" alt="MarketMaking: order-flow terminal, live market making and microstructure analytics" width="900"></p>
+<p align="center"><img src="docs/img/hero-banner.png" alt="MarketMaking: order-flow terminal, live market making and microstructure analytics" width="900"></p>
 
 <h1 align="center">MarketMaking</h1>
 <p align="center"><b>Real-time market-data terminal and paper execution engine</b><br>
