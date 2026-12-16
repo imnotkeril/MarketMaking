@@ -182,6 +182,6 @@ class H04Local(EventHypothesis):
     def signals(self, data: MarketData, params: dict) -> list[Signal]:
         r = Rules.of(params)
         start = pd.Timestamp(params["trade_from"]) if params.get("trade_from") is not None else None
-        return [Signal(t=x["t"], side=x["side"], entry="market", stop_px=x["stop"], target_px=x["target"],
+        return [Signal(t=x["t"], clock="ts", side=x["side"], entry="market", stop_px=x["stop"], target_px=x["target"],
                        time_exit_s=r.time_exit_min * 60.0, qty=x["qty"], tag=f"level={x['level']}")
                 for x in self.plans(data, params) if start is None or x["t"] >= start]
