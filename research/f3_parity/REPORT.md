@@ -232,3 +232,52 @@ the cut it refuses what is above a cap, as before F3-34.
 | eth d07b | 232,357 | 100.0000 | 0 | 0 | 15 | btc d07b | 204,010 | 99.9770 | 8 | 39 | 2 |
 
 Control 100 % in every run; unexplained, foreign, refused and old / plug-in mismatches 0 in every run.
+
+## L4 live (F3-V03, 2026-12-16): WAITING for windows, and the two windows that exist are OUTSIDE
+
+`bash research/f3_parity/live.sh --gate` (read only: one SELECT per pair, `default_transaction_read_only=on`; no container touched). Exit 3 =
+waiting. Tolerances from the plan, fixed before the run: orders/h +-10 %, fills/h +-20 %, edge +-0.5 bps.
+
+**Method.** The span is cut into 5-minute buckets. A bucket is *active* when both sides created >= 50 orders in it (old: `order_events`
+CREATED, new: `tm_orders`). Anything else is *halted* (killed, locked, stopped, not started) and is excluded and printed with its hours. A
+bucket holding a restart or state event of `mm-*` (or the `bot` restart 2026-12-16 02:03:29Z) is bridged and left out of the counts. A
+window = a run of non-halted buckets with >= 1 h of active buckets, cut into equal parts when it is longer than 6 h. Edge is measured the
+same way on both sides (the new side stores no quote mid): notional-weighted `side * (mean mid of binance/coinbase/kraken at fill time, from
+`md_book`, <= 10 s old) - price`. So it is not the L3 edge (decision-time mid); only the old-minus-new difference is gated. 5 s markout
+is shown, not gated (`fill_markouts.markout_usd` vs `st_markouts.markout_bps`).
+
+**Windows that exist** (both sides trading, 2026-12-14 .. 2026-12-15; the last 02:44Z today has none):
+
+| pair | win | UTC | h | orders/h old / new | d % | fills/h old / new | d % | usd/h old / new | edge old / new, bps | d bps | verdict |
+|---|--:|---|--:|--:|--:|--:|--:|--:|--:|--:|---|
+| mm-eth vs bot | 1 | 12-14 09:30 .. 14:30 | 4.92 | 18,895 / 23,966 | +26.8 | 109 / 265 | +143 | 22,001 / 11,869 | +0.35 / -0.20 | -0.55 | OUTSIDE |
+| mm-eth vs bot | 2 | 12-15 00:40 .. 07:00 | 5.58 | 19,134 / 20,331 | +6.3 | 142 / 1,363 | +861 | 23,369 / 36,880 | +0.38 / +1.10 | +0.72 | OUTSIDE |
+| mm-btc vs bot-btc | 1 | 12-14 09:30 .. 13:45 | 4.25 | 18,337 / 21,725 | +18.5 | 66 / 127 | +91 | 20,989 / 5,252 | +0.38 / +0.57 | +0.18 | OUTSIDE |
+| mm-btc vs bot-btc | 2 | 12-15 00:30 .. 04:55 | 4.08 | 18,709 / 21,991 | +17.5 | 86 / 1,527 | +1,671 | 24,206 / 33,741 | +0.81 / +1.59 | +0.78 | OUTSIDE |
+
+Each pair has 2 of the 3 windows required, so **no PASS and no FAIL is claimed: waiting for windows.** Halted time excluded (printed by the
+script): ETH 29.67 h (old side inactive 12-14 14:30 .. 12-15 00:30, new side from 12-15 07:05), BTC 32.33 h (old inactive 12-14 13:50 ..
+12-15 00:30, new side from 12-15 05:00). Restart buckets bridged: ETH 1.17 h, BTC 0.67 h. The `-fast` instances are not compared.
+
+**Why the 3rd window does not exist, and who unblocks it (nothing here was cleared, restarted or sent):**
+- `bot` (ETH): starts HALTED, persisted kill since 12-15 11:23Z (`daily_loss_pct: loss 300.01 > limit 300.00`, log of the 02:03Z restart).
+  Only the owner's PIN clears it. `bot-btc`: persisted kill since 12-15 08:33Z, same.
+- `mm-btc`: stored kill (`not restored: order mm-btc-5-60749 is filled 0.00749000, its fills say 0.00772000`), owner PIN. So BTC is
+  **blocked: owner PIN** on both sides.
+- `mm-eth`: not killed, but "not started" since the host restart 12-15 14:04Z (locked until 12-16 00:00Z at that moment); the host has not
+  been restarted since, so it is idle even though the lock is over. It needs a strategy-host restart (not done here).
+- After both sides run again, the 3rd window exists 1 h after the restart at the earliest (the script prints the count each run).
+
+**Deviations in the two windows each (the numbers are real, not a gate verdict):**
+1. **Fill count, new >> old, by 2x to 17x.** The new side books many small partial fills (ETH 12-15 01:00..07:00: about $20-37 average
+   per fill against $110-235 on the old side) while the notional is of the same size (ETH win 2: 36.9k vs 23.4k per hour) or lower (win 1: 11.9k
+   vs 22.0k; BTC win 1: 5.3k vs 21.0k). Fills are therefore not like for like (fill model of `PaperExecution` against the old paper fill);
+   the L4 fills tolerance is probably the wrong yardstick unless per-order or notional is compared. Not decided here: for the owner/orchestrator.
+2. **Orders/h** is +6 % .. +27 % on the new side: two windows inside the +-10 % (ETH win 2 only), three outside.
+3. **Edge** differs by -0.55 .. +0.78 bps; the new side is higher on 12-15 (+0.7 bps) in both pairs, in line with its many small fills.
+4. **Same settings are not proven.** The image and settings the host ran on 12-14 are not in the database, so it is not known whether
+   the F3-34 venue cap was already active in these windows. Read this as an indication, not as the L4 result.
+
+**Limits.** No gate was tuned after seeing the numbers (thresholds 50 orders / 5 min, 1 h minimum, 6 h maximum were set in the script
+before the first run). Active-by-orders is data-derived, so a stale-book pause of the whole 5 min would also read as halted. The windows of one
+run share market conditions; the 3 windows needed are not independent samples.
