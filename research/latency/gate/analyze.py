@@ -146,6 +146,10 @@ def per_block(df: pd.DataFrame) -> pd.DataFrame:
                 "edge": wmean(g, "edge"),
                 "mo5": wmean(g, "mo5"),
                 "net": wmean(g.assign(net=g["mo5"] - g["fee"]), "net"),
+                # notional share of fills whose order was decided at the own-side touch (dist <= 0.5 tick)
+                "touch": wmean(g.assign(touch=(g["dist"] <= 0.5).astype(float)), "touch"),
+                # net USD of the block's fills (5 s markout - fee), not bps
+                "usd": float(np.sum(g["notional"] * (g["mo5"] - g["fee"])) / 1e4),
             }
         )
     return pd.DataFrame(rows)
@@ -192,10 +196,10 @@ def main() -> None:
         for lat in LATS:
             g = pb[pb["lat"] == lat]
             out["levels"][lat] = {
-                k: {"mean": float(g[k].mean()), "sd": float(g[k].std(ddof=1))} for k in ("fills", "notional", "edge", "mo5", "net")
+                k: {"mean": float(g[k].mean()), "sd": float(g[k].std(ddof=1))} for k in ("fills", "notional", "edge", "mo5", "net", "touch", "usd")
             }
         for lat in LATS[1:]:
-            out["deltas"][lat] = {k: delta_stats(pb, k, 250, lat) for k in ("net", "mo5", "edge", "fills")}
+            out["deltas"][lat] = {k: delta_stats(pb, k, 250, lat) for k in ("net", "mo5", "edge", "fills", "usd")}
         # fee tiers: the quoting does not read fees, so a tier only shifts every fill by its maker rate
         for tier, bps in MAKER_BPS.items():
             out["fee_tiers"][tier] = {

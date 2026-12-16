@@ -1,4 +1,4 @@
-"""LAT-05: out/<tag>/results.json -> tables of REPORT.md (printed; REPORT.md quotes them)."""
+"""LAT-05 / LAT-05b: out/<tag>/results.json -> tables of REPORT.md (printed; REPORT.md quotes them)."""
 
 from __future__ import annotations
 
@@ -39,13 +39,24 @@ def main() -> None:
             x = v["levels"][L]
             print(f"| {p.upper()} | {L} | {x['fills']['mean']:.0f} (sd {x['fills']['sd']:.0f}) | {f(x['net']['mean'])} (sd {x['net']['sd']:.2f}) "
                   f"| {f(x['mo5']['mean'])} (sd {x['mo5']['sd']:.2f}) | {f(x['edge']['mean'])} (sd {x['edge']['sd']:.2f}) |")
+    if "touch" in next(iter(P.values()))["levels"]["250"]:
+        print("\n### At the touch and USD (mean over blocks; sd over blocks)\n")
+        print("| pair | latency ms | notional / block USD | share of fill notional quoted at the touch | net USD / block |")
+        print("|---|---:|---:|---:|---:|")
+        for p, v in P.items():
+            for L in LATS:
+                x = v["levels"][L]
+                print(f"| {p.upper()} | {L} | {x['notional']['mean']:,.0f} | {100 * x['touch']['mean']:.1f} % (sd {100 * x['touch']['sd']:.1f}) "
+                      f"| {x['usd']['mean']:+,.1f} (sd {x['usd']['sd']:,.1f}) |")
     print("\n### Gain from 250 ms, paired per block: mean (replicate sd over blocks, n blocks)\n")
-    print("| pair | to ms | net bps / fill | 5 s markout bps | edge bps | fills / block |")
-    print("|---|---:|---:|---:|---:|---:|")
+    usd = "usd" in next(iter(P.values()))["deltas"]["10"]
+    print("| pair | to ms | net bps / fill | 5 s markout bps | edge bps | fills / block |" + (" net USD / block |" if usd else ""))
+    print("|---|---:|---:|---:|---:|---:|" + ("---:|" if usd else ""))
     for p, v in P.items():
         for L in LATS[1:]:
             x = v["deltas"][L]
-            print(f"| {p.upper()} | {L} | {d(x['net'])} | {d(x['mo5'])} | {d(x['edge'])} | {d(x['fills'])} |")
+            print(f"| {p.upper()} | {L} | {d(x['net'])} | {d(x['mo5'])} | {d(x['edge'])} | {d(x['fills'])} |"
+                  + (f" {d(x['usd'])} |" if "usd" in x else ""))
     print("\n### Fee tier (shift only: the quoting does not read fees) - net bps / fill\n")
     print("| pair | tier | " + " | ".join(f"{L} ms" for L in LATS) + " |")
     print("|---|---|" + "---:|" * len(LATS))
