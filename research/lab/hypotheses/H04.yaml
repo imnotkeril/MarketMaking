@@ -1,0 +1,95 @@
+# H04 v1 (F4-09). Frozen by its first run; a change is version 2. F4-13 ports these rules to the Rust plugin `fbo`
+# for engine parity, so every rule here must stay mechanical. Format: README.md in this folder.
+id: H04
+version: 1
+family: OF-4-false-break
+kind: event
+statement: |
+  False breakout: fade a high-volume stab that closes back
+  On the 10 recorded Binance USD-M perps, when a 5- or 15-minute bar stabs at least 5 bps beyond an unbroken 15-minute
+  swing level on 1.5-2 x the average bar volume, with the bar's busiest 2 bps cell beyond the level, and closes back
+  inside, a market order against the stab with the stop 2 bps beyond the bar's extreme and a maker target at 3 risks
+  (or at the far side of the range when that is >= 3 risks away) earns more than the retail fees per trade, out of
+  sample. Null: mean net bps per trade <= 0.
+sources:
+  - docs/platform/inventory/archive.md D4
+  - "owner archive, всякие приколы для крипты/ТС Виктор Витальевич.xlsx, tab 'ЛП | Закол' (false breakout, volume): stab of the level; volume up against the previous bars; the cluster's volume close to the extreme; entry when the bar closes back beyond the cluster on the level's timeframe; target the other side of the range (in a range) or > 3:1 to the nearest resistance; stop beyond the nearest extreme of the cluster (behind the cluster by the value-area width if far); second variant: 1 touch of the level, non-trending phase; deposit 16,000, risk 1 % per trade"
+
+data_spec:
+  source: pf_trades (every print with aggressor) and pf_book (1 s, 20 levels) through research/lab/data (F4-01); Binance public klines (F4-01 cache) for the level map
+  venue: binance_usdm
+  instruments: [BTCUSDT, ETHUSDT, SOLUSDT, XRPUSDT, DOGEUSDT, LINKUSDT, AVAXUSDT, ADAUSDT, LTCUSDT, SUIUSDT]
+  from: "2026-12-07T01:49:00Z"
+  to: last full UTC day before the first run (stored in lab_runs.window_end)
+  klines_from: "2026-12-06T00:00:00Z (look-back of the level map before the first recorded print)"
+  usable: F4-01 usable segments (a book gap > 16 s is a hole); a bar that touches a hole gives no signal; an open position at a hole is marked at the last price before it, not traded
+  bars: signal bars (5 or 15 minutes, grid) from pf_trades, UTC aligned, footprint per 2 bps cell; level map from closed 15-minute klines (a kline is used only after its close)
+  forward_window: data recorded after this row's created_at, reported in its own column (F4-06)
+
+engine:
+  name: event (research/lab/engine/event.py, F4-04); parity reference = Rust plugin fbo over the same windows (F4-13)
+  latency_ms: {value: 50, src: "config/strategies/*.yaml latency order_ms / cancel_ms = 50, as in F3-21"}
+  passive_fill: "plan F4 rule 1: a limit fills only when price trades through it; filled size <= the size printed beyond it"
+  taker_fill: "plan F4 rule 2: worse of the book walk and the first prints of its side at or after signal + latency"
+  fees: {file: config/fees/binance_usdm.yaml, file_git_blob: 828fe9aefeb1c6784c4ce754c0fda4b47b165188, verdict_tier: retail, beside: [vip3]}
+  funding: pf_funding, charged at each funding time a position is open
+  size: {value: "risk 160 USD per trade (notional = 160 / stop distance), notional capped at 80,000 USD on alts and 320,000 on BTC / ETH", src: "ТС sheet: deposit 16,000, risk 0.01; docx: leverage 5-6 on alts, 20-30 on BTC / ETH (lower ends taken)"}
+  positions: one per instrument at a time; a signal during a position is skipped and counted as skipped
+
+rules:
+  side: {value: both, src: "D4; a stab above a resistance -> short, below a support -> long (mirror image)"}
+  swing: {value: "a 15-minute high above the highs of the 2 bars before and the 2 bars after it (confirmed 30 min later); lows mirrored", assumed: true, why: "D4 says 'level' without a definition; 2-2 is the smallest symmetric swing (same as H02)"}
+  level_lookback_h: {value: 12, assumed: true, why: "same level map as H02; xmind names '12 h+' for 2-touch levels"}
+  min_touches: {value: 1, src: "ТС sheet 'ЛП | Закол', second variant: 1 touch of the level"}
+  unbroken: {value: "no closed 15-minute kline beyond the level since the swing", assumed: true, why: "a level already closed through is not the same level"}
+  stab_min_bps: {value: 5, assumed: true, why: "'stab of the level' has no size; 5 bps beyond it so a print on the level is not a stab"}
+  volume_bars: {value: 12, assumed: true, why: "'volume up against the previous bars' with no count; the 12 bars before the signal bar"}
+  bucket_bps: {value: 2, assumed: true, why: "footprint cell size is not in the sources; same as H03"}
+  cluster_near_extreme: {value: "the bar's cell with the most volume (its point of control) lies beyond the level", src: "ТС sheet: the cluster's volume sits close to the extreme"}
+  close_back: {value: "the bar closes inside the level (below a resistance, above a support)", src: "D4 / ТС sheet: enter after the bar closes back inside"}
+  stop_beyond_bps: {value: 2, src: "ТС sheet: stop beyond the nearest extreme of the cluster; read as the bar's extreme (the stab) + 2 bps = stop_offset_bps of config/strategies/cvd-btc.yaml"}
+  min_risk_bps: {value: 10, src: "config/strategies/cvd-btc.yaml min_risk_bps 10: a nearer stop is moved out to 10 bps"}
+  max_risk_bps: {value: 100, assumed: true, why: "the sheet moves a far stop behind the value area, which v1 does not model; a stab more than 1 % from the entry is skipped"}
+  range_far_side: {value: "the outermost opposite 15-minute swing (lowest swing low for a short) of the last level_lookback_h hours that is beyond the entry", assumed: true, why: "the sheet's 'other side of the range' needs a range; the level map's own window is used"}
+  min_rr: {value: 3, src: "D4 / ТС sheet: target >= 3R; > 3:1"}
+  time_exit_min: {value: 240, assumed: true, why: "a move to the other side of a range; 16 bars of 15 minutes, then exit at market"}
+  one_trade_per_level: {value: true, assumed: true, why: "a level that gave one false breakout trade is used up"}
+
+trigger: >
+  At the close of a signal bar (bar_min) whose extreme is >= stab_min_bps beyond an unbroken level with >= min_touches,
+  whose volume is >= volume_x x the average of the previous volume_bars bars, whose point-of-control cell lies beyond
+  the level, and which closes back inside; the trade side is against the stab.
+entry: market order at the first print after the bar close + latency, rule 2 price.
+exit:
+  - stop: taker when a print reaches the bar's extreme +/- stop_beyond_bps (risk clamped to min_risk_bps; > max_risk_bps = no trade)
+  - target: maker limit, rule 1 fill. target r3 = entry -/+ 3 x risk; target range = rules.range_far_side, taken only if it is >= min_rr risks away (else no trade)
+  - time: rules.time_exit_min after the entry, at market
+horizon: {max_hold_min: 240, feature_window_min: 720, note: "level map 12 h of 15-minute klines; volume average 12 signal bars (3 h at 15 minutes)"}
+
+grid:
+  sets: 8
+  axes:
+    bar_min: {values: [5, 15], src: "archive B3: M5 is the working timeframe; ТС sheet: entry on the timeframe the level comes from (15-minute map)"}
+    volume_x: {values: [1.5, 2.0], assumed: true, why: "'volume up against the previous bars' with no number; one-and-a-half and two times the average"}
+    target: {values: [r3, range], src: "D4: target the other side of the range, >= 3R; r3 = the 3R floor alone, range = the far side when it is >= 3R away"}
+
+objective: >
+  On the train part of each fold, pick the set with the largest t-statistic of per-trade net bps at the retail tier
+  (mean / standard deviation x sqrt(trades)), pooled over the 10 instruments, among sets with >= 10 train trades;
+  ties go to the lower set index. If no set has 10 train trades the fold's test part is not traded and is reported as
+  skipped. The instrument is not a grid key: one set is chosen for all 10.
+
+exposure:
+  rule1_queue: {exposed: false, effect: "only the target is a limit; it needs a trade-through"}
+  rule2_taker_price: {exposed: true, effect: "the market entry follows a volume burst at the stab and the stop sits just beyond it; both are priced at the worse of a book up to 1 s old and the prints"}
+  rule3_far_density: {exposed: false, effect: "the 'spoof in the book toward the false breakout' half-entry of the sheet is left out"}
+  rule4_subsecond: {exposed: false, effect: "prints and klines only"}
+  rule5_quoting_latency: {exposed: false, effect: "not quoting; 50 ms latency only"}
+
+kill:
+  - "verdict negative (CI entirely below 0): family OF-4 retired on these perps"
+  - "OOS gross (before fees) mean <= 0: no fee tier saves it; no new version on the same bars"
+  - "fewer than 30 OOS trades when evaluated: verdict 'no evidence, too few trades'; the filters are not loosened to make trades"
+  - "engine parity (F4-13) failed: results of every event hypothesis void until F4-04 is fixed"
+
+prior_look: none; no run of these rules on pf_* before registration.

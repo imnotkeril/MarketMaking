@@ -34,6 +34,9 @@
 //! One order in about a hundred is refused by the "venue", the same one on every
 //! side, so the reject backoff is compared too.
 //!
+//! The `bot` has no cap per venue, the platform has one (F3-34). The plug-in is
+//! compared without its cut to that cap (`venue_room: false`); the summary says so.
+//!
 //! Compared per `(cycle, venue, side)`: price and size of every order, every
 //! refusal by the position cap, every cancel that has something to cancel. The
 //! old engine also cancels venues where nothing rests (every cycle while a venue
@@ -596,7 +599,7 @@ impl PluginHost {
             }
             Action::Log { message } => self.held_back(&message),
             // The plug-in cancels whole venues only.
-            Action::Cancel { .. } => self.commands.odd += 1,
+            Action::Cancel { .. } | Action::CancelReplace { .. } => self.commands.odd += 1,
             Action::Metric { .. } => {}
         }
     }
@@ -869,6 +872,8 @@ struct Summary {
     start: DateTime<Utc>,
     to: DateTime<Utc>,
     rows: usize,
+    /// Whether the plug-in cut its quotes to the cap of each venue.
+    venue_room: &'static str,
     /// Resolution of the clock of the old engine.
     old_clock: &'static str,
     /// Rows and fills that old engine and plug-in took on different sides of a cycle.
@@ -932,6 +937,11 @@ fn compare(
         start: grid.start,
         to: end,
         rows: rows.len(),
+        venue_room: if instance.params.get("venue_room") == Some(&false.into()) {
+            "false: compared without the cut to the cap per venue, which the bot does not have"
+        } else {
+            "true: the cut to the cap per venue counts as a difference"
+        },
         old_clock: if stretch == SimClock::MS { "ms" } else { "us" },
         swapped_cycles: swapped.len(),
         compared,
@@ -1008,11 +1018,12 @@ fn parse(raw: impl Iterator<Item = String>) -> anyhow::Result<BTreeMap<String, S
     Ok(out)
 }
 
-/// The instance with recorded regimes and, for a negative control, one
-/// parameter that differs from the `bot`.
+/// The instance with recorded regimes, without the cut to the cap per venue,
+/// and, for a negative control, with one parameter that differs from the `bot`.
 fn instance(path: &str, param: Option<&String>) -> anyhow::Result<InstanceCfg> {
     let mut cfg = InstanceCfg::from_yaml(&std::fs::read_to_string(path).with_context(|| format!("read {path}"))?)?;
     cfg.params.insert("regime_source".into(), "recorded".into());
+    cfg.params.insert("venue_room".into(), false.into());
     if let Some(text) = param {
         let (name, value) = text.split_once('=').ok_or_else(|| anyhow!("--param must be name=value"))?;
         cfg.params.insert(name.to_owned(), serde_json::from_str(value).unwrap_or_else(|_| value.into()));
@@ -1177,6 +1188,7 @@ mod tests {
         let (s, mismatches) = compared(None, 900, 10_000);
         assert!(mismatches.is_empty(), "{s:#?}\n{:#?}", &mismatches[..mismatches.len().min(5)]);
         assert!(s.pass && s.compared > 2_000, "{s:#?}");
+        assert!(s.venue_room.starts_with("false"), "{}", s.venue_room);
         // The script reached every path that is compared.
         assert!(s.fills > 100 && s.partial_fills > 10 && s.venue_refusals > 5 && s.stale_events == 1, "{s:#?}");
         assert_eq!((s.foreign_fills, s.odd_commands), (0, 0));

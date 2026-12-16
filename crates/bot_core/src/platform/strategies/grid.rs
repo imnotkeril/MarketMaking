@@ -614,6 +614,11 @@ impl Grid {
         }
     }
 
+    fn forget_mids(&mut self) {
+        self.mem.mids.clear();
+        self.mem.var = None;
+    }
+
     /// Logs a message unless it repeats the last one.
     fn say(&mut self, ctx: &mut Ctx<'_>, message: String) {
         if self.mem.note != message {
@@ -654,6 +659,10 @@ impl Strategy for Grid {
     }
 
     fn on_start(&mut self, ctx: &mut Ctx<'_>) {
+        // A sample was missed while nobody ran: like stale data.
+        if self.mem.next_sample.is_some_and(|at| ctx.now() >= at + Duration::seconds(SAMPLE_SECS)) {
+            self.forget_mids();
+        }
         ctx.set_timer(WORK, ctx.now() + Duration::seconds(WORK_SECS));
     }
 
@@ -677,8 +686,7 @@ impl Strategy for Grid {
             Event::Refused { client_id, .. } => self.on_refused(client_id, ctx.now()),
             // A return across the gap is not a one-minute return.
             Event::Stale(_) => {
-                self.mem.mids.clear();
-                self.mem.var = None;
+                self.forget_mids();
                 // No newer book may come: closing goes on once a second without it.
                 self.drained = false;
             }
@@ -693,12 +701,16 @@ impl Strategy for Grid {
     }
 
     fn restore(&mut self, snapshot: &Value) -> Result<(), String> {
-        let mem = Memory::deserialize(snapshot).map_err(|e| e.to_string())?;
+        let mut mem = Memory::deserialize(snapshot).map_err(|e| e.to_string())?;
         if (mem.phase == Phase::Active) != mem.ladder.is_some() {
             return Err("phase and ladder do not match".into());
         }
         if mem.ladder.as_ref().is_some_and(|l| l.cells.is_empty() || l.levels.len() != l.cells.len() + 1) {
             return Err("levels and cells do not match".into());
+        }
+        // A warmup knows the prices up to now, the snapshot those before the stop.
+        if self.mem.next_sample > mem.next_sample {
+            (mem.mids, mem.var, mem.next_sample) = (std::mem::take(&mut self.mem.mids), self.mem.var, self.mem.next_sample);
         }
         self.mem = mem;
         self.restored = true;
@@ -1176,6 +1188,43 @@ mod tests {
         assert_eq!(memory(&fresh).ladder.unwrap().levels[3], dec!(99.5));
         assert_eq!(open(&fresh).len(), 6);
         assert!(open(&fresh).iter().all(|o| o.2 == dec!(2.010) && !o.3));
+    }
+
+    /// The warmup has seen the time the host was down, the snapshot has not.
+    #[test]
+    fn should_not_put_an_older_history_over_the_warmed_up_one() {
+        let sampled = |next: i64, mids: [Decimal; 2], var| Memory {
+            next_sample: Some(t(next)),
+            mids: mids.into(),
+            var: Some(var),
+            note: format!("at {next}"),
+            ..Memory::default()
+        };
+        let (old, new) = (sampled(MIN, [dec!(90), dec!(91)], dec!(0.5)), sampled(60 * MIN, [dec!(100), dec!(101)], dec!(0.1)));
+        for (warmed, snapshot) in [(&new, &old), (&old, &new), (&Memory::default(), &new)] {
+            let mut core = started(&cfg(0, &[]));
+            core.restore_strategy(&json!(warmed)).unwrap();
+            core.restore_strategy(&json!(snapshot)).unwrap();
+            let got = memory(&core);
+            assert_eq!((got.mids, got.var, got.next_sample), (new.mids.clone(), new.var, new.next_sample));
+            assert_eq!(got.note, snapshot.note, "everything else is the snapshot's");
+        }
+    }
+
+    /// Without a warmup: a return over the break is not a one-minute return.
+    #[test]
+    fn should_not_measure_a_return_across_the_break() {
+        for (down_secs, kept) in [(1, true), (2 * SAMPLE_SECS, false)] {
+            let c = cfg(0, &[]);
+            let mem = Memory { next_sample: Some(t(MIN)), mids: [dec!(90), dec!(91)].into(), var: Some(dec!(0.5)), ..Memory::default() };
+            let account = build_account(&c, &[instrument()], schedules(), t(0)).unwrap();
+            let now = MIN + down_secs * 1_000;
+            let mut core = InstanceCore::new(&c, account, registry::build(&c).unwrap(), 2, t(now)).unwrap();
+            core.restore_strategy(&json!(mem)).unwrap();
+            feed(&mut core, input(now, InputKind::Start { warmup: false }));
+            let got = memory(&core);
+            assert_eq!((got.mids.len(), got.var.is_some()), if kept { (2, true) } else { (0, false) }, "{down_secs} s");
+        }
     }
 
     #[test]

@@ -1358,3 +1358,221 @@ export type TmWsMessage =
   | { type: "tm_market"; data: TmMarket } // 1 s
   | { type: "tm_account"; data: TmAccount } // on change + 1 s
   | { type: "tm_exec"; data: TmExec }; // per execution event
+
+// ---------------------------------------------------------------- strategies (F3, :8087)
+// Strategy host, PAPER ONLY. Mirrors `St*` in crates/dashboard_api/src/serializers.rs; paths, PIN rules
+// and error codes: crates/dashboard_api/src/strategies.rs. Times RFC3339, money in quote units.
+
+/** Open set: show an unknown state as it is. `closing` and `stuck`: killed, the host only closes its position, or cannot. */
+export type StInstanceState = "blocked" | "created" | "warmup" | "running" | "stopped" | "closing" | "stuck" | (string & {});
+/** There is no live value. */
+export type StLifecycle = "candidate" | "paper" | "retired";
+export type StDesiredState = "running" | "stopped";
+
+export interface StPosition {
+  instrument: string;
+  qty: number; // > 0 long
+  avg_entry: number;
+  realized: number; // before fees and funding
+  fees: number;
+  funding: number;
+}
+
+/** Counters start at zero with every generation. */
+export interface StInstance {
+  id: string;
+  strategy: string;
+  params_hash: string;
+  generation: number; // number of the last start, 0 = never started
+  state: StInstanceState;
+  reason: string | null; // why it is blocked or stopped
+  locked: boolean; // daily loss lock of the account
+  lock_reason: string | null;
+  instruments: string[]; // `venue:SYMBOL:kind`
+  deposit: number;
+  equity: number;
+  unrealized: number;
+  positions: StPosition[];
+  open_orders: number;
+  orders: number;
+  fills: number;
+  refused: number;
+  stale_events: number;
+  lags: number;
+  unsaved_writes: number; // > 0: new orders are refused until the database takes them
+  capture: "off" | "on" | "done" | "failed";
+  digest: string;
+  clock: string | null;
+  updated_at: string;
+  alive: boolean; // the host runs a task; without one start / clear_kill count after a restart
+  started_at: string | null;
+  lifecycle: StLifecycle | ""; // "" until the host read the database
+  desired_state: StDesiredState | "";
+  killed: boolean; // by itself or with all others, until cleared
+  halt_reason: string | null; // kill or daily lock of the host
+  day_pnl: number | null; // against the start of the UTC day
+  day_loss_limit: number | null; // positive amount
+  equity_retail: number | null; // same fills at retail fees, at most a minute old
+  fills_1h: number | null;
+}
+
+/** Limits and halts over all instances. */
+export interface StHost {
+  killed: boolean;
+  kill_reason: string | null;
+  day_lock_reason: string | null;
+  day_lock_until: string | null;
+  gross_usd: number; // positions plus resting orders, the worse side
+  max_gross_usd: number;
+  day_start_equity: number;
+  day_pnl: number;
+  day_loss_limit: number; // positive amount
+  updated_at: string;
+}
+
+/** `GET /api/st/state` and the WS message. */
+export interface StState {
+  host: StHost;
+  instances: StInstance[]; // config order
+}
+
+/** `GET /api/st/strategies`. */
+export interface StStrategy {
+  name: string;
+  category: string;
+  version: number;
+  description: string;
+  params_schema: Record<string, unknown>; // JSON schema
+  instances: string[];
+}
+
+export interface StMarkoutMean {
+  fills: number;
+  bps: string; // plain mean, positive = good for us
+  usd: string; // sum
+}
+
+/** P&L split of the last stored minute; pnl = spread + inventory - fees + funding + unattributed. Decimal strings. */
+export interface StReport {
+  pnl: string;
+  spread: string;
+  inventory: string;
+  fees: string;
+  funding: string;
+  unattributed: string;
+  equity_retail: string | null;
+  max_drawdown: string;
+  max_drawdown_pct: string; // fraction of the peak
+  hours: string;
+  orders: number;
+  fills: number;
+  maker_fills: number;
+  refused: number;
+  refused_by?: Record<string, number>; // by code (host_gross, max_position, ...); missing before F3-33
+  orders_per_hour: string;
+  fills_per_hour: string;
+  refused_per_hour: string;
+  markouts: Record<string, StMarkoutMean>; // by horizon in seconds, maker fills only
+}
+
+/** `GET /api/st/instances/{id}`. */
+export interface StInstanceDetail {
+  instance: StInstance;
+  config: { params: Record<string, unknown>; limits: Record<string, unknown> } & Record<string, unknown>; // read-only
+  snapshot: unknown; // the strategy's own view of itself, null without one
+  snapshot_at: string | null;
+  report: StReport | null;
+}
+
+/** `GET /api/st/instances/{id}/{equity,fills,orders,events}?limit=&cursor=`, newest first. */
+export interface StPage<T> {
+  items: T[];
+  next: string | null; // `cursor` of the next, older page; null = the end
+}
+
+export interface StEquityPoint {
+  ts: string; // one per minute
+  equity: number;
+  realized: number;
+  unrealized: number;
+  fees: number;
+  funding: number;
+  equity_retail: number | null;
+}
+
+export interface StFill {
+  id: number;
+  client_id: string;
+  instrument: string;
+  side: "BUY" | "SELL";
+  price: number;
+  qty: number;
+  role: "maker" | "taker";
+  fee: number;
+  ts: string;
+}
+
+export interface StOrder {
+  client_id: string;
+  instrument: string;
+  side: "BUY" | "SELL";
+  kind: TmOrderKind;
+  price: number | null;
+  trigger: number | null;
+  qty: number;
+  filled: number;
+  avg_price: number | null;
+  tif: string;
+  reduce_only: boolean;
+  status: TmOrderStatus;
+  reason: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StEvent {
+  id: number;
+  generation: number | null;
+  ts: string;
+  kind: string; // open set
+  detail: unknown;
+}
+
+export type StAction = "start" | "stop" | "kill" | "clear_kill" | "lifecycle" | "kill_all" | "clear_kill_all";
+
+/** Answer to an accepted command. */
+export interface StCommandResult {
+  id: string | null;
+  action: StAction;
+  changed: boolean; // false: it was so already
+  effect: "now" | "after_restart"; // restart of the host
+  message: string;
+}
+
+export type StErrorCode =
+  | "bad_request"
+  | "bad_cursor"
+  | "bad_lifecycle"
+  | "unauthorized"
+  | "wrong_pin"
+  | "unknown_instance"
+  | "unknown_route"
+  | "killed"
+  | "not_paper"
+  | "closing"
+  | "still_running"
+  | "never_started"
+  | "kill_file"
+  | "pin_throttled"
+  | "internal"
+  | "database"
+  | "not_stored"
+  | "timeout";
+
+/** Body of every refused `/api/st` call. */
+export interface StError {
+  error: StErrorCode;
+  message: string;
+}
+
+export type StWsMessage = { type: "st_state"; data: StState }; // at once, then 1 s

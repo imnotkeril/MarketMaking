@@ -1,0 +1,101 @@
+# H02 v1 (F4-09). Frozen by its first run; a change is version 2. Format: README.md in this folder.
+id: H02
+version: 1
+family: OF-3-breakout
+kind: event
+statement: |
+  Breakout of a 2-touch level after 1-2 h of consolidation
+  On the 10 recorded Binance USD-M perps, a market order in the breakout direction when price prints through a level
+  touched at least twice after 1-2 hours of trading in a band <= 1 % wide under it, on an accelerating tape (60 s
+  volume >= 2 x the consolidation's rate, more aggressive volume in the breakout direction), with a stop 0.2-0.3 %
+  (0.08-0.10 % on BTC / ETH) and a maker target at 2 or 4 times the stop, earns more than the retail fees per trade,
+  out of sample. Null: mean net bps per trade <= 0.
+sources:
+  - docs/platform/inventory/archive.md D2
+  - "owner archive, Чужие ТС/Scalping ТС/торговая система.docx: only breakouts; consolidation about 2-3 h before the level (1 h if the coin is very active); cascaded levels 0.2-0.5 % apart or 2+ touches; coin volume >= 200 M; exits only by limit at the computed potential; instant exit if there is no impulse after the entry; stop 0.2-0.3 % alts, 0.08-0.10 % BTC / ETH"
+  - "owner archive, всякие приколы для крипты/ТС Виктор Витальевич.xlsx, tab 'ПУ(Импульс)': hourly level with 2+ touches; tape in front of the level (0.5 %) speeds up; more prints in the move's direction than against; no entry when the 5-minute approach to the level is > 3 x ATR% of 5 minutes; deposit 16,000, risk 1 % per trade"
+  - "owner archive, всякие приколы для крипты/Пробои уровней.xmind: '2 touches + consolidation 2 h+', '15M classic', '1H+ strong hourly levels'"
+
+data_spec:
+  source: pf_trades and pf_book (1 s, 20 levels) through research/lab/data (F4-01); Binance public klines (F4-01 cache) for the level map
+  venue: binance_usdm
+  instruments: [BTCUSDT, ETHUSDT, SOLUSDT, XRPUSDT, DOGEUSDT, LINKUSDT, AVAXUSDT, ADAUSDT, LTCUSDT, SUIUSDT]
+  from: "2026-12-07T01:49:00Z"
+  to: last full UTC day before the first run (stored in lab_runs.window_end)
+  klines_from: "2026-12-06T00:00:00Z (look-back of the level map before the first recorded print)"
+  usable: F4-01 usable segments (a book gap > 16 s is a hole); no trigger inside the level / consolidation look-back of a hole; an open position at a hole is marked at the last price before it, not traded
+  bars: 5-minute bars from pf_trades for consolidation, ATR and volume; closed 15-minute klines for the level map (a kline is used only after its close)
+  forward_window: data recorded after this row's created_at, reported in its own column (F4-06)
+
+engine:
+  name: event (research/lab/engine/event.py, F4-04)
+  latency_ms: {value: 50, src: "config/strategies/*.yaml latency order_ms / cancel_ms = 50, as in F3-21"}
+  passive_fill: "plan F4 rule 1: a limit fills only when price trades through it; filled size <= the size printed beyond it"
+  taker_fill: "plan F4 rule 2: worse of the book walk and the first prints of its side at or after signal + latency"
+  fees: {file: config/fees/binance_usdm.yaml, file_git_blob: 828fe9aefeb1c6784c4ce754c0fda4b47b165188, verdict_tier: retail, beside: [vip3]}
+  funding: pf_funding, charged at each funding time a position is open
+  size: {value: "risk 160 USD per trade (notional = 160 / stop distance), notional capped at 80,000 USD on alts and 320,000 on BTC / ETH", src: "ТС sheet: deposit 16,000, risk 0.01; docx: leverage 5-6 on alts, 20-30 on BTC / ETH (lower ends taken)"}
+  positions: one per instrument at a time; a signal during a position is skipped and counted as skipped
+
+rules:
+  side: {value: both, src: "D2; up through a resistance = long, down through a support = short (mirror image)"}
+  stop_pct: {value: {tight: {alts: 0.20, btc_eth: 0.08}, wide: {alts: 0.30, btc_eth: 0.10}}, src: "docx: stop 0.2 or 0.3 % on alts, 0.08 or 0.10 % on BTC / ETH; the grid axis `stop` picks the row"}
+  level_bars: {value: "closed 15-minute klines", src: "sheet / xmind: '15M classic' and hourly levels; 15 minutes is the smaller of the two"}
+  swing: {value: "a 15-minute high above the highs of the 2 bars before and the 2 bars after it (confirmed 30 min later)", assumed: true, why: "D2 says 'touch' without a definition; 2-2 is the smallest symmetric swing"}
+  level_lookback_h: {value: 12, assumed: true, why: "xmind names '12 h+' for 2-touch levels; levels older than that are left out of v1"}
+  min_touches: {value: 2, src: "docx: 'touched 2 or more times'; sheet: 'hourly level with 2+ touches'"}
+  touch_tolerance_pct: {value: 0.15, src: "ТС sheet, tab 'ПУ(Импульс)', table row: distance < 0.15 %; read as the spread of the touches"}
+  level_price: {value: "the highest of the touching swing highs (lowest swing low for a support)", assumed: true, why: "D2 gives no rule; the outermost touch is the one a breakout must clear"}
+  unbroken: {value: "no closed 15-minute kline beyond level x (1 +/- touch_tolerance_pct) since its first touch", assumed: true, why: "a level already closed through is not the same level"}
+  consolidation_band_pct: {value: 1.0, assumed: true, why: "ТС sheet 'hourly level with 2+ touches (distance not more than 1 %)' does not say of what; read as the width (max high - min low) of the consolidation"}
+  consolidation_inside: {value: "every 5-minute high of the last consolidation_h hours <= level x (1 + touch_tolerance_pct)", src: "D2: consolidation in front of the level"}
+  min_volume_24h_usd: {value: 200000000, src: "docx: coins with volume from 200 M; measured as the pf_trades notional of the 24 h before the trigger"}
+  approach_filter: {value: "skip when |close - close 5 min earlier| of the last 5-minute bar > 3 x ATR%(14) of 5-minute bars", src: "ТС sheet: no entry if the approach to the level in 5M > 3 x ATR% of 5M"}
+  break_buffer_bps: {value: 2, assumed: true, why: "a print must be beyond the level, not on it; no number in D2"}
+  tape_window_s: {value: 60, assumed: true, why: "the sheet says the tape in front of the level speeds up, with no window"}
+  tape_accel_x: {value: 2, assumed: true, why: "'speeds up and gets dense' with no number; twice the consolidation's average volume per 60 s"}
+  tape_side_share: {value: 0.5, src: "ТС sheet: more prints in the move's direction than against (> 0.5 of the 60 s volume)"}
+  no_impulse_exit: {value: "120 s after the entry, if the best price since the entry has not gone 0.5 x stop distance our way: exit at market", assumed: true, why: "docx 'if the coin does not move after the entry (no impulse), exit at once' with no numbers"}
+  time_exit_min: {value: 60, assumed: true, why: "D2 gives no time limit for the target; 12 bars of M5"}
+  one_trade_per_level: {value: true, assumed: true, why: "a level that broke once is used up"}
+
+trigger: >
+  First print beyond level x (1 +/- break_buffer_bps) of an unbroken level with >= min_touches touches inside
+  level_lookback_h, after consolidation_h hours inside the band, when the 60 s volume up to that print is >=
+  tape_accel_x x the consolidation's average 60 s volume and the breakout side's aggressive share is > tape_side_share;
+  the 24 h volume and the approach filter pass.
+entry: market order at trigger + latency, rule 2 price.
+exit:
+  - target: maker limit at entry +/- target_r x stop distance, rule 1 fill
+  - stop: taker when a print reaches entry -/+ stop distance (rule 2 price)
+  - no impulse: rules.no_impulse_exit, at market
+  - time: rules.time_exit_min after the entry, at market
+horizon: {max_hold_min: 60, feature_window_min: 720, note: "the level map looks back 12 h of 15-minute klines; consolidation 1-2 h; ATR 14 x 5 min"}
+
+grid:
+  sets: 8
+  axes:
+    stop: {values: [tight, wide], src: "docx: stop 0.2 or 0.3 % on alts, 0.08 or 0.10 % on BTC / ETH; numbers in rules.stop_pct"}
+    target_r: {values: [2, 4], src: "potential 0.5-1 % (D2 note: breakout size 0.5-1 %; xmind 'usually 0.5-1 %') over the 0.2-0.3 % alt stop is 2-4 risks; the same multiples on BTC / ETH"}
+    consolidation_h: {values: [1, 2], src: "docx: about 2-3 h of consolidation, 1 h if the coin is very active; D2: 1-3 h"}
+
+objective: >
+  On the train part of each fold, pick the set with the largest t-statistic of per-trade net bps at the retail tier
+  (mean / standard deviation x sqrt(trades)), pooled over the 10 instruments, among sets with >= 10 train trades;
+  ties go to the lower set index. If no set has 10 train trades the fold's test part is not traded and is reported as
+  skipped. The instrument is not a grid key: one set is chosen for all 10.
+
+exposure:
+  rule1_queue: {exposed: false, effect: "only the target is a limit; it needs a trade-through (pessimistic for targets on a round level)"}
+  rule2_taker_price: {exposed: true, effect: "entries are market orders at a breakout, the fastest market there is, on a book up to 1 s old; priced at the worse of the book walk and the prints"}
+  rule3_far_density: {exposed: true, effect: "the density entries of D2 (enter when the density is 1/2-1/3 left, the docx rule of density against the 5-minute volume) are left out of v1: 20 levels cannot see a density at a level 0.2-0.5 % away; a density version goes to LAT-02 / F4-14 data as a new version"}
+  rule4_subsecond: {exposed: false, effect: "tape and klines only; the 'spoofing in support' filter of the sheet is left out"}
+  rule5_quoting_latency: {exposed: false, effect: "not quoting; 50 ms latency only"}
+
+kill:
+  - "verdict negative (CI entirely below 0): family OF-3 tape version retired on these perps"
+  - "OOS gross (before fees) mean <= 0: no fee tier saves it; no new version of the tape entry"
+  - "fewer than 30 OOS trades when evaluated: verdict 'no evidence, too few trades'; the filters are not loosened to make trades"
+  - "engine parity (F4-13) failed: results void until F4-04 is fixed"
+
+prior_look: none; no run of these rules on pf_* before registration. F3-21 ran cvd_div on BTCUSDT over the same days (a different setup).

@@ -14,8 +14,7 @@ Inspect order flow, simulate fills, and replay the events behind each trade.</p>
 
 <p align="center">
   <a href="https://github.com/imnotkeril/MarketMaking/actions/workflows/ci.yml"><img src="https://github.com/imnotkeril/MarketMaking/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/release-v0.3.0-blue" alt="Release v0.3.0">
-  <img src="https://img.shields.io/badge/tests-1278%20passing-brightgreen" alt="1278 Rust tests passing locally">
+  <img src="https://img.shields.io/badge/tests-1422%20passing-brightgreen" alt="1422 Rust tests passing locally">
   <img src="https://img.shields.io/badge/License-MIT-yellow" alt="License: MIT">
   <img src="https://img.shields.io/badge/Rust-stable-orange?logo=rust&logoColor=white" alt="Rust">
   <img src="https://img.shields.io/badge/Next.js-14-black?logo=nextdotjs&logoColor=white" alt="Next.js 14">
@@ -39,6 +38,7 @@ Start with the [local quickstart](#quickstart), then open [the terminal](http://
 - **Order-flow workspace.** Depth ladder, trade tape, footprint, volume profile and cumulative delta alongside linked charts.
 - **Playback and attribution.** Inspect simulated fills, post-fill markouts, and P&L components such as spread, fees and adverse selection.
 - **Live and replay share one core.** A strategy runs the same code on live data and on recorded days. A captured live run can be replayed and checked against the original decisions.
+- **Research lab.** A registry of trading hypotheses with frozen parameters, replayed over recorded data with fees, latency and queue rules, and scored out of sample. The result is a strict verdict, and "no evidence" is the usual honest one.
 - **Risk and recovery.** Position, order-rate and loss limits guard every instance. Kills, positions and statistics survive restarts, and services wait for the database instead of running without storage.
 
 ## Architecture
@@ -56,6 +56,7 @@ flowchart LR
   F --> S["strategy_host<br/>paper instances, risk, kill switch"]
   V --> S
   S --> T
+  T --> L["research lab<br/>python, replay + validation"]
   F --> X["terminal<br/>manual paper orders"] --> D
   X --> T
 ```
@@ -67,7 +68,8 @@ One bot process per pair (`bot` for ETH/USDT, `bot-btc` for BTC/USDT) serves its
 
 | Strategy | Instances | What it does |
 |---|---|---|
-| `mm` | `mm-eth`, `mm-btc` | The quoting engine of the bots, ported to the platform, on three spot venues |
+| `mm` | `mm-eth`, `mm-btc`, `mm-eth-fast`, `mm-btc-fast` | The quoting engine of the bots, ported to the platform, on three spot venues; the `-fast` instances requote on the touch |
+| `mm_pro` | none configured | `mm` with a ladder, queue keeping, imbalance skew, toxic pull and a perp hedge, each switchable; registered, no instance configured |
 | `grid` | `grid-sol` | Buys below and sells above the mid on a perpetual, with an inventory cap and a trend stop |
 | `pairs` | `pairs-eth-btc` | Two-leg mean reversion of ETH against BTC perpetuals |
 | `cvd_div` | `cvd-btc` | Fades a second price extreme when cumulative volume delta diverges |
@@ -75,11 +77,35 @@ One bot process per pair (`bot` for ETH/USDT, `bot-btc` for BTC/USDT) serves its
 
 Every instance has position, order-size, order-rate, daily-loss and drawdown limits. The host adds a gross limit and a daily loss limit over all of them. A kill comes from a breach or from the kill file `config/KILL`, and it survives restarts.
 
-**Status.** The platform runs in paper. These are research implementations, and none of them is shown to be profitable. The first comparison of the new `mm` with the old engine did not meet its tolerance on the number of orders; the result and the cause are in the [parity report](research/f3_parity/REPORT.md). The dashboard has no strategy pages yet; the state is available from the API on port 8087.
+**Status.** The platform runs in paper (`strategy-host` on port 8087, pages `/strategies` and `/strategies/<id>` in the dashboard). These are research implementations, and none of them is shown to be profitable. On recorded days (65.7 h, one week, one parameter set each) `grid` ended +41.89 USD, `cvd_div` -22.73 USD and `pairs` -4.30 USD at retail fees, all within noise of zero ([report](research/f3_plugins/REPORT.md)). The new `mm` takes the same decisions as the old engine on the golden windows (99.998 % of 3.2 M commands equal) but the closed-loop comparison did not meet its tolerance on the number of orders; the result and the cause are in the [parity report](research/f3_parity/REPORT.md). The 24 h exit run of the host is pending F3-V04. Operating it, including every kill path and adding a plugin in five steps: [`docs/RUNBOOK.md`](docs/RUNBOOK.md) section 15; how it is built: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) section 13.
+
+| | |
+|---|---|
+| ![Strategies: host limits and nine paper instances with state, position, equity, day P&L and data health.](docs/img/strategies.png) | ![Strategy detail: grid-sol with price and fills, grid levels, P&L split, equity and drawdown.](docs/img/strategy-detail.png) |
+| **Strategies.** Host limits and every paper instance. The shot shows one killed and one locked instance, and most of them losing at retail fees. | **Strategy detail.** Price with fills, resting grid levels, P&L split into spread, inventory, fees and funding, equity and drawdown. |
+
+## Research lab
+
+`research/lab/` registers a trading idea as a hypothesis (statement, data, rules, parameter grid), replays it over the recorded days with fees, latency and queue rules, and scores it out of sample: net bps with a confidence interval, deflated Sharpe, overfitting probability. Nothing reaches a strategy before it has a verdict.
+
+```bash
+python -m venv .venv-lab && .venv-lab/bin/pip install -r research/lab/requirements.txt   # Windows: .venv-lab\Scripts
+cd research
+python -m lab list      # hypotheses and their runs
+python -m lab new ...   # register a hypothesis (frozen by its first run)
+python -m lab run ...   # replay it over recorded data
+python -m pytest lab/tests
+```
+
+The lab reads the recorder's TimescaleDB read-only (connection from `LAB_DATA_DSN` or the `POSTGRES_*` variables of `.env`); the data comes from the recorder's TimescaleDB, see [`research/lab/DATA.md`](research/lab/DATA.md) for what it holds and how long. Seven hypotheses (H01-H07) are registered and none has been evaluated yet. The dashboard shows the board at `/lab` and a hypothesis at `/lab/<id>`; the read API is `GET /api/lab/*`.
+
+![Lab: seven registered hypotheses, none evaluated yet, with the three steps of new, run and eval.](docs/img/lab.png)
+
+**Lab.** The board before the first evaluation: seven registered hypotheses, no results, and the rule of what a verdict needs.
 
 ## Screenshots
 
-Captured at 1920×1080 on December 8, 2026 from the local Docker stack. Market feeds are public. Orders and balances are simulated.
+Captured at 1920×1080 from the local Docker stack (December 8, 2026; the strategy and lab pages on December 16, 2026). Market feeds are public. Orders and balances are simulated.
 
 | | |
 |---|---|
@@ -172,7 +198,7 @@ docker compose up -d --build --no-deps dashboard
 
 ## Testing
 
-On December 14, 2026, `cargo test --workspace` passed 1278 tests locally; 39 more are ignored by default. See the [CI workflow](.github/workflows/ci.yml) for automated checks.
+On December 16, 2026, `cargo test --workspace` passed 1422 tests locally; 31 more are ignored by default. The Python lab has its own suite (`research/lab/tests`); some of its tests need Docker or a database and are skipped without one. See the [CI workflow](.github/workflows/ci.yml) for automated checks.
 
 ```bash
 # Rust workspace
@@ -254,14 +280,16 @@ The bots' fill model assumes front-of-queue execution. The model of the terminal
 - `docs/SPEC.md` — requirements and acceptance criteria
 - `docs/ARCHITECTURE.md` — components, channels, ADRs, schema
 - `docs/platform/BLUEPRINT.md` — design of the strategy platform
-- `docs/RUNBOOK.md` — operator guide: start/stop, kill paths, clear-kill, restart, rotation
+- `docs/RUNBOOK.md` — operator guide: start/stop, kill paths, clear-kill, restart, rotation, strategy host (section 15)
+- `docs/platform/STRATEGIES.md` — strategy catalog with the evidence measured so far
+- `research/lab/DATA.md` — what the lab can read: tables, rows, holes, retention
 - `docs/QA.md`, `docs/REVIEW.md` — QA report (paper-ready verdict) and adversarial review
 - `CHANGELOG.md` — what changed
 - `docs/plan.md` — build plan and hardening sprint
 - `docs/STATE.md` — progress log
 - `MM_BOT_V2.md` — original technical brief
 - `docs/RELEASE.md`, `docs/ROLLOUT.md` — release checklist and stage ledger
-- `STATUS.md`, `LIVE_TRADING.md` — superseded/historical, kept for reference
+- `docs/archive/STATUS.md`, `docs/archive/LIVE_TRADING.md` — superseded/historical, kept for reference
 
 ## Project structure
 ```
@@ -273,6 +301,7 @@ dashboard/            Next.js terminal
 migrations/           TimescaleDB schema
 config/               service settings, strategy instances, venue fees
 research/             experiments and reports on recorded data
+research/lab/         hypothesis registry, replay engines, validation kit (Python)
 docs/                 spec, architecture, runbook, QA, release, screenshots
 python/               regime model training (optional)
 ```
@@ -285,7 +314,7 @@ Run locally with Docker Compose. TimescaleDB and Redis persist data in Docker vo
 Paper only, no exchange keys, all host ports bound to `127.0.0.1`, no secrets in the repo (`.env` is git-ignored, `.env.example` lists names). The bot refuses to boot with a weak secret or PIN. Policy and reporting: [`SECURITY.md`](SECURITY.md).
 
 ## Contributing
-Notes for changes and pull requests: [`CONTRIBUTING.md`](CONTRIBUTING.md).
+Notes for changes and pull requests: [`CONTRIBUTING.md`](CONTRIBUTING.md). Conduct: [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
 
 ## License
 MIT, see [LICENSE](LICENSE).

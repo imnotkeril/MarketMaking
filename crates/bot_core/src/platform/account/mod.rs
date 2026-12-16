@@ -17,12 +17,13 @@ use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use shared_core::market::{
-    ExecEvent, Execution, InstrumentId, MdEvent, MdPayload, OrderKind, OrderRequest, OrderView, Position, Tif, TradePrint,
+    ExecEvent, Execution, Instrument, InstrumentId, InstrumentStatus, MdEvent, MdPayload, OrderKind, OrderRequest, OrderView, Position, Tif,
+    TradePrint,
 };
 use shared_core::types::Side;
 
 pub use self::risk::{OpenOrders, OrderWindow, RiskCfg, RiskCode, RiskGate, RiskRefusal, RiskView};
-use crate::platform::exec::PaperExecution;
+use crate::platform::exec::{PaperExecution, ReplaceMode};
 
 /// Why trading is locked for the rest of the UTC day.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +235,15 @@ impl Account {
         self.peak = peak;
     }
 
+    /// The venue changed the status of an instrument. Unless it trades, the
+    /// engine takes no opening order for it, nor one already on its way. What
+    /// rests there stays: cancel it.
+    pub fn set_status(&mut self, id: &InstrumentId, status: InstrumentStatus) {
+        if let Some(instrument) = self.exec.instrument(id).cloned() {
+            self.exec.register(Instrument { status, ..instrument });
+        }
+    }
+
     /// Kill switch: only reducing orders pass while on; turning it on cancels
     /// every opening order. Turning it off also clears a drawdown kill, and the
     /// drawdown then starts from the current equity.
@@ -326,6 +336,36 @@ impl Account {
     /// The risk gate's reason; nothing reached the engine.
     pub fn submit(&mut self, req: OrderRequest, now: DateTime<Utc>) -> Submitted {
         self.place(req, now).map_err(|r| r.reason)
+    }
+
+    /// Cancel-replace (F3-29): the new order passes the same gate as
+    /// [`Self::place`] and costs one unit of the order budget; the cancel
+    /// costs nothing. The position limit counts both orders until the request
+    /// arrives; the open-order limits count the old one out, since it is gone
+    /// once the new one is.
+    ///
+    /// # Errors
+    /// The limit that refuses the new order; nothing reached the engine.
+    pub fn cancel_replace(
+        &mut self,
+        cancel: &str,
+        req: OrderRequest,
+        mode: ReplaceMode,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ExecEvent>, RiskRefusal> {
+        self.roll_day(now);
+        let (view, mut open) = self.risk_view(&req);
+        if let Some(old) = self.exec.open_orders().into_iter().find(|o| o.req.client_id == cancel) {
+            open.total = open.total.saturating_sub(1);
+            if old.req.instrument.venue == req.instrument.venue {
+                open.venue = open.venue.saturating_sub(1);
+            }
+        }
+        self.gate.check(&req, &view, now)?;
+        self.gate.check_open_orders(&req, &view, open)?;
+        let mut out = self.exec.cancel_replace(cancel, req, mode, now);
+        out.extend(self.check_limits(now));
+        Ok(out)
     }
 
     pub fn cancel(&mut self, client_id: &str, now: DateTime<Utc>) -> Vec<ExecEvent> {

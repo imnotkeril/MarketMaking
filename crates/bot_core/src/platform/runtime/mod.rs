@@ -5,14 +5,18 @@
 
 pub mod capture;
 pub mod config;
+pub mod control;
 pub mod core;
 pub mod ctx;
 pub mod event;
 pub mod health;
 pub mod host;
+pub mod journal;
 pub mod kill;
+pub mod latency;
 pub mod params;
 pub mod portfolio;
+pub mod records;
 pub mod replay;
 pub mod restore;
 pub mod source_md;

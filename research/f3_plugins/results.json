@@ -1,0 +1,489 @@
+{
+ "binary_commit": "314c7c25f0f51838b880f851be0c7b510b03e2a5",
+ "hold": {
+  "A": {
+   "move_pct": 1.11,
+   "range_pct": 4.67,
+   "pnl": 33.18,
+   "max_drawdown": 152.53
+  },
+  "B": {
+   "move_pct": 0.42,
+   "range_pct": 1.78,
+   "pnl": 10.59,
+   "max_drawdown": 57.8
+  },
+  "C": {
+   "move_pct": 0.82,
+   "range_pct": 1.18,
+   "pnl": 23.89,
+   "max_drawdown": 23.73
+  },
+  "D": {
+   "move_pct": 0.31,
+   "range_pct": 0.87,
+   "pnl": 6.97,
+   "max_drawdown": 22.83
+  },
+  "E": {
+   "move_pct": 0.28,
+   "range_pct": 3.22,
+   "pnl": 5.87,
+   "max_drawdown": 90.04
+  },
+  "F": {
+   "move_pct": -3.07,
+   "range_pct": 6.68,
+   "pnl": -104.62,
+   "max_drawdown": 208.47
+  }
+ },
+ "grid-sol": {
+  "hours": 65.67,
+  "orders": 959,
+  "refused": {},
+  "holes": 8,
+  "fills": 550,
+  "maker_fills": 547,
+  "notional": 163208.16,
+  "pnl": 41.89,
+  "spread": 60.92,
+  "inventory": 14.67,
+  "fees": 33.55,
+  "funding": -0.14,
+  "pnl_retail": 41.89,
+  "pnl_at_vip3_fees": 55.25,
+  "pnl_before_fees": 75.44,
+  "bps_of_notional": 2.57,
+  "max_drawdown_in_a_segment": 97.62,
+  "max_drawdown_chained": 96.88,
+  "trips": 19,
+  "trips_won": 18,
+  "hourly_sd": 14.079,
+  "se_of_total": 116.95,
+  "detectable": 327.46,
+  "open_at_end": {
+   "A": {
+    "binance_usdm:SOLUSDT:perp": "13.78"
+   },
+   "B": {
+    "binance_usdm:SOLUSDT:perp": "-8.42"
+   },
+   "C": {
+    "binance_usdm:SOLUSDT:perp": "-26.28"
+   },
+   "D": {
+    "binance_usdm:SOLUSDT:perp": "-8.64"
+   },
+   "E": {
+    "binance_usdm:SOLUSDT:perp": "8.40"
+   }
+  },
+  "states": [
+   "{\"type\": \"stopped\", \"reason\": \"stopped by the host\"}"
+  ],
+  "markouts": {
+   "maker_300s": {
+    "bps": 2.52,
+    "fills": 545
+   },
+   "maker_30s": {
+    "bps": -2.09,
+    "fills": 547
+   },
+   "maker_5s": {
+    "bps": -0.79,
+    "fills": 547
+   },
+   "taker_300s": {
+    "bps": -43.42,
+    "fills": 3
+   },
+   "taker_30s": {
+    "bps": -16.08,
+    "fills": 3
+   },
+   "taker_5s": {
+    "bps": -17.9,
+    "fills": 3
+   }
+  },
+  "realism": {
+   "taker_at_next_print": {
+    "fills": 3,
+    "of": 3,
+    "pnl_change": 0.18,
+    "bps": 0.59
+   },
+   "maker_traded_through": {
+    "fills": 536,
+    "of": 547,
+    "share_of_notional": 0.97
+   }
+  },
+  "engine_maker_markouts": {
+   "A": {
+    "5": {
+     "fills": 235,
+     "bps": "-0.71371313",
+     "usd": "-3.959650"
+    },
+    "30": {
+     "fills": 235,
+     "bps": "-2.60506188",
+     "usd": "-17.558900"
+    }
+   },
+   "B": {
+    "5": {
+     "fills": 19,
+     "bps": "-0.84649684",
+     "usd": "-0.799900"
+    },
+    "30": {
+     "fills": 19,
+     "bps": "0.12644516",
+     "usd": "0.126300"
+    }
+   },
+   "C": {
+    "5": {
+     "fills": 12,
+     "bps": "-2.90435145",
+     "usd": "-1.533000"
+    },
+    "30": {
+     "fills": 12,
+     "bps": "-5.37627689",
+     "usd": "-2.321400"
+    }
+   },
+   "D": {
+    "5": {
+     "fills": 9,
+     "bps": "-0.86558783",
+     "usd": "-0.387900"
+    },
+    "30": {
+     "fills": 9,
+     "bps": "2.97587914",
+     "usd": "1.166400"
+    }
+   },
+   "E": {
+    "5": {
+     "fills": 61,
+     "bps": "-0.40511290",
+     "usd": "-1.120900"
+    },
+    "30": {
+     "fills": 61,
+     "bps": "0.02195708",
+     "usd": "-0.370100"
+    }
+   },
+   "F": {
+    "5": {
+     "fills": 211,
+     "bps": "-0.71970779",
+     "usd": "-4.990900"
+    },
+    "30": {
+     "fills": 211,
+     "bps": "-1.92942591",
+     "usd": "-14.530400"
+    }
+   }
+  },
+  "per_segment": {
+   "A": {
+    "digest": "1e5c1f03ed802894",
+    "fills": 235,
+    "pnl": 36.72,
+    "fees": 13.55,
+    "max_drawdown": 61.32
+   },
+   "B": {
+    "digest": "9b4fe8a680b6fd21",
+    "fills": 19,
+    "pnl": 10.83,
+    "fees": 1.91,
+    "max_drawdown": 10.0
+   },
+   "C": {
+    "digest": "d07ec07427f76f5c",
+    "fills": 12,
+    "pnl": -1.62,
+    "fees": 0.7,
+    "max_drawdown": 7.42
+   },
+   "D": {
+    "digest": "06f944f2bf7b60e1",
+    "fills": 9,
+    "pnl": 3.62,
+    "fees": 0.7,
+    "max_drawdown": 1.93
+   },
+   "E": {
+    "digest": "920d943b77e8a05e",
+    "fills": 61,
+    "pnl": 31.16,
+    "fees": 4.29,
+    "max_drawdown": 21.13
+   },
+   "F": {
+    "digest": "82a491e2e6bbe707",
+    "fills": 214,
+    "pnl": -38.82,
+    "fees": 12.39,
+    "max_drawdown": 97.62
+   }
+  }
+ },
+ "cvd-btc": {
+  "hours": 65.67,
+  "orders": 269,
+  "refused": {
+   "collar": 3,
+   "order_rate": 5
+  },
+  "holes": 5,
+  "fills": 132,
+  "maker_fills": 18,
+  "notional": 85726.44,
+  "pnl": -22.73,
+  "spread": 3.58,
+  "inventory": 15.54,
+  "fees": 41.85,
+  "funding": 0.0,
+  "pnl_retail": -22.73,
+  "pnl_at_vip3_fees": -7.64,
+  "pnl_before_fees": 19.12,
+  "bps_of_notional": -2.65,
+  "max_drawdown_in_a_segment": 17.07,
+  "max_drawdown_chained": 22.73,
+  "trips": 49,
+  "trips_won": 22,
+  "hourly_sd": 1.533,
+  "se_of_total": 12.73,
+  "detectable": 35.65,
+  "open_at_end": {},
+  "states": [
+   "{\"type\": \"stopped\", \"reason\": \"stopped by the host\"}"
+  ],
+  "markouts": {
+   "maker_300s": {
+    "bps": 12.53,
+    "fills": 18
+   },
+   "maker_30s": {
+    "bps": -0.47,
+    "fills": 18
+   },
+   "maker_5s": {
+    "bps": -4.37,
+    "fills": 18
+   },
+   "taker_300s": {
+    "bps": 0.71,
+    "fills": 112
+   },
+   "taker_30s": {
+    "bps": 1.54,
+    "fills": 114
+   },
+   "taker_5s": {
+    "bps": 2.28,
+    "fills": 114
+   }
+  },
+  "realism": {
+   "taker_at_next_print": {
+    "fills": 114,
+    "of": 114,
+    "pnl_change": -18.46,
+    "bps": -2.24
+   },
+   "maker_traded_through": {
+    "fills": 18,
+    "of": 18,
+    "share_of_notional": 1.0
+   }
+  },
+  "engine_maker_markouts": {
+   "A": {
+    "5": {
+     "fills": 13,
+     "bps": "-3.20670947",
+     "usd": "-1.244400"
+    },
+    "30": {
+     "fills": 13,
+     "bps": "-6.35940387",
+     "usd": "-0.288600"
+    }
+   },
+   "B": {
+    "5": {
+     "fills": 3,
+     "bps": "-3.76831757",
+     "usd": "-0.215400"
+    },
+    "30": {
+     "fills": 3,
+     "bps": "3.42478715",
+     "usd": "0.195000"
+    }
+   },
+   "C": {},
+   "D": {},
+   "E": {
+    "5": {
+     "fills": 2,
+     "bps": "-0.35726033",
+     "usd": "-0.020400"
+    },
+    "30": {
+     "fills": 2,
+     "bps": "-1.17685753",
+     "usd": "-0.067200"
+    }
+   },
+   "F": {}
+  },
+  "per_segment": {
+   "A": {
+    "digest": "7afaabf0b3d89a87",
+    "fills": 76,
+    "pnl": -11.07,
+    "fees": 23.03,
+    "max_drawdown": 17.07
+   },
+   "B": {
+    "digest": "649bafdafcf10585",
+    "fills": 7,
+    "pnl": 0.88,
+    "fees": 1.58,
+    "max_drawdown": 2.21
+   },
+   "C": {
+    "digest": "2a29c28fb7257f40",
+    "fills": 0,
+    "pnl": 0.0,
+    "fees": 0.0,
+    "max_drawdown": 0.0
+   },
+   "D": {
+    "digest": "fb49f23084455d26",
+    "fills": 2,
+    "pnl": 0.02,
+    "fees": 0.86,
+    "max_drawdown": 1.24
+   },
+   "E": {
+    "digest": "5279e9f60657dbb5",
+    "fills": 20,
+    "pnl": -5.91,
+    "fees": 7.6,
+    "max_drawdown": 9.37
+   },
+   "F": {
+    "digest": "524615c58ae2819e",
+    "fills": 27,
+    "pnl": -6.65,
+    "fees": 8.78,
+    "max_drawdown": 7.85
+   }
+  }
+ },
+ "pairs-eth-btc": {
+  "hours": 30.73,
+  "orders": 24,
+  "refused": {
+   "warmup": 4
+  },
+  "holes": 0,
+  "fills": 28,
+  "maker_fills": 0,
+  "notional": 23551.58,
+  "pnl": -4.3,
+  "spread": -0.06,
+  "inventory": 7.53,
+  "fees": 11.78,
+  "funding": 0.0,
+  "pnl_retail": -4.3,
+  "pnl_at_vip3_fees": -0.06,
+  "pnl_before_fees": 7.47,
+  "bps_of_notional": -1.83,
+  "max_drawdown_in_a_segment": 8.97,
+  "max_drawdown_chained": 12.88,
+  "trips": 5,
+  "trips_won": 2,
+  "hourly_sd": 1.388,
+  "se_of_total": 7.85,
+  "detectable": 21.99,
+  "open_at_end": {
+   "A": {
+    "binance_usdm:BTCUSDT:perp": "-0.019",
+    "binance_usdm:ETHUSDT:perp": "0.696"
+   },
+   "E": {
+    "binance_usdm:BTCUSDT:perp": "-0.018",
+    "binance_usdm:ETHUSDT:perp": "0.774"
+   }
+  },
+  "states": [
+   "{\"type\": \"stopped\", \"reason\": \"stopped by the host\"}"
+  ],
+  "markouts": {
+   "taker_300s": {
+    "bps": 1.93,
+    "fills": 28
+   },
+   "taker_30s": {
+    "bps": 0.36,
+    "fills": 28
+   },
+   "taker_5s": {
+    "bps": 0.26,
+    "fills": 28
+   }
+  },
+  "realism": {
+   "taker_at_next_print": {
+    "fills": 28,
+    "of": 28,
+    "pnl_change": 0.74,
+    "bps": 0.31
+   }
+  },
+  "engine_maker_markouts": {
+   "A": {},
+   "E": {},
+   "F": {}
+  },
+  "per_segment": {
+   "A": {
+    "digest": "995215a7cf236687",
+    "fills": 2,
+    "pnl": -4.57,
+    "fees": 0.96,
+    "max_drawdown": 8.97
+   },
+   "E": {
+    "digest": "fa47e15034df9a31",
+    "fills": 10,
+    "pnl": -3.41,
+    "fees": 4.88,
+    "max_drawdown": 5.63
+   },
+   "F": {
+    "digest": "71243f3c10e6737e",
+    "fills": 16,
+    "pnl": 3.68,
+    "fees": 5.94,
+    "max_drawdown": 7.27
+   }
+  }
+ }
+}

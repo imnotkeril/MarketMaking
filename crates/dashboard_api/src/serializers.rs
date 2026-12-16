@@ -5,6 +5,7 @@
 //! fields and must be encoded with [`rmp_serde::to_vec_named`] (positional
 //! arrays would not match `msgpack-lite`'s object decode).
 
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use crate::halt::HaltInfo;
 use shared_core::math::decimal::to_f64;
@@ -1698,6 +1699,240 @@ pub enum TmWsOut {
     TmMarket(TmMarketDto),
     TmAccount(TmAccountDto),
     TmExec(TmExecDto),
+}
+
+// ---------------------------------------------------------------- strategy host (F3-22, :8087)
+// Mirrored by the `St*` types of dashboard/types/index.ts. Times are RFC 3339, money is in quote units.
+// `state`, `kind`, `status` and `reason` are open sets of strings: show an unknown one as it is.
+
+/// One position of an instance.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct StPositionDto {
+    pub instrument: String,
+    pub qty: f64,
+    pub avg_entry: f64,
+    /// Before fees and funding.
+    pub realized: f64,
+    pub fees: f64,
+    pub funding: f64,
+}
+
+/// One configured instance. The first part is what its task last reported
+/// (counters start at zero with every generation), the second what the host
+/// knows about it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct StInstanceDto {
+    pub id: String,
+    pub strategy: String,
+    pub params_hash: String,
+    /// Number of the last start; 0 = never started.
+    pub generation: u64,
+    /// `blocked`, `created`, `warmup`, `running`, `stopped`; more may come. A
+    /// killed instance that held a position at the start of the host never trades:
+    /// it is `closing`, `stuck` (its instrument does not trade, so the position
+    /// stays) or `stopped`, which can still hold one.
+    pub state: String,
+    /// Why it is blocked, stopped, closing or stuck; of a running one, why a kill
+    /// cannot close its position.
+    pub reason: Option<String>,
+    /// Daily loss lock of the account.
+    pub locked: bool,
+    pub lock_reason: Option<String>,
+    pub instruments: Vec<String>,
+    pub deposit: f64,
+    pub equity: f64,
+    pub unrealized: f64,
+    pub positions: Vec<StPositionDto>,
+    pub open_orders: usize,
+    pub orders: u64,
+    pub fills: u64,
+    pub refused: u64,
+    /// Times an instrument went stale.
+    pub stale_events: u64,
+    /// Times the instance fell behind the feed and had to resync.
+    pub lags: u64,
+    /// Results the database has not taken yet; new orders are refused meanwhile.
+    pub unsaved_writes: usize,
+    /// `off`, `on`, `done` or `failed`.
+    pub capture: String,
+    /// Digest of every decision so far.
+    pub digest: String,
+    /// Runtime clock of the instance.
+    pub clock: Option<DateTime<Utc>>,
+    /// Host wall clock of this report.
+    pub updated_at: DateTime<Utc>,
+
+    /// The host runs a task for it. Without one, `start` and `clear_kill` only
+    /// count after a restart of the host.
+    pub alive: bool,
+    /// Start of that task.
+    pub started_at: Option<DateTime<Utc>>,
+    /// `candidate`, `paper` or `retired`; empty until the database was read.
+    pub lifecycle: String,
+    /// What the owner wants: `running` or `stopped`; empty until the database was read.
+    pub desired_state: String,
+    /// Killed by itself or with all others, until cleared.
+    pub killed: bool,
+    /// Why it must not open anything right now: a kill or the daily lock of the host.
+    pub halt_reason: Option<String>,
+    /// Equity against the start of the UTC day.
+    pub day_pnl: Option<f64>,
+    /// Loss of the day that locks the instance, as a positive amount.
+    pub day_loss_limit: Option<f64>,
+    /// Equity had the same fills paid retail fees; at most a minute old.
+    pub equity_retail: Option<f64>,
+    pub fills_1h: Option<u64>,
+}
+
+/// Limits and halts over all instances.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct StHostDto {
+    /// Global kill, until cleared.
+    pub killed: bool,
+    pub kill_reason: Option<String>,
+    /// Daily loss lock of all instances.
+    pub day_lock_reason: Option<String>,
+    pub day_lock_until: Option<DateTime<Utc>>,
+    /// Positions plus resting orders, the worse side.
+    pub gross_usd: f64,
+    pub max_gross_usd: f64,
+    pub day_start_equity: f64,
+    pub day_pnl: f64,
+    /// Loss of the day that locks every instance, as a positive amount.
+    pub day_loss_limit: f64,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Payload of `GET /api/st/state` and of the 1 Hz WS message.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct StStateDto {
+    pub host: StHostDto,
+    /// In config order.
+    pub instances: Vec<StInstanceDto>,
+}
+
+/// One compiled-in strategy.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct StStrategyDto {
+    pub name: String,
+    pub category: String,
+    pub version: u32,
+    pub description: String,
+    /// JSON schema of the parameters.
+    pub params_schema: serde_json::Value,
+    /// Configured instances of it.
+    pub instances: Vec<String>,
+}
+
+/// One instance with everything that is too large for the list.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct StInstanceDetailDto {
+    pub instance: StInstanceDto,
+    /// The config file as loaded, `params` included. Read-only.
+    pub config: serde_json::Value,
+    /// The strategy's own view of itself, `null` without one.
+    pub snapshot: serde_json::Value,
+    pub snapshot_at: Option<DateTime<Utc>>,
+    /// P&L split, markouts and drawdown of the last stored minute, `null` without one.
+    /// Money in it is in decimal strings. `refused_by`: refusals by code, missing in
+    /// minutes stored before F3-33.
+    pub report: serde_json::Value,
+}
+
+/// One page of history, newest first.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct StPageDto<T> {
+    pub items: Vec<T>,
+    /// `cursor` of the next, older page; `null` = the end.
+    pub next: Option<String>,
+}
+
+/// Equity of one minute.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct StEquityDto {
+    pub ts: DateTime<Utc>,
+    pub equity: f64,
+    pub realized: f64,
+    pub unrealized: f64,
+    pub fees: f64,
+    pub funding: f64,
+    pub equity_retail: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct StFillDto {
+    pub id: i64,
+    pub client_id: String,
+    pub instrument: String,
+    /// `BUY` or `SELL`.
+    pub side: String,
+    pub price: f64,
+    pub qty: f64,
+    /// `maker` or `taker`.
+    pub role: String,
+    pub fee: f64,
+    pub ts: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct StOrderDto {
+    pub client_id: String,
+    pub instrument: String,
+    pub side: String,
+    /// `limit`, `market` or `stop_market`.
+    pub kind: String,
+    pub price: Option<f64>,
+    pub trigger: Option<f64>,
+    pub qty: f64,
+    pub filled: f64,
+    pub avg_price: Option<f64>,
+    pub tif: String,
+    pub reduce_only: bool,
+    pub status: String,
+    /// Why it was rejected or cancelled.
+    pub reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct StEventDto {
+    pub id: i64,
+    pub generation: Option<i64>,
+    pub ts: DateTime<Utc>,
+    /// `state`, `stop`, `restore`, `kill`, `kill_cleared`, `lock`, `panic`, `lag`, `trouble`, ...
+    pub kind: String,
+    pub detail: serde_json::Value,
+}
+
+/// Answer to every accepted command.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct StCommandDto {
+    /// `null` for the commands of the whole host.
+    pub id: Option<String>,
+    /// `start`, `stop`, `kill`, `clear_kill`, `lifecycle`, `kill_all` or `clear_kill_all`.
+    pub action: String,
+    /// `false`: it was so already.
+    pub changed: bool,
+    /// `now` or `after_restart` (of the host).
+    pub effect: String,
+    /// One sentence for the owner.
+    pub message: String,
+}
+
+/// Body of every refused `/api/st` call.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct StErrorDto {
+    /// Stable code, see `strategies.rs`.
+    pub error: String,
+    pub message: String,
+}
+
+/// `strategy_host` WS message union, `{ "type": "st_state", "data": ... }`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum StWsOut {
+    StState(StStateDto),
 }
 
 fn enum_name<T: Serialize>(v: &T) -> String {

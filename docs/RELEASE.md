@@ -53,7 +53,7 @@ Paper-ready release v0.2.0 prepared locally. All checks below pass except the ga
 ### 8. README, CHANGELOG, version
 - [x] README quickstart and RUNBOOK commands were walked in H-D1 (14 commands, clean clone); here only the final stack rebuild (section 11) was re-run.
 - [x] Version bumped to **0.2.0**: `Cargo.toml` `[workspace.package]` (the three crates inherit it; `Cargo.lock` updated for them), `dashboard/package.json`, `dashboard/package-lock.json`. `CHANGELOG.md`: `## [Unreleased]` is empty, new `## [0.2.0] - 2026-11-23`, plus the H-P1 additions.
-- [x] Stale root docs: `STATUS.md` replaced by a short pointer (README, RUNBOOK, STATE, QA, REVIEW, RELEASE, ROLLOUT, CHANGELOG); `LIVE_TRADING.md` kept with a "HISTORICAL / NOT CURRENT" banner (it documents the gated, unvalidated `live` feature).
+- [x] Stale root docs (now in `docs/archive/`): `STATUS.md` replaced by a short pointer (README, RUNBOOK, STATE, QA, REVIEW, RELEASE, ROLLOUT, CHANGELOG); `LIVE_TRADING.md` kept with a "HISTORICAL / NOT CURRENT" banner (it documents the gated, unvalidated `live` feature).
 
 ### 9. Database, backup, rollback
 - [x] Migration `migrations/20260101000012_archive_tables.{up,down}.sql`: `CREATE TABLE IF NOT EXISTS` for `fills_archive` and `pnl_snapshots_archive` (+ index), shapes taken from `\d` of the hand-made tables. Applied on the rebuilt stack: `_sqlx_migrations` shows `20260101000012 archive tables success=t`; `fills_archive` still 3276 rows (no-op on existing data). The down migration drops both tables (destructive, on purpose only).

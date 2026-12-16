@@ -36,7 +36,7 @@ MarketMaking/
 │   └── requirements.txt
 ├── dashboard/                     # Next.js 14 App Router (§11)
 │   ├── app/ components/ stores/ hooks/ types/
-│   └── lib/mockWsServer.ts        # NEW: mock WS data generator (ADR-009)
+│   └── lib/mock/server.ts        # NEW: mock WS data generator (ADR-009)
 ├── migrations/                    # sqlx migrations (§6.3 + MVP additions §6 below)
 ├── config/config.yaml             # runtime config (paper latencies/fees, risk limits)
 ├── docker-compose.yml             # tsdb + redis + prometheus + grafana (dev: DB/Redis only)
@@ -160,7 +160,7 @@ WS upgrade takes the token as `?token=` query param (browser WS can't set header
 **Why:** Matches SPEC §3 exactly; argon2 (not bcrypt) per current Rust crypto guidance.
 
 ### ADR-009 — Frontend buildable against a mock WS generator before backend exists
-**Decision:** `dashboard/lib/mockWsServer.ts` is a client-side generator that emits the exact
+**Decision:** `dashboard/lib/mock/server.ts` is a client-side generator that emits the exact
 `WsMessage` union (§10.1) shapes on the same cadences, fed into the same `useWebSocket` decode
 path via a `NEXT_PUBLIC_WS_MODE=mock|live` env switch. In `mock` mode `useWebSocket` swaps the
 real `WebSocket` for an in-browser emitter producing plausible random-walk market data + periodic
@@ -485,8 +485,67 @@ The decisions are in [`docs/platform/BLUEPRINT.md`](platform/BLUEPRINT.md) (ADR-
 - `runtime/restore.rs` compares the account with its stored fills at the start. If they differ, the instance is killed and nothing is repaired.
 - `runtime/health.rs` lets orders only reduce while a venue clock cannot be trusted or an instrument does not trade.
 - `runtime/stats.rs` gives live and replay the same statistics.
-- `strategies/` has the plugins: `mm`, `grid`, `pairs`, `cvd_div`, `probe`.
+- `strategies/` has the plugins: `probe`, `mm`, `grid`, `cvd_div`, `pairs`, `mm_pro`, listed in `strategies/registry.rs` (`ALL`). Adding one: `docs/RUNBOOK.md` section 15.6.
 
 **Replay.** `replay --capture` repeats the exact inputs of a live run and fails unless the digest of the decisions is equal. `replay --from --to` runs an instance over recorded rows.
 
 **Paper only.** None of these binaries has keys, an account login or a venue order call. `strategy_host` refuses any other execution mode.
+
+### 13.1 Runtime: who does what
+
+All of it is `crates/bot_core/src/platform/runtime/`; the binary is `bin/strategy_host.rs`, the API is `crates/dashboard_api/src/strategies.rs` (port 8087, JWT of the main API, PIN for start / clear-kill / lifecycle).
+
+```text
+ venues (public WS) -> connectors -> run_feed (stamps every event and a 100 ms tick once)
+                                        |  fan-out, one queue per instance (`queue` messages, else cut off + resync)
+                                        v
+   Runner per instance: Enforcer (kill) -> InstanceCore.step(Input) -> intents
+        |                                       |  strategy.on_event -> Ctx outbox -> Account (RiskGate) -> PaperExecution
+        |                                       v
+        |        write-ahead: journal file (optional) or st/tm store -> resume_screened (Portfolio, Health, Desk) -> venue (paper)
+        v
+   Stats (equity, P&L split, markouts)  -> st_equity / st_markouts / st_snapshots / st_events
+```
+
+| Module | Job |
+|---|---|
+| `core.rs` | `InstanceCore`: the synchronous step function. Ordered `Input`s in, orders and events out; same inputs give the same orders, fills and `digest()`. No I/O |
+| `strategy.rs`, `ctx.rs`, `event.rs`, `params.rs` | The plugin contract (`Strategy`), its only door to the world (`Ctx` reads `World`, writes `Outbox`), events, declared parameters (validation, defaults, JSON schema for the API) |
+| `config.rs` | `InstanceCfg` / `LimitsCfg` / `KillPolicy` (one file per instance) |
+| `host.rs` | Live `StrategyHost`: `run_feed`, one `Runner` task per instance, write-ahead of orders, stale / late-data handling, `admit` (registration and block reasons), `HostCfg` (refuses anything but paper) |
+| `journal.rs`, `store.rs` | Write-ahead of the orders of a step (local file, then `tm_orders` as `pending` rows; or one database commit per step), results stored after their row; persistence of `st_*` |
+| `portfolio.rs`, `kill.rs` | Limits over all instances (gross exposure, total daily loss) and the kill `Desk`: state in memory, `run_switch` (kill file, 1 s), `run_ledger` (storage, alerts) |
+| `health.rs` | Venue clock trusted? Instrument trading? Otherwise orders may only reduce; cancels always pass |
+| `restore.rs` | Warmup, compare account with fills, load snapshot, new generation, close orders that did not survive; closing-only start of a killed instance with a position |
+| `control.rs`, `records.rs` | What the API asks for and shows; history pages (keyset, newest first) and the wishes of the owner |
+| `stats.rs`, `latency.rs` | One `Stats` for live and replay; latency of the order path (queue / decide / send / total, p50 / p99 / max every window) |
+| `capture.rs`, `replay.rs`, `source_pf.rs`, `source_md.rs` | Capture file of the exact core inputs; `ReplayHost` and `HistoryHost`; replay sources over `pf_*` and over the `bot` recording (`md_*`) |
+
+**Orders have one road.** Every order goes through `Account::place` (or `cancel_replace`), that is the risk gate, then the paper engine. A test checks there is no other path. The strategy never executes anything: it queues requests, the core drains them, the host stores them and only then calls `resume`.
+
+**Failure behaviour.** A database that fails stops new orders, never cancels. An instance that falls behind its queue is cut off, marked stale and resynced by the next book. Anything wrong with the host as a whole (no kill switch task, a feed that closed, API ended) ends the process before it trades blind; compose restarts it and the restore runs. One instance in trouble blocks only itself.
+
+### 13.2 Tables
+
+| Table | Migration | Content | Retention |
+|---|---|---|---|
+| `pf_book`, `pf_bbo`, `pf_trades`, `pf_funding`, `pf_mark`, `pf_oi`, `pf_liquidations`, `pf_gaps`, `pf_clock`, `platform_instruments` | 021 | Recorded public data (hypertables), measured clock offsets, holes, instrument catalog | `pf_book`, `pf_bbo`: 30 days in the migration; on the live database the `pf_book` window was raised to 180 days on 2026-12-16 (TimescaleDB job 1028, `alter_job`, not part of the migration; details in `research/lab/DATA.md`), `pf_bbo` stays at 30 days; others none |
+| `tm_accounts`, `tm_orders`, `tm_fills`, `tm_positions`, `tm_risk_days`, `tm_events`, `tm_journal`, ... | 022, index in 024 | Paper accounts, orders, fills, positions and risk days. The strategy host uses the account `st:<instance>` (`st-host` for the daily window of all instances) | none yet |
+| `st_instances` | 023 | One row per instance: config, `params_hash`, `lifecycle` (candidate / paper / retired), `desired_state`, `generation`, `killed`, `kill_reason` | |
+| `st_snapshots` | 023 | Latest strategy state per instance (restore) | one row each |
+| `st_events` | 023 | Append-only log (kill, kill_cleared, lock, panic, late, position_left, latency, ...) | none |
+| `st_equity` | 023 | One point per instance and minute: equity, realized, unrealized, fees, funding, equity at retail fees, `detail` (incl. refusals by code) | none |
+| `st_markouts` | 023 | Mid move 5 / 30 s after each passive fill | none |
+| `st_host` | 023 | The global kill (one row at most) | |
+| `lab_*` | 025 | Lab hypotheses, runs, results (Phase F4, not used by the host) | |
+
+The host applies `023` itself at start (idempotent `IF NOT EXISTS`), like 018-022. `alerts` (older table) gets one row per kill episode. `pf_trades` and `tm_*` grow without limit; their retention is a later task.
+
+### 13.3 The clock rule
+
+- **No wall clock in a strategy.** Time is `ctx.now()`, the runtime clock. A test scans every plugin and the code it imports (`signals`, `regime`, `quoting`, `platform/indicators`) for `Utc::now`, `Instant::now`, `SystemTime`, randomness, hash maps and `std::fs`; places that are allowed are listed and reviewed (`REVIEWED` in `runtime/strategy.rs`).
+- **Runtime clock = receive time + measured venue offset.** `pf_clock` and the connectors measure the offset of each venue (venue `/time` against our clock); the Docker VM was seen about 9 s off, so the exchange timestamp alone is never used for staleness. In replay the same value is rebuilt from `ts_local` plus the stored offset (`source_pf.rs`); tables without `ts_local` (funding, mark, open interest) use the exchange time.
+- **Never backwards.** The clock of an instance never goes back. After a step back of the wall clock the stamps of one source go on at half the speed of the monotonic clock until the wall clock is reached again (never back, never stopped), so orders, cancels and the closing order of a kill still arrive. A step forward is followed at once. One such clock per source, so venues with different clocks do not push each other.
+- **Late data is dropped.** Market data whose venue time is more than `stale_ms` behind (or ahead of) our clock is dropped; the `late` alarm (WARNING) comes once per episode after the lateness lasted `stale_ms`. A venue clock further than `health.max_clock_offset_ms` (30 s) off, or of unknown offset, lets only reducing orders pass.
+- **Replay equals live.** The host stamps every input once; a `capture` of the inputs replayed by `replay --capture` must give the digest of the live run. Parity of `mm` against the old engine: decisions on the golden windows 99.9981 % equal after F3-26 (`research/f3_parity/REPORT.md`); the closed-loop gate L3 did not pass on the number of orders (-7.4 %, the fill model is different by design).
+- **Result of the 24 h exit run (F3-V04): pending F3-V04.**

@@ -15,6 +15,7 @@ use shared_core::market::{
 use shared_core::types::Side;
 
 use super::event::TimerId;
+use crate::platform::exec::ReplaceMode;
 
 /// Latest view of one instrument.
 #[derive(Debug, Clone, PartialEq)]
@@ -82,6 +83,9 @@ pub struct NewOrder {
 pub enum Action {
     Submit(OrderRequest),
     Cancel { client_id: String },
+    /// Cancels `cancel` and places `order` in one request (F3-29, Binance
+    /// `order.cancelReplace`): one unit of the order budget, not atomic.
+    CancelReplace { cancel: String, order: OrderRequest, mode: ReplaceMode },
     /// `None` = every instrument of the instance.
     CancelAll { instrument: Option<InstrumentId> },
     SetTimer { id: TimerId, at: DateTime<Utc> },
@@ -190,6 +194,20 @@ impl<'a> Ctx<'a> {
         let NewOrder { instrument, side, qty, kind, tif, reduce_only } = order;
         let req = OrderRequest { client_id: client_id.clone(), instrument, side, qty, kind, tif, reduce_only };
         self.out.actions.push(Action::Submit(req));
+        client_id
+    }
+
+    /// Cancels `cancel` and places `order` in one request; returns the new
+    /// client id. Not atomic: the cancel can succeed while the new order
+    /// fails, and with [`ReplaceMode::StopOnFailure`] a failed cancel (the old
+    /// order filled first) keeps the new one from being placed. Refused before
+    /// it is sent, the cancel still goes as a plain one.
+    pub fn cancel_replace(&mut self, cancel: impl Into<String>, order: NewOrder, mode: ReplaceMode) -> String {
+        let client_id = format!("{}-{}", self.out.prefix, self.out.next_seq);
+        self.out.next_seq += 1;
+        let NewOrder { instrument, side, qty, kind, tif, reduce_only } = order;
+        let order = OrderRequest { client_id: client_id.clone(), instrument, side, qty, kind, tif, reduce_only };
+        self.out.actions.push(Action::CancelReplace { cancel: cancel.into(), order, mode });
         client_id
     }
 

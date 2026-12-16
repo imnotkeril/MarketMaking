@@ -66,6 +66,10 @@ pub struct ConnectorConfig {
     /// Upper bound of venue topics per socket.
     pub topics_per_socket: usize,
     pub http_timeout: Duration,
+    /// Binance spot only (F3-28): the touch ([`Stream::Bbo`]) also comes from
+    /// `bookTicker`, ordered with the depth book by update id. Off by default,
+    /// so a connector built without it publishes what it always did.
+    pub fast_bbo: bool,
 }
 
 impl Default for ConnectorConfig {
@@ -80,6 +84,7 @@ impl Default for ConnectorConfig {
             book_depth: 20,
             topics_per_socket: 100,
             http_timeout: Duration::from_secs(10),
+            fast_bbo: false,
         }
     }
 }
@@ -173,11 +178,24 @@ pub(crate) trait TimeSource: Send + Sync + 'static {
     fn venue_id(&self) -> &VenueId;
 }
 
+/// Kraken answers on a connection of its own, which counts as well.
+const MAX_ROUND_TRIP: chrono::Duration = chrono::Duration::seconds(3);
+
 /// Measures the clock offset once.
 pub(crate) async fn measure_clock<T: TimeSource + ?Sized>(src: &T) -> Result<i64, BotError> {
+    measure_within(src, MAX_ROUND_TRIP).await
+}
+
+/// The error of an offset is up to half the round trip. A slow one is no
+/// measurement: the last good offset stays, and without any nothing is opened.
+async fn measure_within<T: TimeSource + ?Sized>(src: &T, max: chrono::Duration) -> Result<i64, BotError> {
     let sent = Utc::now();
     let server = src.fetch_server_time().await?;
     let received = Utc::now();
+    let took = received - sent;
+    if took > max {
+        return Err(venue_err(src.venue_id(), format!("the answer took {} ms, too long to measure the clock", took.num_milliseconds())));
+    }
     let offset = src.clock().record(sent, server, received);
     debug!(venue = %src.venue_id(), offset_ms = offset, "clock offset measured");
     Ok(offset)
@@ -504,6 +522,37 @@ mod tests {
     use super::*;
     use rust_decimal_macros::dec;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Answers after a while, with a clock 5 s ahead of ours.
+    struct SlowClock(ClockOffset, VenueId, Duration);
+
+    #[async_trait]
+    impl TimeSource for SlowClock {
+        async fn fetch_server_time(&self) -> Result<DateTime<Utc>, BotError> {
+            tokio::time::sleep(self.2).await;
+            Ok(Utc::now() + chrono::Duration::seconds(5))
+        }
+        fn clock(&self) -> &ClockOffset {
+            &self.0
+        }
+        fn venue_id(&self) -> &VenueId {
+            &self.1
+        }
+    }
+
+    #[tokio::test]
+    async fn should_not_take_a_clock_offset_from_a_slow_answer() {
+        let mut src = SlowClock(ClockOffset::default(), VenueId::new("x").unwrap(), Duration::from_millis(60));
+        let max = chrono::Duration::milliseconds(30);
+        let err = measure_within(&src, max).await.unwrap_err().to_string();
+        assert!(err.contains("too long"), "{err}");
+        assert_eq!(src.0.get(), None, "still unknown, so nothing may be opened");
+        src.2 = Duration::ZERO;
+        let good = measure_within(&src, max).await.unwrap();
+        src.2 = Duration::from_millis(60);
+        measure_within(&src, max).await.unwrap_err();
+        assert_eq!(src.0.get(), Some(good), "the last good one stays");
+    }
 
     /// `{"symbols":[1,2,3]}`, gzip.
     const GZIP: &[u8] = &[

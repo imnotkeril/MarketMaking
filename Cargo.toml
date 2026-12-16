@@ -48,7 +48,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1" }
+# >= 1.0.157: RUSTSEC-2026-0649 / 0650 / 0659 (F3-26, S-04).
+serde_json = { version = "1.0.157" }
 rmp-serde = { version = "1" }
 
 # Database

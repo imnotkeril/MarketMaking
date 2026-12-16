@@ -15,10 +15,10 @@ use async_trait::async_trait;
 use bot_core::platform::account::{Account, RiskDay};
 use bot_core::platform::runtime::core::{build_account, InputKind};
 use bot_core::platform::runtime::health::Health;
-use bot_core::platform::runtime::host::{admit, launch, subscriptions, Handle, HostClock, Msg, PgStorage, Planned, Spec, Storage, Wants, Write};
+use bot_core::platform::runtime::host::{launch, subscriptions, Handle, HostClock, Msg, PgStorage, Planned, Spec, Storage, Wants, Write};
 use bot_core::platform::runtime::kill::{Desk, Halts, Notifier, PgLedger};
 use bot_core::platform::runtime::portfolio::{HostLimits, Portfolio};
-use bot_core::platform::runtime::restore::{self, Saved, Start, Warmup};
+use bot_core::platform::runtime::restore::{self, Saved, Start, Warmup, Way};
 use bot_core::platform::runtime::source_pf::{connect_read_only, PfSource};
 use bot_core::platform::runtime::stats::Report;
 use bot_core::platform::runtime::store::{self, EquityPoint, EventRow, IntentError};
@@ -342,19 +342,21 @@ impl Lab {
     async fn boot_with(&self, hub: Shared) -> Result<Run, String> {
         let halts = Halts::load(&self.pool, wall()).await.unwrap();
         let desk = Desk::new([self.cfg.id.clone()].into(), halts, Notifier::default(), wall);
-        if let Some(reason) = admit(&self.pool, &self.cfg, wall()).await.unwrap() {
-            return Err(format!("not admitted: {reason}"));
-        }
+        let only_close = match restore::way(&self.pool, &self.cfg, &desk, wall()).await.unwrap() {
+            Way::Trade => false,
+            Way::Close { .. } => true,
+            Way::Blocked(reason) => return Err(format!("not admitted: {reason}")),
+        };
         let mut strategy: Box<dyn Strategy> = Box::new(self.puppet(&hub));
-        if self.cfg.warmup_mins > 0 {
+        if self.cfg.warmup_mins > 0 && !only_close {
             let from = wall() - chrono::Duration::minutes(self.cfg.warmup_mins.into());
             let mut warmup = Warmup::new(&self.cfg, self.account(), strategy, from)?;
             warmup.run(self.history(from, wall()).await).await?;
             strategy = warmup.finish(wall())?;
         }
-        let begun = restore::begin(&self.pool, &self.cfg, self.account(), strategy, &desk, wall()).await.unwrap();
+        let begun = restore::begin(&self.pool, &self.cfg, self.account(), strategy, &desk, wall(), only_close).await.unwrap();
         assert!(desk.flush(&mut PgLedger(self.pool.clone())).await);
-        let Start { core, generation, stats } = begun?;
+        let Start { core, generation, state, closing } = begun?;
 
         let venue: Arc<dyn MarketData> = Arc::new(Venue(self.instrument.clone()));
         let sources = BTreeMap::from([(self.instrument.id.venue.clone(), venue)]);
@@ -366,7 +368,8 @@ impl Lab {
             planned: Planned { cfg: self.cfg.clone(), wants },
             core,
             generation,
-            stats,
+            stats: state.stats,
+            closing,
             storage: Box::new(storage),
             capture: None,
             clock,
@@ -833,8 +836,11 @@ async fn should_stay_stopped_with_one_alert_when_the_position_is_not_its_fills()
         let after = (lab.stored().await, lab.saved().await, lab.statuses().await);
         assert_eq!(format!("{after:?}"), format!("{before:?}"), "{n}: nothing repaired");
 
-        // Killed until somebody looks at it; looking away does not help.
-        assert!(lab.refusal().await.contains("not admitted"), "{n}");
+        // Killed until somebody looks at it; looking away does not help, and it
+        // does not close what nobody can be sure of.
+        let again = lab.refusal().await;
+        assert!(again.contains("not admitted") || again.contains(why), "{n}: {again}");
+        assert_eq!(lab.generation().await, 1, "{n}");
         assert_eq!(lab.alerts().await.len(), 1, "{n}: one alert, not one per start");
         lab.clear_kill().await;
         assert!(lab.refusal().await.contains(why), "{n}");
@@ -931,6 +937,133 @@ async fn should_give_the_strategy_its_last_state_back() {
     lab.audit().await;
 }
 
+// ---------------------------------------------------------------- killed with a position
+
+impl Lab {
+    /// Bought 5 in the first run, then killed while the host was down.
+    async fn killed(name: &str, policy: KillPolicy) -> Self {
+        let mut lab = Self::new(name).await;
+        lab.cfg.on_kill = policy;
+        let run = lab.boot().await;
+        run.trade(lab.market(Side::Buy, dec!(5)), MID).await;
+        run.stop().await;
+        lab.kill().await;
+        pass(60_000);
+        lab
+    }
+
+    async fn kill(&self) {
+        store::set_kill(&self.pool, &self.cfg.id, Some("test"), wall()).await.unwrap();
+    }
+
+    async fn is_killed(&self) -> bool {
+        store::instance(&self.pool, &self.cfg.id).await.unwrap().unwrap().kill.is_some()
+    }
+}
+
+impl Run {
+    /// The strategy is silent, so there is nobody to answer [`Run::sync`].
+    async fn books(&self, n: usize, mid: Decimal) {
+        for _ in 0..n {
+            self.book(mid);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+async fn should_only_close_a_killed_position_and_trade_again_once_cleared() {
+    let lab = Lab::killed("close", KillPolicy::Flatten).await;
+    let before = lab.saved().await;
+    let shared = Shared::default();
+    hub(&shared).greedy = Some(lab.market(Side::Buy, dec!(1)));
+    let run = lab.boot_with(Arc::clone(&shared)).await.unwrap();
+    assert_eq!(run.generation, 2);
+    run.books(6, MID).await;
+    assert_eq!(run.handle.status.borrow().state, "stopped", "{:?}", run.handle.status.borrow());
+    run.stop().await;
+    assert_eq!((lab.qty().await, lab.fills().await, lab.statuses().await.len()), (Decimal::ZERO, 2, 2));
+    assert!(hub(&shared).starts.is_empty(), "the strategy is never called");
+    assert!(lab.is_killed().await, "nothing here clears a kill");
+    assert_eq!(lab.saved().await.state, before.state);
+    assert!(lab.refusal().await.contains("not admitted"), "flat and killed: does not start");
+
+    lab.clear_kill().await;
+    let run = lab.boot().await;
+    let (memory, qty, orders) = run.start().await;
+    assert_eq!((memory.fills, qty, orders), (1, Decimal::ZERO, 0), "with the state of the run before");
+    run.stop().await;
+    lab.audit().await;
+}
+
+#[tokio::test]
+#[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+async fn should_not_close_twice_when_it_dies_while_closing() {
+    for trap in [Trap::AfterWriteAhead, Trap::AfterFill] {
+        let lab = Lab::killed(if trap == Trap::AfterFill { "twice-f" } else { "twice-w" }, KillPolicy::Flatten).await;
+        let run = lab.boot().await;
+        *run.trap.lock().unwrap() = Some(trap);
+        run.books(3, MID).await;
+        timeout(PATIENCE, run.reached.notified()).await.expect("never got there");
+        run.crash().await;
+        let closed = trap == Trap::AfterFill;
+        assert_eq!(lab.qty().await, if closed { Decimal::ZERO } else { dec!(5) });
+        if closed {
+            assert!(lab.refusal().await.contains("not admitted"), "nothing is left to close");
+        } else {
+            let run = lab.boot().await;
+            run.books(6, MID).await;
+            run.stop().await;
+            assert_eq!(lab.statuses().await, ["filled", "rejected", "filled"], "the order in flight ended first");
+        }
+        assert_eq!((lab.qty().await, lab.fills().await), (Decimal::ZERO, 2), "{trap:?}");
+        assert!(lab.is_killed().await);
+        lab.audit().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+async fn should_value_a_held_position_and_close_it_once_the_policy_says_so() {
+    let mut lab = Lab::killed("hold", KillPolicy::Hold).await;
+    let run = lab.boot().await;
+    run.books(4, dec!(110.05)).await;
+    let status = Arc::clone(&run.handle.status.borrow());
+    run.stop().await;
+    assert!(status.reason.as_deref().unwrap().contains("hold"), "{status:?}");
+    assert_eq!((lab.qty().await, lab.saved().await.equity), (dec!(5), equity_long_5(dec!(110.05))));
+    // The way out the RUNBOOK names.
+    lab.cfg.on_kill = KillPolicy::Flatten;
+    let run = lab.boot().await;
+    run.books(6, MID).await;
+    run.stop().await;
+    assert_eq!((lab.qty().await, lab.is_killed().await), (Decimal::ZERO, true));
+    lab.audit().await;
+}
+
+#[tokio::test]
+#[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+async fn should_leave_a_killed_position_alone_that_the_owner_stopped() {
+    let lab = Lab::killed("left", KillPolicy::Flatten).await;
+    let held = restore::held(&lab.pool, &lab.cfg, wall()).await.unwrap().expect("holds 5");
+    assert_eq!((held.positions[0].qty, held.gross, held.equity), (dec!(5), dec!(5) * MID, equity_long_5(MID)));
+    store::set_desired(&lab.pool, &lab.cfg.id, store::DesiredState::Stopped, wall()).await.unwrap();
+    assert!(lab.refusal().await.contains("not admitted"));
+    store::set_desired(&lab.pool, &lab.cfg.id, store::DesiredState::Running, wall()).await.unwrap();
+    store::set_lifecycle(&lab.pool, &lab.cfg.id, store::Lifecycle::Retired, wall()).await.unwrap();
+    assert!(lab.refusal().await.contains("not admitted"));
+    assert_eq!((lab.generation().await, lab.qty().await), (1, dec!(5)));
+    // Locked for the day is no kill either.
+    let lab = Lab::new("left-day").await;
+    let run = lab.boot().await;
+    run.trade(lab.market(Side::Buy, dec!(5)), MID).await;
+    run.stop().await;
+    lab.sql("UPDATE tm_risk_days SET lock_reason = 'test', locked_at = now() WHERE account = $1").await;
+    assert!(lab.refusal().await.contains("not admitted: locked until"));
+    assert_eq!(lab.qty().await, dec!(5));
+}
+
 /// Last point of the equity curve and the stats in it.
 async fn last_point(lab: &Lab) -> (EquityPoint, Report) {
     let point = store::equity(&lab.pool, &lab.cfg.id, DateTime::UNIX_EPOCH, 1).await.unwrap().pop().expect("a point");
@@ -983,5 +1116,41 @@ async fn should_restore_a_snapshot_from_before_the_stats() {
     assert_eq!((end.fills, end.spread), (1, dec!(-0.25)), "only what this build saw");
     assert_eq!(end.unattributed, before.equity - lab.cfg.deposit + before.fees, "the rest is named, not hidden");
     assert_eq!(end.spread + end.inventory - end.fees + end.unattributed, end.pnl);
+    lab.audit().await;
+}
+
+/// F3-35: an order rests while more younger orders end than the engine keeps,
+/// then its last fill closes it. Its row must follow, and the next run restores.
+#[tokio::test]
+#[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+async fn should_store_the_last_fill_of_an_order_older_than_the_retained_ones() {
+    const YOUNGER: usize = 201;
+    let lab = Lab::new("retained").await;
+    let run = lab.boot().await;
+    run.trade(lab.limit(Side::Buy, dec!(1), dec!(99.9)), MID).await;
+    run.print(dec!(99.8), dec!(0.4));
+    run.sync().await;
+    assert_eq!(lab.statuses().await, ["partially_filled"]);
+    // Each one arrives, does not cross and ends at once.
+    let gone = NewOrder { tif: Tif::Ioc, ..lab.limit(Side::Buy, dec!(0.1), dec!(99.5)) };
+    hub(&run.hub).orders.extend(std::iter::repeat_n(gone, YOUNGER));
+    for _ in 0..=YOUNGER {
+        run.book(MID);
+    }
+    run.sync().await;
+    run.print(dec!(99.8), dec!(0.6));
+    run.sync().await;
+    let statuses = lab.statuses().await;
+    assert_eq!(statuses.len(), YOUNGER + 1);
+    assert_eq!(statuses[0], "filled", "the row of the resting order follows its last fill");
+    assert!(statuses[1..].iter().all(|s| s == "cancelled"), "{statuses:?}");
+    assert!(lab.events("lost_order_view").await.is_empty());
+    run.stop().await;
+    lab.audit().await;
+
+    let run = lab.boot().await;
+    assert_eq!(run.start().await.1, dec!(1), "restored with the whole fill");
+    run.stop().await;
+    assert!(lab.alerts().await.is_empty());
     lab.audit().await;
 }

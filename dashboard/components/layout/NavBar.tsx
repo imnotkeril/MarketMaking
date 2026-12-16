@@ -1,5 +1,5 @@
 /**
- * NavBar — primary navigation (§9.2); Research added in S4, Polymarket in S5, Screener and Arbitrage in S6, Data in F1, Terminal in F2. Present on all pages.
+ * NavBar — primary navigation (§9.2); Research added in S4, Polymarket in S5, Screener and Arbitrage in S6, Data in F1, Terminal in F2, Strategies in F3. Present on all pages.
  * All 8 pages are implemented (originally stubbed in the MVP, SPEC §6).
  */
 "use client";
@@ -22,6 +22,8 @@ const NAV_ITEMS = [
   { href: "/arbitrage", label: "Arbitrage" },
   { href: "/data", label: "Data" },
   { href: "/terminal", label: "Terminal" },
+  { href: "/strategies", label: "Strategies" },
+  { href: "/lab", label: "Lab" },
   { href: "/config", label: "Config" },
 ] as const;
 

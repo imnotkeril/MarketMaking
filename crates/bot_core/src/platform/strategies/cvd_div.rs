@@ -1089,6 +1089,37 @@ mod tests {
         assert!(c.restore_strategy(&json!({"trade": 5})).is_err());
     }
 
+    /// The entry was on its way when the host died: no fill of it will ever be
+    /// told. Whatever it bought is closed, and then the strategy trades on.
+    #[test]
+    fn should_not_wait_for_an_entry_that_a_crash_lost() {
+        let mut c = started(50);
+        let mut tape = setup(false, dec!(2));
+        let entered = |c: &InstanceCore| c.snapshot().unwrap()["trade"]["entry"].is_object() || c.snapshot().unwrap()["trade"]["entry"].is_string();
+        for i in std::mem::take(&mut tape.inputs) {
+            drive(&mut c, i);
+            if entered(&c) {
+                break;
+            }
+        }
+        let snapshot = c.snapshot().unwrap();
+        assert!(entered(&c), "{snapshot}");
+        for held in [dec!(0), dec!(0.5)] {
+            let config = testkit::cfg(50);
+            let mut account = build_account(&config, &[testkit::instrument()], testkit::schedules(), c.now()).unwrap();
+            let position = shared_core::market::Position { qty: held, avg_entry: dec!(10009), ..shared_core::market::Position::flat(btc(), Decimal::ONE) };
+            account.exec_mut().restore_position(position);
+            let mut new = InstanceCore::new(&config, account, registry::build(&cfg(50, &[])).unwrap(), 2, c.now()).unwrap();
+            new.restore_strategy(&snapshot).unwrap();
+            drive(&mut new, input(tape.ms + 10, InputKind::Start { warmup: false }));
+            for ms in [20, 1_100, 2_200] {
+                drive(&mut new, book(tape.ms + ms, dec!(10008.9), dec!(10009.1)));
+            }
+            assert!(new.account().exec().position(&btc()).qty.is_zero() && open_orders(&new).is_empty(), "held {held}");
+            assert!(new.snapshot().unwrap()["trade"].is_null(), "held {held}: {}", new.snapshot().unwrap());
+        }
+    }
+
     #[test]
     fn should_build_the_same_bars_as_the_footprint() {
         let meta = testkit::instrument();

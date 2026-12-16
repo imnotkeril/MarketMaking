@@ -220,6 +220,8 @@ impl Ledger for Alarms {
 /// What the strategy does on the next print.
 enum Cmd {
     Submit(NewOrder),
+    /// Several orders in one step.
+    Batch(Vec<NewOrder>),
     CancelAll,
     Panic,
     /// Answers every refusal with the same bad order.
@@ -239,6 +241,7 @@ fn puppet(cmds: Cmds) -> Scripted {
             let next = cmds.lock().unwrap().pop_front();
             match next {
                 Some(Cmd::Submit(order)) => drop(ctx.submit(order)),
+                Some(Cmd::Batch(orders)) => orders.into_iter().for_each(|o| drop(ctx.submit(o))),
                 Some(Cmd::CancelAll) => ctx.cancel_all(None),
                 Some(Cmd::Panic) => panic!("injected"),
                 Some(Cmd::Loop) => {
@@ -254,12 +257,20 @@ fn puppet(cmds: Cmds) -> Scripted {
     })
 }
 
+fn bid() -> NewOrder {
+    limit(Side::Buy, dec!(1), dec!(99.5))
+}
+
 fn rest() -> Cmd {
-    Cmd::Submit(limit(Side::Buy, dec!(1), dec!(99.5)))
+    Cmd::Submit(bid())
+}
+
+fn taker(side: Side, reduce_only: bool) -> NewOrder {
+    NewOrder { instrument: btc(), side, qty: dec!(1), kind: OrderKind::Market, tif: Tif::Ioc, reduce_only }
 }
 
 fn market(side: Side, reduce_only: bool) -> Cmd {
-    Cmd::Submit(NewOrder { instrument: btc(), side, qty: dec!(1), kind: OrderKind::Market, tif: Tif::Ioc, reduce_only })
+    Cmd::Submit(taker(side, reduce_only))
 }
 
 // ---------------------------------------------------------------- rig
@@ -338,6 +349,7 @@ impl Rig {
                 core,
                 generation: 1,
                 stats: None,
+                closing: None,
                 storage: Box::new(store.clone()),
                 capture: None,
                 clock,
@@ -491,6 +503,31 @@ async fn should_only_reduce_while_the_clock_is_not_trusted() {
     }
 }
 
+/// One refused order does not take the rest of its step with it.
+#[tokio::test(start_paused = true)]
+async fn should_refuse_only_the_orders_that_open_not_the_whole_step() {
+    set_wall(0);
+    let holds = InstanceCfg { on_kill: KillPolicy::Hold, ..cfg("killed") };
+    let rig = Rig::start([cfg("clock"), holds].map(|c| (c, wants(&QUOTES))).into(), wall, 8_192).await;
+    for (i, code) in [(0, "clock: "), (1, "killed: ")] {
+        let a = &rig.instances[i];
+        rig.act(i, market(Side::Buy, false)).await;
+        assert_eq!(a.store.qty(), dec!(1));
+        if i == 0 {
+            rig.venue.offset.store(UNKNOWN, Ordering::SeqCst);
+        } else {
+            rig.desk.kill("killed", "drill").unwrap();
+        }
+        rig.act(i, Cmd::Batch(vec![bid(), taker(Side::Sell, true)])).await;
+        rig.venue.offset.store(7, Ordering::SeqCst);
+        assert_eq!(a.store.qty(), Decimal::ZERO, "{code}the closing order of the same step must pass");
+        let refusals = a.refusals();
+        assert!(refusals.len() == 1 && refusals[0].starts_with(code), "{refusals:?}");
+        assert_eq!(a.store.intents(), 2, "{code}a refused order leaves no row");
+        assert!(!a.store.rows().writes.iter().any(|w| matches!(w, Write::Reject { .. })), "{code}nor the rejection of one");
+    }
+}
+
 /// Strategy panic or event loop.
 #[tokio::test(start_paused = true)]
 async fn should_stop_only_the_broken_instance_and_flatten_or_hold() {
@@ -547,6 +584,35 @@ async fn should_refuse_orders_but_cancel_while_the_database_is_away() {
         rig.act(0, market(Side::Buy, false)).await;
         assert_eq!(a.store.qty(), dec!(1), "trades again after a successful write");
     }
+}
+
+/// The wall clock of the host steps back: orders, cancels and the closing
+/// orders of a kill still arrive, at most twice as late.
+#[tokio::test(start_paused = true)]
+async fn should_not_stand_still_when_the_wall_clock_steps_back() {
+    let rig = Rig::one().await;
+    let a = &rig.instances[0];
+    rig.live(1_000).await;
+    rig.act(0, market(Side::Buy, false)).await;
+    rig.act(0, rest()).await;
+    assert_eq!((a.store.qty(), a.store.orders().last()), (dec!(1), Some(&OrderStatus::Open)));
+    let before = wall();
+
+    jump_wall(-60_000);
+    rig.live(1_000).await;
+    rig.act(0, Cmd::CancelAll).await;
+    assert_eq!(a.store.orders().last(), Some(&OrderStatus::Cancelled));
+    rig.desk.kill("a", "drill").unwrap();
+    rig.live(1_000).await;
+    assert_eq!(a.store.qty(), Decimal::ZERO, "the kill switch closed the position");
+
+    // The clocks meet again after twice the step, and from then on they agree.
+    rig.live(116_000).await;
+    let clock = a.status().clock.unwrap();
+    assert!(clock > before + chrono::Duration::seconds(58) && clock < before + chrono::Duration::seconds(62), "{before} {clock}");
+    rig.live(10_000).await;
+    let ahead = a.status().clock.unwrap() - wall();
+    assert!(ahead.abs() < chrono::Duration::milliseconds(1_100), "{ahead}");
 }
 
 /// A kill needs no database: the opening orders go at once.
@@ -614,6 +680,33 @@ async fn should_only_reduce_and_cancel_while_the_instrument_is_halted() {
     rig.health.refresh().await;
     rig.act(0, rest()).await;
     assert!(a.last_refusal().contains("delisted"), "gone from the catalog: {}", a.last_refusal());
+}
+
+/// Paper must not fill what a halted venue cannot: neither a resting order nor
+/// one on its way.
+#[tokio::test(start_paused = true)]
+async fn should_take_the_orders_off_a_halted_instrument() {
+    let rig = Rig::one().await;
+    let a = &rig.instances[0];
+    rig.act(0, rest()).await;
+    rig.venue.set(InstrumentStatus::Halted);
+    rig.health.refresh().await;
+    // Decided right before the host looks at the catalog again.
+    a.cmds.lock().unwrap().push_back(market(Side::Buy, false));
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(a.store.orders(), [OrderStatus::Cancelled], "the strategy did not ask for it");
+    rig.print(dec!(99.0)).await;
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(a.store.fills(), 0);
+    assert!(a.last_refusal().starts_with("halted: "), "{}", a.last_refusal());
+
+    rig.venue.set(InstrumentStatus::Trading);
+    rig.health.refresh().await;
+    sleep(Duration::from_millis(200)).await;
+    rig.act(0, rest()).await;
+    assert_eq!(a.store.orders().last(), Some(&OrderStatus::Open));
+    rig.print(dec!(99.0)).await;
+    assert_eq!(a.store.fills(), 1, "trades again");
 }
 
 /// Funding time while holding a perp.

@@ -13,7 +13,14 @@
 //! Limits over all instances ([`Portfolio`]) and the kill switch ([`Desk`])
 //! are checked before the write-ahead, so a refused order leaves no row. So is
 //! the [`Health`] of the venues: with a clock that cannot be trusted or an
-//! instrument that does not trade, orders may only reduce.
+//! instrument that does not trade, orders may only reduce. Each order is judged
+//! alone: the closing order of a step passes although its opening one does not.
+//!
+//! A killed instance that still holds a position runs closing-only after a
+//! restart ([`Spec::closing`]): its strategy is never called, its core stays in
+//! [`State::Created`], and the only orders are those of the kill. They wait for
+//! a fresh book of an instrument that trades. Once flat it stays stopped;
+//! nothing here ends a kill.
 //!
 //! PAPER ONLY: [`HostCfg::from_yaml`] refuses any other execution mode.
 
@@ -32,8 +39,8 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use shared_core::market::{
-    ExecEvent, ExecKind, Execution, Instrument, InstrumentId, MarketData, MdEvent, MdPayload, OrderRequest, OrderView,
-    Position, Stream, Subscription, VenueId,
+    ExecEvent, ExecKind, Execution, Instrument, InstrumentId, InstrumentStatus, MarketData, MdEvent, MdPayload, OrderRequest,
+    OrderView, Position, Stream, Subscription, VenueId,
 };
 use shared_core::math::decimal::to_f64;
 use sqlx::PgPool;
@@ -43,13 +50,15 @@ use tracing::{error, info, warn};
 
 use super::capture::{Capture, Frame};
 use super::config::InstanceCfg;
-use super::core::{Input, InputKind, InstanceCore, State, StepOut};
+use super::core::{Denial, Denials, Input, InputKind, InstanceCore, State, StepOut};
 use super::health::{not_trading, FundingWatch, Health, HealthSection, Trouble};
-use super::kill::{Desk, Enforcer, Halts};
+use super::journal::JournalCfg;
+use super::kill::{open_positions, Desk, Enforcer, Halts};
+use super::latency::{Latency, Sample};
 use super::params::FieldError;
 use super::portfolio::{HostLimits, Member, Portfolio};
 use super::replay::{StaleWatch, TICK_MS};
-use super::restore::Saved;
+use super::restore::{ClosingOnly, Held, Saved};
 use super::stats::{Stats, Totals};
 use super::store::{self, DesiredState, EquityPoint, EventRow, IntentError, Lifecycle, Markout, Snapshot};
 use crate::config::ExecutionMode;
@@ -65,6 +74,18 @@ const STOP_WAIT_MS: i64 = 3_000;
 const PUBLISH_EVERY_MS: i64 = 1_000;
 /// State for a restart; also stored after every execution and at the end.
 const SNAPSHOT_EVERY_MS: i64 = 10_000;
+
+/// A larger step of the wall clock is worth a warning.
+const CLOCK_STEP_WARN_MS: i64 = 1_000;
+
+/// Codes of the orders the host turns down itself ([`Denial`]). None of them was
+/// stored, so none has a row to close.
+const KILLED: &str = "killed";
+const HALTED: &str = "halted";
+const CLOCK: &str = "clock";
+const HOST_GROSS: &str = "host_gross";
+/// Nobody can close this position right now.
+const NOT_READY: &str = "not_ready";
 
 // ---------------------------------------------------------------- config
 
@@ -153,6 +174,10 @@ pub struct HostCfg {
     pub health: HealthSection,
     #[serde(default)]
     pub capture: Option<CaptureSection>,
+    /// Write-ahead of the orders to a local file (F3-30); without it each step
+    /// waits for its database write.
+    #[serde(default)]
+    pub journal: Option<JournalCfg>,
 }
 
 impl HostCfg {
@@ -177,6 +202,9 @@ impl HostCfg {
             return Err("health.max_clock_offset_ms must be > 0".into());
         }
         cfg.risk.validate()?;
+        if let Some(journal) = &cfg.journal {
+            journal.validate()?;
+        }
         Ok(cfg)
     }
 }
@@ -296,6 +324,123 @@ impl HostClock {
     }
 }
 
+/// Stamps of one source of inputs (a venue, or the ticks). The clock of an
+/// instance never goes back, so after a step back of the wall clock every input
+/// would be "now" for as long as the step was, and neither an order nor a
+/// cancel nor the closing order of a kill would arrive. Instead the stamps go on
+/// at half the speed of the monotonic clock until the wall clock is reached
+/// again: never back, never stopped. A step forward is followed at once.
+///
+/// One per source: venues whose clocks differ must not push each other.
+#[derive(Debug, Default)]
+struct Stamps {
+    /// Last time asked for, last time given, and when.
+    last: Option<(DateTime<Utc>, DateTime<Utc>, DateTime<Utc>)>,
+}
+
+impl Stamps {
+    /// Stamp for an input at wall clock time `raw`, and how far `raw` stepped
+    /// against the monotonic clock since the last call.
+    fn next(&mut self, raw: DateTime<Utc>, mono: DateTime<Utc>) -> (DateTime<Utc>, Duration) {
+        let (at, step) = self.last.map_or((raw, Duration::zero()), |(last_raw, last_at, last_mono)| {
+            let passed = mono - last_mono;
+            (raw.max(last_at + passed / 2), raw - last_raw - passed)
+        });
+        self.last = Some((raw, at, mono));
+        (at, step)
+    }
+}
+
+/// `step` is seen between two ticks; a smaller one than a tick stops nothing.
+fn log_step(step: Duration) {
+    let step_ms = step.num_milliseconds();
+    let what = if step_ms < 0 { "stepped back: instances run at half speed until it is reached again" } else { "stepped forward" };
+    if step_ms.abs() > CLOCK_STEP_WARN_MS {
+        warn!(step_ms, "runtime clock {what}");
+    } else if step_ms.abs() >= TICK_MS {
+        info!(step_ms, "runtime clock {what}");
+    }
+}
+
+// ---------------------------------------------------------------- late data
+
+/// Late data of one instrument is one episode until it was in time for so long.
+const LATE_EPISODE: Duration = Duration::minutes(1);
+
+/// Finds market data that comes too late to trade on. A connection that does
+/// not keep up delivers everything, at the usual rate and ever later: judged by
+/// its arrival a book is fresh, and shows the market of half a minute ago. Data
+/// from the future is no better: then our clock or its offset is wrong, and
+/// nobody knows how late the data is.
+///
+/// Every late event is dropped at once. The alarm waits until the lateness has
+/// lasted `limit` (`stale_ms`) by the venue times of the late events themselves,
+/// with no event of the same kind in time between them: a connection that falls
+/// behind delivers everything late, so it lasts; a single old print (Coinbase
+/// sends one with a venue time minutes old several times a day) or a burst of
+/// them at one moment does not. Measured by time and not by count, the rule is
+/// the same for a quiet instrument and a busy one, and it is the time the data
+/// may be stale before an instrument counts as stale anyway.
+#[derive(Debug, Default)]
+struct Late {
+    /// Last late print per instrument. The spot feeds stamp a book with its
+    /// arrival; what they know of the delay is the venue time of the prints on
+    /// the same socket.
+    prints: BTreeMap<InstrumentId, (DateTime<Utc>, Duration)>,
+    /// Since when prints (`false`) or books (`true`) of an instrument come late,
+    /// without one of the same kind in time. A spot book is stamped on arrival,
+    /// so it is never late itself, and no sign that the prints are in time again.
+    since: BTreeMap<(InstrumentId, bool), DateTime<Utc>>,
+    /// Last late event of the episode, and whether it was told.
+    last: BTreeMap<InstrumentId, (DateTime<Utc>, bool)>,
+}
+
+impl Late {
+    /// How far `event`, received at venue time `now`, is behind (or ahead, below
+    /// zero), if by more than `limit`; with `true` when that is to be told now,
+    /// once an episode. A late print stands for `limit` or until the next one in
+    /// time.
+    fn check(&mut self, event: &MdEvent, now: DateTime<Utc>, limit: Duration) -> Option<(Duration, bool)> {
+        let id = &event.instrument;
+        let own = Some(now - event.ts_exchange).filter(|behind| behind.abs() > limit);
+        let books = match event.payload {
+            MdPayload::Trade(_) => false,
+            MdPayload::Book(_) | MdPayload::Bbo(_) => true,
+            _ => return None,
+        };
+        let episode = match self.last.get(id) {
+            Some((last, told)) if now - *last <= LATE_EPISODE => *told,
+            _ => {
+                self.since.retain(|(of, _), _| of != id);
+                false
+            }
+        };
+        if own.is_some() {
+            self.since.entry((id.clone(), books)).or_insert(now);
+        } else {
+            self.since.remove(&(id.clone(), books));
+        }
+        let behind = match event.payload {
+            MdPayload::Trade(_) => {
+                if let Some(behind) = own {
+                    self.prints.insert(id.clone(), (now, behind));
+                } else {
+                    self.prints.remove(id);
+                }
+                own
+            }
+            MdPayload::Book(_) | MdPayload::Bbo(_) => {
+                own.or_else(|| self.prints.get(id).filter(|(at, _)| now - *at <= limit).map(|(_, behind)| *behind))
+            }
+            _ => None,
+        }?;
+        let lasted = self.since.get(&(id.clone(), books)).is_some_and(|since| own.is_some() && now - *since >= limit);
+        let tell = lasted && !episode;
+        self.last.insert(id.clone(), (now, episode || tell));
+        Some((behind, tell))
+    }
+}
+
 // ---------------------------------------------------------------- feed
 
 /// One host input, stamped once for all instances.
@@ -366,13 +511,22 @@ pub async fn run_feed(venues: Vec<VenueFeed>, routes: Vec<Route>, clock: HostClo
     let mut events = stream::select_all(streams);
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(TICK_MS.unsigned_abs()));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut ticks = Stamps::default();
+    let mut venues: Vec<Stamps> = ids.iter().map(|_| Stamps::default()).collect();
     loop {
         let msg = tokio::select! {
             Some((i, event)) = events.next(), if live => {
                 let Some(event) = event else { return ids[i].clone() };
-                Msg { at: event.ts_local + health.offset(&ids[i]), mono: clock.mono(), event: Some(Arc::new(event)) }
+                let mono = clock.mono();
+                let (at, _) = venues[i].next(event.ts_local + health.offset(&ids[i]), mono);
+                Msg { at, mono, event: Some(Arc::new(event)) }
             }
-            _ = tick.tick() => Msg { at: tick_at(&clock, &ids, &health), mono: clock.mono(), event: None },
+            _ = tick.tick() => {
+                let mono = clock.mono();
+                let (at, step) = ticks.next(tick_at(&clock, &ids, &health), mono);
+                log_step(step);
+                Msg { at, mono, event: None }
+            }
         };
         for route in &routes {
             route.send(&msg);
@@ -563,6 +717,8 @@ struct Counters {
     refused: u64,
     stale: u64,
     lags: u64,
+    /// Touched orders whose view the engine no longer had (F3-35).
+    lost_views: u64,
 }
 
 /// What [`launch`] needs for one instance.
@@ -573,6 +729,8 @@ pub struct Spec {
     pub generation: u64,
     /// Stats of the earlier runs, see [`super::restore::Start`].
     pub stats: Option<Totals>,
+    /// Only deals with the position of a killed instance, never trades.
+    pub closing: Option<ClosingOnly>,
     pub storage: Box<dyn Storage>,
     pub capture: Option<Capture>,
     pub clock: HostClock,
@@ -592,6 +750,24 @@ pub struct Handle {
     pub status: watch::Receiver<Arc<StInstanceDto>>,
 }
 
+/// Why a position cannot be closed right now.
+enum Obstacle {
+    NotTrading(Trouble),
+    /// After a restart nobody knows the price before the first book.
+    NoBook,
+}
+
+/// What keeps a kill from closing.
+#[derive(Debug, Default)]
+struct Hindered {
+    /// Nothing that is left can be closed until its venue trades it again.
+    stuck: Option<String>,
+    /// Instruments without a fresh book.
+    unseen: Vec<String>,
+    /// Told already, until it can be closed.
+    told: BTreeSet<InstrumentId>,
+}
+
 /// The task of one instance.
 pub struct Runner {
     cfg: InstanceCfg,
@@ -603,6 +779,7 @@ pub struct Runner {
     clock: HostClock,
     stale_after: Duration,
     watch: StaleWatch,
+    late: Late,
     capture: CaptureState,
     backlog: VecDeque<Pending>,
     /// Monotonic time of the last failed write of an outage.
@@ -618,6 +795,10 @@ pub struct Runner {
     portfolio: Member,
     desk: Desk,
     enforcer: Enforcer,
+    closing: Option<ClosingOnly>,
+    hindered: Hindered,
+    /// State and reason of a run that only closes, as last told.
+    shown: Option<(&'static str, String)>,
     health: Health,
     /// Instruments in trouble, as last written to the event log.
     troubles: BTreeMap<InstrumentId, Trouble>,
@@ -627,6 +808,10 @@ pub struct Runner {
     unreported: bool,
     state: State,
     count: Counters,
+    /// Order path latency (F3-31).
+    latency: Latency,
+    /// Monotonic time the feed received the market event being handled.
+    received: Option<DateTime<Utc>>,
     /// Fields that never change are filled once.
     status: StInstanceDto,
     published: Option<DateTime<Utc>>,
@@ -650,22 +835,50 @@ pub fn blocked(cfg: &InstanceCfg, reason: String, now: DateTime<Utc>) -> StInsta
     }
 }
 
+/// Like [`blocked`], with what the instance left open.
+#[must_use]
+pub fn blocked_holding(cfg: &InstanceCfg, reason: String, held: &Held, now: DateTime<Utc>) -> StInstanceDto {
+    StInstanceDto {
+        equity: to_f64(held.equity),
+        unrealized: to_f64(held.unrealized),
+        positions: held.positions.iter().map(position_dto).collect(),
+        ..blocked(cfg, reason, now)
+    }
+}
+
+fn position_dto(p: &Position) -> StPositionDto {
+    StPositionDto {
+        instrument: p.instrument.to_string(),
+        qty: to_f64(p.qty),
+        avg_entry: to_f64(p.avg_entry),
+        realized: to_f64(p.realized),
+        fees: to_f64(p.fees),
+        funding: to_f64(p.funding),
+    }
+}
+
 /// Wires one instance; the caller spawns [`Runner::run`].
 #[must_use]
 pub fn launch(spec: Spec) -> (Runner, Handle) {
-    let Spec { planned: Planned { cfg, wants }, core, generation, stats, storage, capture, clock, queue, portfolio, desk, health } = spec;
+    let Spec { planned: Planned { cfg, wants }, core, generation, stats, closing, storage, capture, clock, queue, portfolio, desk, health } =
+        spec;
     let (tx, rx) = mpsc::channel(queue);
     let (control_tx, control) = mpsc::channel(16);
     let lagged = Arc::new(AtomicBool::new(false));
     let status = StInstanceDto { generation, state: "created".into(), reason: None, ..blocked(&cfg, String::new(), clock.wall()) };
     let (status_tx, status_rx) = watch::channel(Arc::new(status.clone()));
     let stale_after = Duration::milliseconds(cfg.stale_ms.into());
+    let mut enforcer = Enforcer::new(&cfg.id, generation, cfg.on_kill);
+    enforcer.told(core.account());
     let runner = Runner {
         state: core.state().clone(),
         // The config was built once already, see [`Planned::new`].
         version: registry::build(&cfg).map_or(0, |s| s.meta().version),
-        enforcer: Enforcer::new(&cfg.id, generation, cfg.on_kill),
-        portfolio: portfolio.join(),
+        enforcer,
+        closing,
+        hindered: Hindered::default(),
+        shown: None,
+        portfolio: portfolio.join(&cfg.id),
         desk,
         health,
         troubles: BTreeMap::new(),
@@ -681,6 +894,7 @@ pub fn launch(spec: Spec) -> (Runner, Handle) {
         clock,
         stale_after,
         watch: StaleWatch::new(stale_after),
+        late: Late::default(),
         capture: capture.map_or(CaptureState::Off, CaptureState::On),
         backlog: VecDeque::new(),
         failed_at: None,
@@ -689,6 +903,8 @@ pub fn launch(spec: Spec) -> (Runner, Handle) {
         remembered: None,
         executed: false,
         count: Counters::default(),
+        latency: Latency::default(),
+        received: None,
         status,
         published: None,
         status_tx,
@@ -702,9 +918,12 @@ impl Runner {
     pub async fn run(mut self) {
         let mut halts = self.desk.subscribe();
         self.enforce().await;
-        self.input(self.core.now(), InputKind::Start { warmup: false }).await;
-        self.enforce().await;
+        if self.closing.is_none() {
+            self.input(self.core.now(), InputKind::Start { warmup: false }).await;
+            self.enforce().await;
+        }
         self.remember(false).await;
+        self.tell().await;
         self.publish(true);
         let mut controlled = true;
         let mut stop_by: Option<DateTime<Utc>> = None;
@@ -741,6 +960,7 @@ impl Runner {
             }
             self.enforce().await;
             self.remember(false).await;
+            self.tell().await;
             self.publish(false);
         }
         self.finish().await;
@@ -766,7 +986,11 @@ impl Runner {
         self.remembered = Some(now);
         self.executed = false;
         self.memorize();
-        let saved = Saved::new(&self.cfg, self.version, self.memory.clone(), self.core.account(), self.stats.totals());
+        let mut saved = Saved::new(&self.cfg, self.version, self.memory.clone(), self.core.account(), self.stats.totals());
+        if let Some(closing) = &self.closing {
+            let Some(kept) = closing.keep(saved) else { return };
+            saved = kept;
+        }
         // Only the latest counts: an outage must not pile them up.
         self.backlog.retain(|p| !matches!(p.write, Write::Snapshot { .. }));
         self.queue(Write::Snapshot { at: self.core.now(), data: json!(saved) });
@@ -787,11 +1011,86 @@ impl Runner {
                 }
             }
             self.enforcer.observe(&self.core, &self.desk);
+            self.look_at_positions();
             let Some(kind) = self.enforcer.next(&self.core, &self.desk, self.clock.mono()) else { return };
             info!(instance = %self.cfg.id, input = ?kind, "kill switch");
             self.input(self.core.now(), kind).await;
             self.publish(true);
         }
+    }
+
+    /// Why the kill cannot close its position in `id` right now, if so. A run
+    /// that traded until the kill has prices and does not wait; the engine takes
+    /// its order for an instrument that is only halted.
+    fn obstacle(&self, id: &InstrumentId) -> Option<Obstacle> {
+        let only = self.closing.is_some();
+        match self.health.trouble(id) {
+            Some(t @ Trouble::NotTrading(s)) if only || s != InstrumentStatus::Halted => Some(Obstacle::NotTrading(t)),
+            _ if only && !self.core.is_fresh(id) => Some(Obstacle::NoBook),
+            _ => None,
+        }
+    }
+
+    /// Finds the positions a kill has to leave open for now, so that it does not
+    /// try in vain, and tells once about those no order can close.
+    fn look_at_positions(&mut self) {
+        let open = if self.enforcer.must_close() { open_positions(self.core.account()) } else { Vec::new() };
+        let (mut held_back, mut stuck, mut unseen) = (BTreeSet::new(), Vec::new(), Vec::new());
+        for (id, qty) in &open {
+            match self.obstacle(id) {
+                None => continue,
+                Some(Obstacle::NoBook) => unseen.push(id.to_string()),
+                Some(Obstacle::NotTrading(trouble)) => {
+                    stuck.push(format!("{id}: {trouble}"));
+                    if self.hindered.told.insert(id.clone()) {
+                        let why = format!("killed, but {qty} of {id} cannot be closed: {trouble}");
+                        self.desk.left(&self.cfg.id, Some(self.status.generation), &why);
+                    }
+                }
+            }
+            held_back.insert(id.clone());
+        }
+        self.hindered.told.retain(|id| held_back.contains(id));
+        self.hindered.stuck = (!stuck.is_empty() && stuck.len() == open.len()).then(|| format!("its position cannot be closed, {}", stuck.join(", ")));
+        self.hindered.unseen = unseen;
+        self.enforcer.hold_back(held_back);
+    }
+
+    /// State and reason of a run that only closes.
+    fn closing_state(&self) -> (&'static str, String) {
+        let flat = open_positions(self.core.account()).is_empty();
+        if self.enforcer.killed().is_none() {
+            let left = if flat { "" } else { "its position stays and is only valued; " };
+            return ("stopped", format!("the kill is cleared: {left}it trades again after a restart of the host"));
+        }
+        if flat {
+            return ("stopped", "killed, its position is closed; it trades again once the kill is cleared and the host restarted".into());
+        }
+        if !self.enforcer.must_close() {
+            return ("stopped", "killed, on_kill is hold: its position stays and is only valued".into());
+        }
+        if let Some(why) = &self.hindered.stuck {
+            return ("stuck", why.clone());
+        }
+        let unseen = &self.hindered.unseen;
+        ("closing", if unseen.is_empty() { "killed, closing its position".into() } else { format!("killed, waits for a fresh book of {}", unseen.join(", ")) })
+    }
+
+    /// Writes a change of [`Self::closing_state`] to the log, once.
+    async fn tell(&mut self) {
+        if self.closing.is_none() || *self.core.state() != State::Created {
+            return;
+        }
+        let now = self.closing_state();
+        if self.shown.as_ref() == Some(&now) {
+            return;
+        }
+        let (state, reason) = &now;
+        info!(instance = %self.cfg.id, state, reason, "only closing");
+        self.queue(Write::Event { at: self.core.now(), kind: "state".into(), detail: json!({ "type": state, "reason": reason }) });
+        self.shown = Some(now);
+        self.flush(false).await;
+        self.publish(true);
     }
 
     fn open_orders(&self) -> usize {
@@ -809,7 +1108,15 @@ impl Runner {
             let reason = format!("no quotes for {} ms", self.cfg.stale_ms);
             self.input(msg.at, InputKind::Stale { instrument, reason }).await;
         }
+        // Before any print or book that follows the change.
+        for (instrument, status) in self.status_changes() {
+            self.input(msg.at, InputKind::Status { instrument, status }).await;
+        }
+        if msg.event.as_ref().is_some_and(|event| self.too_late(event)) {
+            return;
+        }
         let kind = if let Some(event) = msg.event {
+            self.received = Some(msg.mono);
             self.watch.observe(&event, msg.mono);
             self.funding.observe(&event);
             InputKind::Market(Arc::unwrap_or_clone(event))
@@ -819,6 +1126,25 @@ impl Runner {
             InputKind::Tick
         };
         self.input(msg.at, kind).await;
+    }
+
+    /// Quotes and prints older than `stale_ms` at their arrival are dropped as if
+    /// they had not come; without any in time the instrument goes stale. The
+    /// time of arrival is the one of the event, not the message's: after a step
+    /// back of the wall clock that one runs ahead for a while ([`Stamps`]).
+    fn too_late(&mut self, event: &MdEvent) -> bool {
+        let received = event.ts_local + self.health.offset(&event.instrument.venue);
+        let Some((behind, tell)) = self.late.check(event, received, self.stale_after) else { return false };
+        if tell {
+            let (ms, id) = (behind.num_milliseconds(), &event.instrument);
+            let why = if ms > 0 {
+                format!("{id}: market data comes {ms} ms late and is not used")
+            } else {
+                format!("{id}: market data is {} ms ahead of our clock, whose offset must be wrong; it is not used", -ms)
+            };
+            self.desk.late(&self.cfg.id, self.status.generation, &why);
+        }
+        true
     }
 
     /// Writes trouble to the event log, one line per episode, and funding that
@@ -849,6 +1175,16 @@ impl Runner {
         }
     }
 
+    /// Instruments whose status at the venue is not the one the core knows.
+    fn status_changes(&self) -> Vec<(InstrumentId, InstrumentStatus)> {
+        let exec = self.core.account().exec();
+        let changed = |id: &InstrumentId| {
+            let now = if let Some(Trouble::NotTrading(s)) = self.health.trouble(id) { s } else { InstrumentStatus::Trading };
+            (exec.instrument(id)?.status != now).then(|| (id.clone(), now))
+        };
+        self.cfg.instruments.iter().filter_map(changed).collect()
+    }
+
     /// Forgets the queue and distrusts every instrument until its next book.
     /// The flag is cleared before the `Stale` inputs, so whatever the feed
     /// dropped is always followed by one.
@@ -876,8 +1212,12 @@ impl Runner {
         if matches!(self.capture, CaptureState::On(_)) {
             self.capture(&Frame::Input(input.clone()));
         }
+        // Receive -> decision -> send of a market event that sends orders (F3-31).
+        let received = if matches!(input.kind, InputKind::Market(_)) { self.received.take() } else { None };
         self.stats.before(&input, &self.core);
+        let started = self.clock.mono();
         let mut step = self.core.step(input);
+        let mut timing = received.map(|r| (r, started, self.clock.mono()));
         let mut rejects = false;
         loop {
             let out = match step {
@@ -893,14 +1233,19 @@ impl Runner {
             if out.intents.is_empty() {
                 break;
             }
+            let (passed, refused) = self.screen(out.intents);
             let stored;
-            (stored, rejects) = match self.screen(&out.intents) {
-                Ok(()) => self.write_ahead(&out.intents).await,
-                // Not written yet: no row to close.
-                Err(reason) => (Err(reason), false),
-            };
-            self.capture(&Frame::Storage(stored.clone().err()));
-            step = self.core.resume(stored);
+            (stored, rejects) = if passed.is_empty() { (Ok(()), false) } else { self.write_ahead(&passed).await };
+            let error = stored.clone().err();
+            self.capture(&if refused.is_empty() { Frame::Storage(error) } else { Frame::Screened { refused: refused.clone(), error } });
+            step = self.core.resume_screened(&refused, stored);
+            if let Some((received, started, decided)) = timing.take() {
+                let sent = self.clock.mono();
+                self.latency.record(Sample::new(received, started, decided, sent), sent);
+            }
+        }
+        if let Some(detail) = self.latency.report(self.clock.mono()) {
+            self.report_latency(detail);
         }
         let account = self.core.account();
         if self.risk_day.as_ref() != Some(account.risk_day()) {
@@ -936,16 +1281,25 @@ impl Runner {
             self.executed = true;
             let exec = self.core.account().exec();
             let touched: BTreeSet<&str> = out.executions.iter().map(|e| e.client_id.as_str()).collect();
-            let write = Write::Exec {
-                events: out.executions.clone(),
-                orders: touched.into_iter().filter_map(|id| exec.order(id)).collect(),
-                positions: exec.positions(),
-            };
+            let (mut orders, mut lost) = (Vec::with_capacity(touched.len()), Vec::new());
+            for id in touched {
+                match exec.order(id) {
+                    Some(view) => orders.push(view),
+                    None => lost.push(id.to_owned()),
+                }
+            }
+            let write = Write::Exec { events: out.executions.clone(), orders, positions: exec.positions() };
             self.queue(write);
+            if !lost.is_empty() {
+                // Its row keeps an older state and the restore audit will refuse it.
+                self.count.lost_views += lost.len() as u64;
+                error!(instance = %self.cfg.id, ?lost, total = self.count.lost_views, "order views gone before their write: rows lag their events");
+                self.queue(Write::Event { at, kind: "lost_order_view".into(), detail: json!({ "client_ids": lost }) });
+            }
         }
         for r in &out.refused {
             let has_row = match r.code.as_str() {
-                "warmup" | "stopped" => false,
+                "warmup" | "stopped" | KILLED | HALTED | CLOCK | HOST_GROSS | NOT_READY => false,
                 "storage" => rejects,
                 _ => true,
             };
@@ -956,12 +1310,53 @@ impl Runner {
         }
     }
 
-    /// Kill switch, health of the venues and limits over all instances.
-    fn screen(&self, orders: &[OrderRequest]) -> Result<(), String> {
+    /// Kill switch, health of the venues and limits over all instances, order by
+    /// order: what may be stored, and why the others may not.
+    fn screen(&self, orders: Vec<OrderRequest>) -> (Vec<OrderRequest>, Denials) {
+        let (mut passed, mut refused) = (Vec::with_capacity(orders.len()), Denials::new());
+        for order in orders {
+            if let Some((code, reason)) = self.denial(&order, &passed) {
+                refused.insert(order.client_id, Denial { code: code.into(), reason });
+            } else {
+                passed.push(order);
+            }
+        }
+        (passed, refused)
+    }
+
+    /// Code and reason if `order` must not follow the orders of its step that
+    /// `passed`.
+    fn denial(&self, order: &OrderRequest, passed: &[OrderRequest]) -> Option<(&'static str, String)> {
         let account = self.core.account();
-        self.enforcer.screen(orders, account, &self.desk)?;
-        self.health.screen(orders, account)?;
-        self.portfolio.admit(account, orders)
+        let one = std::slice::from_ref(order);
+        // Holds whatever the desk says by now.
+        if self.closing.is_some() && !account.reduces(order) {
+            return Some((KILLED, "this run only closes a position".into()));
+        }
+        if let Err(reason) = self.enforcer.screen(one, account, &self.desk) {
+            return Some((KILLED, reason));
+        }
+        if self.enforcer.must_close() {
+            let wait = match self.obstacle(&order.instrument) {
+                Some(Obstacle::NotTrading(trouble)) => Some(trouble.to_string()),
+                Some(Obstacle::NoBook) => Some("no fresh book".into()),
+                None => None,
+            };
+            if let Some(reason) = wait {
+                return Some((NOT_READY, format!("{}: {reason}", order.instrument)));
+            }
+        }
+        if let Err(reason) = self.health.screen(one, account) {
+            let halted = matches!(self.health.trouble(&order.instrument), Some(Trouble::NotTrading(_)));
+            return Some((if halted { HALTED } else { CLOCK }, reason));
+        }
+        // The exposure of a step is that of its orders together. What reduces
+        // passes whatever the others do; the gate looks at their sum again.
+        if account.reduces(order) {
+            return None;
+        }
+        let together: Vec<OrderRequest> = passed.iter().chain(one).cloned().collect();
+        self.portfolio.admit(account, &together).err().map(|reason| (HOST_GROSS, reason))
     }
 
     /// Stores the orders of a step. The flag says whether rows may exist
@@ -973,8 +1368,9 @@ impl Runner {
         let now = self.core.now();
         let (reason, rows) = match tokio::time::timeout(DB_TIMEOUT, self.storage.write_ahead(orders, now)).await {
             Ok(Ok(())) => return (Ok(()), false),
-            // Somebody else's rows: hands off.
-            Ok(Err(e @ IntentError::ReusedClientId(_))) => (e.to_string(), false),
+            // Somebody else's rows: hands off. The journal took nothing, so
+            // there is no row.
+            Ok(Err(e @ (IntentError::ReusedClientId(_) | IntentError::Journal(_)))) => (e.to_string(), false),
             Ok(Err(e)) => (e.to_string(), true),
             Err(_) => ("database: timeout".to_owned(), true),
         };
@@ -1033,8 +1429,17 @@ impl Runner {
         }
     }
 
+    fn report_latency(&mut self, detail: Value) {
+        info!(instance = %self.cfg.id, latency = %detail, "order path latency");
+        self.queue(Write::Event { at: self.core.now(), kind: "latency".into(), detail });
+    }
+
     async fn finish(&mut self) {
         self.close_capture();
+        if !self.latency.is_empty() {
+            let detail = self.latency.take(self.clock.mono());
+            self.report_latency(detail);
+        }
         self.queue(Write::Equity(self.stats.point(self.core.account())));
         self.remember(true).await;
         let detail = json!({ "digest": self.core.digest(), "open_orders": self.open_orders() });
@@ -1056,18 +1461,10 @@ impl Runner {
         let account = self.core.account();
         let exec = account.exec();
         let (state, reason) = match self.core.state() {
-            State::Created => ("created", None),
+            State::Created => self.shown.as_ref().map_or(("created", None), |(state, reason)| (*state, Some(reason.clone()))),
             State::Warmup => ("warmup", None),
-            State::Running => ("running", None),
+            State::Running => ("running", self.hindered.stuck.clone()),
             State::Stopped { reason } => ("stopped", Some(reason.clone())),
-        };
-        let position = |p: &Position| StPositionDto {
-            instrument: p.instrument.to_string(),
-            qty: to_f64(p.qty),
-            avg_entry: to_f64(p.avg_entry),
-            realized: to_f64(p.realized),
-            fees: to_f64(p.fees),
-            funding: to_f64(p.funding),
         };
         let dto = StInstanceDto {
             state: state.into(),
@@ -1080,7 +1477,7 @@ impl Runner {
                 .or_else(|| account.risk_day().lock.as_ref().map(|l| l.reason.clone())),
             equity: to_f64(account.equity()),
             unrealized: to_f64(account.unrealized()),
-            positions: exec.positions().iter().map(position).collect(),
+            positions: exec.positions().iter().map(position_dto).collect(),
             open_orders: exec.open_orders().len(),
             orders: self.count.orders,
             fills: self.count.fills,
@@ -1100,18 +1497,22 @@ impl Runner {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::sync::atomic::AtomicU64;
     use std::sync::Mutex;
     use std::time::Duration as StdDuration;
 
     use rust_decimal_macros::dec;
-    use shared_core::market::{Bbo, OrderStatus, StreamGap};
+    use shared_core::market::{Bbo, OrderKind, OrderStatus, StreamGap, Tif};
     use shared_core::types::{BotError, Side};
 
     use super::super::capture::{Caps, Header};
+    use super::super::config::KillPolicy;
+    use super::super::core::build_account;
     use super::super::ctx::Ctx;
     use super::super::event::Event;
-    use super::super::kill::Notifier;
+    use super::super::kill::{AlarmKind, Notifier};
     use super::super::replay::replay_capture;
+    use super::super::restore::StartState;
     use super::super::strategy::Strategy;
     use super::super::testkit::{self, book, btc, instrument, limit, schedules, t, Scripted};
     use super::*;
@@ -1150,6 +1551,29 @@ pub(super) mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn stamps_never_go_back_nor_stop_nor_run_away() {
+        let mut stamps = Stamps::default();
+        let ms = Duration::milliseconds;
+        assert_eq!(stamps.next(t(5_000), t(0)), (t(5_000), ms(0)));
+        assert_eq!(stamps.next(t(5_100), t(100)), (t(5_100), ms(0)));
+        // 2 s back: half speed until the wall clock is there again, 4 s later.
+        assert_eq!(stamps.next(t(3_200), t(200)), (t(5_150), ms(-2_000)));
+        let mut last = t(5_150);
+        for passed in (300..=4_000).step_by(100) {
+            let raw = t(3_000 + passed);
+            let (at, step) = stamps.next(raw, t(passed));
+            assert!(at > last && at >= raw && at <= t(5_100 + passed / 2), "{passed}: {at}");
+            assert_eq!(step, ms(0), "told once");
+            last = at;
+        }
+        assert_eq!(stamps.next(t(7_300), t(4_300)), (t(7_300), ms(0)), "reached");
+        // Forward at once; a second step back on the way is no trouble either.
+        assert_eq!(stamps.next(t(17_400), t(4_400)), (t(17_400), ms(10_000)));
+        assert_eq!(stamps.next(t(7_500), t(4_500)), (t(17_450), ms(-10_000)));
+        assert_eq!(stamps.next(t(2_600), t(4_600)), (t(17_500), ms(-5_000)));
     }
 
     /// Database double: what it stored, in order.
@@ -1271,7 +1695,7 @@ pub(super) mod tests {
         let clock = HostClock::new(wall);
         let planned = Planned { cfg, wants: wants() };
         let storage = Box::new(db.clone());
-        let spec = Spec { planned, core, generation: 1, stats: None, storage, capture, clock, queue, portfolio, desk, health: healthy() };
+        let spec = Spec { planned, core, generation: 1, stats: None, closing: None, storage, capture, clock, queue, portfolio, desk, health: healthy() };
         let (runner, handle) = launch(spec);
         Rig { handle, db, task: tokio::spawn(runner.run()), clock }
     }
@@ -1576,6 +2000,116 @@ pub(super) mod tests {
         assert_eq!(rig.stop().await.0.stale_events, 1);
     }
 
+    /// `input` as a socket delivers it that is `ms` behind the venue.
+    fn behind(ms: i64, mut input: Input) -> Input {
+        let InputKind::Market(event) = &mut input.kind else { panic!("market data") };
+        event.ts_exchange -= Duration::milliseconds(ms);
+        input
+    }
+
+    /// Counts the books it is shown.
+    fn counts_books() -> (Arc<AtomicU64>, Scripted) {
+        let seen = Arc::new(AtomicU64::new(0));
+        let books = Arc::clone(&seen);
+        (seen, Scripted::new(move |ev, _: &mut Ctx<'_>| {
+            books.fetch_add(u64::from(is_book(ev)), Ordering::SeqCst);
+        }))
+    }
+
+    /// 2026-12-14: for hours the books came 34 s late, at the usual rate.
+    #[tokio::test(start_paused = true)]
+    async fn books_that_come_too_late_are_not_shown_and_count_as_a_hole() {
+        let (seen, strategy) = counts_books();
+        let (portfolio, desk) = free();
+        let core = testkit::core(Box::new(strategy), 50);
+        let rig = start(testkit::cfg(50), core, 64, None, Fake::default(), (portfolio, desk.clone()));
+        rig.feed(quotes(1)).await;
+        for ms in (200..=6_000).step_by(200) {
+            tokio::time::sleep(StdDuration::from_millis(200)).await;
+            rig.feed(behind(34_000, quotes(ms))).await;
+        }
+        assert_eq!(seen.load(Ordering::SeqCst), 1, "only the one in time");
+        tokio::time::sleep(StdDuration::from_millis(200)).await;
+        rig.feed(behind(400, quotes(6_200))).await;
+        assert_eq!(seen.load(Ordering::SeqCst), 2, "back in time");
+        rig.feed(behind(-34_000, quotes(6_201))).await;
+        assert_eq!(seen.load(Ordering::SeqCst), 2, "from the future: our clock is wrong");
+        assert_eq!(rig.stop().await.0.stale_events, 1);
+        let alarms = desk.raised();
+        // The clock of the fake venue is 7 ms ahead of ours.
+        assert!(alarms.len() == 1 && alarms[0].reason.contains("34007 ms late"), "told once: {alarms:?}");
+    }
+
+    /// Coinbase sends a print with a venue time minutes old several times a
+    /// day. It is dropped, and there is nothing to tell.
+    #[tokio::test(start_paused = true)]
+    async fn a_single_old_print_is_dropped_without_an_alarm() {
+        let (seen, strategy) = counts_books();
+        let (portfolio, desk) = free();
+        let rig = start(testkit::cfg(50), testkit::core(Box::new(strategy), 50), 64, None, Fake::default(), (portfolio, desk.clone()));
+        let print = |ms| testkit::trade(ms, dec!(100), dec!(1), Side::Buy);
+        let mut ms = 0;
+        for old in [15, 43, 5, 30] {
+            for _ in 0..30 {
+                ms += 200;
+                tokio::time::sleep(StdDuration::from_millis(200)).await;
+                rig.feed(if ms % 400 == 0 { quotes(ms) } else { print(ms) }).await;
+            }
+            // Alone, and as a burst within a second.
+            for n in 0..if old == 5 { 4 } else { 1 } {
+                rig.feed(behind(old * 60_000 + n, print(ms + n))).await;
+            }
+        }
+        let shown = seen.load(Ordering::SeqCst);
+        rig.feed(quotes(ms + 1)).await;
+        assert_eq!(seen.load(Ordering::SeqCst), shown, "the book after an old print is not trusted either");
+        rig.stop().await;
+        assert_eq!(desk.raised(), [], "no alarm");
+    }
+
+    /// A spot socket that falls behind: its books carry the time they arrived,
+    /// only the prints say how late they are.
+    #[tokio::test(start_paused = true)]
+    async fn late_prints_that_last_raise_the_alarm_once() {
+        let (seen, strategy) = counts_books();
+        let (portfolio, desk) = free();
+        let rig = start(testkit::cfg(50), testkit::core(Box::new(strategy), 50), 64, None, Fake::default(), (portfolio, desk.clone()));
+        let print = |ms| testkit::trade(ms, dec!(100), dec!(1), Side::Buy);
+        rig.feed(quotes(1)).await;
+        let mut alarms = Vec::new();
+        for ms in (100..=12_000).step_by(100) {
+            tokio::time::sleep(StdDuration::from_millis(100)).await;
+            rig.feed(if ms % 200 == 0 { quotes(ms) } else { behind(34_000, print(ms)) }).await;
+            alarms.push(desk.raised().len());
+        }
+        assert_eq!(seen.load(Ordering::SeqCst), 1, "no book next to a late print is shown");
+        // The first late print came at 100 ms; 5 s after it, the alarm.
+        assert_eq!(alarms.iter().position(|n| *n == 1), Some(50), "{alarms:?}");
+        assert_eq!(alarms.last(), Some(&1), "once");
+        assert!(desk.raised()[0].reason.contains("34007 ms late"), "{:?}", desk.raised());
+        rig.stop().await;
+    }
+
+    /// The spot feeds know no venue time of a book, but that of the prints on
+    /// the same socket.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_print_makes_the_books_of_its_instrument_late() {
+        let (seen, strategy) = counts_books();
+        let rig = rig(strategy, 64);
+        let print = |ms| testkit::trade(ms, dec!(100), dec!(1), Side::Buy);
+        rig.feed(quotes(1)).await;
+        rig.feed(behind(34_000, print(100))).await;
+        rig.feed(quotes(101)).await;
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        rig.feed(print(200)).await;
+        rig.feed(quotes(201)).await;
+        assert_eq!(seen.load(Ordering::SeqCst), 2, "the socket has caught up");
+        rig.feed(behind(34_000, print(300))).await;
+        rig.feed(quotes(5_301)).await;
+        assert_eq!(seen.load(Ordering::SeqCst), 3, "an old sign of it counts no longer than a quote does");
+        rig.stop().await;
+    }
+
     /// Rests an order on the first book, cancels it on the third and sends
     /// another one then.
     fn rests_then_cancels() -> Scripted {
@@ -1592,6 +2126,85 @@ pub(super) mod tests {
                 }
             }
         })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_host_limit_turns_down_single_orders_of_a_step() {
+        // About 100 USD each at most; 160 are allowed.
+        let sizes = [dec!(1), dec!(1), dec!(0.5)];
+        let mut sent = false;
+        let strategy = Scripted::new(move |ev, ctx: &mut Ctx<'_>| {
+            if is_book(ev) && !std::mem::replace(&mut sent, true) {
+                for qty in sizes {
+                    ctx.submit(limit(Side::Buy, qty, dec!(99.5)));
+                }
+            }
+        });
+        let seen = strategy.seen();
+        let (_, desk) = free();
+        let portfolio = Portfolio::new(HostLimits { max_gross_usd: dec!(160), daily_loss_pct: dec!(1) });
+        let rig = start(testkit::cfg(50), testkit::core(Box::new(strategy), 50), 64, None, Fake::default(), (portfolio, desk));
+        rig.feed(quotes(1)).await;
+        rig.feed(quotes(100)).await;
+        assert_eq!(rig.db.db().rows, BTreeSet::from(["probe-1-1".to_owned(), "probe-1-3".to_owned()]), "what fits is stored");
+        assert_eq!(rig.db.last_status(), Some(OrderStatus::Open), "and rests");
+        let seen = seen.lock().unwrap();
+        let refused: Vec<_> = seen.iter().filter_map(|e| if let Event::Refused { client_id, code, .. } = e { Some((client_id.as_str(), code.as_str())) } else { None }).collect();
+        assert_eq!(refused, [("probe-1-2", "host_gross")]);
+        assert!(rig.db.rejects().is_empty(), "no row, nothing to close");
+    }
+
+    /// F3-35: an order resting while more than the retained number of
+    /// younger ones end is closed by its last fill; that write must carry it.
+    #[tokio::test(start_paused = true)]
+    async fn the_write_of_a_last_fill_carries_an_order_older_than_the_retained_ones() {
+        const YOUNGER: usize = 201;
+        let (mut books, mut last) = (0, None::<String>);
+        let strategy = Scripted::new(move |ev, ctx: &mut Ctx<'_>| {
+            if !is_book(ev) {
+                return;
+            }
+            books += 1;
+            if books == 1 {
+                ctx.submit(limit(Side::Buy, dec!(1), dec!(99.5)));
+            } else if books <= YOUNGER + 2 {
+                if let Some(id) = last.take() {
+                    ctx.cancel(id);
+                }
+                if books <= YOUNGER + 1 {
+                    last = Some(ctx.submit(limit(Side::Buy, dec!(0.1), dec!(99.3))));
+                }
+            }
+        });
+        let rig = rig(strategy, 1024);
+        let mut ms = 1;
+        for _ in 0..YOUNGER + 2 {
+            rig.feed(quotes(ms)).await;
+            ms += 1_000;
+        }
+        rig.feed(testkit::trade(ms, dec!(99.4), dec!(1), Side::Sell)).await;
+        rig.feed(quotes(ms + 1_000)).await;
+        let (_, db) = rig.stop().await;
+        let db = db.db();
+        let cancelled = db
+            .saved
+            .iter()
+            .filter_map(|w| if let Write::Exec { events, .. } = w { Some(events) } else { None })
+            .flatten()
+            .filter(|e| matches!(e.kind, ExecKind::Cancelled { .. }))
+            .count();
+        assert_eq!(cancelled, YOUNGER, "every younger order ended before the fill");
+        let filled = db
+            .saved
+            .iter()
+            .rev()
+            .find_map(|w| match w {
+                Write::Exec { events, orders, .. } if events.iter().any(|e| e.client_id == "probe-1-1" && matches!(e.kind, ExecKind::Fill(_))) => Some(orders),
+                _ => None,
+            })
+            .expect("the fill was written");
+        let row = filled.iter().find(|o| o.req.client_id == "probe-1-1").expect("the order row goes with its last fill");
+        assert_eq!((row.status, row.filled_qty), (OrderStatus::Filled, dec!(1)));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1663,6 +2276,29 @@ pub(super) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn the_order_path_latency_is_reported_by_segment() {
+        let rig = rig(buys_at(dec!(99.5)), 64);
+        rig.feed(quotes(1)).await;
+        rig.feed(quotes(2)).await;
+        let (_, db) = rig.stop().await;
+        let reports: Vec<Value> = db
+            .db()
+            .saved
+            .iter()
+            .filter_map(|w| match w {
+                Write::Event { kind, detail, .. } if kind == "latency" => Some(detail.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reports.len(), 1, "one report at the stop: {reports:?}");
+        let r = &reports[0];
+        assert_eq!((r["steps"].as_u64(), r["unit"].as_str()), (Some(1), Some("us")), "only the step that sent an order");
+        for segment in ["queue", "decide", "send", "total"] {
+            assert!(r[segment]["p50"].as_i64().is_some_and(|v| v >= 0) && r[segment]["p99"].is_i64(), "{segment}: {r}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn stop_waits_for_cancels_and_a_dead_feed_stops_too() {
         let rig = rig(buys_at(dec!(99.5)), 64);
         rig.feed(quotes(1)).await;
@@ -1707,6 +2343,314 @@ pub(super) mod tests {
         assert_eq!(status.capture, "done");
         let summary = replay_capture(&path, Some(&cfg), &dir.0.join("out")).unwrap();
         assert_eq!(summary.live_digest.as_deref(), Some(status.digest.as_str()));
+        assert_eq!(summary.digest, status.digest);
+    }
+
+    // ------------------------------------------------------------ closing only
+
+    /// Venue whose one instrument has the status the test gives it.
+    struct Moody(VenueId, Mutex<InstrumentStatus>);
+
+    #[async_trait]
+    impl MarketData for Moody {
+        fn venue(&self) -> &VenueId {
+            &self.0
+        }
+        fn supported_streams(&self) -> &[Stream] {
+            &Stream::ALL
+        }
+        async fn instruments(&self) -> Result<Vec<Instrument>, BotError> {
+            Ok(vec![Instrument { status: *self.1.lock().unwrap(), ..instrument() }])
+        }
+        async fn server_time(&self) -> Result<DateTime<Utc>, BotError> {
+            Ok(t(0))
+        }
+        fn clock_offset_ms(&self) -> Option<i64> {
+            Some(0)
+        }
+        async fn subscribe(&self, _sub: Subscription) -> Result<mpsc::Receiver<MdEvent>, BotError> {
+            Ok(mpsc::channel(1).1)
+        }
+    }
+
+    /// A killed instance after a restart, long 1 from 100.
+    struct Closer {
+        rig: Rig,
+        venue: Arc<Moody>,
+        health: Health,
+        desk: Desk,
+        portfolio: Portfolio,
+        seen: Arc<Mutex<Vec<Event>>>,
+        /// 100 ms each.
+        step: i64,
+    }
+
+    fn held_start() -> StartState {
+        let position = Position { qty: dec!(1), avg_entry: dec!(100), ..Position::flat(btc(), Decimal::ONE) };
+        StartState {
+            positions: vec![position],
+            open_orders: Vec::new(),
+            marks: [(btc().to_string(), dec!(99))].into(),
+            day: None,
+            equity: Some(dec!(9999)),
+            peak_equity: Some(dec!(10000)),
+            state: None,
+            stats: None,
+        }
+    }
+
+    fn old_snapshot() -> Saved {
+        Saved {
+            strategy: "older".into(),
+            version: 9,
+            state: Some(json!({ "entry": 1 })),
+            deposit: dec!(10000),
+            equity: dec!(9999),
+            peak_equity: dec!(10000),
+            drawdown_kill: true,
+            marks: BTreeMap::new(),
+            stats: None,
+        }
+    }
+
+    fn closing_parts(on_kill: KillPolicy, status: InstrumentStatus, capture: Option<Capture>) -> (Runner, Closer) {
+        let cfg = InstanceCfg { on_kill, ..testkit::cfg(50) };
+        // Would buy at every book, if it was ever asked.
+        let mut strategy = Scripted::new(|ev, ctx: &mut Ctx<'_>| {
+            if is_book(ev) {
+                ctx.submit(limit(Side::Buy, dec!(1), dec!(100.1)));
+            }
+        });
+        let seen = strategy.seen();
+        let mut account = build_account(&cfg, &[instrument()], schedules(), t(0)).unwrap();
+        held_start().apply(&mut account, &mut strategy, t(0)).unwrap();
+        let core = InstanceCore::new(&cfg, account, Box::new(strategy), 2, t(0)).unwrap();
+        let venue = Arc::new(Moody(btc().venue, Mutex::new(status)));
+        let source: Arc<dyn MarketData> = Arc::clone(&venue) as _;
+        let listed = Instrument { status, ..instrument() };
+        let health = Health::new(BTreeMap::from([(btc().venue, source)]), &[listed], 30_000);
+        let (portfolio, desk) = free();
+        desk.kill("probe", "test").unwrap();
+        let (db, clock) = (Fake::default(), HostClock::new(wall));
+        let (runner, handle) = launch(Spec {
+            planned: Planned { cfg, wants: wants() },
+            core,
+            generation: 2,
+            stats: None,
+            closing: Some(ClosingOnly { saved: Some(old_snapshot()) }),
+            storage: Box::new(db.clone()),
+            capture,
+            clock,
+            queue: 64,
+            portfolio: portfolio.clone(),
+            desk: desk.clone(),
+            health: health.clone(),
+        });
+        // Set when it runs.
+        let task = tokio::spawn(std::future::ready(()));
+        (runner, Closer { rig: Rig { handle, db, task, clock }, venue, health, desk, portfolio, seen, step: 0 })
+    }
+
+    impl Closer {
+        fn start(on_kill: KillPolicy, status: InstrumentStatus, capture: Option<Capture>) -> Self {
+            let (runner, mut closer) = closing_parts(on_kill, status, capture);
+            closer.rig.task = tokio::spawn(runner.run());
+            closer
+        }
+
+        async fn go(&mut self, steps: i64, input: fn(i64) -> Input) {
+            for _ in 0..steps {
+                self.step += 1;
+                self.rig.feed(input(self.step * 100)).await;
+                tokio::time::sleep(StdDuration::from_millis(100)).await;
+            }
+        }
+
+        async fn set(&self, status: InstrumentStatus) {
+            *self.venue.1.lock().unwrap() = status;
+            self.health.refresh().await;
+        }
+
+        fn shows(&self) -> (String, String, f64) {
+            let status = self.rig.status();
+            (status.state.clone(), status.reason.clone().unwrap_or_default(), status.positions[0].qty)
+        }
+
+        fn sent(&self) -> Vec<String> {
+            self.rig.db.db().rows.iter().cloned().collect()
+        }
+
+        /// Kinds of the alarms after the kill itself.
+        fn alarms(&self) -> Vec<(AlarmKind, String)> {
+            self.desk.raised().into_iter().skip(1).map(|a| (a.kind, a.reason)).collect()
+        }
+
+        /// States written to the event log.
+        fn told(&self) -> Vec<String> {
+            let db = self.rig.db.db();
+            let state = |w: &Write| if let Write::Event { kind, detail, .. } = w { (kind == "state").then(|| detail["type"].as_str().unwrap().to_owned()) } else { None };
+            db.saved.iter().filter_map(state).collect()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_killed_position_is_closed_at_the_first_fresh_book_and_nothing_else_happens() {
+        let mut c = Closer::start(KillPolicy::Flatten, InstrumentStatus::Trading, None);
+        c.go(100, tick).await;
+        let (state, reason, qty) = c.shows();
+        assert!(state == "closing" && reason.contains("fresh book of") && qty > 0.0, "{state} {reason}");
+        assert_eq!((c.sent(), c.rig.status().refused), (vec![], 0), "no price, no attempt");
+        assert_eq!(c.portfolio.totals().gross, dec!(99), "counts in the limits of the host");
+
+        c.go(1, quotes).await;
+        assert_eq!(c.sent(), ["probe-2-1"]);
+        c.go(100, quotes).await;
+        let (state, reason, qty) = c.shows();
+        assert!(state == "stopped" && reason.contains("position is closed") && qty.abs() < f64::EPSILON, "{state} {reason} {qty}");
+        assert_eq!((c.sent().len(), c.rig.db.fills()), (1, 1), "once");
+        assert!(c.seen.lock().unwrap().is_empty(), "the strategy is never called");
+        assert_eq!(c.told(), ["closing", "closing", "stopped"], "waits, closes, is done");
+        assert_eq!(c.desk.reason("probe").as_deref(), Some("kill switch: test"), "still killed");
+        assert_eq!(c.alarms(), []);
+
+        // The state of the strategy is still that of the run before.
+        let saved = {
+            let db = c.rig.db.db();
+            let last = db.saved.iter().rev().find_map(|w| if let Write::Snapshot { data, .. } = w { Some(data.clone()) } else { None });
+            serde_json::from_value::<Saved>(last.unwrap()).unwrap()
+        };
+        let old = old_snapshot();
+        assert_eq!((saved.strategy, saved.version, saved.state, saved.drawdown_kill), (old.strategy, old.version, old.state, true));
+        assert_eq!(saved.equity, dec!(9999.95), "sold at 100.0 with a fee of 5 bp");
+
+        c.desk.clear("probe").unwrap();
+        c.go(20, quotes).await;
+        assert!(c.shows().1.contains("after a restart"), "{:?}", c.shows());
+        assert_eq!(c.sent().len(), 1, "trades nothing in this run");
+        assert_eq!(c.rig.stop().await.0.state, "stopped");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_position_in_an_instrument_that_does_not_trade_waits_and_is_told_once() {
+        for status in [InstrumentStatus::Halted, InstrumentStatus::Delisted, InstrumentStatus::PreLaunch] {
+            let mut c = Closer::start(KillPolicy::Flatten, status, None);
+            c.go(600, quotes).await;
+            let (state, reason, qty) = c.shows();
+            assert!(state == "stuck" && reason.contains("not trading") && qty > 0.0, "{state} {reason}");
+            assert_eq!((c.sent(), c.rig.status().refused), (vec![], 0), "no retries");
+            assert_eq!(c.told(), ["stuck"], "one line");
+            let alarms = c.alarms();
+            assert!(alarms.len() == 1 && alarms[0].0 == AlarmKind::Left && alarms[0].1.contains("cannot be closed"), "{alarms:?}");
+            // An end does not have to wait for it.
+            let before = tokio::time::Instant::now();
+            if status == InstrumentStatus::Delisted {
+                c.rig.stop().await;
+                assert!(before.elapsed() < StdDuration::from_secs(1));
+                continue;
+            }
+            c.set(InstrumentStatus::Trading).await;
+            c.go(30, quotes).await;
+            assert_eq!((c.shows().0.as_str(), c.rig.db.fills()), ("stopped", 1), "{status:?}: trades again");
+            assert_eq!(c.alarms().len(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hold_and_a_cleared_kill_leave_the_position_and_value_it() {
+        for policy in [KillPolicy::Hold, KillPolicy::Flatten] {
+            let mut c = Closer::start(policy, InstrumentStatus::Trading, None);
+            let cleared = policy == KillPolicy::Flatten;
+            if cleared {
+                c.go(3, tick).await;
+                c.desk.clear("probe").unwrap();
+            }
+            c.go(30, |ms| book(ms, dec!(109.9), dec!(110.1))).await;
+            c.go(1, tick).await;
+            let (state, reason, qty) = c.shows();
+            assert!(state == "stopped" && reason.contains("only valued") && qty > 0.0, "{state} {reason}");
+            assert_eq!((c.sent().len(), c.seen.lock().unwrap().len()), (0, 0));
+            assert!((c.rig.status().unrealized - 10.0).abs() < 1e-9, "{:?}", c.rig.status());
+            assert_eq!(c.portfolio.totals().gross, dec!(110));
+            // Killed again: closes, if it may.
+            if cleared {
+                c.desk.kill("probe", "again").unwrap();
+                c.go(20, quotes).await;
+                assert_eq!((c.shows().2.abs() < f64::EPSILON, c.rig.db.fills()), (true, 1));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_book_stops_the_closing_until_the_next_one() {
+        let mut c = Closer::start(KillPolicy::Flatten, InstrumentStatus::Trading, None);
+        c.rig.db.db().down = true;
+        c.go(3, quotes).await;
+        c.go(80, tick).await;
+        assert!(c.shows().1.contains("fresh book"), "{:?}", c.shows());
+        c.rig.db.db().down = false;
+        c.go(30, tick).await;
+        assert_eq!(c.sent().len(), 0);
+        c.go(40, quotes).await;
+        assert_eq!((c.shows().0.as_str(), c.rig.db.fills()), ("stopped", 1));
+    }
+
+    /// Whatever the desk says and whoever sends it.
+    #[tokio::test]
+    async fn a_closing_run_refuses_everything_that_does_not_reduce() {
+        let (runner, closer) = closing_parts(KillPolicy::Flatten, InstrumentStatus::Trading, None);
+        let order = |side, reduce_only| OrderRequest {
+            client_id: "x".into(),
+            instrument: btc(),
+            side,
+            qty: dec!(1),
+            kind: OrderKind::Market,
+            tif: Tif::Ioc,
+            reduce_only,
+        };
+        for killed in [true, false] {
+            if !killed {
+                closer.desk.clear("probe").unwrap();
+            }
+            let opening = runner.denial(&order(Side::Buy, false), &[]).expect("refused");
+            assert_eq!((opening.0, opening.1.contains("only closes")), (KILLED, true), "killed: {killed}");
+            assert!(runner.denial(&order(Side::Sell, true), &[]).is_none(), "killed: {killed}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_delisted_position_of_a_running_instance_is_not_tried_for_ever() {
+        let mut c = {
+            let (mut runner, mut closer) = closing_parts(KillPolicy::Flatten, InstrumentStatus::Trading, None);
+            runner.closing = None;
+            closer.desk.clear("probe").unwrap();
+            closer.rig.task = tokio::spawn(runner.run());
+            closer
+        };
+        c.go(1, tick).await;
+        assert_eq!((c.shows().0.as_str(), c.shows().1.as_str()), ("running", ""));
+        c.set(InstrumentStatus::Delisted).await;
+        c.desk.kill("probe", "test").unwrap();
+        c.go(50, tick).await;
+        let (state, reason, _) = c.shows();
+        assert!(state == "running" && reason.contains("cannot be closed"), "{state} {reason}");
+        assert!(c.sent().is_empty());
+        let left = c.desk.raised().iter().filter(|a| a.kind == AlarmKind::Left).count();
+        assert_eq!(left, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_capture_of_a_closing_run_replays_to_the_same_digest() {
+        let dir = TempDir::new();
+        let path = dir.0.join("probe-g2.mmcap");
+        let cfg = testkit::cfg(50);
+        let header = Header { start: Some(held_start()), ..Header::new(&cfg, 2, t(0), vec![instrument()], schedules(), "test") };
+        let capture = Capture::create(&path, &header, Caps { max_bytes: 1 << 20, max_time: Duration::hours(1) }).unwrap();
+        let mut c = Closer::start(KillPolicy::Flatten, InstrumentStatus::Trading, Some(capture));
+        c.go(5, tick).await;
+        c.go(30, quotes).await;
+        let (status, db) = c.rig.stop().await;
+        assert_eq!((db.fills(), status.capture.as_str()), (1, "done"));
+        let summary = replay_capture(&path, Some(&cfg), &dir.0.join("out")).unwrap();
         assert_eq!(summary.digest, status.digest);
     }
 

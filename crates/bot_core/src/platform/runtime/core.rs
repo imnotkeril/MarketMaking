@@ -18,8 +18,12 @@
 //! while !out.intents.is_empty() { out = core.resume(store(&out.intents))?; }
 //! ```
 //!
-//! Every order goes through [`Account::place`], i.e. the risk gate; there is
-//! no other path to the paper engine (tested below).
+//! A host with limits of its own turns down single orders of the step with
+//! [`InstanceCore::resume_screened`]; the others go on.
+//!
+//! Every order goes through [`Account::place`] or, as the new order of a
+//! cancel-replace (F3-29), [`Account::cancel_replace`], i.e. the risk gate;
+//! there is no other path to the paper engine (tested below).
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -32,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use shared_core::fees::{FeeSchedule, Role};
 use shared_core::market::{
-    BookSnapshot, ExecEvent, Execution, Instrument, InstrumentId, MdEvent, MdPayload, OrderKind, OrderRequest, Stream, Tif,
+    Bbo, BookSnapshot, ExecEvent, Execution, Instrument, InstrumentId, InstrumentStatus, MdEvent, MdPayload, OrderKind, OrderRequest, Stream, Tif,
 };
 use shared_core::types::{Level, Regime, Side};
 
@@ -42,7 +46,7 @@ use super::event::{Event, TimerId};
 use super::params::FieldError;
 use super::strategy::Strategy;
 use crate::platform::account::{Account, RiskCfg, RiskCode};
-use crate::platform::exec::{FeeBook, PaperConfig, PaperExecution, VenueLatency};
+use crate::platform::exec::{with_touch, FeeBook, PaperConfig, PaperExecution, ReplaceMode, VenueLatency};
 
 /// Events one input may cause before the instance is stopped: a strategy that
 /// answers every refusal with a new order would otherwise never finish.
@@ -74,6 +78,10 @@ pub enum InputKind {
     /// The host does not trust this instrument's data any more. A new book
     /// makes it fresh again.
     Stale { instrument: InstrumentId, reason: String },
+    /// The venue changed the status of this instrument. Unless it trades, its
+    /// orders are cancelled, opening ones on their way are rejected and prints
+    /// fill nothing. A reduce-only order still passes while it is halted.
+    Status { instrument: InstrumentId, status: InstrumentStatus },
     /// Kill switch: cancels opening orders, then only reducing ones pass.
     Kill { on: bool, reason: String },
     /// Cancels everything and closes every position at market. Works on a
@@ -103,10 +111,28 @@ pub enum State {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refusal {
     pub client_id: String,
-    /// Stable: `warmup`, `stopped`, `storage`, `instrument`, `stale`, or the
-    /// limit that refused it ([`RiskCode::as_str`]).
+    /// Stable: `warmup`, `stopped`, `storage`, `instrument`, `stale`, the code of
+    /// a [`Denial`], or the limit that refused it ([`RiskCode::as_str`]).
     pub code: String,
     pub reason: String,
+}
+
+/// Why the host turned down one order before it was stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Denial {
+    /// Stable, see [`super::host`]: `killed`, `halted`, `clock`, `host_gross`, `not_ready`.
+    pub code: String,
+    pub reason: String,
+}
+
+/// Orders of one step the host turned down, by client id.
+pub type Denials = BTreeMap<String, Denial>;
+
+/// Decision-log line of a step with [`Denials`].
+#[derive(Serialize)]
+struct Screened<'a> {
+    refused: &'a Denials,
+    stored: &'a Result<(), String>,
 }
 
 /// Kind of a decision-log line, so a host can drop the bulky ones.
@@ -245,6 +271,9 @@ pub struct InstanceCore {
     timers: BTreeMap<TimerId, DateTime<Utc>>,
     /// Instruments with a depth stream: BBO events no longer replace the book.
     has_depth: BTreeSet<InstrumentId>,
+    /// Last touch of instruments with a BBO stream (F3-31): the top of their
+    /// book, which the depth stream may lag (Binance `bookTicker`, F3-28).
+    touch: BTreeMap<InstrumentId, Bbo>,
     kill_reason: Option<String>,
     /// Lock state the strategy was last told about.
     told_locked: bool,
@@ -298,6 +327,7 @@ impl InstanceCore {
             state: State::Created,
             timers: BTreeMap::new(),
             has_depth: BTreeSet::new(),
+            touch: BTreeMap::new(),
             kill_reason: None,
             told_locked: false,
             queue: VecDeque::new(),
@@ -333,6 +363,12 @@ impl InstanceCore {
 
     /// State of the strategy; `None` once it is stopped.
     #[must_use]
+    /// The book the strategy sees.
+    #[cfg(test)]
+    pub(crate) fn book(&self, id: &InstrumentId) -> Option<&BookSnapshot> {
+        self.world.markets.get(id)?.book.as_ref()
+    }
+
     pub fn snapshot(&self) -> Option<Value> {
         self.strategy.as_ref().map(|s| s.snapshot())
     }
@@ -370,10 +406,24 @@ impl InstanceCore {
     /// # Errors
     /// [`ProtocolError::NothingToResume`].
     pub fn resume(&mut self, stored: Result<(), String>) -> Result<StepOut, ProtocolError> {
+        self.resume_screened(&Denials::new(), stored)
+    }
+
+    /// [`Self::resume`] for a host that turned down some of the intents itself:
+    /// `refused` ones were never offered to the storage, `stored` is about the
+    /// others. Without refused ones it is exactly [`Self::resume`].
+    ///
+    /// # Errors
+    /// [`ProtocolError::NothingToResume`].
+    pub fn resume_screened(&mut self, refused: &Denials, stored: Result<(), String>) -> Result<StepOut, ProtocolError> {
         let actions = self.awaiting.take().ok_or(ProtocolError::NothingToResume)?;
-        self.record(RecordKind::Storage, &stored);
+        if refused.is_empty() {
+            self.record(RecordKind::Storage, &stored);
+        } else {
+            self.record(RecordKind::Storage, &Screened { refused, stored: &stored });
+        }
         let refuse = stored.err();
-        self.execute(actions, refuse.as_deref().map(|reason| ("storage", reason)));
+        self.execute(actions, refused, refuse.as_deref().map(|reason| ("storage", reason)));
         Ok(self.run())
     }
 
@@ -392,6 +442,12 @@ impl InstanceCore {
             }
         }
         std::mem::take(&mut self.out)
+    }
+
+    /// There is a book of `id`, and no reason to distrust it.
+    #[must_use]
+    pub fn is_fresh(&self, id: &InstrumentId) -> bool {
+        self.world.markets.get(id).is_some_and(|m| m.fresh)
     }
 
     fn next_due_timer(&self) -> Option<TimerId> {
@@ -440,33 +496,49 @@ impl InstanceCore {
     /// Executes actions, or holds them until their orders are stored. `host`
     /// orders (flatten) are not muted by the warmup.
     fn plan(&mut self, actions: Vec<Action>, host: bool) {
-        let orders: Vec<OrderRequest> =
-            actions.iter().filter_map(|a| if let Action::Submit(req) = a { Some(req.clone()) } else { None }).collect();
+        let orders: Vec<OrderRequest> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Submit(req) | Action::CancelReplace { order: req, .. } => Some(req.clone()),
+                _ => None,
+            })
+            .collect();
         for req in &orders {
             self.record(RecordKind::Intent, req);
         }
         if self.state == State::Warmup && !host {
-            self.execute(actions, Some(("warmup", "orders are muted during warmup")));
+            self.execute(actions, &Denials::new(), Some(("warmup", "orders are muted during warmup")));
         } else if orders.is_empty() {
-            self.execute(actions, None);
+            self.execute(actions, &Denials::new(), None);
         } else {
             self.out.intents = orders;
             self.awaiting = Some(actions);
         }
     }
 
-    /// Runs actions in call order; `refuse` (code, reason) turns down the orders.
-    fn execute(&mut self, actions: Vec<Action>, refuse: Option<(&str, &str)>) {
+    /// Runs actions in call order; `denied` turns down single orders, `refuse`
+    /// (code, reason) all the others.
+    fn execute(&mut self, actions: Vec<Action>, denied: &Denials, refuse: Option<(&str, &str)>) {
         let now = self.world.now;
         for action in actions {
             if !matches!(action, Action::Submit(_)) {
                 self.record(RecordKind::Action, &action);
             }
             match action {
-                Action::Submit(req) => match refuse {
+                Action::Submit(req) => match denied.get(&req.client_id).map(|d| (d.code.as_str(), d.reason.as_str())).or(refuse) {
                     Some((code, reason)) => self.refuse(req.client_id, code, reason.to_owned()),
                     None => self.submit(req),
                 },
+                Action::CancelReplace { cancel, order, mode } => {
+                    match denied.get(&order.client_id).map(|d| (d.code.as_str(), d.reason.as_str())).or(refuse) {
+                        Some((code, reason)) => {
+                            self.refuse(order.client_id, code, reason.to_owned());
+                            let events = self.account.cancel(&cancel, now);
+                            self.executed(events);
+                        }
+                        None => self.cancel_replace(&cancel, order, mode),
+                    }
+                }
                 Action::Cancel { client_id } => {
                     let events = self.account.cancel(&client_id, now);
                     self.executed(events);
@@ -499,6 +571,25 @@ impl InstanceCore {
         match self.account.place(req, self.world.now) {
             Ok(events) => self.executed(events),
             Err(r) => self.refuse(id, r.code.as_str(), r.reason),
+        }
+    }
+
+    /// [`Self::submit`] for the new order of a cancel-replace. Refused, the
+    /// old order is still cancelled: the strategy wanted it gone.
+    fn cancel_replace(&mut self, cancel: &str, req: OrderRequest, mode: ReplaceMode) {
+        let id = req.client_id.clone();
+        let refusal = match self.world.markets.get(&req.instrument) {
+            None => Some((RiskCode::Instrument.as_str().to_owned(), format!("{} is not an instrument of this instance", req.instrument))),
+            Some(m) if !m.fresh && !self.account.reduces(&req) => Some(("stale".to_owned(), format!("no fresh market data for {}", req.instrument))),
+            Some(_) => match self.account.cancel_replace(cancel, req, mode, self.world.now) {
+                Ok(events) => return self.executed(events),
+                Err(r) => Some((r.code.as_str().to_owned(), r.reason)),
+            },
+        };
+        if let Some((code, reason)) = refusal {
+            self.refuse(id, &code, reason);
+            let events = self.account.cancel(cancel, self.world.now);
+            self.executed(events);
         }
     }
 
@@ -542,6 +633,7 @@ impl InstanceCore {
             InputKind::Start { .. } | InputKind::EndWarmup | InputKind::Tick => {}
             InputKind::Market(event) => self.on_market(event),
             InputKind::Stale { instrument, .. } => self.mark_stale(&instrument),
+            InputKind::Status { instrument, status } => self.set_status(&instrument, status),
             InputKind::Kill { on, reason } => {
                 self.kill_reason = on.then_some(reason);
                 let events = self.account.set_killed(on, self.world.now);
@@ -553,7 +645,7 @@ impl InstanceCore {
                 if matches!(self.state, State::Warmup | State::Running) {
                     // The runtime cleans up; a last-second order would outlive its owner.
                     if let Some(actions) = self.call(|s, ctx| s.on_stop(ctx)) {
-                        self.execute(actions, Some(("stopped", "the instance is stopping")));
+                        self.execute(actions, &Denials::new(), Some(("stopped", "the instance is stopping")));
                         self.halt("stopped by the host".into());
                     }
                 } else if self.state == State::Created {
@@ -569,18 +661,38 @@ impl InstanceCore {
         if !self.world.markets.contains_key(&id) {
             return;
         }
-        let events = self.account.on_market(&event);
-        self.executed(events);
+        // A resting order is at the venue until its cancel arrives, but nobody
+        // trades there. The clock of the account has moved already.
+        let halted = self.world.markets.get(&id).is_some_and(|m| m.meta.status != InstrumentStatus::Trading);
+        if !(halted && matches!(event.payload, MdPayload::Trade(_))) {
+            let events = self.account.on_market(&event);
+            self.executed(events);
+        }
         match &event.payload {
             MdPayload::Book(book) => {
                 self.has_depth.insert(id.clone());
-                self.set_book(&id, book.clone());
+                let book = match self.touch.get(&id) {
+                    Some(t) => {
+                        let (bids, asks) = with_touch(&book.bids, &book.asks, t);
+                        BookSnapshot { bids, asks, sequence: book.sequence }
+                    }
+                    None => book.clone(),
+                };
+                self.set_book(&id, book);
             }
-            MdPayload::Bbo(b) if !self.has_depth.contains(&id) => {
-                let book = BookSnapshot {
-                    bids: vec![Level::new(b.bid, b.bid_size)],
-                    asks: vec![Level::new(b.ask, b.ask_size)],
-                    sequence: None,
+            MdPayload::Bbo(b) => {
+                self.touch.insert(id.clone(), *b);
+                let book = match self.world.markets.get(&id).and_then(|m| m.book.as_ref()).filter(|_| self.has_depth.contains(&id)) {
+                    // Prefer the touch, keep the depth behind it.
+                    Some(depth) => {
+                        let (bids, asks) = with_touch(&depth.bids, &depth.asks, b);
+                        BookSnapshot { bids, asks, sequence: depth.sequence }
+                    }
+                    None => BookSnapshot {
+                        bids: vec![Level::new(b.bid, b.bid_size)],
+                        asks: vec![Level::new(b.ask, b.ask_size)],
+                        sequence: None,
+                    },
                 };
                 self.set_book(&id, book);
             }
@@ -590,7 +702,11 @@ impl InstanceCore {
                 }
             }
             // Lost prints are as bad as a lost book: fills would be missed.
-            MdPayload::Gap(gap) if matches!(gap.stream, Stream::Book | Stream::Bbo | Stream::Trades) => self.mark_stale(&id),
+            MdPayload::Gap(gap) if matches!(gap.stream, Stream::Book | Stream::Bbo | Stream::Trades) => {
+                // A touch from before the gap may be newer than the depth after it.
+                self.touch.remove(&id);
+                self.mark_stale(&id);
+            }
             _ => {}
         }
         self.queue.push_back(Event::Market(event));
@@ -614,6 +730,16 @@ impl InstanceCore {
         self.executed(events);
         if was_fresh {
             self.queue.push_back(Event::Stale(id.clone()));
+        }
+    }
+
+    fn set_status(&mut self, id: &InstrumentId, status: InstrumentStatus) {
+        let Some(market) = self.world.markets.get_mut(id) else { return };
+        market.meta.status = status;
+        self.account.set_status(id, status);
+        if status != InstrumentStatus::Trading {
+            let events = self.account.cancel_all(Some(id), self.world.now);
+            self.executed(events);
         }
     }
 
@@ -742,6 +868,83 @@ mod tests {
         assert!(c.account().exec().open_orders().is_empty());
         assert!(c.account().exec().order("probe-1-2").is_none());
         assert!(seen.lock().unwrap().iter().any(|e| matches!(e, Event::Refused { code, .. } if code == "storage")));
+    }
+
+    #[test]
+    fn should_refuse_single_orders_of_the_host_and_execute_the_others() {
+        let three = || {
+            Scripted::new(|ev, ctx| {
+                if matches!(ev, Some(Event::Fresh(_))) {
+                    for price in [dec!(99.5), dec!(99.4), dec!(99.3)] {
+                        ctx.submit(limit(Side::Buy, dec!(1), price));
+                    }
+                }
+            })
+        };
+        let denied = |id: &str| Denials::from([(id.to_owned(), Denial { code: "host_gross".into(), reason: "full".into() })]);
+        // The books of `running` fill the first pause: rebuild it by hand.
+        let paused = |strategy| {
+            let mut c = core(Box::new(strategy), 0);
+            drive(&mut c, input(0, InputKind::Start { warmup: false }));
+            assert_eq!(c.step(book(1, dec!(100), dec!(100.1))).unwrap().intents.len(), 3);
+            c
+        };
+        let open = |c: &InstanceCore| c.account().exec().open_orders().into_iter().map(|o| o.req.client_id).collect::<Vec<_>>();
+        let codes = |out: &StepOut| out.refused.iter().map(|r| format!("{} {}", r.client_id, r.code)).collect::<Vec<_>>();
+
+        let mut c = paused(three());
+        let out = c.resume_screened(&denied("probe-1-2"), Ok(())).unwrap();
+        assert_eq!((codes(&out), open(&c)), (vec!["probe-1-2 host_gross".to_owned()], vec!["probe-1-1".to_owned(), "probe-1-3".to_owned()]));
+
+        let mut c = paused(three());
+        let out = c.resume_screened(&denied("probe-1-2"), Err("disk full".into())).unwrap();
+        assert_eq!(codes(&out), ["probe-1-1 storage", "probe-1-2 host_gross", "probe-1-3 storage"], "each with its own reason");
+        assert!(open(&c).is_empty());
+
+        // Nothing refused: the same log, so captures of such runs keep their digest.
+        let (mut a, mut b) = (paused(three()), paused(three()));
+        a.resume(Ok(())).unwrap();
+        b.resume_screened(&Denials::new(), Ok(())).unwrap();
+        assert_eq!(a.digest(), b.digest());
+    }
+
+    #[test]
+    fn should_not_open_anything_on_an_instrument_that_stopped_trading() {
+        let status = |ms, status| input(ms, InputKind::Status { instrument: btc(), status });
+        let open = |c: &InstanceCore| c.account().exec().open_orders().len();
+        let held = |c: &InstanceCore| c.account().exec().position(&btc()).qty;
+        for stopped in [InstrumentStatus::Halted, InstrumentStatus::PreLaunch, InstrumentStatus::Delisted] {
+            // One order rests, another one is sent 10 ms before the halt.
+            let mut c = core(
+                Box::new(Scripted::new(|ev, ctx| match ev {
+                    None => {
+                        ctx.set_timer(1, t(200));
+                        ctx.set_timer(2, t(1_000));
+                    }
+                    Some(Event::Fresh(_)) => drop(ctx.submit(limit(Side::Buy, dec!(1), dec!(99.5)))),
+                    Some(Event::Timer(_)) => drop(ctx.submit(limit(Side::Buy, dec!(1), dec!(100.1)))),
+                    _ => {}
+                })),
+                50,
+            );
+            drive(&mut c, input(0, InputKind::Start { warmup: false }));
+            drive(&mut c, book(1, dec!(100), dec!(100.1)));
+            drive(&mut c, input(200, InputKind::Tick));
+            assert_eq!(open(&c), 2);
+            drive(&mut c, status(210, stopped));
+            // The cancel has not arrived yet: a late print must not fill.
+            let out = drive(&mut c, trade(220, dec!(99), dec!(5), Side::Sell));
+            assert!(out.executions.is_empty(), "{out:?}");
+            let out = drive(&mut c, input(300, InputKind::Tick));
+            let kinds: Vec<_> = out.executions.iter().map(|e| &e.kind).collect();
+            assert!(matches!(kinds[..], [ExecKind::Reject { .. }, ExecKind::Cancelled { .. }]), "{kinds:?}");
+            assert_eq!((open(&c), held(&c)), (0, dec!(0)));
+
+            drive(&mut c, status(900, InstrumentStatus::Trading));
+            drive(&mut c, input(1_000, InputKind::Tick));
+            drive(&mut c, input(1_100, InputKind::Tick));
+            assert_eq!(held(&c), dec!(1), "trades again");
+        }
     }
 
     #[test]
@@ -1118,5 +1321,47 @@ mod tests {
         assert!(a.tick(t(1_024)).is_empty());
         assert_eq!(who(a.tick(t(1_025))), ["binance_usdm"]);
         assert_eq!(who(a.tick(t(1_200))), ["bybit_linear"]);
+    }
+
+    /// On the first fresh book: `a` at 99.5, then a cancel-replace of `a` by
+    /// `b` at 99.4, in one callback.
+    fn replacing() -> Scripted {
+        Scripted::new(|ev, ctx| {
+            if matches!(ev, Some(Event::Fresh(_))) {
+                let a = ctx.submit(limit(Side::Buy, dec!(1), dec!(99.5)));
+                ctx.cancel_replace(a, limit(Side::Buy, dec!(1), dec!(99.4)), ReplaceMode::StopOnFailure);
+            }
+        })
+    }
+
+    #[test]
+    fn should_replace_an_order_with_one_unit_of_the_order_budget_and_without_a_second_open_order_slot() {
+        let limits = LimitsCfg { max_orders_per_sec: 2, max_open_orders: 1, ..LimitsCfg::default() };
+
+        let c = limited(replacing(), limits);
+
+        let exec = c.account().exec();
+        assert_eq!(exec.order("probe-1-1").unwrap().status, shared_core::market::OrderStatus::Cancelled);
+        let open: Vec<String> = exec.open_orders().into_iter().map(|o| o.req.client_id).collect();
+        assert_eq!(open, ["probe-1-2"]);
+    }
+
+    #[test]
+    fn should_still_cancel_the_old_order_when_the_gate_refuses_the_new_one() {
+        let strategy = replacing();
+        let seen = strategy.seen();
+        let limits = LimitsCfg { max_orders_per_sec: 1, ..LimitsCfg::default() };
+
+        let c = limited(strategy, limits);
+
+        let refused: Vec<_> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| if let Event::Refused { client_id, code, .. } = e { Some((client_id.clone(), code.clone())) } else { None })
+            .collect();
+        assert_eq!(refused, [("probe-1-2".to_owned(), "order_rate".to_owned())]);
+        assert_eq!(c.account().exec().order("probe-1-1").unwrap().status, shared_core::market::OrderStatus::Cancelled);
+        assert!(c.account().exec().open_orders().is_empty());
     }
 }

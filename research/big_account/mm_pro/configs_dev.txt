@@ -1,0 +1,7 @@
+# name|strategy|params. {eth/btc} = value per pair. Fixed before the first replay; tox thresholds = ~p95 of the 2 s net print
+# flow on golden d23a (ETH 42k, BTC 111k USD).
+mm|mm|
+ladder3|mm_pro|ladder_levels: 3, ladder_step_bps: "4"
+keep|mm_pro|keep_queue: true
+imb|mm_pro|imb_enabled: true, imb_levels: 5, imb_shift_bps: "2", imb_size_mult: "0.5"
+tox|mm_pro|tox_pull: true, tox_window_ms: 2000, tox_flow_usd: "{40000/100000}", tox_hold_ms: 3000

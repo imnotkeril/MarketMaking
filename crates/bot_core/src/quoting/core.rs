@@ -131,6 +131,11 @@ pub struct RequoteInput {
     pub now: DateTime<Utc>,
 }
 
+/// Milliseconds since the last entry of `venue`; `u64::MAX` without one.
+fn n_since(at: &HashMap<Venue, DateTime<Utc>>, venue: Venue, now: DateTime<Utc>) -> u64 {
+    at.get(&venue).map_or(u64::MAX, |t| u64::try_from((now - *t).num_milliseconds()).unwrap_or(0))
+}
+
 /// Decides which bid/ask should rest on a venue, or `None` if the resting
 /// orders stay as they are.
 ///
@@ -303,6 +308,12 @@ pub struct QuotingCore {
     pub(super) tox_mults: (Decimal, Decimal),
     /// Per (venue, side) re-post backoff after a router reject (S2R-02).
     pub(super) reject_backoff: HashMap<(Venue, Side), RejectBackoff>,
+    /// Largest `(bid, ask)` the host lets us post on a venue (F3-34); a venue
+    /// without an entry has no such limit, which is the case in the `bot`.
+    room: HashMap<Venue, (Decimal, Decimal)>,
+    /// Sides left out for lack of room since their last post; nothing of ours
+    /// rests there.
+    left_out: HashSet<(Venue, Side)>,
     /// Risk price collar in bps (`risk.price_collar_bps`); `None` = no clamp.
     price_collar_bps: Option<Decimal>,
     /// The collar clamp has been logged once.
@@ -325,6 +336,9 @@ pub struct QuotingCore {
     pub(super) budget: OrderBudget,
     /// Last time a requote was sent per venue (any trigger).
     last_requote: HashMap<Venue, DateTime<Utc>>,
+    /// The cycle keeps `min_requote_ms` after any requote too (F3-31); off by
+    /// default: the cycle requotes whenever its plan says so.
+    paced_cycle: bool,
     /// Last immediate pull per venue, paced by `min_requote_ms` (S3R-05).
     last_pull: HashMap<Venue, DateTime<Utc>>,
     /// Requotes skipped because the order budget was spent.
@@ -448,6 +462,8 @@ impl QuotingCore {
             toxicity: ToxicityState::new(ToxicitySettings::default()),
             tox_mults: (Decimal::ONE, Decimal::ONE),
             reject_backoff: HashMap::new(),
+            room: HashMap::new(),
+            left_out: HashSet::new(),
             price_collar_bps: None,
             collar_clamp_logged: std::sync::atomic::AtomicBool::new(false),
             max_venue_divergence_bps: Decimal::ZERO,
@@ -458,6 +474,7 @@ impl QuotingCore {
             event: EventRequoteSettings::default(),
             budget: OrderBudget::new(usize::MAX, 10_000),
             last_requote: HashMap::new(),
+            paced_cycle: false,
             last_pull: HashMap::new(),
             budget_skips: 0,
             lead: LeadState::new(LeadSettings::default()),
@@ -521,6 +538,16 @@ impl QuotingCore {
         }
         self.event = settings;
         self.set_budget();
+        self
+    }
+
+    /// The cycle requote of a venue waits `min_requote_ms` after its last
+    /// requote, like the event path (F3-31): with both paths paced the order
+    /// budget is spent evenly instead of in bursts. Stale, divergent and paused
+    /// venues are still cancelled on the cycle.
+    #[must_use]
+    pub const fn with_paced_cycle(mut self, on: bool) -> Self {
+        self.paced_cycle = on;
         self
     }
 
@@ -790,7 +817,7 @@ impl QuotingCore {
         } else {
             (Side::Sell, resting.is_some_and(|r| r.ask == Some(ask)))
         };
-        mask_pulled(action, side, rests, kept_held, !self.backed_off(venue, kept, now))
+        mask_pulled(action, side, rests, kept_held, !self.backed_off(venue, kept, now) && !self.no_room(venue, kept))
     }
 
     /// Sets `quoting.touch_margin_ticks`.
@@ -857,20 +884,26 @@ impl QuotingCore {
         (bid, ask): (Decimal, Decimal),
         now: DateTime<Utc>,
     ) -> Option<(bool, bool, bool)> {
-        let (skip_bid, skip_ask) = (self.backed_off(venue, Side::Buy, now), self.backed_off(venue, Side::Sell, now));
+        let (full_bid, full_ask) = (self.no_room(venue, Side::Buy), self.no_room(venue, Side::Sell));
+        let skip_bid = full_bid || self.backed_off(venue, Side::Buy, now);
+        let skip_ask = full_ask || self.backed_off(venue, Side::Sell, now);
         let bid_held = resting.is_some_and(|r| r.bid == Some(bid));
         let ask_held = resting.is_some_and(|r| r.ask == Some(ask));
-        let rej_bid = self.reject_backoff.contains_key(&(venue, Side::Buy));
-        let rej_ask = self.reject_backoff.contains_key(&(venue, Side::Sell));
+        let alone = |side| self.reject_backoff.contains_key(&(venue, side)) || self.left_out.contains(&(venue, side));
         let bid_missing = resting.is_some_and(|r| r.bid.is_none());
         let ask_missing = resting.is_some_and(|r| r.ask.is_none());
+        // A side without room for its replacement may still rest at the old
+        // price (a rejected side never does): it is taken off.
+        let bid_outdated = full_bid && !bid_held && !bid_missing && resting.is_some();
+        let ask_outdated = full_ask && !ask_held && !ask_missing && resting.is_some();
         match (skip_bid, skip_ask) {
-            (true, true) => None,
-            (true, false) => (!ask_held).then_some((false, true, true)),
-            (false, true) => (!bid_held).then_some((true, false, true)),
-            // Backoff over: re-post only the rejected side, leave the other resting.
-            (false, false) if rej_bid && bid_missing && ask_held => Some((true, false, false)),
-            (false, false) if rej_ask && ask_missing && bid_held => Some((false, true, false)),
+            (true, true) => (bid_outdated || ask_outdated).then_some((false, false, true)),
+            (true, false) => (!ask_held || bid_outdated).then_some((false, true, true)),
+            (false, true) => (!bid_held || ask_outdated).then_some((true, false, true)),
+            // Re-post only the side that was rejected or had no room, leave the
+            // other resting.
+            (false, false) if alone(Side::Buy) && bid_missing && ask_held => Some((true, false, false)),
+            (false, false) if alone(Side::Sell) && ask_missing && bid_held => Some((false, true, false)),
             (false, false) => Some((true, true, true)),
         }
     }
@@ -896,11 +929,33 @@ impl QuotingCore {
         self.net_base = net_base;
     }
 
+    /// The largest bid and ask that may be posted on `venue` from now on, in
+    /// base units and on the lot grid of the venue (F3-34). Quotes are cut to
+    /// it; a side with zero is not quoted until it has room again.
+    pub fn on_venue_room(&mut self, venue: Venue, buy: Decimal, sell: Decimal) {
+        self.room.insert(venue, (buy, sell));
+    }
+
+    /// The host leaves no room for an order on this side.
+    fn no_room(&self, venue: Venue, side: Side) -> bool {
+        self.room.get(&venue).is_some_and(|(buy, sell)| {
+            let room = if side == Side::Buy { buy } else { sell };
+            *room <= Decimal::ZERO
+        })
+    }
+
+    /// `size` of a quote, cut to the room of each side.
+    fn sizes(&self, venue: Venue, size: Decimal) -> (Decimal, Decimal) {
+        self.room.get(&venue).map_or((size, size), |(buy, sell)| (size.min(*buy), size.min(*sell)))
+    }
+
     /// A filled side is no longer resting; the next cycle re-places it.
     pub fn on_fill(&mut self, venue: Venue, side: Side, price: Decimal, now: DateTime<Utc>) {
         self.toxicity.on_fill(side, price, now);
         // A fill proves the side's quotes are accepted.
         self.reject_backoff.remove(&(venue, side));
+        // A late fill of an order on its way out: not known to be empty any more.
+        self.left_out.remove(&(venue, side));
         if let Some(r) = self.resting.get_mut(&venue) {
             match side {
                 Side::Buy => r.bid = None,
@@ -1115,12 +1170,13 @@ impl QuotingCore {
             return;
         }
 
+        let (bid_size, ask_size) = self.sizes(venue, size);
         self.out.push(QuoteAction::Quote(Quote {
             venue,
             bid,
             ask,
-            bid_size: size,
-            ask_size: size,
+            bid_size,
+            ask_size,
             skew_bps: shared_core::math::to_f64(skew_bps),
             timestamp: now,
         }));
@@ -1141,6 +1197,9 @@ impl QuotingCore {
         now: DateTime<Utc>,
         trigger: RequoteTrigger,
     ) -> bool {
+        if trigger == RequoteTrigger::Cycle && self.paced_cycle && n_since(&self.last_requote, venue, now) < self.event.min_requote_ms {
+            return false;
+        }
         let n = usize::from(sides.0) + usize::from(sides.1);
         let reserve = if trigger == RequoteTrigger::Cycle { 0 } else { EVENT_RESERVE_ORDERS };
         if !self.budget.allows(venue, n, reserve, now) {
@@ -1178,10 +1237,15 @@ impl QuotingCore {
         if cancel {
             self.out.push(QuoteAction::Order(OrderCmd::CancelAllVenue(venue)));
         }
-        for (post, side, price) in [(post_bid, Side::Buy, bid), (post_ask, Side::Sell, ask)] {
+        let (bid_size, ask_size) = self.sizes(venue, size);
+        for (post, side, price, size) in [(post_bid, Side::Buy, bid, bid_size), (post_ask, Side::Sell, ask, ask_size)] {
             if !post {
+                if cancel && self.no_room(venue, side) {
+                    self.left_out.insert((venue, side));
+                }
                 continue;
             }
+            self.left_out.remove(&(venue, side));
             let client_order_id = (self.next_id)();
             self.out.push(QuoteAction::Order(OrderCmd::Place(PlaceOrderCmd {
                 client_order_id,
@@ -1377,6 +1441,36 @@ mod tests {
             cycle(&mut c, RunMode::Running, at(1_000))[..2],
             ["place Binance Buy 1999 #3", "quote Binance 1999 2001"]
         );
+    }
+
+    #[test]
+    fn should_leave_out_the_side_without_room_and_bring_it_back_alone() {
+        let mut c = core();
+        c.on_orderbook(book(Venue::Binance, dec!(2000), t0()));
+        c.on_venue_room(Venue::Binance, dec!(0), dec!(100));
+        let binance = |c: &mut QuotingCore, ms: i64| -> Vec<String> {
+            cycle(c, RunMode::Running, at(ms)).into_iter().filter(|a| a.contains("Binance")).collect()
+        };
+        assert_eq!(binance(&mut c, 0), ["cancel Binance", "place Binance Sell 2001 #1", "quote Binance 1999 2001"]);
+        assert_eq!(binance(&mut c, 100), ["quote Binance 1999 2001"], "the ask keeps its place");
+        c.on_venue_room(Venue::Binance, dec!(100), dec!(100));
+        assert_eq!(binance(&mut c, 200), ["place Binance Buy 1999 #2", "quote Binance 1999 2001"]);
+    }
+
+    #[test]
+    fn should_take_an_outdated_side_off_when_its_replacement_has_no_room() {
+        let mut c = core();
+        c.on_orderbook(book(Venue::Binance, dec!(2000), t0()));
+        cycle(&mut c, RunMode::Running, t0());
+        c.on_venue_room(Venue::Binance, dec!(0), dec!(100));
+        // Nothing to replace: both stay.
+        assert_eq!(cycle(&mut c, RunMode::Running, at(100))[0], "quote Binance 1999 2001");
+        // The market runs through the bid; the ask is held or moved, the bid must go.
+        c.on_orderbook(book(Venue::Binance, dec!(1990), at(200)));
+        let out = cycle(&mut c, RunMode::Running, at(200));
+        assert_eq!(out[0], "cancel Binance");
+        assert!(!out.iter().any(|a| a.contains("place Binance Buy")), "{out:?}");
+        assert!(c.resting[&Venue::Binance].bid.is_none() && c.resting[&Venue::Binance].ask.is_some());
     }
 
     #[test]
