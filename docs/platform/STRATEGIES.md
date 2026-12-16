@@ -10,6 +10,7 @@ Columns:
 - **Form**: `bot` (autonomous plugin), `assist` (signal/alert in the terminal, human decides), `monitor` (data only),
   `lab` (research study first).
 - **Phase**: first phase where it can run (BLUEPRINT section 5).
+- Evidence filled in F3-27 only from reports in the repository; plug-in rows say "pending F3-V04" where the 24 h paper run of the host would add its result. One week, one parameter set and no out-of-sample window cannot show an edge: read the standard errors given.
 - Validation always includes: retail-tier and chosen-tier fees, fills <= printed volume, signal at t acts at t+1,
   trial count logged (DSR), markout for every passive fill.
 
@@ -17,7 +18,7 @@ Columns:
 
 | ID | Strategy | Core idea | Data | Venue needs | Evidence | Form | Phase | Source |
 |---|---|---|---|---|---|---|---|---|
-| MM-1 | Spot MM on majors (current engine) | skewed two-sided quotes, inventory and vol-driven spread, signals for skew | L2, trades, own fills | CEX, maker fee <= 0 for a chance | `-` at retail 10 bps (S4); untested with rebates | bot | F3 (port) | running bot |
+| MM-1 | Spot MM on majors (current engine) | skewed two-sided quotes, inventory and vol-driven spread, signals for skew | L2, trades, own fills | CEX, maker fee <= 0 for a chance | `-` at retail 10 bps (S4); untested with rebates. Ported as plug-in `mm` (F3): same decisions as the old engine on the golden windows (99.9981 % of 3.2 M commands equal, L2 passed); closed loop 8 windows x 2 pairs: net -11.9 bps (BTC) / -11.8 bps (ETH) at retail, order count outside tolerance (L3 not passed). `research/f3_parity/REPORT.md`; 24 h run pending F3-V04 | bot | F3 (port) | running bot |
 | MM-2 | MM fee-tier matrix | where does MM-1 pay if fee = VIP / MM-program rebate, by liquidity class | recorded books/trades, FEES.md | Binance, Bybit, OKX, Gate, MEXC | `~` zero-fee cross > 0 on 0.1-0.3 % of ticks (S6-ARB) | lab | F1 | ROADMAP quick win |
 | MM-3 | Long-tail spot MM | wide spreads on thin coins, coin picked by measured edge + markout - fee | screener windows | Gate, MEXC (0 maker pairs) | `~` 1 of 3 coins positive (S4-L01); screener live | bot | F3 | S4-L01, S6 screener |
 | MM-4 | Perp MM with funding skew | MM-1 on perps, skew by funding and OI, funding in PnL | L2, trades, funding, mark | Binance/Bybit/OKX perps | `0` | bot | F3 | new |
@@ -30,14 +31,14 @@ Columns:
 
 | ID | Strategy | Core idea | Data | Venue needs | Evidence | Form | Phase | Source |
 |---|---|---|---|---|---|---|---|---|
-| GR-1 | Grid (uniform/log) | ladder of resting orders, sell above buy | trades, L2 | spot or perp, low maker fee | `0`; economics = MM, expect `-` at retail | bot | F3 | GridBot `core/grid.py` |
+| GR-1 | Grid (uniform/log) | ladder of resting orders, sell above buy | trades, L2 | spot or perp, low maker fee | `~` plug-in `grid` on SOL, 65.7 h of 6 segments, one parameter set: +41.89 USD (0.36 standard errors from zero), fees 44 % of gross, 547 maker fills (550 in all) with 5 s markout -0.79 bps; buy-and-hold of the same inventory -24 USD. No evidence of an edge or of its absence (`research/f3_plugins/REPORT.md`); live paper run pending F3-V04 | bot | F3 | GridBot `core/grid.py` |
 | GR-2 | Pivot / directional grid | grid centred on VWAP/MA pivot, rebuild on range exit, trend stop | OHLC, vol | same | `0` | bot | F3 | GridBot `strategies/*` |
 
 ## 3. Order flow and owner setups (knowledge/order-flow.md)
 
 | ID | Strategy | Core idea | Data | Venue needs | Evidence | Form | Phase | Source |
 |---|---|---|---|---|---|---|---|---|
-| OF-1 | CVD divergence ("balance skew") | price retests old extreme while CVD is far beyond its old extreme -> fade; stop beyond extreme, BE after fees, TP in thirds | aggressor trades, range bars | Binance USD-M BTC | `0` | bot + assist | F3 | archive D8 |
+| OF-1 | CVD divergence ("balance skew") | price retests old extreme while CVD is far beyond its old extreme -> fade; stop beyond extreme, BE after fees, TP in thirds | aggressor trades, range bars | Binance USD-M BTC | `-` plug-in `cvd_div` on BTC, 65.7 h, one parameter set: -22.73 USD (1.8 standard errors below zero, about -41 USD with taker fills repriced to the trades), 132 fills, fees 2.2 x gross. Leans negative, not a measured loss rate (`research/f3_plugins/REPORT.md`); live paper run pending F3-V04 | bot + assist | F3 | archive D8 |
 | OF-2 | Density bounce | limit entries just before a large long-standing resting order; stop behind it; exit if it gets eaten | L2 with order age, tape, avg 5 min volume | Binance perps alts | `0` | assist -> bot | F3/F4 | archive D1 |
 | OF-3 | Level breakout after consolidation | 1-3 h consolidation at a cascaded level, enter on density eaten / tape acceleration | L2, trades, klines, NATR | Binance perps, >= $200M vol coins | `0`; fees vs 0.5-1 % move is the question | assist -> bot | F4 | archive D2 |
 | OF-4 | False breakout ("закол") | stab beyond level on high cluster volume, close back inside -> fade to range opposite side | footprint, tape | perps | `0` | assist -> bot | F4 | archive D4 |
@@ -60,7 +61,7 @@ Columns:
 
 | ID | Strategy | Core idea | Data | Venue needs | Evidence | Form | Phase | Source |
 |---|---|---|---|---|---|---|---|---|
-| SA-1 | Cointegrated pairs | z of spread, half-life filter, entry/exit/stop state machine | perp closes, funding | 2-leg perps | `0` in platform; SAP screener works on Binance | lab -> bot | F3/F4 | SAP screener |
+| SA-1 | Cointegrated pairs | z of spread, half-life filter, entry/exit/stop state machine | perp closes, funding | 2-leg perps | `0` in platform; SAP screener works on Binance. Plug-in `pairs` ETH/BTC, 30.7 h, one parameter set: -4.30 USD (0.55 standard errors from zero), 28 fills, fees 1.6 x gross (`research/f3_plugins/REPORT.md`); live paper run pending F3-V04 | lab -> bot | F3/F4 | SAP screener |
 | SA-2 | Kalman dynamic hedge | live beta, innovation z (scale fix R-03) | 5 m bars | same | `0` | bot | F4 | SAP `kalman.py` |
 | SA-3 | Basket / PCA residual | residual vs BTC/ETH/SOL factor | perp panel | perps | `0` | lab | F4 | QP, ARB V2 |
 | SA-4 | Rotation BTC/ETH | relative-strength phases | daily | spot | `0` | lab | F4 | archive D13 |
