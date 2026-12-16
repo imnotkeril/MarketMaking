@@ -127,7 +127,7 @@ and rewrites no row, and leaves job 1029 alone. In a writable session:
 `docker exec -i marketmaking-timescaledb-1 sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'`
 
 ```sql
-SELECT alter_job(1028, config => jsonb_set(config, '{drop_after}', '"180 days"'));  -- pf_book retention: 30 -> 180 days
+SELECT alter_job(1028, config => (SELECT jsonb_set(config, '{drop_after}', '"180 days"') FROM timescaledb_information.jobs WHERE job_id = 1028));  -- pf_book retention: 30 -> 180 days (applied 2026-12-16)
 SELECT job_id, hypertable_name, config FROM timescaledb_information.jobs WHERE job_id IN (1028, 1029);
 ```
 
