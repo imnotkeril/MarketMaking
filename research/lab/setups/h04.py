@@ -1,0 +1,106 @@
+"""H04 v1 (F4-11): false breakout (stab of a level, volume at the extreme, close back inside), market entry (H04.yaml).
+
+Feature (F4-10): `false_breakout.false_breakouts` over `footprint.footprint_bars` (bar_min 5 / 15, 2 bps cells) with the
+unbroken levels of `levels.TimedLevels` (15-minute klines, >= 1 touch, a close beyond the level itself breaks it). The signal is
+the bar's close; stop = the bar's extreme +/- 2 bps (risk moved out to 10 bps, > 100 bps no trade); target r3 = 3 risks, or
+the far side of the 12 h range (outermost opposite confirmed swing beyond the entry) when it is >= 3 risks away, else no trade.
+One trade per level. The time exit is capped so the trade ends >= 30 s before the end of its usable segment.
+"""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from lab.engine.event import Signal
+from lab.features.false_breakout import false_breakouts
+from lab.features.footprint import footprint_bars
+from lab.setups import _perp as P
+
+LAT_MS = 50
+STOP_BEYOND = 2e-4
+MIN_RISK = 10e-4
+MAX_RISK = 100e-4
+MIN_RR = 3.0
+TIME_EXIT_S = 14_400.0
+
+
+class H04(P.PerpHypothesis):
+    def signals(self, data, params):
+        p, nh = P.all_prints(data)
+        if len(p) == nh or data.kl.empty:
+            return []
+        bar_ms = int(params["bar_min"]) * 60_000
+        bars = _bars(data, p, bar_ms)
+        tl = P.level_map(data.kl, min_touches=1, break_tol_pct=0.0)
+        kl_close = data.kl["open_ms"].to_numpy() + P.kline_interval_ms()
+        need = 13 * bar_ms
+        used: set = set()
+        out = []
+        for fb in false_breakouts(bars, tl.at_ms, stab_min_bps=5.0, volume_bars=12, volume_x=float(params["volume_x"])):
+            bar = bars[fb.bar]
+            t = bar.end_ms
+            if t <= data.start_ms or t >= data.end_ms:
+                continue
+            key = (fb.side, round(fb.level, 10))
+            if key in used:
+                continue
+            seg_end = P.segment_of(data.segments, t, need)
+            if seg_end is None:
+                continue
+            used.add(key)
+            ia = int(np.searchsorted(p.ts, t + LAT_MS, side="left"))
+            if ia >= len(p) or ia < nh:
+                continue
+            ref = float(p.px[ia])
+            long = fb.side > 0
+            stop0 = fb.extreme * (1 - STOP_BEYOND) if long else fb.extreme * (1 + STOP_BEYOND)
+            risk = (ref - stop0) / ref if long else (stop0 - ref) / ref
+            risk = max(risk, MIN_RISK)
+            if risk > MAX_RISK:
+                continue
+            stop = ref * (1 - risk) if long else ref * (1 + risk)
+            if params["target"] == "range":
+                far = _far_side(tl, kl_close, t, long, ref)
+                if far is None or abs(far - ref) / ref < MIN_RR * risk:
+                    continue
+                target = far
+            else:
+                target = ref * (1 + MIN_RR * risk) if long else ref * (1 - MIN_RR * risk)
+            left_s = (seg_end - t) / 1000 - P.HOLE_MARGIN_S
+            if left_s < P.MIN_LEFT_S:
+                continue
+            out.append(Signal(t=pd.Timestamp(t, unit="ms", tz="UTC"), side=fb.side, entry="market", stop_px=stop,
+                              target_px=target, time_exit_s=min(TIME_EXIT_S, left_s),
+                              qty=P.size_usd(data.symbol, risk) / ref,
+                              tag=f"lvl={fb.level:.8g}|touches={fb.touches}|stab={fb.stab_bps:.1f}"))
+        return out
+
+
+def _far_side(tl, kl_close, t, long, ref):
+    """Outermost opposite swing of the last 48 closed 15-minute klines (confirmed: swing bar <= k - 2) beyond the entry."""
+    m = tl.map
+    k = int(np.searchsorted(kl_close, t, side="right")) - 1
+    lo = max(0, k - 47)
+    idx = np.arange(lo, k - 1)  # swing bars lo .. k - 2
+    if long:  # long fades a stab below a support: far side = the highest swing high above the entry
+        px = m.high[idx][m.sh[idx]]
+        px = px[px > ref]
+        return float(px.max()) if len(px) else None
+    px = m.low[idx][m.sl[idx]]
+    px = px[px < ref]
+    return float(px.min()) if len(px) else None
+
+
+_FP_CACHE: dict = {}
+
+
+def _bars(data, p, bar_ms):
+    key = (data.symbol, data.start_ms, data.end_ms, len(p), bar_ms)
+    if key not in _FP_CACHE:
+        if len(_FP_CACHE) > 4:
+            _FP_CACHE.clear()
+        _FP_CACHE[key] = footprint_bars(p, bar_ms=bar_ms, bucket_bps=2.0)
+    return _FP_CACHE[key]
+
+
+HYPOTHESIS = H04()
