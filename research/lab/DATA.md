@@ -17,7 +17,7 @@ included; times UTC, 2026):
 
 | source | what | venues · instruments | rows | first .. last | size now | kept |
 |---|---|---|---|---|---|---|
-| `pf_book` | perps book, 20 levels (OKX 5), about one per second per instrument | binance_usdm 10, bybit_linear 5, okx_swap 5 | 5,533,911 | 12-07 01:48:16 .. 12-15 14:59:59 | 2.69 GB | 30 d (job 1028); 180 d pending, see below |
+| `pf_book` | perps book, 20 levels (OKX 5), about one per second per instrument | binance_usdm 10, bybit_linear 5, okx_swap 5 | 5,533,911 | 12-07 01:48:16 .. 12-15 14:59:59 | 2.69 GB | 180 d (job 1028, raised 2026-12-16) |
 | `pf_bbo` | perps top of book | binance_usdm 39, bybit_linear 43, okx_swap 31, gate 3, mexc 3 | 63,554,675 | 12-07 01:48:15 .. 12-15 14:59:59 | 7.21 GB | 30 d (job 1029); day copies in `lab_archive` |
 | `pf_trades` | perps prints | 3 · 20 | 61,258,653 | 12-07 01:48:17 .. 12-15 14:59:59 | 6.53 GB | no retention |
 | `pf_mark` | mark and index price (no `ts_local`) | 3 · 20 | 4,017,577 | 12-07 01:48:15 .. 12-15 14:59:59 | 0.36 GB | no retention |
@@ -110,7 +110,7 @@ Rules given, in order:
 2. Variant A (orchestrator, 2026-12-15): raise `pf_book` alone to 180 days if it takes <= 0.5 GB a day: 0.217 (every day
    0.187-0.258) <= 0.5, **yes**. `pf_bbo` keeps 30 days; its days are copied into `lab_archive` instead.
 
-**Status: pending owner/orchestrator.** F4-01 changed no policy (its only writes are the `lab_archive` copies). Read on
+**Status: applied 2026-12-16 by the orchestrator (job 1028 drop_after 180 days; pf_bbo stays 30 d).** F4-01 changed no policy (its only writes are the `lab_archive` copies). Read on
 2026-12-15 19:58Z: job 1028 (`pf_book`) and job 1029 (`pf_bbo`) both `"drop_after": "30 days"`, daily at ~22:42Z, last
 runs successful.
 

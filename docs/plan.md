@@ -1282,7 +1282,7 @@ Failure table covered by F3-10 / F3-11:
   uses: stack:python, stack:pytest, research/s3_backtest/REPORT.md, research/s3_as/REPORT.md
   check: `bash research/f3_parity/closed_loop.sh && python research/f3_parity/agg.py --gate` (exit 0 = inside L3 tolerances, or every miss
   is matched by the fill-model control)
-- [ ] F3-V03 · QA · L4 live parity: `mm-eth` + `mm-btc` run next to `bot` + `bot-btc`; same UTC windows, only while both sides are not
+- [~] F3-V03 · QA · L4 live parity: `mm-eth` + `mm-btc` run next to `bot` + `bot-btc`; same UTC windows, only while both sides are not
   halted or locked. Adds section "L4 live" to the report. The old containers are only read, never restarted.
   owner: qa-tester · model: sonnet · depends: F3-11, F3-17 · Q2 for ETH
   owns: research/f3_parity/{live.sql,live.sh,REPORT.md}
@@ -1636,7 +1636,7 @@ Owner questions (defaults apply until answered; nothing waits):
   uses: docs/platform/inventory/archive.md D1 D2 D4 D7, crates/bot_core/src/platform/indicators/{density,footprint,cvd}.rs (read)
   check: `python -m pytest research/lab/tests/test_features.py` (causality test per feature; synthetic known answers: a level touched
   3 times, a density that ages and is eaten, an absorption bar, a stab-and-close)
-- [ ] F4-06 · QUANT · Evaluation: `python -m lab eval H`: folds, parameter choice on train, OOS stats on test only, block-bootstrap
+- [x] F4-06 · QUANT · Evaluation: `python -m lab eval H`: folds, parameter choice on train, OOS stats on test only, block-bootstrap
   CI of net bps and Sharpe, DSR with the family trial count, PBO over the grid, BH q across all evaluated hypotheses, minimum
   detectable effect, forward-since-registration window, retail vs chosen tier, capacity (share of printed volume), verdict by the
   fixed rule; writes `lab_results`. `python -m lab board` prints the leaderboard as markdown.
