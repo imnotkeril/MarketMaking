@@ -212,4 +212,23 @@ the cut it refuses what is above a cap, as before F3-34.
 - All 9 tests of `mm_parity` pass. A test pins the default and that `mm-eth` and `mm-btc` do not set the parameter.
 - The default behaves as before the parameter: ETH d23a, warmup 15 min, `replay` at ec6550f against ba1a4c6 has the same digest
   (`961b82eceb7cdcbd`), and fills, equity, markouts and orders are equal byte for byte. The table above needs no new runs.
-- Not run again: `mm_parity` on the golden windows (`decision.sh`).
+- Not run again: `mm_parity` on the golden windows (`decision.sh`). Done in F3-26, below.
+
+## F3-26: L2 on the golden windows after F3-34 (2026-12-16)
+
+`BT_IMAGE=f332-rust:1.96 BT_TARGET_VOL=mm-f326 BT_BIN=mm_parity_f326 bash research/f3_parity/decision.sh` at 6958560 (develop 872e520
++ F3-26: serde_json 1.0.157, guards, no change of `mm`, `quoting` or the engine), exit 0. `summary.json` of all 16 runs says
+`venue_room: false`. Same result as F3-16: 3,223,040 commands compared, 61 differ, **99.9981 % identical, 0 unexplained, L2 PASSED**.
+
+| run | compared | match % | same tick | follows | stale | run | compared | match % | same tick | follows | stale |
+|---|--:|--:|--:|--:|--:|---|--:|--:|--:|--:|--:|
+| eth d23a | 238,814 | 100.0000 | 0 | 0 | 16 | btc d23a | 175,655 | 100.0000 | 0 | 0 | 68 |
+| eth d23b | 258,001 | 100.0000 | 0 | 0 | 21 | btc d23b | 213,014 | 100.0000 | 0 | 0 | 23 |
+| eth d26b | 182,740 | 100.0000 | 0 | 0 | 28 | btc d26b | 141,150 | 100.0000 | 0 | 0 | 156 |
+| eth d26a | 181,962 | 100.0000 | 0 | 0 | 28 | btc d26a | 143,415 | 99.9986 | 2 | 0 | 370 |
+| eth d27 | 175,970 | 100.0000 | 0 | 0 | 67 | btc d27 | 131,446 | 99.9939 | 5 | 3 | 261 |
+| eth d06 | 249,431 | 100.0000 | 0 | 0 | 15 | btc d06 | 227,674 | 99.9991 | 2 | 0 | 0 |
+| eth d07a | 243,100 | 99.9992 | 2 | 0 | 8 | btc d07a | 224,301 | 100.0000 | 0 | 0 | 9 |
+| eth d07b | 232,357 | 100.0000 | 0 | 0 | 15 | btc d07b | 204,010 | 99.9770 | 8 | 39 | 2 |
+
+Control 100 % in every run; unexplained, foreign, refused and old / plug-in mismatches 0 in every run.
