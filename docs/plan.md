@@ -1673,7 +1673,7 @@ Owner questions (defaults apply until answered; nothing waits):
   owns: research/lab/results/event/*
   uses: research/lab/DATA.md
   check: `python -m lab board` lists H01-H04 with all columns filled; `lab_runs` trial counts equal the registered grid sizes
-- [ ] F4-12 [P g3] · QUANT · Run and evaluate H05, H06, H07 through the replay runner (one target volume, `-j 3`, not during
+- [x] F4-12 (2026-12-16) [P g3] · QUANT · Run and evaluate H05, H06, H07 through the replay runner (one target volume, `-j 3`, not during
   F3-V04 or LAT runs); same report form.
   owner: quant-research · model: sonnet · tier B · depends: F4-05, F4-06, F4-09
   owns: research/lab/results/replay/*
