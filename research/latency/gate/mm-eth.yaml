@@ -1,0 +1,22 @@
+# LAT-05: config/strategies/mm-eth.yaml on Binance spot alone (the LAT-02 recording has no other venue).
+# Parameters are the defaults (= config/config.yaml). Latency is set per run by lat05_replay --latency-ms.
+# Venue caps of one venue: 45 orders / 10 s, 6 open orders. Paper only.
+id: lat05-mm-eth
+strategy: mm
+instruments: ["binance_spot:ETHUSDT:spot"]
+deposit: "10000"
+fee_tier: { binance_spot: retail_bnb }
+latency:
+  binance_spot: { order_ms: 125, cancel_ms: 125, market_data_ms: 125 }
+params: { regime_source: computed }
+limits:
+  max_position_usd: 5000
+  max_order_usd: 1000
+  max_open_orders: 6
+  max_venue_orders: 6
+  max_orders_per_sec: 60
+  order_window: { max_orders: 45, secs: 10 }
+  collar_bps: 50
+  daily_loss_pct: "0.03"
+  max_drawdown_pct: "0.20"
+stale_ms: 2000

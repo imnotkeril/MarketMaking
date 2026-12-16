@@ -1,0 +1,23 @@
+# LAT-05: feeds prepped LAT-02 rows (../prep.py) to the F3-04 `HistoryHost`.
+# A package of its own (empty [workspace]), so the product workspace is untouched.
+# Build with the workspace Cargo.lock copied next to this file (run.sh does it), offline.
+[package]
+name = "lat05_replay"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+bot_core = { path = "../../../../crates/bot_core" }
+shared_core = { path = "../../../../crates/shared_core" }
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+rust_decimal = { version = "1", features = ["serde-with-str"] }
+serde_json = "1.0.157"
+tokio = { version = "1", features = ["full"] }
+flate2 = "1"
+
+[profile.release]
+debug = 0
