@@ -1,5 +1,5 @@
 """`python -m lab run <H> --from T --to T [--fold N] [--params JSON] [--dry-run]`: run a registered hypothesis, one
-`lab_runs` row per parameter set (F4-04).
+`lab_runs` row per parameter set (F4-04). `--dry-run` is a smoke test only (one set, <= 2 h, outcome not printed; F4-16).
 
 Dispatch by the spec's `kind` through `RUNNERS` ("module:function"). F4-05 adds `"plugin": "lab.engine.replay_runner:run"`.
 A runner is called as `runner(spec, params, window=(start, end), fold=fold, conn=data_conn, **options)` and returns
@@ -16,6 +16,7 @@ import json
 import subprocess
 import sys
 import traceback
+from datetime import datetime, timezone
 from pathlib import Path
 
 from lab import registry
@@ -83,6 +84,34 @@ def db_writer(conn):
     return write
 
 
+DRY_RUN_MAX_H = 2
+
+
+def _utc(s):
+    t = datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+def dry_run_sets(sets, start, end):
+    """A dry run is a smoke test (F4-15 R-03): one parameter set on at most DRY_RUN_MAX_H hours. It writes no `lab_runs`
+    row, so it must not be a way to try the grid and look at outcomes before registering: longer windows are refused."""
+    hours = (_utc(end) - _utc(start)).total_seconds() / 3600
+    if hours > DRY_RUN_MAX_H:
+        raise registry.RegistryError(f"a dry run covers at most {DRY_RUN_MAX_H} h (asked {hours:g} h); register the"
+                                     " hypothesis and run it for real: every run is logged")
+    return sets[:1]
+
+
+def report_line(spec, params, out, *, dry):
+    """One line per run. A dry run shows status, digest and error only: no trades, P&L or other outcome (R-03)."""
+    head = f"{spec['id']} {json.dumps(params, sort_keys=True)} {out['status']}"
+    if dry:
+        err = (out.get("metrics") or {}).get("error")
+        return f"{head} digest={(out.get('digest') or '')[:12]} (dry run: no row, outcome hidden)" + (f" error={err}" if err else "")
+    m = out["metrics"]
+    return f"{head} trades={m.get('trades')} digest={(out['digest'] or '')[:12]} run={out.get('run_id')}"
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog="python -m lab run")
     ap.add_argument("hypothesis", help="id (hypotheses/<id>.yaml) or a yaml path")
@@ -92,12 +121,19 @@ def main(argv):
     ap.add_argument("--params", help="one parameter set as JSON (default: every set of the grid)")
     ap.add_argument("--module", help="EventHypothesis module (default lab.setups.<id>)")
     ap.add_argument("--out", help="directory for the trades CSV")
-    ap.add_argument("--dry-run", action="store_true", help="run and print, write no lab_runs row")
+    ap.add_argument("--dry-run", action="store_true",
+                    help=f"smoke test: first set only, <= {DRY_RUN_MAX_H} h, no lab_runs row, outcome not shown")
     a = ap.parse_args(argv)
     p = Path(a.hypothesis)
     path = p if p.suffix in (".yaml", ".yml") else registry.HYPOTHESES_DIR / f"{a.hypothesis}.yaml"
     spec = registry.load_spec(path)
     sets = [json.loads(a.params)] if a.params else param_sets(spec)
+    if a.dry_run:
+        try:
+            sets = dry_run_sets(sets, a.start, a.end)
+        except registry.RegistryError as e:
+            print(f"{spec['id']}@v{spec['version']}: {e}", file=sys.stderr)
+            return 2
     from lab.data.db import connect as data_connect  # noqa: PLC0415
 
     data_conn = data_connect()
@@ -116,8 +152,6 @@ def main(argv):
     rc = 0
     for params in sets:
         out = execute(spec, params, window=(a.start, a.end), fold=a.fold, conn=data_conn, write=write, options=opts)
-        m = out["metrics"]
-        print(f"{spec['id']} {json.dumps(params, sort_keys=True)} {out['status']} trades={m.get('trades')} "
-              f"digest={(out['digest'] or '')[:12]} run={out.get('run_id')}")
+        print(report_line(spec, params, out, dry=a.dry_run))
         rc = rc or (out["status"] != "ok")
     return int(rc)

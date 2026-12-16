@@ -28,14 +28,17 @@ Plugin runs (F4-05 left these to evaluation): each fill of the run's `fills.csv`
 - rule 2, taker fills: valued at the worse of the replay price and the first print of their side at or after the fill
   (`ts_local`, within 5 s; research/f3_plugins/check.py method). The verdict uses repriced values.
 - the chosen tier (`beside`, vip3): fee of each fill recomputed at that tier's maker / taker bps, same fills.
-Trips (flat to flat, all legs) give per-trade net bps of the trip's notional (half its turnover). A run whose outputs are
-missing is used unrepriced and the result is flagged `taker_repriced: false`, which caps the verdict at `no evidence`.
+Trips (flat to flat, all legs) give the per-trade values: trip net USD in bps of the run deposit (`trade_unit`; the
+sample keeps bps of the trip notional, half its turnover). Funding is booked to
+the trip open at the time; inventory open at a piece end is one more trip, marked so that the trips of a piece add up to
+its marked P&L (`summary.stats.pnl`, repriced; F4-16, review R-01 / R-04). A run whose outputs are missing has no
+per-trade series and is flagged `taker_repriced: false`, which caps the verdict at `no evidence`.
 Event runs (F4-04) already apply rule 2 and carry per-tier means; the chosen-tier per-trade values are the retail ones
 shifted by the run's mean fee difference (per-instrument means weighted by trades).
 
 Verdict (fixed rule, plan F4): `evidence` = retail CI above 0, DSR >= 0.95, PBO <= 0.2 (if a grid was tried), q <= 0.10,
->= 30 OOS trades, engine parity passed (event kind; `research/lab/parity/result.json` {"status": ...}, written by F4-13,
-else `pending`) and taker repricing applied (plugin kind); `negative` = CI entirely below 0; otherwise `no evidence`.
+>= 30 OOS trades, engine parity passed (event kind; the record of THIS id@version in `research/lab/parity/result.json`,
+written by F4-13, else `pending`; its digest goes to `verdict_inputs.parity_digest`) and taker repricing applied (plugin kind); `negative` = CI entirely below 0; otherwise `no evidence`.
 
 Determinism: bootstrap seeds come from the hypothesis id and version; the same runs give the same numbers.
 """
@@ -43,6 +46,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import sys
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -190,19 +194,13 @@ def reprice_fills(fills, prints_by_symbol):
     return px
 
 
-def plugin_trips(fills, px, fees):
-    """Trips flat to flat over all legs: [(end ts, pnl_usd, half turnover usd)] with fill prices `px` and fees `fees`."""
-    out, held, cash, turn = [], {}, 0.0, 0.0
-    for f, p, fee in zip(fills.itertuples(), px, fees, strict=True):
-        sign = 1 if f.side == "buy" else -1
-        q = float(f.qty)
-        cash -= sign * p * q + fee
-        turn += p * q
-        held[f.instrument] = held.get(f.instrument, Decimal(0)) + sign * Decimal(str(f.qty))
-        if not any(held.values()):
-            out.append((pd.Timestamp(f.ts), cash, turn / 2))
-            cash, turn = 0.0, 0.0
-    return out
+def plugin_trips(fills, px, fees, *, funding=(), total=None, mark=None, end=None):
+    """Marked trips of one replay piece with fill prices `px` and fees `fees`: [(ts, pnl_usd, half turnover usd, marked)].
+    Flat to flat over all legs, funding inside, inventory open at the piece end one more (marked) trip, so a grid cannot
+    hide its stuck inventory (F4-15 R-01 / R-04). See `replay_runner.marked_trips`."""
+    from lab.engine import replay_runner  # noqa: PLC0415
+
+    return replay_runner.marked_trips(fills, px, fees, funding=funding, total=total, mark=mark, end=end)
 
 
 def plugin_run_data(run, chosen_tier, venue, prints_loader=None, fee_bps=None):
@@ -218,14 +216,12 @@ def plugin_run_data(run, chosen_tier, venue, prints_loader=None, fee_bps=None):
     root = Path(run["output_path"]) if run.get("output_path") else None
     dirs = [root / r["dir"] for r in m.get("replays") or []] if root else []
     if not dirs or not all((d / "fills.csv").exists() for d in dirs) or prints_loader is None:
-        n = int(m.get("trades") or 0)
-        mean = m.get("mean_net_bps_retail")
-        tr = np.full(n, float(mean) if mean is not None else 0.0)
-        return RunData(start, end, hours, tr, tr.copy(), traded_usd=float(m.get("notional_usd") or 0), repriced=False,
-                       run_id=run.get("id"))
+        # no fills, no per-trade series: one mean repeated n times would fake n observations (F4-15 R-09)
+        return RunData(start, end, hours, np.zeros(0), np.zeros(0), traded_usd=float(m.get("notional_usd") or 0),
+                       repriced=False, run_id=run.get("id"))
     trips_r, trips_c, adj, notional, sample, rep_total = [], [], {}, 0.0, [], 0.0
     for d in dirs:
-        _, fills, _ = replay_runner.read_outputs(d)
+        summary, fills, equity = replay_runner.read_outputs(d)
         if fills.empty:
             continue
         fills = fills.sort_values("ts", kind="mergesort").reset_index(drop=True)
@@ -249,18 +245,27 @@ def plugin_run_data(run, chosen_tier, venue, prints_loader=None, fee_bps=None):
             k = pd.Timestamp(t).floor("h")
             adj[k] = adj.get(k, 0.0) + v
         notional += float((new * q).sum())
-        tr_r = plugin_trips(fills, new, fee_r)
-        tr_c = plugin_trips(fills, new, fee_c)
+        # the replay's marked piece P&L (fills, fees, funding, open inventory at its mark) moved to the repriced prices
+        # and the chosen fees: the trips add up to it (R-01)
+        pnl = (summary.get("stats") or {}).get("pnl")
+        tot_r = float(pnl) + float(delta.sum()) if pnl is not None else None
+        tot_c = tot_r + float((fee_r - fee_c).sum()) if tot_r is not None else None
+        fund = replay_runner.funding_events(equity)
+        p_end = summary.get("to") or fills["ts"].max()
+        tr_r = plugin_trips(fills, new, fee_r, funding=fund, total=tot_r, end=p_end)
+        tr_c = plugin_trips(fills, new, fee_c, funding=fund, total=tot_c, end=p_end)
         trips_r += tr_r
         trips_c += tr_c
         if len(sample) < SAMPLE_TRADES:
             sample += [{"symbol": ",".join(syms), "exit_ts": str(t), "net_bps": round(p / n * 1e4, 4) if n else None,
-                        "entry_ts": None} for t, p, n in tr_r][: SAMPLE_TRADES - len(sample)]
+                        "entry_ts": None, "marked": mk} for t, p, n, mk in tr_r][: SAMPLE_TRADES - len(sample)]
     for k, v in adj.items():
         if k in hours.index:
             hours[k] += v / dep * 1e4
-    order = np.argsort([t.value for t, _, _ in trips_r], kind="mergesort")
-    bps = lambda tr: np.array([tr[i][1] / tr[i][2] * 1e4 if tr[i][2] else 0.0 for i in order])  # noqa: E731
+    order = np.argsort([pd.Timestamp(t).value for t, _, _, _ in trips_r], kind="mergesort")
+    # per-trade unit of plugins: trip USD in bps of the deposit (fixed, as the hourly series), so the mean has the sign of
+    # the USD P&L; bps of each trip's own notional weighs a grid's small winning trips like its large marked loser (R-01)
+    bps = lambda tr: np.array([tr[i][1] / dep * 1e4 for i in order])  # noqa: E731
     r, c = bps(trips_r), bps(trips_c)
     for s in sample:
         s["entry_ts"] = s["entry_ts"] or s["exit_ts"]
@@ -369,9 +374,8 @@ def mean_ci(x, seed):
     x = np.asarray(x, dtype=float)
     if len(x) < 2:
         return (float(x.mean()) if len(x) else None), None, None, 1.0
-    if np.std(x) == 0:
-        v = float(x[0])
-        return v, v, v, (0.0 if v > 0 else 1.0)
+    if np.std(x) == 0:  # no variance, no test (F4-15 R-05): the bootstrap's null would be degenerate
+        return float(x[0]), None, None, 1.0
     r = bootstrap_mean_test(x, n_boot=N_BOOT, alpha=ALPHA, seed=seed, alternative="greater")
     return r.mean, r.lo, r.hi, r.p_value
 
@@ -454,13 +458,37 @@ def verdict(v):
     return ("evidence" if not why else "no evidence"), why
 
 
-def parity_status(kind, path=PARITY_FILE):
+def _hyp_key(s):
+    m = re.fullmatch(r"\s*([A-Za-z0-9_.-]+?)\s*(?:@|\s)\s*[vV]?(\d+)\s*", str(s or ""))
+    return f"{m.group(1)}@v{int(m.group(2))}" if m else None
+
+
+def parity_record(hid, version, path=None):
+    """(status, sha256 of the record) of the engine-parity record of `hid@v<version>`; ("pending", None) without one.
+
+    The file (`PARITY_FILE`, per checkout) is one record naming its hypothesis (`"hypothesis": "H04 v1"`, as
+    `parity/compare.py` writes it) or `{"hypotheses": {"H04@v1": record, ...}}`. A record counts only for the hypothesis
+    version it names: parity of one setup does not unlock another (F4-15 R-02)."""
+    try:
+        data = json.loads(Path(path or PARITY_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "pending", None
+    if not isinstance(data, dict):
+        return "pending", None
+    recs = data["hypotheses"] if isinstance(data.get("hypotheses"), dict) else {data.get("hypothesis"): data}
+    want = f"{hid}@v{int(version)}"
+    for k, rec in recs.items():
+        if isinstance(rec, dict) and _hyp_key(k) == want:
+            digest = hashlib.sha256(json.dumps(rec, sort_keys=True, default=str).encode()).hexdigest()
+            return rec.get("status", "pending"), digest
+    return "pending", None
+
+
+def parity_status(kind, hid=None, version=None, path=None):
+    """Engine parity of an event hypothesis version (None for other kinds)."""
     if kind != "event":
         return None
-    try:
-        return json.loads(Path(path).read_text(encoding="utf-8")).get("status", "pending")
-    except (OSError, ValueError):
-        return "pending"
+    return parity_record(hid, version, path)[0] if hid is not None and version is not None else "pending"
 
 
 def evaluate(spec, runs, *, created_at=None, family_trials=None, trial_sharpes=None, board_p=None, run_data=None,
@@ -526,9 +554,11 @@ def evaluate(spec, runs, *, created_at=None, family_trials=None, trial_sharpes=N
     ps = dict(board_p or {})
     ps[key] = p
     q = board_q(ps)[key]
-    par = parity if parity is not None else parity_status(kind)
+    par, par_digest = parity, None
+    if par is None and kind == "event":
+        par, par_digest = parity_record(spec["id"], spec["version"])
     inputs = {"ci_lo": lo_r, "ci_hi": hi_r, "dsr": d, "pbo": pbo_v, "q": q, "oos_trades": int(len(trades)), "kind": kind,
-              "parity": par, "repriced": repriced}
+              "parity": par, "parity_digest": par_digest, "repriced": repriced}
     v, why = verdict(inputs)
     eq = hours.cumsum() if len(hours) else hours
     fold_of = {t: fo for fo, t0, _ in oos for t in pd.date_range(t0, t0 + DAY, freq="h", inclusive="left")}
@@ -536,7 +566,8 @@ def evaluate(spec, runs, *, created_at=None, family_trials=None, trial_sharpes=N
     all_windows = [(rd.start, rd.end) for runs_ in data.values() for rd in runs_]
     m = {
         "verdict": v, "verdict_reasons": why, "verdict_inputs": inputs,
-        "kind": kind, "objective_rule": list(rule), "folds": log, "walk_forward": grid_info,
+        "kind": kind, "trade_unit": "bps of deposit" if kind == "plugin" else "bps of trade notional",
+        "objective_rule": list(rule), "folds": log, "walk_forward": grid_info,
         "data_from": min(s for s, _ in all_windows).isoformat() if all_windows else None,
         "data_to": max(e for _, e in all_windows).isoformat() if all_windows else None,
         "oos_trades": int(len(trades)), "oos_hours": int(len(hours)), "oos_days": len(oos),
