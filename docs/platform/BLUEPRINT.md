@@ -8,6 +8,18 @@ Goal (owner, 2026-12-07): turn the paper MM bot into one trading platform where 
 plug-in, the owner can trade by hand in a DOM/footprint terminal, and every idea goes through an honest lab before it
 runs. **Skill, not profit. Paper only**: live gates G0-G11 of the trading-live router stay closed and unchanged.
 
+## Status of the F3-00 addenda (F3-27, 2026-12-16)
+
+The five addenda marked PROPOSED (ADR-P1, P2, P3, P5, P9) were written before F3. **No agreement of the owner to them is recorded in the repository docs** (`docs/STATE.md`, `docs/plan.md`, `docs/PROPOSALS.md`), so they stay PROPOSED: this section only says how the code of F3 stands against them. The owner accepts them by saying so in chat or in `docs/STATE.md`; then the word PROPOSED is changed to ACCEPTED with the date.
+
+| Addendum | Against the code at `develop` (F3-27) |
+|---|---|
+| ADR-P1 `Execution` synchronous, clock-explicit; two paper engines | As described: `platform/exec/paper.rs` (`PaperExecution`) for the platform, `PaperVenueClient` for `bot` |
+| ADR-P2 one `InstanceCore`, `restore`, runtime clock, parity on four levels, plugins own their indicators | As described (`runtime/core.rs`, `restore.rs`, ARCHITECTURE section 13.3). Parity: L2 (decisions on golden windows) passed, 99.9981 %; **L3 closed loop not passed** on the number of orders (`research/f3_parity/REPORT.md`); L4 (live) pending F3-V04 |
+| ADR-P3 plugins as modules, `replay --instance`, `backtest` unchanged | As described: `platform/strategies/` has six plugins (`probe`, `mm`, `grid`, `cvd_div`, `pairs`, `mm_pro`); `lab_*` tables exist since migration 025 (F4) |
+| ADR-P5 sub-account per instance, host-level gross and daily loss, locks and kills | As described (`runtime/portfolio.rs`, `kill.rs`); per-instance daily loss also locks until UTC midnight. "Mandatory stop on every position" for `ManualTrader` still open |
+| ADR-P9 own binary and service `strategy_host` on 127.0.0.1:8087; `bot` / `bot-btc` stay | As described (`docker-compose.yml` service `strategy-host`); retiring `bot` / `bot-btc` is not done and needs the owner |
+
 ## 1. Where we start (as built)
 
 | Piece | Today | Limitation for the platform |

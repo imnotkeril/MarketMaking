@@ -67,7 +67,8 @@ One bot process per pair (`bot` for ETH/USDT, `bot-btc` for BTC/USDT) serves its
 
 | Strategy | Instances | What it does |
 |---|---|---|
-| `mm` | `mm-eth`, `mm-btc` | The quoting engine of the bots, ported to the platform, on three spot venues |
+| `mm` | `mm-eth`, `mm-btc`, `mm-eth-fast`, `mm-btc-fast` | The quoting engine of the bots, ported to the platform, on three spot venues; the `-fast` instances requote on the touch |
+| `mm_pro` | none configured | `mm` with a ladder, queue keeping, imbalance skew, toxic pull and a perp hedge, each switchable; registered, no instance configured |
 | `grid` | `grid-sol` | Buys below and sells above the mid on a perpetual, with an inventory cap and a trend stop |
 | `pairs` | `pairs-eth-btc` | Two-leg mean reversion of ETH against BTC perpetuals |
 | `cvd_div` | `cvd-btc` | Fades a second price extreme when cumulative volume delta diverges |
@@ -75,7 +76,7 @@ One bot process per pair (`bot` for ETH/USDT, `bot-btc` for BTC/USDT) serves its
 
 Every instance has position, order-size, order-rate, daily-loss and drawdown limits. The host adds a gross limit and a daily loss limit over all of them. A kill comes from a breach or from the kill file `config/KILL`, and it survives restarts.
 
-**Status.** The platform runs in paper. These are research implementations, and none of them is shown to be profitable. The first comparison of the new `mm` with the old engine did not meet its tolerance on the number of orders; the result and the cause are in the [parity report](research/f3_parity/REPORT.md). The dashboard has no strategy pages yet; the state is available from the API on port 8087.
+**Status.** The platform runs in paper (`strategy-host` on port 8087, pages `/strategies` and `/strategies/<id>` in the dashboard). These are research implementations, and none of them is shown to be profitable. On recorded days (65.7 h, one week, one parameter set each) `grid` ended +41.89 USD, `cvd_div` -22.73 USD and `pairs` -4.30 USD at retail fees, all within noise of zero ([report](research/f3_plugins/REPORT.md)). The new `mm` takes the same decisions as the old engine on the golden windows (99.998 % of 3.2 M commands equal) but the closed-loop comparison did not meet its tolerance on the number of orders; the result and the cause are in the [parity report](research/f3_parity/REPORT.md). The 24 h exit run of the host is pending F3-V04. Operating it, including every kill path and adding a plugin in five steps: [`docs/RUNBOOK.md`](docs/RUNBOOK.md) section 15; how it is built: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) section 13.
 
 ## Screenshots
 
@@ -254,7 +255,8 @@ The bots' fill model assumes front-of-queue execution. The model of the terminal
 - `docs/SPEC.md` — requirements and acceptance criteria
 - `docs/ARCHITECTURE.md` — components, channels, ADRs, schema
 - `docs/platform/BLUEPRINT.md` — design of the strategy platform
-- `docs/RUNBOOK.md` — operator guide: start/stop, kill paths, clear-kill, restart, rotation
+- `docs/RUNBOOK.md` — operator guide: start/stop, kill paths, clear-kill, restart, rotation, strategy host (section 15)
+- `docs/platform/STRATEGIES.md` — strategy catalog with the evidence measured so far
 - `docs/QA.md`, `docs/REVIEW.md` — QA report (paper-ready verdict) and adversarial review
 - `CHANGELOG.md` — what changed
 - `docs/plan.md` — build plan and hardening sprint

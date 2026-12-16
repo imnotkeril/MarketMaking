@@ -294,15 +294,81 @@ Limits: outage state is in memory (`/tmp`), so restarting the watchdog during an
 
 ## 15. Strategy host (port 8087)
 
-Paper strategy instances. Limits over all of them are in `config/strategies.yaml`, one instance per file in `config/strategies/`.
+Paper strategy instances (`strategy-host`, binary `strategy_host`). Limits over all of them are in `config/strategies.yaml`, one instance per file in `config/strategies/`. Plugins registered in the code: `probe`, `mm`, `grid`, `cvd_div`, `pairs`, `mm_pro`. Instances configured today: `probe-a`, `probe-b`, `mm-btc`, `mm-btc-fast`, `mm-eth`, `mm-eth-fast`, `grid-sol`, `cvd-btc`, `pairs-eth-btc` (`mm_pro` has no instance file). The 24 h exit run of the host is pending F3-V04: until it is done, treat the numbers of section 15 and `docs/QA.md` as drills, not as a long-run record.
+
+### 15.1 Start and stop
 
 | Action | Command | Effect |
 |---|---|---|
+| Start | `docker compose up -d --build strategy-host` | Needs a healthy `timescaledb`, `JWT_SECRET` and `CONTROL_PIN` in `.env`. Healthy when `GET http://127.0.0.1:8087/api/health` answers 200 (compose healthcheck, start period 60 s) |
 | State of the instances | `GET /api/st/instances` on port 8087 with the login token | State, reason of a lock or block, position, equity |
 | Logs | `docker compose logs --tail 100 strategy-host` | |
-| Apply a config change | `docker compose restart strategy-host` | The config folder is mounted, no rebuild needed. Positions and state are restored |
-| Rebuild after a code change | `docker compose up -d --build --no-deps strategy-host` | |
-| Kill all instances | `echo reason > config/KILL` in the repository root | All instances are killed within a second; the first line is the reason |
+| Apply a config change | `docker compose restart strategy-host` | `./config` is mounted read-only, so no rebuild. Positions, orders, strategy state and statistics are restored (section 15.4) |
+| Rebuild after a code change | `docker compose up -d --build --no-deps strategy-host` | Never rebuilds `platform`, `bot` or `bot-btc` |
+| Stop the host | `docker compose stop strategy-host` | SIGTERM: every instance gets a stop, its resting orders are cancelled (8 s allowed). **Not a kill**: no kill row, positions stay stored and the next start restores them |
+| Stop one instance | `POST /api/st/instances/{id}/stop` (login token, no PIN) | Ends its task, keeps the position (unvalued until the next start). Refused with `closing` while a kill is still closing the position |
+| Start one instance | `POST /api/st/instances/{id}/start {"pin":"..."}` | Records the wish of the owner. There is no start inside the running process: the instance trades after the next `docker compose restart strategy-host`. Refused with `killed` or `not_paper` |
+
+One host per database: it takes the Postgres advisory lock `"mm-strat"` at the start and tries for 10 s. A second `strategy_host` on the same database exits with `another strategy_host is running on this database`. If the connection that holds the lock is lost (database restart) the host ends and compose restarts it.
+
+The host refuses to start in any mode other than `execution.mode: paper`. It has no exchange key and no venue order call. A bad instance file blocks that instance only (reason in the API state and the log); the other instances run.
+
+A **new instance file** in `config/strategies/` becomes a running paper instance at its first registration, that is at the next start of the host. Check it with `GET /api/st/instances` before leaving it alone.
+
+### 15.2 The kill paths
+
+"Killed" = the instance cancels its opening orders and, by its `on_kill`, closes the position at market (`flatten`, default) or holds it (`hold`). The kill is stored in `st_instances` / `st_host`, survives restarts, and is told once per episode in `st_events` and the `alerts` table (CRITICAL, plus the optional `ST_NOTIFY_CMD <SEVERITY> <name> <message>` hook). The kill state in memory decides; the database never delays a kill.
+
+| # | Path | Scope | Needs | Reason shown |
+|---|---|---|---|---|
+| 1 | Kill file: `echo reason > config/KILL` in the repository root | All instances, within a second | Neither API nor database | `host kill switch: kill file: <first line>` |
+| 2 | `POST /api/st/kill_all {"reason":"..."}` (login token) | All instances | The API | `host kill switch: <reason>` |
+| 3 | `POST /api/st/instances/{id}/kill {"reason":"..."}` (login token) | One instance | The API | `kill switch: <reason>` |
+| 4 | Drawdown of an instance: `limits.max_drawdown_pct` of peak equity | That instance | Nothing | text with `drawdown` |
+| 5 | Panic of a strategy (it panicked, or an event loop passed 1000 events in a step): the instance is stopped and killed | That instance | Nothing | the panic text, alert kind `System` |
+| 6 | Position does not equal the stored fills at the start (section 15.4) | That instance | Nothing | `position of <id> is <stored>, its fills say <fills>` |
+| 7 | Daily loss over all instances: `risk.daily_loss_pct` (0.03) of the summed day-start equity | All instances, a **lock**, not a stored kill | Nothing | lock until next 00:00 UTC |
+| 8 | Daily loss of one instance: `limits.daily_loss_pct` | That instance, a lock | Nothing | locked until 00:00 UTC |
+
+Kill and stop do not need the PIN, on purpose: a halt is always safe to ask for. Only clearing and starting need it. Last resort when nothing else answers: `docker compose stop strategy-host` (a stop, not a stored kill).
+
+Not kills but related: `host_gross` refusals (positions plus resting orders of all instances would pass `risk.max_gross_usd`), the health gate (a venue clock further than `health.max_clock_offset_ms` = 30 000 ms off, or an instrument that does not trade, lets only reducing orders pass) and the `late` alarm below.
+
+### 15.3 Clearing a kill
+
+Only the owner clears a kill, with the PIN. Nothing clears it by itself, except the daily-loss lock at UTC midnight.
+
+1. Find the cause first: `GET /api/st/instances/{id}` (`reason`), `st_events` (`kind = 'kill'`), the log.
+2. If the kill came from the file: `rm config/KILL`. Removing the file alone does **not** clear the kill; it only allows step 3 (`clear_kill_all` answers `409 kill_file` while the file exists).
+3. Clear:
+   ```bash
+   curl -s localhost:8087/api/st/instances/<id>/clear_kill -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"pin":"<PIN>"}'
+   curl -s localhost:8087/api/st/clear_kill_all           -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"pin":"<PIN>"}'
+   ```
+   `clear_kill_all` ends the global kill only; kills of single instances and the loss lock stay. `$TOKEN` is the token of `POST localhost:8080/api/login` (same secret). Wrong PINs: 5 per minute over the whole process, then `429 pin_throttled`.
+4. An instance that was not running when it was killed trades again only after `docker compose restart strategy-host`.
+
+An instance killed with `flatten` is flat once cleared; with `hold` it still holds its position, and its strategy decides again after the restart.
+
+### 15.4 Restart, restore and reconcile mismatch
+
+At every start each instance goes through `restore::begin` before it may trade:
+
+1. **Warmup** over recorded history (`warmup_mins` of the instance, from `pf_*`), on an account of its own: orders muted, no fills, no funding, the risk day untouched.
+2. **Compare** the stored account (`tm_positions`, `tm_risk_days`) with the sum of its stored fills (`tm_fills`): position quantity, fees and realized P&L, tolerance 0.000001 quote units, a rounding of the average entry is no mismatch. Open orders are compared with their fills as well.
+3. Load the last strategy snapshot (`st_snapshots`), take a new generation (`st_instances.generation`, part of every client order id), close the orders that did not survive. Resting orders survive only a break shorter than `stale_ms`; an order that was never acknowledged is closed and not sent again.
+4. Orders in the write-ahead journal (if `journal:` is set in `config/strategies.yaml`) are stored first; a stored row with another request than the journal line stops the start.
+
+**Mismatch.** If step 2 finds a difference the instance is **killed** (one alert, reason `position of <id> is <stored>, its fills say <fills>`, or `fees of ...` / `realized of ...`) and **nothing is repaired**. The other instances run. What to do:
+
+1. Read the reason in `GET /api/st/instances/{id}` and `st_events`; compare `tm_positions` and `tm_fills` of the account `st:<id>` (read only).
+2. Find the cause (a manual edit of a `tm_*` row, a restore of an old database, a crash between a write and its row) before touching anything.
+3. Do not clear the kill to "see what happens": the position is then traded on from a wrong base. Fix the data on purpose (a decision of the owner, with a backup), or retire the instance (`POST .../lifecycle {"pin":"..","lifecycle":"retired"}` after a stop) and start a new id.
+4. Only then clear the kill (section 15.3) and restart the host.
+
+Other things the start refuses (the instance is blocked, the others run, the reason is in the API state): lifecycle not `paper`, stopped by the owner, daily lock, a venue that does not answer (tried again every 30 s, the others run meanwhile), an instrument the venue no longer lists, a venue clock offset beyond `health.max_clock_offset_ms`.
+
+### 15.5 States after a kill, blocks and alarms
 
 **After a kill.** `on_kill` of the instance decides: `flatten` (default) closes the position at market, `hold` keeps it. The kill is stored and survives restarts. Removing `config/KILL` does not clear it. Only the owner clears a kill, with the PIN: `POST /api/st/instances/{id}/clear_kill`, or `POST /api/st/clear_kill_all` for the kill of all instances (remove `config/KILL` first). An instance that was not running when it was killed trades again only after a restart of the host.
 
@@ -329,3 +395,15 @@ Once flat it stays killed: nothing in this path clears a kill. The position coun
 **An instance is blocked at the start.** The other instances run. The reason is in the API state and in the log. If the stored position does not equal the stored fills, the instance is killed and nothing is repaired: find the cause first.
 
 **Watched** by the `watchdog` service since OPS-04, see section 14.
+
+### 15.6 Adding a plugin in five steps
+
+A plugin is a compiled-in Rust module: a synchronous, deterministic event handler (BLUEPRINT ADR-P2). It has no I/O, no wall clock, no randomness and no hash-map iteration; time comes from `ctx.now()`. A test scans `crates/bot_core/src/platform/strategies/` for `Utc::now`, `Instant::now`, `SystemTime`, `HashMap`, `HashSet`, `std::fs`, `tokio::` and more, and fails the build.
+
+1. **Write the module** `crates/bot_core/src/platform/strategies/<name>.rs` (copy `probe.rs`, the smallest). It needs `pub fn meta() -> StrategyMeta` (name, `Category`, `version`, parameter specs with defaults and limits) and `pub fn build(&InstanceCfg, &Params) -> Result<Box<dyn Strategy>, FieldError>`; the struct implements `Strategy`: `meta`, `subscriptions`, `on_start`, `on_event`, `on_stop`, `snapshot`, `restore`. Orders go through `ctx.submit(NewOrder{..})` and only that; every one passes the risk gate. `restore` must drop order ids that are not in `ctx.open_orders()` and take the position from `ctx`, not from the snapshot.
+2. **Register it**: `pub mod <name>;` in `strategies/mod.rs`, and one `Entry { meta: <name>::meta, build: <name>::build }` in `strategies/registry.rs`; raise the array length of `ALL` and add the name to the set in the registry test. Bump `version` in `meta()` on any later change of behaviour.
+3. **Test it** with the helpers of `runtime/testkit.rs` (scripted inputs, `InstanceCore`): decisions on a fixed input list, refusal of bad parameters, snapshot round trip (`snapshot` then `restore` gives the same decisions), and the purity scan above. Run `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`.
+4. **Replay it** on recorded days before anything runs live: `replay --instance config/strategies/<id>.yaml --from <t> --to <t> --out <dir>` (reads `pf_*` read-only, `--warmup-mins N` optional; `--source md` replays what the old `bot` recorded) gives `fills.csv`, `decisions.log`, `equity.csv`, `markouts.csv` and `summary.json`; the same run twice must give equal digests. Fix the parameters **before** the first replay and count every parameter set tried (see the rules in `research/f3_plugins/REPORT.md`).
+5. **Configure and start it**: one file `config/strategies/<id>.yaml` (`id` is `[a-z0-9-]`, 1..=32 chars; `strategy: <name>`; `params`; `instruments: ["venue:SYMBOL:kind"]`; `deposit`; `fee_tier` and `latency` per venue, tiers from `config/fees/<venue>.yaml`; `limits`; `on_kill`; `stale_ms`; `warmup_mins`). Then `docker compose up -d --build --no-deps strategy-host`. The instance registers as a running paper instance at that start. Confirm with `GET /api/st/strategies` (the plugin and its parameter schema) and `GET /api/st/instances` (the instance), and watch `docker compose logs strategy-host` for the first minutes. To put its inputs into a capture for the live == replay proof, add its id to `capture.instances` in `config/strategies.yaml`.
+
+Nothing in these steps touches `platform`, `bot` or `bot-btc`; the plugin needs no key and has no live path.
