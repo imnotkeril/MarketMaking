@@ -17,7 +17,8 @@ What it does, per call:
   4. parsing `summary.json`, `fills.csv`, `equity.csv`; markouts 5 / 30 / 300 s from `pf_book` mids (`ts_local`, the clock
      `replay` runs on); P&L per UTC hour from the equity curve.
 
-`metrics` keys that overlap with the event engine (`lab.engine.event`): `trades` (round trips, flat to flat), `per_hour_net_bps`
+`metrics` keys that overlap with the event engine (`lab.engine.event`): `trades` (round trips, flat to flat, plus the
+inventory open at each piece end as one marked trip, F4-16; funding inside), `per_hour_net_bps`
 (UTC hours of the window, all instances summed, in bps of ONE deposit), `mean_markout_{5,30,300}s_bps` (notional-weighted, all
 fills), `fee_tiers`. Plugin extras: `replays[]` (digest of each), `fills`, `maker_fills`, `pnl_usd`, `fees_usd`, `notional_usd`,
 `markout_{maker,taker}_{h}s_bps`, `exit_*`/`open_at_end`, `skipped[]`.
@@ -248,17 +249,64 @@ def read_outputs(out_dir):
     return summary, fills, equity
 
 
-def trips(fills):
-    """P&L after fees (no funding) of every trip flat to flat over all legs (research/f3_plugins/check.py)."""
-    out, held, cash = [], {}, Decimal(0)
-    for r in fills.itertuples():
-        sign = 1 if r.side == "buy" else -1
-        cash -= sign * Decimal(r.price) * Decimal(r.qty) + Decimal(r.fee)
-        held[r.instrument] = held.get(r.instrument, Decimal(0)) + sign * Decimal(r.qty)
+def funding_events(equity):
+    """Funding increments [(ts, usd)] (P&L sign) from the cumulative `funding` column of `equity.csv`; [] without it."""
+    if equity is None or equity.empty or "funding" not in equity:
+        return []
+    cum = equity["funding"].astype(float).to_numpy()
+    inc = np.diff(np.r_[0.0, cum])
+    return [(t, float(v)) for t, v in zip(equity["ts"], inc, strict=True) if v]
+
+
+def marked_trips(fills, px=None, fees=None, *, funding=(), total=None, mark=None, end=None):
+    """Trips flat to flat over all legs, marked (F4-15 R-01 / R-04): [(ts, pnl_usd, half_turnover_usd, marked)].
+
+    Funding increments `[(ts, usd)]` go to the trip open at that time. Inventory still open after the last fill is one more
+    trip, `marked` True, at `end` (default: the last fill): valued at `mark[instrument]` (default its last fill price), or,
+    when `total` (the marked P&L of the whole piece in the same price / fee terms, e.g. `summary.stats.pnl`) is given, as
+    `total - sum(closed trips)`, so the trips add up to the piece P&L exactly; a residual of a piece that ends flat (funding
+    after the last flat point) goes into its last trip. Half turnover of the marked trip counts the open inventory at the
+    mark price. `px` / `fees` default to the fills' own columns."""
+    px = fills["price"].astype(float).to_numpy() if px is None else px
+    fees = fills["fee"].astype(float).to_numpy() if fees is None else fees
+    fund = sorted(((pd.Timestamp(t), float(v)) for t, v in funding if v), key=lambda x: x[0])
+    out, held, last_px, cash, turn, k = [], {}, {}, 0.0, 0.0, 0
+    for f, p, fee in zip(fills.itertuples(), px, fees, strict=True):
+        ts = pd.Timestamp(f.ts)
+        while k < len(fund) and fund[k][0] <= ts:
+            cash += fund[k][1]
+            k += 1
+        sign = 1 if f.side == "buy" else -1
+        q = float(f.qty)
+        cash -= sign * float(p) * q + float(fee)
+        turn += float(p) * q
+        held[f.instrument] = held.get(f.instrument, Decimal(0)) + sign * Decimal(str(f.qty))
+        last_px[f.instrument] = float(p)
         if not any(held.values()):
-            out.append(float(cash))
-            cash = Decimal(0)
+            out.append((ts, cash, turn / 2, False))
+            cash, turn = 0.0, 0.0
+    cash += sum(v for _, v in fund[k:])
+    open_ = {i: float(q) for i, q in held.items() if q}
+    if open_:
+        mk = {i: float((mark or {}).get(i, last_px[i])) for i in open_}
+        turn += sum(abs(q) * mk[i] for i, q in open_.items())
+        pnl = cash + sum(q * mk[i] for i, q in open_.items())
+        if total is not None:
+            pnl = float(total) - sum(t[1] for t in out)
+        t_end = pd.Timestamp(end) if end is not None else pd.Timestamp(fills["ts"].iloc[-1])
+        out.append((t_end, pnl, turn / 2, True))
+    elif total is not None and out:
+        rest = float(total) - sum(t[1] for t in out)
+        if abs(rest) > 1e-12:
+            t, v, n, m = out[-1]
+            out[-1] = (t, v + rest, n, m)
     return out
+
+
+def trips(fills, equity=None, total=None):
+    """P&L after fees and funding of every trip flat to flat over all legs, plus the open rest of the piece marked
+    (see `marked_trips`; research/f3_plugins/check.py counted closed trips only)."""
+    return [t[1] for t in marked_trips(fills, funding=funding_events(equity), total=total)]
 
 
 def hourly_usd(equity, start, end):
@@ -378,7 +426,8 @@ def run(spec, params, *, window, fold=None, conn=None, segments=None, out_dir=No
         done = list(ex.map(one, units))
 
     replays, hours, tot = [], None, {"fills": 0, "maker_fills": 0, "pnl": Decimal(0), "fees": Decimal(0), "notional": Decimal(0),
-                                     "funding": Decimal(0), "orders": 0, "holes": 0}
+                                     "funding": Decimal(0), "orders": 0, "holes": 0,
+                                     "marked": 0}
     all_trips, mk, refused, open_end = [], {}, {}, {}
     deposit = None
     for (label, inst, f, a, b, w), d in done:
@@ -398,7 +447,9 @@ def run(spec, params, *, window, fold=None, conn=None, segments=None, out_dir=No
             refused[k] = refused.get(k, 0) + v
         if summary["positions"]:
             open_end[f"{label}@{_iso(b)}"] = summary["positions"]
-        all_trips += trips(fills)
+        piece_trips = marked_trips(fills, funding=funding_events(equity), total=summary["stats"]["pnl"], end=b)
+        all_trips += [t[1] for t in piece_trips]
+        tot["marked"] += sum(t[3] for t in piece_trips)
         h = hourly_usd(equity, a, b)
         hours = h if hours is None else hours.add(h, fill_value=0.0)
         if conn is not None:
@@ -411,7 +462,7 @@ def run(spec, params, *, window, fold=None, conn=None, segments=None, out_dir=No
     hours = (hours if hours is not None else pd.Series(dtype=float)).reindex(idx, fill_value=0.0)
     dep = float(deposit or 10000)
     metrics.update({
-        "trades": len(all_trips), "trips_won": sum(x > 0 for x in all_trips), "fills": tot["fills"],
+        "trades": len(all_trips), "trips_marked": tot["marked"], "trips_won": sum(x > 0 for x in all_trips), "fills": tot["fills"],
         "maker_fills": tot["maker_fills"], "orders": tot["orders"], "holes": tot["holes"], "refused": refused,
         "pnl_usd": float(tot["pnl"]), "fees_usd": float(tot["fees"]), "funding_usd": float(tot["funding"]),
         "notional_usd": float(tot["notional"]),

@@ -232,9 +232,10 @@ def test_plugin_run_is_repriced_from_its_outputs(tmp_path):
     assert rd.repriced is True
     assert rd.hours.iloc[0] == pytest.approx(-0.2 * 10 / 10000 * 1e4)  # 2 USD worse in the entry hour
     half = (100.2 * 10 + 101 * 10) / 2
-    assert rd.trades[0] == pytest.approx((1010 - 1002 - 0.702) / half * 1e4)
+    assert rd.sample[0]["net_bps"] == pytest.approx((1010 - 1002 - 0.702) / half * 1e4, abs=1e-3)
+    assert rd.trades[0] == pytest.approx((1010 - 1002 - 0.702) / 10000 * 1e4)  # bps of the deposit (F4-16)
     vip3 = 1002 * 3.2e-4 + 1010 * 1.2e-4
-    assert rd.trades_chosen[0] == pytest.approx((1010 - 1002 - vip3) / half * 1e4)
+    assert rd.trades_chosen[0] == pytest.approx((1010 - 1002 - vip3) / 10000 * 1e4)
     no_data = ev.plugin_run_data(run, "vip3", "binance_usdm", prints_loader=None)
     assert no_data.repriced is False
 

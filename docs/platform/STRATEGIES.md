@@ -1,7 +1,7 @@
 # Strategy catalog (F0, 2026-12-07)
 
-One row per strategy idea the platform may host. Sources: inventory ([specs-knowledge.md](inventory/specs-knowledge.md)
-section 2, [archive.md](inventory/archive.md) section D, [code-projects.md](inventory/code-projects.md)) and S4-S6
+One row per strategy idea the platform may host. Sources: inventory (specs-knowledge.md
+section 2, archive.md section D, code-projects.md) and S4-S6
 measurements. Family notes with mechanics, pitfalls and reading live in [knowledge/](knowledge/README.md).
 
 Columns:

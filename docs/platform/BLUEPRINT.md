@@ -1,6 +1,6 @@
 # Platform blueprint (F0, draft 2026-12-07)
 
-Status: draft for owner approval. Inputs: [ROADMAP.md](ROADMAP.md), [inventory/](inventory/README.md), current code
+Status: draft for owner approval. Inputs: the platform roadmap, the strategy inventory, current code
 (`crates/*`, `docs/ARCHITECTURE.md` ADR-001..S6-ARB). Companion docs: [STRATEGIES.md](STRATEGIES.md) (catalog),
 [FEES.md](FEES.md) (fee/rebate map), [knowledge/](knowledge/README.md) (one note per strategy family).
 
@@ -10,7 +10,7 @@ runs. **Skill, not profit. Paper only**: live gates G0-G11 of the trading-live r
 
 ## Status of the F3-00 addenda (F3-27, 2026-12-16)
 
-The five addenda marked PROPOSED (ADR-P1, P2, P3, P5, P9) were written before F3. **No agreement of the owner to them is recorded in the repository docs** (`docs/STATE.md`, `docs/plan.md`, `docs/PROPOSALS.md`), so they stay PROPOSED: this section only says how the code of F3 stands against them. The owner accepts them by saying so in chat or in `docs/STATE.md`; then the word PROPOSED is changed to ACCEPTED with the date.
+The five addenda marked PROPOSED (ADR-P1, P2, P3, P5, P9) were written before F3. **No agreement of the owner to them is recorded in the repository docs** (project notes), so they stay PROPOSED: this section only says how the code of F3 stands against them. The owner accepts them by saying so in chat; then the word PROPOSED is changed to ACCEPTED with the date.
 
 | Addendum | Against the code at `develop` (F3-27) |
 |---|---|
@@ -133,7 +133,7 @@ instruments), then `arb_bot` becomes a data-only plugin (no intents).
   stream (books 1 s instead of 100 ms), so its replays are research estimates.
 - Runtime clock = receive time + measured venue offset, never backwards; staleness uses the host's monotonic clock.
 - MM parity is defined on four levels (refactor, decisions, closed-loop means over 8 windows, live) with fixed tolerances in
-  docs/plan.md Phase F3, not on one day's P&L.
+  the F3 plan phase, not on one day's P&L.
 - Plugins own their indicator objects (same types as the terminal) instead of subscribing to host-level indicators.
 - `ManualTrader` stays in the `terminal` service and shares the risk gate and account code (changes the ADR-P7 addendum).
 
@@ -219,8 +219,8 @@ for every other page. Layouts, per-symbol DOM settings, drawings and the journal
 inside `platform`, so terminal deploys never restart the recorder (the data asset). It reuses the F1 connectors for the
 symbols on screen, reads history from `pf_*` and public klines, and owns `PaperExecution` + `ManualTrader` + RiskGate.
 Order commands need the dashboard JWT plus a short-lived trade token obtained once with the PIN (`POST /api/tm/unlock`,
-4 h) and an idempotency key. In F3 the StrategyHost hosts `ManualTrader` next to the other plugins. Plan: docs/plan.md
-Phase F2.
+4 h) and an idempotency key. In F3 the StrategyHost hosts `ManualTrader` next to the other plugins. Planned in
+phase F2.
 
 ### ADR-P8: lab and validation
 
@@ -280,7 +280,7 @@ write `signals`, serve the dashboard login and feed the Live page; their removal
 | Archive: owner setups (CVD divergence, density bounce, breakout, false breakout) | SPEC | L3 plugins + L5 first hypotheses | F3/F4 | see STRATEGIES.md |
 | DCA, Crypto_Invest_backtester, Quality Factor, Japan notebooks, xgboost dumps | SKIP | - | - | - |
 
-## 5. Phase plan (refines ROADMAP.md)
+## 5. Phase plan (refines the roadmap)
 
 | Phase | Deliverables | Exit check |
 |---|---|---|
