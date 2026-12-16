@@ -1,6 +1,6 @@
 # S6-ARB live arbitrage monitor - first findings (2026-12-06)
 
-Run: `docker compose -f docker-compose.arb.yml -p mm-arb --env-file <main .env> up -d --build`
+Run: `docker compose --project-directory . -f deploy/docker-compose.arb.yml -p mm-arb --env-file <main .env> up -d --build`
 (own TimescaleDB 127.0.0.1:5440, `arb-bot` 127.0.0.1:8083; main `marketmaking-*` stack untouched).
 Public data only, no keys, no orders. Dashboard page `/arbitrage`.
 

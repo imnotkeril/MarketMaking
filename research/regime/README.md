@@ -45,7 +45,7 @@ Then point the bot at it and build with the `ml` feature:
 ```yaml
 # config/config.yaml
 regime:
-  model_path: "python/models/regime_gmm.joblib"
+  model_path: "research/regime/models/regime_gmm.joblib"
 ```
 
 ```bash
