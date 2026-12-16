@@ -121,11 +121,13 @@ def fills_frame(rows):
     return df
 
 
-def test_trips_are_flat_to_flat_and_net_of_fees():
+def test_trips_are_flat_to_flat_net_of_fees_and_the_open_rest_is_marked():
     f = fills_frame([("2026-12-10T00:00:00Z", "v:SOLUSDT:perp", "buy", "100", "2", "maker", "0.04"),
                      ("2026-12-10T00:10:00Z", "v:SOLUSDT:perp", "sell", "101", "2", "maker", "0.04"),
                      ("2026-12-10T00:20:00Z", "v:SOLUSDT:perp", "sell", "100", "1", "maker", "0.02")])
-    assert rr.trips(f) == pytest.approx([1.92])  # second trip is still open: not counted
+    # the second trip is still open: marked at its last fill price (F4-16), and to the piece total when it is given
+    assert rr.trips(f) == pytest.approx([1.92, -0.02])
+    assert rr.trips(f, total=1.5) == pytest.approx([1.92, -0.42])
 
 
 def test_hourly_usd_is_the_equity_change_per_utc_hour_and_zero_outside():
