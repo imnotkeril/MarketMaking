@@ -12,3 +12,16 @@ def test_split_at_trades_gaps():
     parts = h04_setup.split(md, "2026-12-13T03:00Z", "2026-12-13T07:00Z", [pd.Timestamp("2026-12-13T05:00:55Z")])
     assert [len(p.tape) for p, _, _ in parts] == [2, 2]
     assert parts[1][1] == pd.Timestamp("2026-12-13T05:00:55Z")
+
+
+def test_runtime_clock_interpolates_and_keeps_jumps():
+    import numpy as np
+
+    from lab.parity.compare import runtime_clock
+    t0 = pd.Timestamp("2026-12-13T00:00:00Z")
+    ms0 = t0.value // 1_000_000
+    clock = (np.array([ms0, ms0 + 1000, ms0 + 2000]), np.array([100, 200, 3000]))
+    assert runtime_clock(clock, t0 + pd.Timedelta(milliseconds=500)) == t0 + pd.Timedelta(milliseconds=650)
+    # across a jump (> 250 ms): the offset nearer to the exchange time (= local here)
+    assert runtime_clock(clock, t0 + pd.Timedelta(milliseconds=1500)) == t0 + pd.Timedelta(milliseconds=1700)
+    assert runtime_clock((np.array([], dtype=np.int64), np.array([], dtype=np.int64)), t0) == t0
