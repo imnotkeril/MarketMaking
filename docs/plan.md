@@ -1809,7 +1809,7 @@ file they own; stage 1 is F3 Slice G; stages 2-3 come after F3. Paper only; item
   check: research/latency/gate/REPORT.md with replicate sd next to every delta and the verdict
 
 ### After F3 - order client, stage 2 (AWS Tokyo), stage 3 (tuning)
-- [ ] LAT-06 · BE · Binance WebSocket API order client: Ed25519 logon, place / cancel / cancel-replace by order id, user stream by signature,
+- [x] LAT-06 · BE · Binance WebSocket API order client: Ed25519 logon, place / cancel / cancel-replace by order id, user stream by signature,
   pipelined. Fixes a defect: the present live client gets fills through `POST /api/v3/userDataStream`, which answers 410 Gone. Built
   and tested against a mock server behind the `live` feature; no run mode enables it.
   owner: backend-dev · model: opus · tier A · depends: F3-V04, F3-29
