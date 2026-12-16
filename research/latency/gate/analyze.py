@@ -44,7 +44,7 @@ def blocks() -> list[str]:
 
 
 def ts_us(s: pd.Series) -> np.ndarray:
-    return (pd.to_datetime(s, utc=True).astype("int64") // 1000).to_numpy()
+    return (pd.to_datetime(s, utc=True).dt.as_unit("us").astype("int64")).to_numpy()
 
 
 class Touch:
@@ -213,6 +213,7 @@ def main() -> None:
             if not edges or df[name].isna().all():
                 out["splits"][name] = {"untested": "no data"}
                 continue
+            edges = sorted(set(float(e) for e in edges))
             df["_bin"] = cut(df[name], edges)
             sp = {"edges": [float(e) for e in edges], "bins": {}}
             for k, g in df.dropna(subset=["_bin"]).groupby("_bin"):
