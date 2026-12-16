@@ -1,0 +1,747 @@
+"""`python -m lab eval <H> [--version N] [--dry-run] [--no-data]`: evaluate one registered hypothesis from its `lab_runs`
+and write `lab_results` (F4-06, plan Phase F4 "Walk-forward" and "Verdict rule").
+
+Input: every `lab_runs` row of the hypothesis version (all statuses; failed and aborted runs count as trials, never as data).
+Only `ok` runs whose window lies inside one UTC day are data (a fold = one UTC day, the plan's "folds by UTC day"); a run
+spanning several days cannot be cut into train and test and is listed in `ignored_runs`. Re-runs of the same (params, window)
+use the newest `ok` row.
+
+Walk-forward (forward only, `lab.validation.purged_walk_forward` on the hour grid of the data):
+- test parts = whole UTC days, oldest first; train = every hour before the test day minus the purge, purge =
+  max(feature window - 1 min, max hold) from the spec's `horizon`, rounded up to hours; embargo 1 h (no effect forward only,
+  recorded). Train trades come only from runs whose window ends at or before the end of the train hours.
+- the parameter set of a test day is chosen by the spec's `objective` on the train part only (`choose`); a test-day row is
+  never passed to it. Objectives understood: "t-statistic of per-trade net bps ... among sets with >= N train trades" and
+  "Sharpe of hourly net P&L"; anything else raises (write the rule here before evaluating such a hypothesis).
+- OOS = the chosen set's test days, concatenated. Every statistic below uses OOS rows only, except PBO (whole grid matrix,
+  CSCV) and the trial Sharpe variance of DSR (whole sample of every trial of the family).
+
+Statistics (the F4-03 kit, not re-implemented): net bps per trade at the verdict (retail) tier and at the chosen tier with a
+moving-block bootstrap 95 % CI and a null-centred one-sided p (H0: mean <= 0); per-hour Sharpe with a block-bootstrap CI;
+DSR with the family trial count from the registry and the variance of the family's trial Sharpes (fewer than 2 trial Sharpes:
+the null variance 1 / (n - 1)); PBO over the grid (CSCV); BH q across every evaluated hypothesis on the board (this
+evaluation re-computes q and the verdict of the other rows too); minimum detectable effect (80 % power, 5 %, two-sided,
+AR(1) effective n); forward-since-registration window (OOS rows recorded after `lab_hypotheses.created_at`); capacity =
+traded notional / printed notional of the instruments in the OOS windows (`pf_trades`).
+
+Plugin runs (F4-05 left these to evaluation): each fill of the run's `fills.csv` (under `output_path`) is repriced:
+- rule 2, taker fills: valued at the worse of the replay price and the first print of their side at or after the fill
+  (`ts_local`, within 5 s; research/f3_plugins/check.py method). The verdict uses repriced values.
+- the chosen tier (`beside`, vip3): fee of each fill recomputed at that tier's maker / taker bps, same fills.
+Trips (flat to flat, all legs) give per-trade net bps of the trip's notional (half its turnover). A run whose outputs are
+missing is used unrepriced and the result is flagged `taker_repriced: false`, which caps the verdict at `no evidence`.
+Event runs (F4-04) already apply rule 2 and carry per-tier means; the chosen-tier per-trade values are the retail ones
+shifted by the run's mean fee difference (per-instrument means weighted by trades).
+
+Verdict (fixed rule, plan F4): `evidence` = retail CI above 0, DSR >= 0.95, PBO <= 0.2 (if a grid was tried), q <= 0.10,
+>= 30 OOS trades, engine parity passed (event kind; `research/lab/parity/result.json` {"status": ...}, written by F4-13,
+else `pending`) and taker repricing applied (plugin kind); `negative` = CI entirely below 0; otherwise `no evidence`.
+
+Determinism: bootstrap seeds come from the hypothesis id and version; the same runs give the same numbers.
+"""
+import argparse
+import hashlib
+import json
+import math
+import sys
+from dataclasses import dataclass, field
+from decimal import Decimal
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from lab import registry
+from lab.run import param_sets
+from lab.validation import (
+    bh_fdr,
+    bootstrap_mean_test,
+    deflated_sharpe_ratio,
+    mde_mean,
+    pbo_cscv,
+    politis_white_block_length,
+    purged_walk_forward,
+    sharpe_moments,
+)
+
+LAB = Path(__file__).resolve().parent
+PARITY_FILE = LAB / "parity" / "result.json"
+EMBARGO_H = 1
+MIN_TRADES = 30
+DSR_MIN = 0.95
+PBO_MAX = 0.2
+Q_MAX = 0.10
+ALPHA = 0.05
+POWER = 0.8
+N_BOOT = 2000
+SAMPLE_TRADES = 50
+TAKER_PRINT_S = 5
+H = pd.Timedelta(hours=1)
+DAY = pd.Timedelta(days=1)
+
+
+# -- inputs -----------------------------------------------------------------------------------------------------------
+
+@dataclass
+class RunData:
+    """One usable `ok` run (one parameter set, one window inside one UTC day), after repricing."""
+    start: pd.Timestamp
+    end: pd.Timestamp
+    hours: pd.Series  # UTC hour -> net bps (retail, repriced), every hour of the window
+    trades: np.ndarray  # per-trade net bps, retail (verdict tier)
+    trades_chosen: np.ndarray  # same trades at the chosen tier
+    traded_usd: float = 0.0  # notional traded (capacity)
+    traded_exact: bool = True
+    repriced: bool | None = None  # plugin: taker repricing applied; None for event runs
+    reprice_bps: float = 0.0  # plugin: mean repricing per trade, bps (<= 0)
+    sample: list = field(default_factory=list)
+    run_id: int | None = None
+
+
+def _ts(t):
+    t = pd.Timestamp(t)
+    return t.tz_localize("UTC") if t.tzinfo is None else t.tz_convert("UTC")
+
+
+def hour_series(values, start):
+    idx = pd.date_range(_ts(start).floor("h"), periods=len(values), freq="h")
+    return pd.Series(np.asarray(values, dtype=float), index=idx)
+
+
+def tiers(spec):
+    """(verdict tier, chosen tier or None) from the spec (`engine.fees` for event, `plugin.fees` for plugin)."""
+    fees = ((spec.get("engine") or {}).get("fees") or (spec.get("plugin") or {}).get("fees") or {})
+    verdict = fees.get("verdict_tier", "retail")
+    beside = [t for t in fees.get("beside") or [] if t != verdict]
+    return verdict, (beside[0] if beside else None)
+
+
+def purge_hours(spec):
+    hz = spec.get("horizon") or {}
+    mins = max(float(hz.get("feature_window_min") or 0) - 1, float(hz.get("max_hold_min") or 0), 0)
+    return math.ceil(mins / 60)
+
+
+def objective(spec):
+    """('tstat', min_train_trades) or ('sharpe_hourly', 0), parsed from the registered objective text."""
+    text = " ".join(str(spec.get("objective", "")).split()).lower()
+    if "t-statistic" in text and "per-trade" in text:
+        n = 0
+        if ">=" in text:
+            tail = text.split(">=", 1)[1].split()
+            n = int(tail[0]) if tail and tail[0].isdigit() else 0
+        return "tstat", n
+    if "sharpe of hourly" in text:
+        return "sharpe_hourly", 0
+    raise ValueError(f"{spec.get('id')}: objective not understood by lab.eval: {spec.get('objective')!r}")
+
+
+def event_run_data(run, chosen_tier, verdict_tier="retail"):
+    m = run["metrics"]
+    start, end = _ts(run["window_start"]), _ts(run["window_end"])
+    trades = np.asarray(m.get("per_trade_net_bps") or [], dtype=float)
+    delta = 0.0
+    if chosen_tier and len(trades):
+        num = den = 0.0
+        for im in (m.get("instruments") or {}).values():
+            n = im.get("trades") or 0
+            ret = im.get(f"mean_net_bps_{verdict_tier}")
+            ch = im.get(f"mean_net_bps_{chosen_tier}")
+            if n and ret is not None and ch is not None:
+                num += n * (ch - ret)
+                den += n
+        delta = num / den if den else 0.0
+    notional = float(m.get("notional_usd") or 0)
+    return RunData(start, end, hour_series(m.get("per_hour_net_bps") or [], start), trades, trades + delta,
+                   traded_usd=2 * notional * len(trades), traded_exact=False, run_id=run.get("id"),
+                   sample=_event_sample(run))
+
+
+def _event_sample(run):
+    p = run.get("output_path")
+    if not p or not Path(p).exists():
+        return []
+    df = pd.read_csv(p, nrows=SAMPLE_TRADES)
+    out = []
+    for r in df.to_dict("records"):
+        out.append({"symbol": r.get("symbol"), "side": "buy" if r.get("side", 0) > 0 else "sell",
+                    "entry_ts": str(r.get("entry_t")), "exit_ts": str(r.get("exit_t")), "entry_price": r.get("entry_px"),
+                    "exit_price": r.get("exit_px"), "net_bps": r.get("net_bps"), "exit_reason": r.get("exit_reason")})
+    return out
+
+
+# -- plugin repricing ---------------------------------------------------------------------------------------------------
+
+def reprice_fills(fills, prints_by_symbol):
+    """Rule 2 for replay fills: a taker fill is valued at the worse of its price and the first print of its side at or after
+    it (within 5 s). Returns the price column to use (float). `prints_by_symbol[sym]`: ts_local, px, side, recorded order."""
+    px = fills["price"].astype(float).to_numpy().copy()
+    for i, f in enumerate(fills.itertuples()):
+        if f.role != "taker":
+            continue
+        tp = prints_by_symbol.get(f.instrument.split(":")[1])
+        if tp is None or tp.empty:
+            continue
+        t = pd.Timestamp(f.ts)
+        m = tp[(tp["side"] == f.side) & (tp["ts_local"] >= t) & (tp["ts_local"] < t + pd.Timedelta(seconds=TAKER_PRINT_S))]
+        if len(m):
+            first = float(m["px"].iloc[0])
+            px[i] = max(px[i], first) if f.side == "buy" else min(px[i], first)
+    return px
+
+
+def plugin_trips(fills, px, fees):
+    """Trips flat to flat over all legs: [(end ts, pnl_usd, half turnover usd)] with fill prices `px` and fees `fees`."""
+    out, held, cash, turn = [], {}, 0.0, 0.0
+    for f, p, fee in zip(fills.itertuples(), px, fees, strict=True):
+        sign = 1 if f.side == "buy" else -1
+        q = float(f.qty)
+        cash -= sign * p * q + fee
+        turn += p * q
+        held[f.instrument] = held.get(f.instrument, Decimal(0)) + sign * Decimal(str(f.qty))
+        if not any(held.values()):
+            out.append((pd.Timestamp(f.ts), cash, turn / 2))
+            cash, turn = 0.0, 0.0
+    return out
+
+
+def plugin_run_data(run, chosen_tier, venue, prints_loader=None, fee_bps=None):
+    """Per-trade and per-hour values of a replay run, repriced (see module doc). `prints_loader(symbol, start, end)` reads
+    `pf_trades`; None = no data connection (run left unrepriced)."""
+    from lab.engine import event, replay_runner  # noqa: PLC0415
+
+    fee_bps = fee_bps or event.fee_bps
+    m = run["metrics"]
+    start, end = _ts(run["window_start"]), _ts(run["window_end"])
+    hours = hour_series(m.get("per_hour_net_bps") or [], start)
+    dep = float(m.get("deposit_usd") or 10000)
+    root = Path(run["output_path"]) if run.get("output_path") else None
+    dirs = [root / r["dir"] for r in m.get("replays") or []] if root else []
+    if not dirs or not all((d / "fills.csv").exists() for d in dirs) or prints_loader is None:
+        n = int(m.get("trades") or 0)
+        mean = m.get("mean_net_bps_retail")
+        tr = np.full(n, float(mean) if mean is not None else 0.0)
+        return RunData(start, end, hours, tr, tr.copy(), traded_usd=float(m.get("notional_usd") or 0), repriced=False,
+                       run_id=run.get("id"))
+    trips_r, trips_c, adj, notional, sample, rep_total = [], [], {}, 0.0, [], 0.0
+    for d in dirs:
+        _, fills, _ = replay_runner.read_outputs(d)
+        if fills.empty:
+            continue
+        fills = fills.sort_values("ts", kind="mergesort").reset_index(drop=True)
+        syms = sorted({i.split(":")[1] for i in fills["instrument"]})
+        t0, t1 = fills["ts"].min(), fills["ts"].max() + pd.Timedelta(seconds=TAKER_PRINT_S)
+        prints = {s: prints_loader(s, t0, t1) for s in syms}
+        old = fills["price"].astype(float).to_numpy()
+        new = reprice_fills(fills, prints)
+        q = fills["qty"].astype(float).to_numpy()
+        sign = np.where(fills["side"] == "buy", 1.0, -1.0)
+        fee_r = fills["fee"].astype(float).to_numpy()
+        if chosen_tier:
+            rate = np.array([fee_bps(venue, chosen_tier, i.split(":")[1])[0 if r == "maker" else 1]
+                             for i, r in zip(fills["instrument"], fills["role"], strict=True)])
+            fee_c = new * q * rate / 1e4
+        else:
+            fee_c = fee_r
+        delta = -sign * (new - old) * q  # USD, <= 0
+        rep_total += float(delta.sum())
+        for t, v in zip(fills["ts"], delta, strict=True):
+            k = pd.Timestamp(t).floor("h")
+            adj[k] = adj.get(k, 0.0) + v
+        notional += float((new * q).sum())
+        tr_r = plugin_trips(fills, new, fee_r)
+        tr_c = plugin_trips(fills, new, fee_c)
+        trips_r += tr_r
+        trips_c += tr_c
+        if len(sample) < SAMPLE_TRADES:
+            sample += [{"symbol": ",".join(syms), "exit_ts": str(t), "net_bps": round(p / n * 1e4, 4) if n else None,
+                        "entry_ts": None} for t, p, n in tr_r][: SAMPLE_TRADES - len(sample)]
+    for k, v in adj.items():
+        if k in hours.index:
+            hours[k] += v / dep * 1e4
+    order = np.argsort([t.value for t, _, _ in trips_r], kind="mergesort")
+    bps = lambda tr: np.array([tr[i][1] / tr[i][2] * 1e4 if tr[i][2] else 0.0 for i in order])  # noqa: E731
+    r, c = bps(trips_r), bps(trips_c)
+    for s in sample:
+        s["entry_ts"] = s["entry_ts"] or s["exit_ts"]
+    return RunData(start, end, hours, r, c, traded_usd=notional, repriced=True,
+                   reprice_bps=rep_total / (notional / 2) * 1e4 if notional else 0.0, sample=sample, run_id=run.get("id"))
+
+
+def usable(runs):
+    """Newest `ok` row per (params_hash, window); windows inside one UTC day. Returns (kept, ignored ids)."""
+    kept, ignored = {}, []
+    for r in sorted(runs, key=lambda r: r["id"]):
+        if r["status"] != "ok" or r.get("window_start") is None or r.get("window_end") is None:
+            continue
+        s, e = _ts(r["window_start"]), _ts(r["window_end"])
+        if e > s.floor("D") + DAY:
+            ignored.append(r["id"])
+            continue
+        kept[(r["params_hash"], s, e)] = r
+    return list(kept.values()), ignored
+
+
+# -- walk-forward -------------------------------------------------------------------------------------------------------
+
+def _tstat(x):
+    if len(x) < 2:
+        return -math.inf
+    sd = float(np.std(x, ddof=1))
+    if sd == 0:
+        return math.inf if np.mean(x) > 0 else (-math.inf if np.mean(x) < 0 else 0.0)
+    return float(np.mean(x)) / sd * math.sqrt(len(x))
+
+
+def _sharpe(x):
+    x = np.asarray(x, dtype=float)
+    if len(x) < 2:
+        return 0.0
+    sd = float(np.std(x, ddof=1))
+    return float(np.mean(x)) / sd if sd > 0 else 0.0
+
+
+def choose(rule, train):
+    """Index of the parameter set picked on train data, or None (no set qualifies). `train` = [(index, hours array, trades
+    array)] in grid order; ties go to the lower index (strict >)."""
+    kind, min_n = rule
+    best, best_score = None, None
+    for idx, hrs, trs in train:
+        if kind == "tstat":
+            if len(trs) < max(min_n, 2):
+                continue
+            score = _tstat(trs)
+        else:
+            score = _sharpe(hrs)
+        if best is None or score > best_score:
+            best, best_score = idx, score
+    return best
+
+
+def walk_forward(sets, data, rule, purge_h, *, chooser=None):
+    """`sets`: [(index, params_hash)] in grid order; `data[params_hash]` = [RunData]. Returns the OOS pieces and fold log."""
+    chooser = chooser or choose
+    every = [rd for runs in data.values() for rd in runs]
+    if not every:
+        return [], [], None
+    g0 = min(rd.start for rd in every).floor("D")
+    g1 = max(rd.end for rd in every).ceil("D")
+    n = int((g1 - g0) / H)
+    n_days = n // 24
+    k = min(n_days - 1, (n - purge_h - 1) // 24) if n_days > 1 else 0
+    if k < 1:
+        return [], [], {"grid_from": g0.isoformat(), "grid_to": g1.isoformat(), "folds": 0}
+    oos, log = [], []
+    for f in purged_walk_forward(n, k, test_size=24, purge=purge_h, embargo=EMBARGO_H):
+        tr_end = g0 + int(f.train[-1] + 1) * H if len(f.train) else g0
+        t0, t1 = g0 + f.test_start * H, g0 + (f.test_end + 1) * H
+        train = []
+        for idx, ph in sets:
+            runs = data.get(ph, [])
+            hrs = np.concatenate([rd.hours[(rd.hours.index >= g0) & (rd.hours.index < tr_end)].to_numpy() for rd in runs]
+                                 or [np.zeros(0)])
+            trs = np.concatenate([rd.trades for rd in runs if rd.end <= tr_end] or [np.zeros(0)])
+            train.append((idx, hrs, trs))
+        pick = chooser(rule, train)
+        entry = {"fold": f.fold, "train_to": tr_end.isoformat(), "test_from": t0.isoformat(), "test_to": t1.isoformat(),
+                 "chosen": pick}
+        if pick is not None:
+            ph = dict(sets)[pick]
+            test = [rd for rd in data.get(ph, []) if rd.start >= t0 and rd.end <= t1]
+            entry["test_runs"] = len(test)
+            if test:
+                oos.append((f.fold, t0, test))
+        else:
+            entry["skipped"] = "no set qualifies on train"
+        log.append(entry)
+    return oos, log, {"grid_from": g0.isoformat(), "grid_to": g1.isoformat(), "folds": k, "purge_h": purge_h,
+                      "embargo_h": EMBARGO_H}
+
+
+# -- statistics ---------------------------------------------------------------------------------------------------------
+
+def seed_of(hid, version):
+    return int(hashlib.sha256(f"{hid}@v{version}".encode()).hexdigest()[:8], 16)
+
+
+def mean_ci(x, seed):
+    """(mean, lo, hi, one-sided p for mean > 0) of a per-trade series; None fields when it cannot be computed."""
+    x = np.asarray(x, dtype=float)
+    if len(x) < 2:
+        return (float(x.mean()) if len(x) else None), None, None, 1.0
+    if np.std(x) == 0:
+        v = float(x[0])
+        return v, v, v, (0.0 if v > 0 else 1.0)
+    r = bootstrap_mean_test(x, n_boot=N_BOOT, alpha=ALPHA, seed=seed, alternative="greater")
+    return r.mean, r.lo, r.hi, r.p_value
+
+
+def sharpe_ci(x, seed):
+    """Per-period Sharpe and a moving-block bootstrap 95 % CI (block length: Politis-White, as the mean CI)."""
+    x = np.asarray(x, dtype=float)
+    if len(x) < 3 or np.std(x) == 0:
+        return None, None, None
+    n = len(x)
+    bs = int(max(1, min(n, math.ceil(politis_white_block_length(x)))))
+    rng = np.random.default_rng(seed)
+    nb = math.ceil(n / bs)
+    starts = rng.integers(0, n - bs + 1, size=(N_BOOT, nb))
+    idx = (starts[:, :, None] + np.arange(bs)[None, None, :]).reshape(N_BOOT, -1)[:, :n]
+    s = x[idx]
+    sd = s.std(axis=1, ddof=1)
+    sr = np.where(sd > 0, s.mean(axis=1) / np.where(sd > 0, sd, 1), 0.0)
+    return _sharpe(x), float(np.percentile(sr, 2.5)), float(np.percentile(sr, 97.5))
+
+
+def dsr(hours, n_trials, trial_sharpes):
+    x = np.asarray(hours, dtype=float)
+    if len(x) < 3 or np.std(x) == 0:
+        return None, None
+    sr, n, skew, kurt = sharpe_moments(x)
+    ts = [s for s in trial_sharpes if s is not None and math.isfinite(s)]
+    var = float(np.var(ts, ddof=1)) if len(ts) >= 2 else 1.0 / (n - 1)
+    try:
+        return deflated_sharpe_ratio(sr, n, skew, kurt, max(int(n_trials), 1), var), var
+    except ValueError:
+        return None, var
+
+
+def pbo(sets, data):
+    """CSCV over the grid: hourly net of every set on the hours all sets cover. None when < 2 sets or too few hours."""
+    cols = []
+    for _, ph in sets:
+        runs = data.get(ph, [])
+        if not runs:
+            return None
+        s = pd.concat([rd.hours for rd in runs])
+        cols.append(s.groupby(level=0).sum())
+    if len(cols) < 2:
+        return None
+    m = pd.concat(cols, axis=1, join="inner").sort_index().to_numpy()
+    nb = min(16, (m.shape[0] // 2) // 2 * 2)
+    if nb < 4:
+        return None
+    return float(pbo_cscv(m, n_blocks=nb).pbo)
+
+
+def lag1(x):
+    x = np.asarray(x, dtype=float)
+    if len(x) < 3 or np.std(x) == 0:
+        return 0.0
+    r = float(np.corrcoef(x[:-1], x[1:])[0, 1])
+    return 0.0 if not math.isfinite(r) else max(-0.9, min(0.9, r))
+
+
+def verdict(v):
+    """Fixed rule (plan F4). `v`: ci_lo, ci_hi, dsr, pbo, q, oos_trades, kind, parity, repriced. Returns (verdict, reasons)."""
+    if v.get("ci_hi") is not None and v["ci_hi"] < 0:
+        return "negative", ["retail CI entirely below 0"]
+    why = []
+    if v.get("ci_lo") is None or v["ci_lo"] <= 0:
+        why.append("retail CI not above 0")
+    if v.get("dsr") is None or v["dsr"] < DSR_MIN:
+        why.append(f"DSR < {DSR_MIN}")
+    if v.get("pbo") is not None and v["pbo"] > PBO_MAX:
+        why.append(f"PBO > {PBO_MAX}")
+    if v.get("q") is None or v["q"] > Q_MAX:
+        why.append(f"BH q > {Q_MAX}")
+    if (v.get("oos_trades") or 0) < MIN_TRADES:
+        why.append(f"fewer than {MIN_TRADES} OOS trades")
+    if v.get("kind") == "event" and v.get("parity") != "passed":
+        why.append(f"engine parity {v.get('parity')}")
+    if v.get("kind") == "plugin" and v.get("repriced") is not True:
+        why.append("taker repricing not applied")
+    return ("evidence" if not why else "no evidence"), why
+
+
+def parity_status(kind, path=PARITY_FILE):
+    if kind != "event":
+        return None
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8")).get("status", "pending")
+    except (OSError, ValueError):
+        return "pending"
+
+
+def evaluate(spec, runs, *, created_at=None, family_trials=None, trial_sharpes=None, board_p=None, run_data=None,
+             printed_usd=None, parity=None, chooser=None):
+    """Pure evaluation of one hypothesis version (no database). `runs`: lab_runs rows as dicts (id, params_hash, params, fold,
+    window_start, window_end, status, metrics, output_path). `run_data(run) -> RunData` (default: from metrics only, no
+    repricing). `board_p`: {key: p} of the other evaluated hypotheses (BH across the board). `printed_usd(windows)`: printed
+    notional of the instruments in those windows (capacity). Returns the `lab_results.metrics` dict, `verdict` inside."""
+    kind = spec.get("kind", "event")
+    verdict_tier, chosen_tier = tiers(spec)
+    rule = objective(spec)
+    purge_h = purge_hours(spec)
+    seed = seed_of(spec["id"], spec["version"])
+    grid = param_sets(spec)
+    sets = [(i, registry.params_hash(p)) for i, p in enumerate(grid)]
+    known = {ph for _, ph in sets}
+    keep, ignored = usable(runs)
+    if run_data is None:
+        def run_data(r):
+            return event_run_data(r, chosen_tier, verdict_tier) if kind == "event" else plugin_run_data(r, chosen_tier, None)
+    data = {}
+    outside = 0
+    for r in sorted(keep, key=lambda r: (_ts(r["window_start"]), r["id"])):
+        if r["params_hash"] not in known:
+            outside += 1
+            continue
+        data.setdefault(r["params_hash"], []).append(run_data(r))
+    oos, log, grid_info = walk_forward(sets, data, rule, purge_h, chooser=chooser)
+
+    hours = pd.concat([rd.hours[(rd.hours.index >= t0) & (rd.hours.index < t0 + DAY)] for _, t0, rds in oos for rd in rds]
+                      ) if oos else pd.Series(dtype=float)
+    hours = hours.groupby(level=0).sum().sort_index() if len(hours) else hours
+    trades = np.concatenate([rd.trades for _, _, rds in oos for rd in rds] or [np.zeros(0)])
+    trades_c = np.concatenate([rd.trades_chosen for _, _, rds in oos for rd in rds] or [np.zeros(0)])
+    oos_runs = [rd for _, _, rds in oos for rd in rds]
+
+    mean_r, lo_r, hi_r, p = mean_ci(trades, seed)
+    mean_c, lo_c, hi_c, _ = mean_ci(trades_c, seed + 1)
+    sr, sr_lo, sr_hi = sharpe_ci(hours.to_numpy(), seed + 2)
+    n_trials = family_trials if family_trials is not None else len({r["params_hash"] for r in runs})
+    if trial_sharpes is None:
+        trial_sharpes = [_sharpe(pd.concat([rd.hours for rd in data[ph]]).to_numpy()) for _, ph in sets if data.get(ph)]
+    d, var_tr = dsr(hours.to_numpy(), n_trials, trial_sharpes)
+    pbo_v = pbo(sets, data) if len(sets) > 1 else None
+    mde = None
+    if len(trades) >= 2:
+        mde = mde_mean(float(np.std(trades, ddof=1)), len(trades), alpha=ALPHA, power=POWER, two_sided=True,
+                       rho=lag1(trades))
+    created = _ts(created_at) if created_at is not None else None
+    fwd = [rd for rd in oos_runs if created is not None and rd.start >= created]
+    fwd_trades = np.concatenate([rd.trades for rd in fwd] or [np.zeros(0)])
+    fwd_hours = hours[hours.index >= created] if created is not None and len(hours) else pd.Series(dtype=float)
+    cap = None
+    if printed_usd is not None and oos_runs:
+        printed = printed_usd([(rd.start, rd.end) for rd in oos_runs])
+        if printed:
+            cap = sum(rd.traded_usd for rd in oos_runs) / printed
+    repriced = None
+    if kind == "plugin":
+        flags = [rd.repriced for rd in oos_runs]
+        repriced = bool(flags) and all(flags)
+    key = f"{spec['id']}@v{spec['version']}"
+    ps = dict(board_p or {})
+    ps[key] = p
+    q = board_q(ps)[key]
+    par = parity if parity is not None else parity_status(kind)
+    inputs = {"ci_lo": lo_r, "ci_hi": hi_r, "dsr": d, "pbo": pbo_v, "q": q, "oos_trades": int(len(trades)), "kind": kind,
+              "parity": par, "repriced": repriced}
+    v, why = verdict(inputs)
+    eq = hours.cumsum() if len(hours) else hours
+    fold_of = {t: fo for fo, t0, _ in oos for t in pd.date_range(t0, t0 + DAY, freq="h", inclusive="left")}
+    sample = [dict(s, fold=fo) for fo, _, rds in oos for rd in rds for s in rd.sample][:SAMPLE_TRADES]
+    all_windows = [(rd.start, rd.end) for runs_ in data.values() for rd in runs_]
+    m = {
+        "verdict": v, "verdict_reasons": why, "verdict_inputs": inputs,
+        "kind": kind, "objective_rule": list(rule), "folds": log, "walk_forward": grid_info,
+        "data_from": min(s for s, _ in all_windows).isoformat() if all_windows else None,
+        "data_to": max(e for _, e in all_windows).isoformat() if all_windows else None,
+        "oos_trades": int(len(trades)), "oos_hours": int(len(hours)), "oos_days": len(oos),
+        "fee_tier_verdict": verdict_tier, "fee_tier_chosen": chosen_tier,
+        "net_bps_retail": mean_r, "net_bps_retail_ci": [lo_r, hi_r] if lo_r is not None else None, "p_value": p,
+        "net_bps_chosen": mean_c if chosen_tier else None,
+        "net_bps_chosen_ci": [lo_c, hi_c] if chosen_tier and lo_c is not None else None,
+        "sharpe": sr, "sharpe_ci": [sr_lo, sr_hi] if sr_lo is not None else None, "sharpe_period": "hour",
+        "dsr": d, "trials_family": int(n_trials), "trial_sharpe_var": var_tr, "pbo": pbo_v, "grid_sets": len(sets),
+        "bh_q": q, "bh_m": len(ps), "mde_bps": mde,
+        "forward_since": created.isoformat() if created is not None else None,
+        "forward_trades": int(len(fwd_trades)),
+        "forward_net_bps": float(fwd_trades.mean()) if len(fwd_trades) else None,
+        "forward_hours": int(len(fwd_hours)),
+        "forward_hourly_bps": float(fwd_hours.mean()) if len(fwd_hours) else None,
+        "capacity_share": cap, "capacity_exact": all(rd.traded_exact for rd in oos_runs) if oos_runs else None,
+        "engine_parity": par, "taker_repriced": repriced,
+        "taker_reprice_bps": (float(np.mean([rd.reprice_bps for rd in oos_runs])) if kind == "plugin" and oos_runs else None),
+        "runs_total": len(runs), "runs_used": sum(len(x) for x in data.values()), "ignored_runs": ignored,
+        "runs_outside_grid": outside,
+        "oos_equity": [{"ts": t.isoformat(), "net_bps": round(float(x), 6), "fold": fold_of.get(t)} for t, x in eq.items()],
+        "sample_trades": sample,
+    }
+    return _clean(m)
+
+
+def board_q(pvals):
+    keys = sorted(pvals)
+    p = np.array([1.0 if pvals[k] is None else float(pvals[k]) for k in keys])
+    _, q = bh_fdr(p, alpha=Q_MAX)
+    return {k: float(x) for k, x in zip(keys, q, strict=True)}
+
+
+def _clean(v):
+    if isinstance(v, dict):
+        return {str(k): _clean(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_clean(x) for x in v]
+    if isinstance(v, (np.integer,)):
+        return int(v)
+    if isinstance(v, (np.bool_,)):
+        return bool(v)
+    if isinstance(v, (float, np.floating)):
+        return float(v) if math.isfinite(float(v)) else None
+    if isinstance(v, pd.Timestamp):
+        return v.isoformat()
+    return v
+
+
+# -- database -----------------------------------------------------------------------------------------------------------
+
+RUN_COLS = ("id", "params_hash", "params", "fold", "window_start", "window_end", "status", "engine", "metrics",
+            "output_path", "created_at")
+
+
+def load_hypothesis(conn, hid, version=None):
+    with conn.cursor() as cur:
+        if version is None:
+            cur.execute("SELECT spec, created_at, family FROM lab_hypotheses WHERE id = %s ORDER BY version DESC LIMIT 1",
+                        (hid,))
+        else:
+            cur.execute("SELECT spec, created_at, family FROM lab_hypotheses WHERE id = %s AND version = %s", (hid, version))
+        row = cur.fetchone()
+    if row is None:
+        raise registry.RegistryError(f"{hid}{'' if version is None else f'@v{version}'} is not registered")
+    return row[0], row[1], row[2]
+
+
+def load_runs(conn, hid, version):
+    with conn.cursor() as cur:
+        cur.execute(f"SELECT {', '.join(RUN_COLS)} FROM lab_runs WHERE hypothesis_id = %s AND hypothesis_version = %s"
+                    " ORDER BY id", (hid, version))
+        return [dict(zip(RUN_COLS, r, strict=True)) for r in cur.fetchall()]
+
+
+def family_sharpes(conn, family, skip=None):
+    """Full-sample hourly Sharpe of every trial of the family (other hypothesis versions from their stored metrics)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT r.hypothesis_id, r.hypothesis_version, r.params_hash, r.id, r.window_start, r.window_end, r.status,"
+            " r.metrics FROM lab_runs r JOIN lab_hypotheses h ON h.id = r.hypothesis_id AND h.version = r.hypothesis_version"
+            " WHERE h.family = %s ORDER BY r.id", (family,))
+        rows = cur.fetchall()
+    per = {}
+    for hid, ver, ph, rid, ws, we, st, m in rows:
+        if (hid, ver) == skip:
+            continue
+        run = {"id": rid, "params_hash": ph, "window_start": ws, "window_end": we, "status": st}
+        keep, _ = usable([run])
+        if keep:
+            per.setdefault((hid, ver, ph), {})[(ws, we)] = hour_series(m.get("per_hour_net_bps") or [], ws)
+    return {k: _sharpe(pd.concat(list(v.values())).to_numpy()) for k, v in per.items()}
+
+
+def board_rows(conn):
+    with conn.cursor() as cur:
+        cur.execute("SELECT hypothesis_id, hypothesis_version, verdict, metrics FROM lab_results")
+        return [{"key": f"{a}@v{b}", "id": a, "version": b, "verdict": c, "metrics": d or {}} for a, b, c, d in cur.fetchall()]
+
+
+def write(conn, spec, metrics):
+    """Store this result, then re-compute BH q and the verdict of every other row of the board (same fixed rule)."""
+    hid, ver = spec["id"], spec["version"]
+    trials = registry.save_result(conn, hid, ver, verdict=metrics["verdict"], metrics=metrics)
+    rows = board_rows(conn)
+    q = board_q({r["key"]: r["metrics"].get("p_value") for r in rows})
+    with conn, conn.cursor() as cur:
+        for r in rows:
+            inp = dict(r["metrics"].get("verdict_inputs") or {})
+            inp["q"] = q[r["key"]]
+            v, why = verdict(inp)
+            patch = {"bh_q": q[r["key"]], "bh_m": len(rows), "verdict": v, "verdict_reasons": why, "verdict_inputs": inp}
+            cur.execute("UPDATE lab_results SET verdict = %s, metrics = metrics || %s::jsonb"
+                        " WHERE hypothesis_id = %s AND hypothesis_version = %s",
+                        (v, registry.canonical_json(patch), r["id"], r["version"]))
+    return trials, q
+
+
+def data_loaders(spec, data_conn):
+    """(prints_loader, printed_usd) over `pf_trades` for pf venues; (None, None) without a data connection or for LAT-02."""
+    ds = spec.get("data_spec") or {}
+    venue = ds.get("venue")
+    if data_conn is None or not venue or venue == "binance_spot":
+        return None, None
+    from lab.data import db as datadb  # noqa: PLC0415
+    from lab.data import pf  # noqa: PLC0415
+
+    def prints_loader(symbol, start, end):
+        return pf.prints(data_conn, venue, symbol, start, end, clock="ts_local")
+
+    def printed_usd(windows):
+        total = 0.0
+        for s, e in sorted(set(windows)):
+            r = datadb.rows(data_conn, "SELECT coalesce(sum(px * qty), 0) FROM pf_trades WHERE venue = %s"
+                                       " AND symbol = ANY(%s) AND ts >= %s AND ts < %s",
+                            (venue, list(ds.get("instruments") or []), s.to_pydatetime(), e.to_pydatetime()))
+            total += float(r[0][0])
+        return total
+
+    return prints_loader, printed_usd
+
+
+def run_eval(conn, hid, version=None, *, data_conn=None, parity=None, chooser=None):
+    """Evaluate from the registry. Returns (spec, metrics); writes nothing."""
+    spec, created_at, family = load_hypothesis(conn, hid, version)
+    ver = spec["version"]
+    runs = load_runs(conn, hid, ver)
+    vtier, chosen = tiers(spec)
+    prints_loader, printed_usd = data_loaders(spec, data_conn)
+    venue = (spec.get("data_spec") or {}).get("venue")
+    kind = spec.get("kind", "event")
+
+    def run_data(r):
+        return event_run_data(r, chosen, vtier) if kind == "event" else plugin_run_data(r, chosen, venue, prints_loader)
+
+    cache = {}
+
+    def cached(r):  # each run is read (and repriced) once
+        if r["id"] not in cache:
+            cache[r["id"]] = run_data(r)
+        return cache[r["id"]]
+
+    # trial Sharpe variance of DSR: this version's own trials (repriced) + the family's other versions
+    keep, _ = usable(runs)
+    own = {}
+    for r in keep:
+        own.setdefault(r["params_hash"], []).append(cached(r).hours)
+    sharpes = [_sharpe(pd.concat(v).to_numpy()) for v in own.values()]
+    sharpes += list(family_sharpes(conn, family, skip=(hid, ver)).values())
+    key = f"{hid}@v{ver}"
+    m = evaluate(spec, runs, created_at=created_at, run_data=cached, printed_usd=printed_usd, parity=parity,
+                 family_trials=registry.trial_count(conn, family=family), trial_sharpes=sharpes, chooser=chooser,
+                 board_p={r["key"]: r["metrics"].get("p_value") for r in board_rows(conn) if r["key"] != key})
+    m["trials_global"] = registry.trial_count(conn)
+    return spec, m
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="python -m lab eval")
+    ap.add_argument("hypothesis", help="hypothesis id")
+    ap.add_argument("--version", type=int, help="default: the latest registered version")
+    ap.add_argument("--dry-run", action="store_true", help="print the result, write nothing")
+    ap.add_argument("--no-data", action="store_true", help="no pf_trades reads: plugin runs stay unrepriced, no capacity")
+    ap.add_argument("--json", action="store_true", help="print the whole metrics JSON")
+    a = ap.parse_args(argv)
+    conn = registry.connect()
+    data_conn = None
+    if not a.no_data:
+        from lab.data.db import connect as data_connect  # noqa: PLC0415
+
+        data_conn = data_connect()
+    spec, m = run_eval(conn, a.hypothesis, a.version, data_conn=data_conn)
+    if not a.dry_run:
+        trials, _ = write(conn, spec, m)
+        m["trials"] = trials
+    if a.json:
+        print(json.dumps(m, indent=1, default=str))
+    else:
+        short = {k: m.get(k) for k in ("verdict", "oos_trades", "net_bps_retail", "net_bps_retail_ci", "net_bps_chosen",
+                                       "sharpe", "dsr", "pbo", "bh_q", "mde_bps", "forward_trades", "capacity_share",
+                                       "taker_repriced", "engine_parity", "trials_family", "trials_global")}
+        print(f"{spec['id']}@v{spec['version']} " + json.dumps(short, default=str))
+        print("reasons: " + "; ".join(m["verdict_reasons"]) if m["verdict_reasons"] else "reasons: -")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
