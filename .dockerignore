@@ -3,7 +3,7 @@ target/
 .git/
 dashboard/node_modules/
 dashboard/.next/
-python/
+research/regime/
 docs/
 *.jpg
 *.png

@@ -30,7 +30,7 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 - Spot catalogs load compressed; the Binance one took longer than its timeout and kept the strategy host from starting.
 
 ### Repository
-- `STATUS.md` and `LIVE_TRADING.md` (both superseded) moved to `docs/archive/`. README now shows the `/strategies`, `/strategies/<id>` and `/lab` pages (`docs/img/`), the lab, and test counts from the current workspace; `CODE_OF_CONDUCT.md` added.
+- Superseded status notes removed from the repository. README now shows the `/strategies`, `/strategies/<id>` and `/lab` pages (`docs/img/`), the lab, and test counts from the current workspace; `CODE_OF_CONDUCT.md` added.
 - Live database, not part of a migration: the `pf_book` retention window was raised from 30 to 180 days on 2026-12-16 (TimescaleDB job 1028) so the lab keeps enough recorded book data; `pf_bbo` stays at 30 days.
 
 ### Documentation
@@ -61,12 +61,12 @@ Hardening sprint and review fixes (2026-11-22 to 2026-11-23). State at the end: 
 ### Repository
 - MIT licence (`LICENSE`, `Cargo.toml`, `dashboard/package.json`); Rust toolchain pinned to 1.96.0 in `rust-toolchain.toml` and CI.
 - GitHub polish: README with banner, badges, highlights, architecture diagram and screenshot grid (`docs/img/`); `CONTRIBUTING.md`, `SECURITY.md`, issue and pull request templates, Dependabot config, CI workflow (`.github/`), gitleaks pre-commit hook.
-- Release-prep audit: `cargo audit` (21 advisories recorded, G-2), restore drill, Lighthouse baseline (`docs/RELEASE.md`); `docs/PROPOSALS.md` with next steps.
+- Release-prep audit: `cargo audit` (21 advisories recorded, G-2), restore drill, Lighthouse baseline; proposals for next steps.
 
 ### Added
 - Migration `20260101000012_archive_tables`: `fills_archive` and `pnl_snapshots_archive` (created by hand on 2026-11-22 during the BTC paper-day cleanup) are now part of the schema; idempotent, a no-op on the existing database. Records of the cleanups in `docs/ops/`.
 - `MM_MAX_CLOCK_DRIFT_MS` is passed through by `docker-compose.yml` to both bots; `.env.example` lists the optional `MM_TSDB_PORT`, `MM_REDIS_PORT`, `MM_DASHBOARD_PORT`, `MM_SYMBOL`, `MM_MAX_CLOCK_DRIFT_MS`.
-- Release-prep paper-ready: `docs/RELEASE.md` checklist with evidence (gitleaks clean, kill-switch dry-run, alert route test) and `docs/ROLLOUT.md` stage ledger.
+- Release-prep paper-ready: release checklist with evidence (gitleaks clean, kill-switch dry-run, alert route test) and stage ledger.
 - Operator runbook `docs/RUNBOOK.md`: first start, start/stop, every kill path, halted-state recovery, restart behaviour, secret rotation, what the bot does unattended. README gained Credentials, Configuration and Paper simplifications sections.
 - Persistent kill switch (H-B16): a kill is written to the new `kill_state` table, survives restarts and is lifted only by `clear-kill` (`POST /api/control/clear-kill`, JWT + PIN; dashboard **Clear kill** button with PIN modal, H-F8). If the kill store cannot be read at boot, the bot starts halted (fail closed).
 - Automatic kill triggers: all venues without market data for more than `risk.all_venues_down_kill_secs` (default 30 s) and clock drift above `MM_MAX_CLOCK_DRIFT_MS` (default 30000 ms) (H-B16, H-B19). Kill repeats cancel-all until every venue reports no open orders.
@@ -107,6 +107,6 @@ Hardening sprint and review fixes (2026-11-22 to 2026-11-23). State at the end: 
 - The bot API does not serve `/llms.txt` (the API is documented in `docs/RUNBOOK.md` section 12 instead); adding the endpoint needs a code task.
 - No outbound alerts and no outside heartbeat; Prometheus has no bot metrics endpoint yet.
 - Paper fills are optimistic (no queue position); no testnet run; live rollout gates open.
-- Open P2/P3 review backlog: `docs/REVIEW.md` round 2 verification.
+- Open P2/P3 review backlog: round 2 verification.
 
 [Unreleased]: https://github.com/imnotkeril/MarketMaking/commits/develop

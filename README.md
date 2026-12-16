@@ -277,19 +277,12 @@ The bots' fill model assumes front-of-queue execution. The model of the terminal
 
 ## Docs
 
-- `docs/SPEC.md` — requirements and acceptance criteria
 - `docs/ARCHITECTURE.md` — components, channels, ADRs, schema
 - `docs/platform/BLUEPRINT.md` — design of the strategy platform
 - `docs/RUNBOOK.md` — operator guide: start/stop, kill paths, clear-kill, restart, rotation, strategy host (section 15)
 - `docs/platform/STRATEGIES.md` — strategy catalog with the evidence measured so far
 - `research/lab/DATA.md` — what the lab can read: tables, rows, holes, retention
-- `docs/QA.md`, `docs/REVIEW.md` — QA report (paper-ready verdict) and adversarial review
 - `CHANGELOG.md` — what changed
-- `docs/plan.md` — build plan and hardening sprint
-- `docs/STATE.md` — progress log
-- `MM_BOT_V2.md` — original technical brief
-- `docs/RELEASE.md`, `docs/ROLLOUT.md` — release checklist and stage ledger
-- `docs/archive/STATUS.md`, `docs/archive/LIVE_TRADING.md` — superseded/historical, kept for reference
 
 ## Project structure
 ```
@@ -302,8 +295,9 @@ migrations/           TimescaleDB schema
 config/               service settings, strategy instances, venue fees
 research/             experiments and reports on recorded data
 research/lab/         hypothesis registry, replay engines, validation kit (Python)
-docs/                 spec, architecture, runbook, QA, release, screenshots
-python/               regime model training (optional)
+docs/                 architecture, runbook, platform notes, screenshots
+research/regime/    regime model training (optional)
+deploy/             extra compose projects (A/B variants, arbitrage monitor)
 ```
 
 ## Deployment
@@ -311,10 +305,10 @@ python/               regime model training (optional)
 Run locally with Docker Compose. TimescaleDB and Redis persist data in Docker volumes. See the [runbook](docs/RUNBOOK.md) for startup, backups and recovery.
 
 ## Security
-Paper only, no exchange keys, all host ports bound to `127.0.0.1`, no secrets in the repo (`.env` is git-ignored, `.env.example` lists names). The bot refuses to boot with a weak secret or PIN. Policy and reporting: [`SECURITY.md`](SECURITY.md).
+Paper only, no exchange keys, all host ports bound to `127.0.0.1`, no secrets in the repo (`.env` is git-ignored, `.env.example` lists names). The bot refuses to boot with a weak secret or PIN. Policy and reporting: [SECURITY.md](.github/SECURITY.md).
 
 ## Contributing
-Notes for changes and pull requests: [`CONTRIBUTING.md`](CONTRIBUTING.md). Conduct: [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
+Notes for changes and pull requests: [CONTRIBUTING.md](.github/CONTRIBUTING.md). Conduct: [CODE_OF_CONDUCT.md](.github/CODE_OF_CONDUCT.md).
 
 ## License
 MIT, see [LICENSE](LICENSE).

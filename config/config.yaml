@@ -65,7 +65,7 @@ regime:
   # Optional trained GMM model (§5.3, PyO3 bridge). Produced by
   # `python/train_regime.py`. When unset (default) OR the file is missing OR
   # the binary was built without the `ml` feature, the rule-based fallback
-  # below is used. Example: "python/models/regime_gmm.joblib".
+  # below is used. Example: "research/regime/models/regime_gmm.joblib".
   model_path: null
   # Rule-based fallback thresholds (§5.3).
   chaotic_vol_threshold: 0.80

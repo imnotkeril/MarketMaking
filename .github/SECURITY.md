@@ -17,4 +17,4 @@ Only the latest commit on `develop`.
 - `MM_DEV_INSECURE=1` relaxes that check for local paper development only and is rejected with `execution.mode: live`. Remove it before anyone else can reach the stack.
 - All host ports are published on `127.0.0.1` only; keep them that way.
 - Never commit `.env` files; only `.env.example` (names, no values) is tracked.
-- Details: `docs/RUNBOOK.md` (secret rotation) and `docs/RELEASE.md` (secrets scan evidence).
+- Details: [`docs/RUNBOOK.md`](../docs/RUNBOOK.md) (secret rotation).
