@@ -1411,7 +1411,7 @@ instance. Paper only, no keys: the real order client is LAT-06. Built whatever L
   owns: docs/QA.md (section F3), docs/screenshots/strategies/*, research/f3_parity/v04_exit.sh
   uses: module:notifications#qa, module:error-monitoring#qa, mcp:playwright
   check: `bash research/f3_parity/v04_exit.sh` exits 0 (uptime, states, reconciliation, digests, untouched containers)
-- [ ] F3-27 · DOCS · RUNBOOK (start / stop, the kill paths, clearing a kill, reconcile mismatch, adding a plugin in five steps),
+- [~] F3-27 · DOCS · RUNBOOK (start / stop, the kill paths, clearing a kill, reconcile mismatch, adding a plugin in five steps),
   ARCHITECTURE (runtime, tables, clock rule), README, STRATEGIES evidence column, BLUEPRINT addenda proposed -> accepted if
   the owner agreed. Phase build gate.
   owner: tech-writer · model: sonnet · depends: F3-V04
@@ -1618,7 +1618,7 @@ Owner questions (defaults apply until answered; nothing waits):
   uses: stack:python, Backtester `conditions/base_condition.py` (pattern), research/f3_plugins/check.py
   check: `python -m pytest research/lab/tests/test_event_engine.py` (known-answer trade on a synthetic tape incl. a stop gapped through;
   truncating the future leaves past trades identical; a limit touched but not traded through stays unfilled; fees match the yaml)
-- [ ] F4-05 [P g2] · QUANT · Replay runner: for a `plugin` hypothesis, one instance file per parameter set from the committed base
+- [x] F4-05 [P g2] · QUANT · Replay runner: for a `plugin` hypothesis, one instance file per parameter set from the committed base
   config, `replay --source pf` per fold window in `f332-rust:1.96`, parse summary / fills / equity, markouts from `pf_book`, hourly
   P&L; one `lab_runs` row per (params, fold) with build commit and digest; a sampled run done twice must give the same digest.
   owner: quant-research · model: sonnet · tier B · depends: F4-01, F4-02
@@ -1655,7 +1655,7 @@ Owner questions (defaults apply until answered; nothing waits):
   uses: rule:api, rule:auth, crates/dashboard_api/src/strategies.rs (pattern)
   check: `cargo test -p dashboard_api --test lab_api && cargo clippy --workspace --all-targets -- -D warnings` (401 without JWT, frozen
   hypothesis visible with its trial counts, empty board = empty list, not 500)
-- [ ] F4-08 · FE · Page `/lab`: leaderboard (hypothesis, kind, data window, trials family / global, OOS trades, net bps retail and
+- [x] F4-08 · FE · Page `/lab`: leaderboard (hypothesis, kind, data window, trials family / global, OOS trades, net bps retail and
   chosen with CI, Sharpe, DSR, PBO, q, smallest detectable effect, forward since registration, engine parity, verdict badge) sorted by
   verdict then DSR; `/lab/[id]`: statement, grid, exposure to rules 1-5, folds, OOS equity, trades sample; research disclaimer and
   the power sentence; empty / stale / API-down states.
