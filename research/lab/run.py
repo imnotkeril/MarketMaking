@@ -22,6 +22,7 @@ from lab import registry
 
 RUNNERS = {
     "event": "lab.engine.event:run",
+    "plugin": "lab.engine.replay_runner:run",
 }
 
 
