@@ -23,6 +23,7 @@ const NAV_ITEMS = [
   { href: "/data", label: "Data" },
   { href: "/terminal", label: "Terminal" },
   { href: "/strategies", label: "Strategies" },
+  { href: "/lab", label: "Lab" },
   { href: "/config", label: "Config" },
 ] as const;
 
