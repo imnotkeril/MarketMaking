@@ -1,0 +1,38 @@
+# F4-13 engine parity: base instance of the Rust plug-in `fbo` (H04 v1, false breakout) for `replay` only.
+# Kept out of config/strategies/ on purpose: strategy-host starts every *.yaml there at its next start.
+# PAPER ONLY. compare.py sets `instruments`, the grid keys of `params` and max_notional_usd per instrument (H04 size rule:
+# 80,000 on alts, 320,000 on BTC / ETH); everything else is fixed here and equals research/lab/hypotheses/H04.yaml.
+id: fbo-parity
+strategy: fbo
+params:
+  bar_min: 5
+  level_bar_min: 15
+  swing_bars: 2
+  level_lookback_bars: 48 # 12 h of 15-minute bars
+  level_tol_pct: "0.15" # features.levels.LevelMap default (H04 names no grouping tolerance)
+  min_touches: 1
+  stab_min_bps: "5"
+  volume_bars: 12
+  volume_x: "1.5"
+  bucket_bps: "2"
+  stop_beyond_bps: "2"
+  min_risk_bps: "10"
+  max_risk_bps: "100"
+  min_rr: "3"
+  target: r3
+  time_exit_min: 240
+  risk_usd: "160"
+  max_notional_usd: "320000"
+instruments: ["binance_usdm:BTCUSDT:perp"]
+# Large enough that neither margin nor the loss limits ever stop a trade the event engine takes.
+deposit: "10000000"
+fee_tier: { binance_usdm: retail }
+latency: { binance_usdm: { order_ms: 50, cancel_ms: 50 } }
+limits:
+  max_position_usd: "320000"
+  max_order_usd: "320000"
+  collar_bps: "2000"
+  daily_loss_pct: "0.9"
+  max_drawdown_pct: "0.9"
+# A book gap up to the 16 s hole rule of the lab is not stale.
+stale_ms: 16000
