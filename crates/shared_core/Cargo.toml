@@ -24,6 +24,7 @@ live = [
     "dep:sha2",
     "dep:hex",
     "dep:base64",
+    "dep:ring",
 ]
 
 [dependencies]
@@ -47,6 +48,9 @@ hmac = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
+# Ed25519 request signing for the Binance WebSocket API (LAT-06). Already in
+# Cargo.lock through rustls; no new crate is downloaded.
+ring = { version = "0.17", optional = true }
 
 [dev-dependencies]
 rmp-serde.workspace = true
