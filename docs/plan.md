@@ -1602,7 +1602,7 @@ Owner questions (defaults apply until answered; nothing waits):
   price on a sampled hour, size per day noted; `docker inspect` StartedAt of `platform`, `bot`, `bot-btc`, `mm-record-recorder-1` unchanged
 
 ### Slice B - engines and evaluation
-- [ ] F4-09 · QUANT · Register H01-H07 (table above) as `research/lab/hypotheses/H0*.yaml`: statement, data spec, grid (<= 12 sets),
+- [x] F4-09 · QUANT · Register H01-H07 (table above) as `research/lab/hypotheses/H0*.yaml`: statement, data spec, grid (<= 12 sets),
   objective for parameter choice, horizon, entry / exit rules in plain numbers taken from archive D1, D2, D4, D7 and F3-21, exposure to
   rules 1-5, kill criteria. Registered with `python -m lab new` **before** F4-04 / F4-05 run on data. Owner reads them (Q-F4-3).
   owner: quant-research · model: opus · tier A · depends: F4-02
