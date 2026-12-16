@@ -164,10 +164,12 @@ def run_replays(jobs, bin_name, *, workers=3):
 
 def event_trades(conn, symbol, start, trade_from, end, params, setup="h04"):
     md = ev.load_pf(conn, VENUE, symbol, start, end)
+    gaps = h04_setup.trades_gaps(conn, VENUE, symbol, start, end)  # fbo starts anew at each (Flow::new)
     if setup == "h04":
-        sigs = h04_setup.signals(md, start, end, params, trade_from)
+        sigs = h04_setup.signals(md, start, end, params, trade_from, gaps)
     else:
-        sigs = H04Local().signals(md, {**params, "trade_from": trade_from})
+        sigs = [x for part, _, _ in h04_setup.split(md, start, end, gaps)
+                for x in H04Local().signals(part, {**params, "trade_from": trade_from})]
     cfg = ev.Config(venue=VENUE, symbol=symbol, latency_ms=50.0, fee_tiers=("retail",))
     trades, cnt = ev.simulate(md, sigs, cfg)
     rows = []
