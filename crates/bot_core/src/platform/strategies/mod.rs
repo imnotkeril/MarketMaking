@@ -4,6 +4,7 @@
 //! scans this directory for clocks, randomness and I/O.
 
 pub mod cvd_div;
+pub mod fbo;
 pub mod grid;
 pub mod mm;
 pub mod mm_pro;

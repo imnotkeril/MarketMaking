@@ -3,7 +3,7 @@
 > Sections 1-9 describe the original bot. Later services have their own sections: 10 `pm_bot`, 11 `screener`,
 > 12 `arb_bot`, 13 recorder, terminal and strategy host.
 
-> Derived from `MM_BOT_V2.md` (master ТЗ, **§N**) + `docs/SPEC.md` (MVP scope).
+> Derived from the original technical brief (master spec, **§N**) and the MVP scope.
 > Master ТЗ is authoritative for structure (§2/§4), modules (§5), types (§6), venue trait
 > (§7), risk (§8), panels (§9), WS protocol (§10), frontend (§11), design (§12), Rust
 > standards (§13), testing (§14), NFRs (§17). This document resolves the gaps the ТЗ
@@ -31,7 +31,7 @@ MarketMaking/
 │   │       └── bus.rs             # NEW: central channel registry (ADR-003)
 │   └── dashboard_api/             # Axum REST+WS — a LIBRARY crate, spawned by bot_core (ADR-002)
 │       └── src/{ws_handler,rest_handlers,auth,serializers,broadcast}.rs
-├── python/                        # PyO3 side, only compiled under `ml` feature (off by default)
+├── research/regime/               # PyO3 side, only compiled under `ml` feature (off by default)
 │   ├── regime_classifier.py
 │   └── requirements.txt
 ├── dashboard/                     # Next.js 14 App Router (§11)
@@ -136,7 +136,7 @@ A constructor `RegimeClassifier::new(cfg)` returns `Box<dyn Classifier>`: picks 
 on AND a model file exists, else falls back to `RuleClassifier` (logs a warning — never panics,
 per SPEC §4). `features.rs` computes the §5.3 vector for both paths regardless of feature flag.
 **Why:** Same interface for present (rules) and future (GMM) satisfies SPEC §4 and §5.3 with no
-call-site changes when the model lands. PyO3, `pyo3`, and the `python/` build are all behind the
+call-site changes when the model lands. PyO3, `pyo3`, and the `research/regime/` build are all behind the
 `ml` cfg so the default MVP build needs no Python toolchain.
 **Tradeoff:** `Box<dyn>` dynamic dispatch on the 1s regime task — irrelevant cost at 1Hz.
 
