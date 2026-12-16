@@ -1,0 +1,238 @@
+{
+  "status": "failed",
+  "task": "F4-13",
+  "hypothesis": "H04 v1",
+  "engines": {
+    "event": "research/lab/engine/event.py",
+    "replay": "fbo plug-in, replay --source pf, replay_lab_c04e27e9d321"
+  },
+  "setup": "research/lab/setups/h04.py (F4-11) via research/lab/parity/h04_setup.py (piece prints only, level klines from the same prints as fbo)",
+  "commit": "c04e27e9d32175d45e52eec6b9011c3185a8b9ea",
+  "window": {
+    "from": "2026-12-07T01:49:00Z",
+    "to": "2026-12-16T00:00:00Z",
+    "warmup_mins": 180,
+    "pieces": [
+      {
+        "from": "2026-12-07T04:49:00Z",
+        "to": "2026-12-07T15:22:00Z"
+      },
+      {
+        "from": "2026-12-08T06:19:00Z",
+        "to": "2026-12-08T07:53:00Z"
+      },
+      {
+        "from": "2026-12-12T10:59:00Z",
+        "to": "2026-12-12T12:19:00Z"
+      },
+      {
+        "from": "2026-12-13T00:37:00Z",
+        "to": "2026-12-13T17:51:00Z"
+      },
+      {
+        "from": "2026-12-14T06:03:00Z",
+        "to": "2026-12-16T00:00:00Z"
+      }
+    ],
+    "skipped": [
+      {
+        "from": "2026-12-11T22:43:00Z",
+        "to": "2026-12-12T00:45:00Z",
+        "reason": "under 1 h left after the 180 min warmup"
+      }
+    ]
+  },
+  "symbols": [
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT",
+    "XRPUSDT",
+    "DOGEUSDT",
+    "LINKUSDT",
+    "AVAXUSDT",
+    "ADAUSDT",
+    "LTCUSDT",
+    "SUIUSDT"
+  ],
+  "tolerance": {
+    "matched_share_min": 0.95,
+    "match_s": 1.0,
+    "entry_px_bps": 2.0,
+    "total_net": "event - replay <= 1 SE of the replay total",
+    "min_trades": 10,
+    "worse_in_event": "allowed"
+  },
+  "sets": {
+    "1": {
+      "status": "failed",
+      "checks": {
+        "entries_matched": false,
+        "entry_price": false,
+        "total_net": true
+      },
+      "trades_event": 73,
+      "trades_replay": 71,
+      "matched": 63,
+      "matched_share": 0.863013698630137,
+      "entry_dt_s_max": 0.840068,
+      "entry_px_diff_bps": {
+        "median": 1.9628365599544395e-06,
+        "max_abs": 4.410437533318712,
+        "event_better_gt_2bps": 2,
+        "event_worse_gt_2bps": 2
+      },
+      "exit_reason_same": 56,
+      "matched_net_bps_diff_mean": -1.8169645401984484,
+      "total_net_usd": {
+        "event": -6741.150726171483,
+        "replay": -6703.317581633,
+        "event_minus_replay": -37.833144538482884,
+        "se_replay": 1925.410514755492,
+        "closed_event": 66,
+        "closed_replay": 63
+      },
+      "total_net_bps": {
+        "event": -1421.9586734277489,
+        "replay": -1519.9988664028222
+      },
+      "params": {
+        "bar_min": 5,
+        "volume_x": 1.5,
+        "target": "r3"
+      },
+      "event_counters": {
+        "BTCUSDT": {
+          "signals": 8,
+          "skipped_busy": 0,
+          "skipped_stale": 0
+        },
+        "ETHUSDT": {
+          "signals": 10,
+          "skipped_busy": 0,
+          "skipped_stale": 0
+        },
+        "SOLUSDT": {
+          "signals": 5,
+          "skipped_busy": 0,
+          "skipped_stale": 0
+        },
+        "XRPUSDT": {
+          "signals": 7,
+          "skipped_busy": 0,
+          "skipped_stale": 0
+        },
+        "DOGEUSDT": {
+          "signals": 11,
+          "skipped_busy": 0,
+          "skipped_stale": 0
+        },
+        "LINKUSDT": {
+          "signals": 7,
+          "skipped_busy": 0,
+          "skipped_stale": 0
+        },
+        "AVAXUSDT": {
+          "signals": 9,
+          "skipped_busy": 1,
+          "skipped_stale": 0
+        },
+        "ADAUSDT": {
+          "signals": 2,
+          "skipped_busy": 0,
+          "skipped_stale": 0
+        },
+        "LTCUSDT": {
+          "signals": 10,
+          "skipped_busy": 0,
+          "skipped_stale": 0
+        },
+        "SUIUSDT": {
+          "signals": 5,
+          "skipped_busy": 0,
+          "skipped_stale": 0
+        }
+      },
+      "per_instrument": {
+        "BTCUSDT": {
+          "event": 8,
+          "replay": 8
+        },
+        "ETHUSDT": {
+          "event": 10,
+          "replay": 9
+        },
+        "SOLUSDT": {
+          "event": 5,
+          "replay": 6
+        },
+        "XRPUSDT": {
+          "event": 7,
+          "replay": 7
+        },
+        "DOGEUSDT": {
+          "event": 11,
+          "replay": 10
+        },
+        "LINKUSDT": {
+          "event": 7,
+          "replay": 7
+        },
+        "AVAXUSDT": {
+          "event": 8,
+          "replay": 8
+        },
+        "ADAUSDT": {
+          "event": 2,
+          "replay": 2
+        },
+        "LTCUSDT": {
+          "event": 10,
+          "replay": 9
+        },
+        "SUIUSDT": {
+          "event": 5,
+          "replay": 5
+        }
+      }
+    }
+  },
+  "created_at": "2026-12-16T09:15:35Z",
+  "engine_only_local_twin": {
+    "setup": "research/lab/parity/h04_local.py (--setup local)",
+    "status": "failed",
+    "checks": {
+      "entries_matched": false,
+      "entry_price": false,
+      "total_net": true
+    },
+    "trades_event": 73,
+    "trades_replay": 71,
+    "matched": 66,
+    "matched_share": 0.9041095890410958,
+    "entry_dt_s_max": 0.840068,
+    "entry_px_diff_bps": {
+      "median": 1.324721998763323e-06,
+      "max_abs": 4.410437533318712,
+      "event_better_gt_2bps": 2,
+      "event_worse_gt_2bps": 3
+    },
+    "exit_reason_same": 65,
+    "matched_net_bps_diff_mean": -2.3833810966447406,
+    "total_net_usd": {
+      "event": -7343.975367605323,
+      "replay": -6703.317581633,
+      "event_minus_replay": -640.6577859723229,
+      "se_replay": 1925.410514755492,
+      "closed_event": 65,
+      "closed_replay": 63
+    }
+  },
+  "diagnosis": {
+    "verdict": "failed on entries matched (86 % h04 / 90 % twin < 95 %) and entry price (2 event entries better than replay by > 2 bps); total net passes (event - replay = -38 USD h04 / -641 USD twin, SE 1925).",
+    "1_entry_timing": "same trade, entry stamps 1-2 s apart (ADA 12-07 14:35, ADA 12-15 06:45, LINK 12-08 06:30, LINK 12-15 06:45): the event engine signals at the clock end of the bar; fbo only learns the bar closed from the next print (thin names: up to 2 s later); the event taker fill is stamped at the first own-side print it prices from (LINK +1.9 s).",
+    "2_signal_edges": "twin plans differ on threshold edges: DOGE 12-13 12:10 POC middle 0.047918015 vs level 0.04792 (float vs Decimal cell math), LTC 12-13 08:30 volume ratio 1.510 vs 1.5, ETH 12-13 12:10 and SOL 12-13 12:10 (level map / used-up state) - plugin-vs-adapter feature drift, not fill model.",
+    "3_entry_price": "event better > 2 bps: AVAX 12-07 08:35 (2.7 bps, event entry 0.45 s later), DOGE 12-07 11:50 (4.4 bps = 2 ticks of 0.00001): event taker price (worse of book <= 1 s old and own-side prints) can beat the replay's fill against the book at arrival.",
+    "4_setup_vs_fbo": "lab.setups.h04 differs from fbo by definition: bars on ts_local (fbo exchange time), risk from the first print at t+50 ms (fbo bar close), a level is used up on any stab (fbo only when a plan is made), both sides per bar (fbo short first, one plan), range target from the last 48 klines, time exit capped at the segment end.",
+    "proposed_fix": "F4-04 fix task: (a) event taker entry at the bar-closing print + latency (not the clock boundary), stamp = order time; (b) taker price never better than the book at arrival + latency; (c) align setups/h04 and fbo (one clock, risk reference, used-up rule) and Decimal-consistent cell / ratio rounding in features; then rerun compare.py (replays cached)."
+  }
+}
