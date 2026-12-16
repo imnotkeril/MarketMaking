@@ -5,8 +5,8 @@ node_modules/
 *.log
 __pycache__/
 .venv/
-# Trained regime models — regenerable via python/train_regime.py
-python/models/
+# Trained regime models - regenerable via research/regime/train_regime.py
+research/regime/models/
 *.joblib
 
 # Daily pg_dump output (docker-compose backup service)
@@ -14,3 +14,37 @@ backups/
 
 # F3-09 global kill file
 config/KILL
+
+# internal process files (kept local, not published)
+.claude/
+CLAUDE.md
+AGENTS.md
+MM_BOT_V2.md
+docs/plan.md
+docs/STATE.md
+docs/SPEC.md
+docs/ORCHESTRATOR.md
+docs/WORKER.md
+docs/HANDOFF*.md
+docs/PROPOSALS.md
+docs/LATENCY_PLAN.md
+docs/QA*.md
+docs/REVIEW.md
+docs/RELEASE.md
+docs/ROLLOUT.md
+docs/S4_SUMMARY.md
+docs/S6_SCREENER.md
+docs/BOT_SUMMARY.md
+docs/VISION.md
+docs/OPS-03-retention.md
+docs/review/
+docs/reviews/
+docs/audit/
+docs/superpowers/
+docs/ops/
+docs/archive/
+docs/reference/
+docs/screenshots/
+docs/platform/inventory/
+docs/platform/ROADMAP.md
+docs/platform/F1-V01.md

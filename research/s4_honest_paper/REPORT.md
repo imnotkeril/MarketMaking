@@ -120,5 +120,5 @@ Live confirms the backtest: honest -14.6 / -16.6 bps per fill (backtest -16.0 / 
 (backtest -1.8 / -1.4). The optimistic paper fills 11-13x more often and reports a loss 3-7x smaller per hour; the
 honest controls lose ~$50-75/h each at $10k. Live edge and adverse selection are both larger than in the backtest
 (the live evening was more active than the backtest windows); their difference is the same ~-3 bps before fees.
-The optimistic variants were stopped after this run (`docker compose -f docker-compose.ab.yml stop eth-o btc-o`);
+The optimistic variants were stopped after this run (`docker compose --project-directory . -f deploy/docker-compose.ab.yml stop eth-o btc-o`);
 the honest profile is the only paper baseline from now on.

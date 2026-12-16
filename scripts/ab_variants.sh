@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Multi-variant paper A/B (docker-compose.ab.yml). Controls are the main
+# Multi-variant paper A/B (deploy/docker-compose.ab.yml). Controls are the main
 # stack's `bot` (ETH) and `bot-btc` (BTC); variants run beside them on the
 # same symbols, each with its own database.
 #   bash scripts/ab_variants.sh up [svc...]        # create DBs, start variants (or only svc)
@@ -9,7 +9,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 DBS="mm_ab_eth_b mm_ab_eth_c mm_ab_eth_d mm_ab_eth_e mm_ab_btc_b mm_ab_btc_c mm_ab_btc_d mm_ab_btc_e mm_ab_eth_o mm_ab_btc_o"
-AB="docker compose -f docker-compose.ab.yml"
+AB="docker compose --project-directory . -f deploy/docker-compose.ab.yml"
 
 psql_main() {
   docker compose exec -T timescaledb sh -c 'psql -U "$POSTGRES_USER" -d "${POSTGRES_DB:-$POSTGRES_USER}" -v ON_ERROR_STOP=1 -qAt'
