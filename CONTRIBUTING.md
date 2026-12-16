@@ -23,3 +23,5 @@ Copy `.env.example` to `.env` to run the Docker stack (`docker compose up -d --b
 
 ## Reporting problems
 Use the issue templates. For security problems follow [`SECURITY.md`](SECURITY.md) instead of opening a public issue.
+
+By taking part you agree to the [Code of Conduct](CODE_OF_CONDUCT.md).

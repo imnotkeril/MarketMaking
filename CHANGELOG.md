@@ -15,6 +15,8 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 - Write-ahead journal of the orders of a step (optional, `journal:` in `config/strategies.yaml`), latency report of the order path (queue, decide, send, total) and closing-only restart of a killed instance that still holds a position.
 - Strategy pages in the dashboard (`/strategies`, `/strategies/<id>`) and a control API on port 8087: stop, kill and kill-all with the login token, start, clear-kill and lifecycle with the PIN.
 - Paper terminal (`terminal`, port 8086) with its own paper engine, and the market-data recorder (`platform`, port 8085).
+- Lab (research, paper only; `research/lab/`, run as `python -m lab <cmd>`): hypothesis registry with frozen versions (migration 025), data layer over the recorded tables with a day-copy archive (`lab_archive`), event engine (rule 1 and 2 fills, fees per tier, funding, markouts, digest), setup features for order-flow ideas, and a replay runner for strategy plug-ins. Seven hypotheses H01-H07 are registered; none has been evaluated yet.
+- Lab read API (`GET /api/lab/hypotheses`, `/api/lab/leaderboard`, `/api/lab/hypotheses/{id}`, login token, read-only) and the dashboard pages `/lab` and `/lab/<id>` with states for empty, stale, down and no API.
 
 ### Changed
 - Services wait for the database and answer 503 on `/api/health` meanwhile. A run without one needs `MM_NO_DATABASE=1`.
@@ -26,6 +28,10 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 - Depth snapshots, open-interest polls and the instrument catalog share one pause after a 429 or 418 from Binance.
 - F3 review fixes: a panic of an instance task now stores its kill, the host lock is watched and released with its connection, the purity test of plugins also scans the code they import, serde_json 1.0.157 (RustSec: audit 5 -> 2; running images keep the old build until rebuilt). The golden-window rerun of the `mm` port stays at 99.9981 % identical commands (`docs/reviews/F3-review.md`, `docs/reviews/F3-security.md`).
 - Spot catalogs load compressed; the Binance one took longer than its timeout and kept the strategy host from starting.
+
+### Repository
+- `STATUS.md` and `LIVE_TRADING.md` (both superseded) moved to `docs/archive/`. README now shows the `/strategies`, `/strategies/<id>` and `/lab` pages (`docs/img/`), the lab, and test counts from the current workspace; `CODE_OF_CONDUCT.md` added.
+- Live database, not part of a migration: the `pf_book` retention window was raised from 30 to 180 days on 2026-12-16 (TimescaleDB job 1028) so the lab keeps enough recorded book data; `pf_bbo` stays at 30 days.
 
 ### Documentation
 - README, architecture (section 13: runtime map, tables, clock rule), runbook (section 15: start and stop, every kill path, clearing a kill, reconcile mismatch, adding a plugin in five steps) and API index describe the strategy platform. The 24 h exit run (F3-V04) is pending; its result is not in these documents yet.
