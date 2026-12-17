@@ -5,7 +5,8 @@
 #   run.sh [P]          every pair x block x latency, P containers at a time (default 3), skips finished runs
 # Then: python analyze.py
 # Env: LATS (default "250 50 10 5 2"), TAG (output subfolder, default main), INSTANCE (yaml prefix, default mm:
-#      <INSTANCE>-<pair><INSTANCE_SUFFIX>.yaml), INSTANCE_SUFFIX (e.g. -x10), VOL (docker target volume, default mm-lat05).
+#      <INSTANCE>-<pair><INSTANCE_SUFFIX>.yaml), INSTANCE_SUFFIX (e.g. -x10), VOL (docker target volume, default mm-lat05),
+#      QUEUE (paper queue model, MM-Q1: cancels_behind | pro_rata; default: the instance's, i.e. cancels_behind).
 set -euo pipefail
 cd "$(dirname "$0")"
 root="$(git rev-parse --show-toplevel)"
@@ -16,7 +17,8 @@ tag="${TAG:-main}"
 sfx="${INSTANCE_SUFFIX:-}"
 inst="${INSTANCE:-mm}"
 vol="${VOL:-mm-lat05}"
-export TAG="$tag" ROOT="$root" IMAGE="$image" HERE="$here" SFX="$sfx" INST="$inst" VOL="$vol"
+queue="${QUEUE:+--queue $QUEUE}"
+export TAG="$tag" ROOT="$root" IMAGE="$image" HERE="$here" SFX="$sfx" INST="$inst" VOL="$vol" QARG="$queue"
 
 in_rust() { # <docker args...> -- <command...>
   local args=()
@@ -55,7 +57,7 @@ case "${1:-}" in
         dir="out/$TAG/${p}_$label/L$l"; mkdir -p "$dir"
         if MSYS_NO_PATHCONV=1 docker run --rm --network none --cpus 1 --memory 2g -v "$ROOT:/src" -v "$VOL:/tgt:ro" -w /src "$IMAGE" \
           bash -c "set -e; /tgt/release/lat05_replay.bin --instance $HERE/$INST-$p$SFX.yaml --rows $HERE/work/${p}usdt_$label.rows.gz \
-            --from $from --to $to --warmup-mins 15 --latency-ms $l --catalog $HERE/work/catalog-$p.json --out $HERE/$dir >/dev/null
+            --from $from --to $to --warmup-mins 15 --latency-ms $l --catalog $HERE/work/catalog-$p.json --out $HERE/$dir $QARG >/dev/null
             gzip -1 -f $HERE/$dir/decisions.log" 2>"$dir/stderr.txt"; then
           touch "$dir/done"; echo "ok $p $label L$l"
         else
