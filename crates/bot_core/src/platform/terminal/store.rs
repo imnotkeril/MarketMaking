@@ -375,20 +375,54 @@ pub async fn fills(pool: &PgPool, account: &str, from: DateTime<Utc>, limit: i64
     .bind(limit)
     .fetch_all(pool)
     .await?;
-    rows.iter()
-        .map(|r| {
-            Ok(FillRow {
-                client_id: r.try_get("client_id")?,
-                instrument: r.try_get("instrument")?,
-                side: r.try_get("side")?,
-                price: r.try_get("price")?,
-                qty: r.try_get("qty")?,
-                role: r.try_get("role")?,
-                fee: r.try_get("fee")?,
-                ts: r.try_get("ts")?,
-            })
-        })
-        .collect()
+    rows.iter().map(fill_row).collect()
+}
+
+fn fill_row(r: &sqlx::postgres::PgRow) -> Result<FillRow, sqlx::Error> {
+    Ok(FillRow {
+        client_id: r.try_get("client_id")?,
+        instrument: r.try_get("instrument")?,
+        side: r.try_get("side")?,
+        price: r.try_get("price")?,
+        qty: r.try_get("qty")?,
+        role: r.try_get("role")?,
+        fee: r.try_get("fee")?,
+        ts: r.try_get("ts")?,
+    })
+}
+
+/// Instruments with a non-zero signed position (buys minus sells) over the fills before `before`.
+///
+/// # Errors
+/// On any SQL error.
+pub async fn open_before(pool: &PgPool, account: &str, before: DateTime<Utc>) -> Result<Vec<String>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT instrument FROM tm_fills WHERE account = $1 AND ts < $2 GROUP BY instrument \
+         HAVING SUM(CASE WHEN lower(side) = 'buy' THEN qty ELSE -qty END) <> 0",
+    )
+    .bind(account)
+    .bind(before)
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(|r| r.try_get("instrument")).collect()
+}
+
+/// Fills of `instruments` before `before`, newest first.
+///
+/// # Errors
+/// On any SQL error.
+pub async fn fills_before(pool: &PgPool, account: &str, instruments: &[String], before: DateTime<Utc>, limit: i64) -> Result<Vec<FillRow>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT client_id, instrument, side, price, qty, role, fee, ts FROM tm_fills \
+         WHERE account = $1 AND ts < $2 AND instrument = ANY($3) ORDER BY ts DESC, id DESC LIMIT $4",
+    )
+    .bind(account)
+    .bind(before)
+    .bind(instruments)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    rows.iter().map(fill_row).collect()
 }
 
 /// Most named layouts per account.

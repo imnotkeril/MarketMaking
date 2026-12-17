@@ -211,26 +211,41 @@ pub fn day_stats(trips: &[RoundTrip], day: NaiveDate) -> DayStats {
 /// Days of fills read back to find the entries of trips closed today.
 pub const LOOKBACK_DAYS: i64 = 7;
 
+/// Most fills one read returns.
+const FILL_LIMIT: i64 = 50_000;
+
+fn jfill(f: super::store::FillRow) -> JFill {
+    JFill {
+        client_id: f.client_id,
+        // `venue:SYMBOL:kind`, as the engine's fills list reads it
+        symbol: f.instrument.split(':').nth(1).unwrap_or_default().to_string(),
+        buy: f.side.eq_ignore_ascii_case("buy"),
+        price: f.price,
+        qty: f.qty,
+        fee: f.fee,
+        ts: f.ts,
+    }
+}
+
 /// Fills of `account` since `from`, oldest first.
+///
+/// The cut is not flat in general (a position held over the window, or the
+/// [`FILL_LIMIT`] newest fills only): the older fills of every instrument still
+/// open at the cut are read too, so no exit fill is taken for an opening (R-05).
 ///
 /// # Errors
 /// On any SQL error.
 pub async fn load_fills(pool: &PgPool, account: &str, from: DateTime<Utc>) -> Result<Vec<JFill>, sqlx::Error> {
-    let rows = super::store::fills(pool, account, from, 50_000).await?;
-    Ok(rows
-        .into_iter()
-        .rev()
-        .map(|f| JFill {
-            client_id: f.client_id,
-            // `venue:SYMBOL:kind`, as the engine's fills list reads it
-            symbol: f.instrument.split(':').nth(1).unwrap_or_default().to_string(),
-            buy: f.side.eq_ignore_ascii_case("buy"),
-            price: f.price,
-            qty: f.qty,
-            fee: f.fee,
-            ts: f.ts,
-        })
-        .collect())
+    let rows = super::store::fills(pool, account, from, FILL_LIMIT).await?;
+    // newest first: the last row is the oldest one read
+    let cut = match rows.last() {
+        Some(last) if rows.len() as i64 >= FILL_LIMIT => last.ts,
+        _ => from,
+    };
+    let open = super::store::open_before(pool, account, cut).await?;
+    let older = if open.is_empty() { Vec::new() } else { super::store::fills_before(pool, account, &open, cut, FILL_LIMIT).await? };
+    // both lists are newest first: window, then older, reversed = oldest first
+    Ok(rows.into_iter().chain(older).rev().map(jfill).collect())
 }
 
 fn start_of_day(now: DateTime<Utc>) -> DateTime<Utc> {
@@ -500,5 +515,42 @@ mod tests {
         assert_eq!(s.max_dd, dec!(5)); // peak 3 -> -2
         assert_eq!((s.best, s.worst), (dec!(3), dec!(-5)));
         assert_eq!(day_stats(&t, NaiveDate::from_ymd_opt(2001, 1, 1).unwrap()), DayStats::default());
+    }
+
+    async fn scratch() -> PgPool {
+        let url = std::env::var("TM_TEST_DATABASE_URL").expect("TM_TEST_DATABASE_URL");
+        let pool = PgPool::connect(&url).await.unwrap();
+        super::super::store::ensure_schema(&pool).await.unwrap();
+        pool
+    }
+
+    async fn put_fill(pool: &PgPool, acct: &str, id: &str, buy: bool, price: Decimal, qty: Decimal, ts: DateTime<Utc>) {
+        sqlx::query("INSERT INTO tm_fills (account, client_id, instrument, side, price, qty, role, fee, ts) VALUES ($1, $2, 'binance_usdm:XUSDT:perp', $3, $4, $5, 'taker', 0, $6)")
+            .bind(acct)
+            .bind(id)
+            .bind(if buy { "BUY" } else { "SELL" })
+            .bind(price)
+            .bind(qty)
+            .bind(ts)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// R-05: a position opened before the window must not turn its exit fill into a phantom opposite trip.
+    #[tokio::test]
+    #[ignore = "needs a scratch Postgres (TM_TEST_DATABASE_URL)"]
+    async fn a_position_held_over_the_window_closes_its_own_trip() {
+        let pool = scratch().await;
+        let acct = format!("test-{}", uuid::Uuid::new_v4());
+        let now = Utc::now();
+        put_fill(&pool, &acct, "open", true, dec!(100), dec!(1), now - chrono::Duration::days(10)).await;
+        put_fill(&pool, &acct, "exit", false, dec!(110), dec!(1), now - chrono::Duration::hours(1)).await;
+        let t = trips(&pool, &acct, now, LOOKBACK_DAYS, &HashMap::new()).await.unwrap();
+        assert_eq!(t.len(), 1, "one trip, not a phantom short: {t:?}");
+        assert!(t[0].long);
+        assert!(t[0].close_ts.is_some());
+        assert_eq!(t[0].net, dec!(10));
+        sqlx::query("DELETE FROM tm_fills WHERE account = $1").bind(&acct).execute(&pool).await.unwrap();
     }
 }
