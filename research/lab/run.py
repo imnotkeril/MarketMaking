@@ -10,6 +10,7 @@ Event hypotheses need a Python implementation: module `lab.setups.<id lower>` wi
 `lab.engine.event.EventHypothesis`), or `--module pkg.mod`.
 """
 import argparse
+import hashlib
 import importlib
 import itertools
 import json
@@ -53,6 +54,18 @@ def build_commit():
         return None
 
 
+def code_blob(hypothesis):
+    """Git blob hash of the setup module that implements `hypothesis` (R-07: the spec hash covers the YAML only, the code that
+    decides the trades is pinned by this hash in the run's `config_hash` and metrics). None without an implementation."""
+    if hypothesis is None:
+        return None
+    try:
+        path = Path(sys.modules[type(hypothesis).__module__].__file__)
+        return subprocess.run(["git", "hash-object", str(path)], capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, KeyError, AttributeError, subprocess.CalledProcessError):
+        return None
+
+
 def hypothesis_impl(spec, module=None):
     if spec.get("kind") != "event":
         return None
@@ -70,6 +83,10 @@ def execute(spec, params, *, window, fold=None, conn=None, write=None, options=N
                "output_path": None, "metrics": {"error": f"{type(e).__name__}: {e}",
                                                 "traceback": traceback.format_exc(limit=5)}}
     out["build_commit"] = build_commit()
+    blob = code_blob((options or {}).get("hypothesis"))
+    if blob:
+        out["metrics"] = {**(out.get("metrics") or {}), "code_blob": blob}
+        out["config_hash"] = hashlib.sha256(f"{out.get('config_hash')}|code:{blob}".encode()).hexdigest()
     if write is not None:
         out["run_id"] = write(spec, params, out, window=window, fold=fold)
     return out

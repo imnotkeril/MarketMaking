@@ -126,7 +126,7 @@ def register(conn, spec):
             raise RegistryError(f"{hid}@v{ver} is frozen (it has runs) and its spec changed; register version {ver + 1}")
         cur.execute(
             "UPDATE lab_hypotheses SET family = %s, statement = %s, data_spec = %s, grid = %s, objective = %s,"
-            " exposure = %s, spec = %s, spec_hash = %s WHERE id = %s AND version = %s", (*cols, hid, ver))
+            " exposure = %s, spec = %s, spec_hash = %s, created_at = now() WHERE id = %s AND version = %s", (*cols, hid, ver))
         return "updated"
 
 
