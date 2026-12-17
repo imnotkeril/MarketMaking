@@ -143,9 +143,10 @@ export function followTrading(layout: Layout, symbol: string): Layout {
 }
 
 /** Symbol of a chart linked to a trading widget: the layout's trading symbol, if it has one. */
-export function linkedTradingSymbol(layout: Layout): string | null {
+export function linkedTradingSymbol(layout: Layout, known?: readonly string[]): string | null {
   const groups = new Set(layout.widgets.filter((w) => isTrading(w) && w.group !== null).map((w) => w.group));
-  return layout.widgets.find((w) => w.kind === "chart" && w.group !== null && groups.has(w.group) && w.symbol)?.symbol ?? null;
+  // `known`: only a symbol that is still an instrument can move the feed (R-11)
+  return layout.widgets.find((w) => w.kind === "chart" && w.group !== null && groups.has(w.group) && w.symbol && (!known || known.includes(w.symbol)))?.symbol ?? null;
 }
 
 /** First free top-left cell for a `w` x `h` widget (scan by rows), else the origin. */
