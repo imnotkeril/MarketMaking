@@ -450,12 +450,10 @@ pub async fn begin_journaled(
         }
         Ok(Err(reason))
     };
-    let recovered = match journal {
-        Some(path) => match journal::recover(pool, path, &cfg.id).await? {
-            Ok(ids) => ids,
-            Err(why) => return refuse(why),
-        },
-        None => Vec::new(),
+    // Also without `journal:`: one an unclean stop left must be stored (J-01).
+    let recovered = match journal::recover(pool, journal, &cfg.id).await? {
+        Ok(ids) => ids,
+        Err(why) => return refuse(why),
     };
     let found = Found::load(pool, &cfg.id, now).await?;
     let alive = found.alive();

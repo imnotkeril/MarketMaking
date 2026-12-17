@@ -36,7 +36,7 @@ use config::{Config, File, FileFormat};
 use dashboard_api::strategies::{StInstanceDto, StPositionDto};
 use futures_util::stream::{self, BoxStream, StreamExt};
 use rust_decimal::Decimal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use shared_core::market::{
     ExecEvent, ExecKind, Execution, Instrument, InstrumentId, InstrumentStatus, MarketData, MdEvent, MdPayload, OrderRequest,
@@ -538,8 +538,9 @@ pub async fn run_feed(venues: Vec<VenueFeed>, routes: Vec<Route>, clock: HostClo
 
 // ---------------------------------------------------------------- storage
 
-/// Something an instance did that must reach the database, in order.
-#[derive(Debug, Clone, PartialEq)]
+/// Something an instance did that must reach the database, in order. The
+/// journal keeps it as one line until it is stored (LAT-09e).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Write {
     /// Engine events of one step with the current views of what they touched;
     /// stored in one transaction.
@@ -607,7 +608,28 @@ impl PgStorage {
         .await
     }
 
-    async fn try_save(&self, write: &Write, retry: bool) -> Result<(), sqlx::Error> {
+    async fn event_stored(&self, at: DateTime<Utc>, kind: &str, detail: &Value) -> Result<bool, sqlx::Error> {
+        let generation = i64::try_from(self.generation).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
+        let detail = serde_json::to_string(detail).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM st_events WHERE instance = $1 AND generation = $2 AND ts = $3 AND kind = $4 \
+             AND detail = $5::jsonb)",
+        )
+        .bind(&self.instance)
+        .bind(generation)
+        .bind(at)
+        .bind(kind)
+        .bind(detail)
+        .fetch_one(&self.pool)
+        .await
+    }
+
+    /// Stores one result; with `retry` one that is in the database already
+    /// is not stored again (every kind is either checked or idempotent).
+    ///
+    /// # Errors
+    /// On any database error.
+    pub(crate) async fn try_save(&self, write: &Write, retry: bool) -> Result<(), sqlx::Error> {
         match write {
             Write::Exec { events, orders, positions } => {
                 // One transaction: one event stored means all of them are.
@@ -642,6 +664,10 @@ impl PgStorage {
                 Ok(())
             }
             Write::Event { at, kind, detail } => {
+                // The same instance, run, time, kind and detail is the same event.
+                if retry && self.event_stored(*at, kind, detail).await? {
+                    return Ok(());
+                }
                 let row = EventRow {
                     instance: Some(self.instance.clone()),
                     generation: Some(self.generation),
