@@ -98,6 +98,8 @@ class RunData:
     traded_exact: bool = True
     repriced: bool | None = None  # plugin: taker repricing applied; None for event runs
     reprice_bps: float = 0.0  # plugin: mean repricing per trade, bps (<= 0)
+    trade_ts: np.ndarray | None = None  # entry (event) / exit (plugin trip) time of each trade, int64 ns UTC, ascending; None = unknown
+    symbols: tuple = ()  # instruments the run traded (capacity denominator); () = every instrument of the spec
     sample: list = field(default_factory=list)
     run_id: int | None = None
 
@@ -156,9 +158,31 @@ def event_run_data(run, chosen_tier, verdict_tier="retail"):
                 den += n
         delta = num / den if den else 0.0
     notional = float(m.get("notional_usd") or 0)
+    traded, exact, ts = 2 * notional * len(trades), False, None
+    df = _event_trades(run, trades)
+    if df is not None:  # the engine's own trade file: entry times (R-17 / R-13) and the real notional (R-10)
+        ts = pd.to_datetime(df["entry_t"], utc=True).astype("datetime64[ns, UTC]").astype("int64").to_numpy()
+        order = np.argsort(ts, kind="mergesort")
+        trades, ts = trades[order], ts[order]
+        traded, exact = 2 * float((df["qty"] * df["entry_px"]).sum()), True
+    syms = tuple(sorted(k.split(":")[-1] for k, im in (m.get("instruments") or {}).items() if im.get("trades")))
     return RunData(start, end, hour_series(m.get("per_hour_net_bps") or [], start), trades, trades + delta,
-                   traded_usd=2 * notional * len(trades), traded_exact=False, run_id=run.get("id"),
-                   sample=_event_sample(run))
+                   traded_usd=traded, traded_exact=exact, run_id=run.get("id"), sample=_event_sample(run),
+                   trade_ts=ts, symbols=syms)
+
+
+def _event_trades(run, trades):
+    """The trade file of an event run when it holds exactly the run's trades (same count and net bps), else None."""
+    p = run.get("output_path")
+    if not p or not Path(p).is_file() or not len(trades):
+        return None
+    try:
+        df = pd.read_csv(p, usecols=["entry_t", "entry_px", "qty", "net_bps"])
+    except (OSError, ValueError):
+        return None
+    if len(df) != len(trades) or not np.allclose(df["net_bps"].to_numpy(float), trades, atol=1e-4, equal_nan=True):
+        return None
+    return df
 
 
 def _event_sample(run):
@@ -219,13 +243,14 @@ def plugin_run_data(run, chosen_tier, venue, prints_loader=None, fee_bps=None):
         # no fills, no per-trade series: one mean repeated n times would fake n observations (F4-15 R-09)
         return RunData(start, end, hours, np.zeros(0), np.zeros(0), traded_usd=float(m.get("notional_usd") or 0),
                        repriced=False, run_id=run.get("id"))
-    trips_r, trips_c, adj, notional, sample, rep_total = [], [], {}, 0.0, [], 0.0
+    trips_r, trips_c, adj, notional, sample, rep_total, traded_syms = [], [], {}, 0.0, [], 0.0, set()
     for d in dirs:
         summary, fills, equity = replay_runner.read_outputs(d)
         if fills.empty:
             continue
         fills = fills.sort_values("ts", kind="mergesort").reset_index(drop=True)
         syms = sorted({i.split(":")[1] for i in fills["instrument"]})
+        traded_syms.update(syms)
         t0, t1 = fills["ts"].min(), fills["ts"].max() + pd.Timedelta(seconds=TAKER_PRINT_S)
         prints = {s: prints_loader(s, t0, t1) for s in syms}
         old = fills["price"].astype(float).to_numpy()
@@ -269,7 +294,8 @@ def plugin_run_data(run, chosen_tier, venue, prints_loader=None, fee_bps=None):
     r, c = bps(trips_r), bps(trips_c)
     for s in sample:
         s["entry_ts"] = s["entry_ts"] or s["exit_ts"]
-    return RunData(start, end, hours, r, c, traded_usd=notional, repriced=True,
+    ts = np.array([pd.Timestamp(trips_r[i][0]).value for i in order], dtype=np.int64)
+    return RunData(start, end, hours, r, c, traded_usd=notional, repriced=True, trade_ts=ts, symbols=tuple(sorted(traded_syms)),
                    reprice_bps=rep_total / (notional / 2) * 1e4 if notional else 0.0, sample=sample, run_id=run.get("id"))
 
 
@@ -323,6 +349,23 @@ def choose(rule, train):
     return best
 
 
+def _train_trades(rd, tr_end):
+    if rd.trade_ts is not None and len(rd.trade_ts) == len(rd.trades):
+        return rd.trades[rd.trade_ts < tr_end.value]
+    return rd.trades if rd.end <= tr_end else np.zeros(0)
+
+
+def pool(rds):
+    """Per-trade series of the OOS runs by entry time (R-17): moving blocks must not run instrument by instrument. A run without
+    times counts at its window start; ties keep run order."""
+    ts = [rd.trade_ts if rd.trade_ts is not None and len(rd.trade_ts) == len(rd.trades)
+          else np.full(len(rd.trades), rd.start.value, dtype=np.int64) for rd in rds]
+    if not rds or not sum(len(t) for t in ts):
+        return np.zeros(0), np.zeros(0)
+    order = np.argsort(np.concatenate(ts), kind="mergesort")
+    return np.concatenate([rd.trades for rd in rds])[order], np.concatenate([rd.trades_chosen for rd in rds])[order]
+
+
 def walk_forward(sets, data, rule, purge_h, *, chooser=None):
     """`sets`: [(index, params_hash)] in grid order; `data[params_hash]` = [RunData]. Returns the OOS pieces and fold log."""
     chooser = chooser or choose
@@ -345,7 +388,8 @@ def walk_forward(sets, data, rule, purge_h, *, chooser=None):
             runs = data.get(ph, [])
             hrs = np.concatenate([rd.hours[(rd.hours.index >= g0) & (rd.hours.index < tr_end)].to_numpy() for rd in runs]
                                  or [np.zeros(0)])
-            trs = np.concatenate([rd.trades for rd in runs if rd.end <= tr_end] or [np.zeros(0)])
+            # train trades: by entry time like the train hours (R-13); a run without times keeps the run-end rule
+            trs = np.concatenate([_train_trades(rd, tr_end) for rd in runs] or [np.zeros(0)])
             train.append((idx, hrs, trs))
         pick = chooser(rule, train)
         entry = {"fold": f.fold, "train_to": tr_end.isoformat(), "test_from": t0.isoformat(), "test_to": t1.isoformat(),
@@ -451,6 +495,8 @@ def verdict(v):
         why.append(f"BH q > {Q_MAX}")
     if (v.get("oos_trades") or 0) < MIN_TRADES:
         why.append(f"fewer than {MIN_TRADES} OOS trades")
+    if v.get("code_issue"):
+        why.append(f"run code not reproducible: {v['code_issue']}")
     if v.get("kind") == "event" and v.get("parity") != "passed":
         why.append(f"engine parity {v.get('parity')}")
     if v.get("kind") == "plugin" and v.get("repriced") is not True:
@@ -521,9 +567,8 @@ def evaluate(spec, runs, *, created_at=None, family_trials=None, trial_sharpes=N
     hours = pd.concat([rd.hours[(rd.hours.index >= t0) & (rd.hours.index < t0 + DAY)] for _, t0, rds in oos for rd in rds]
                       ) if oos else pd.Series(dtype=float)
     hours = hours.groupby(level=0).sum().sort_index() if len(hours) else hours
-    trades = np.concatenate([rd.trades for _, _, rds in oos for rd in rds] or [np.zeros(0)])
-    trades_c = np.concatenate([rd.trades_chosen for _, _, rds in oos for rd in rds] or [np.zeros(0)])
     oos_runs = [rd for _, _, rds in oos for rd in rds]
+    trades, trades_c = pool(oos_runs)
 
     mean_r, lo_r, hi_r, p = mean_ci(trades, seed)
     mean_c, lo_c, hi_c, _ = mean_ci(trades_c, seed + 1)
@@ -543,7 +588,7 @@ def evaluate(spec, runs, *, created_at=None, family_trials=None, trial_sharpes=N
     fwd_hours = hours[hours.index >= created] if created is not None and len(hours) else pd.Series(dtype=float)
     cap = None
     if printed_usd is not None and oos_runs:
-        printed = printed_usd([(rd.start, rd.end) for rd in oos_runs])
+        printed = printed_usd([(rd.start, rd.end, rd.symbols) for rd in oos_runs])
         if printed:
             cap = sum(rd.traded_usd for rd in oos_runs) / printed
     repriced = None
@@ -557,7 +602,8 @@ def evaluate(spec, runs, *, created_at=None, family_trials=None, trial_sharpes=N
     par, par_digest = parity, None
     if par is None and kind == "event":
         par, par_digest = parity_record(spec["id"], spec["version"])
-    inputs = {"ci_lo": lo_r, "ci_hi": hi_r, "dsr": d, "pbo": pbo_v, "q": q, "oos_trades": int(len(trades)), "kind": kind,
+    code_issue = code_issue_of(runs)
+    inputs = {"code_issue": code_issue, "ci_lo": lo_r, "ci_hi": hi_r, "dsr": d, "pbo": pbo_v, "q": q, "oos_trades": int(len(trades)), "kind": kind,
               "parity": par, "parity_digest": par_digest, "repriced": repriced}
     v, why = verdict(inputs)
     eq = hours.cumsum() if len(hours) else hours
@@ -584,7 +630,7 @@ def evaluate(spec, runs, *, created_at=None, family_trials=None, trial_sharpes=N
         "forward_hours": int(len(fwd_hours)),
         "forward_hourly_bps": float(fwd_hours.mean()) if len(fwd_hours) else None,
         "capacity_share": cap, "capacity_exact": all(rd.traded_exact for rd in oos_runs) if oos_runs else None,
-        "engine_parity": par, "taker_repriced": repriced,
+        "engine_parity": par, "taker_repriced": repriced, "code_ok": code_issue is None, "code_issue": code_issue,
         "taker_reprice_bps": (float(np.mean([rd.reprice_bps for rd in oos_runs])) if kind == "plugin" and oos_runs else None),
         "runs_total": len(runs), "runs_used": sum(len(x) for x in data.values()), "ignored_runs": ignored,
         "runs_outside_grid": outside,
@@ -592,6 +638,40 @@ def evaluate(spec, runs, *, created_at=None, family_trials=None, trial_sharpes=N
         "sample_trades": sample,
     }
     return _clean(m)
+
+
+def code_issue_of(runs):
+    """Why the ok runs of a version are not one reproducible body of code (R-07), or None: any run from a dirty tree, or runs
+    stored with different setup code blobs (a re-run after a code change replaces the earlier result in `usable`). Runs
+    recorded before the blob existed carry none and are not compared."""
+    ok = [r for r in runs if r.get("status") == "ok"]
+    dirty = sum(str(r.get("build_commit") or "").endswith("-dirty") for r in ok)
+    blobs = {(r.get("metrics") or {}).get("code_blob") for r in ok} - {None}
+    why = []
+    if dirty:
+        why.append(f"{dirty} run(s) from a dirty tree")
+    if len(blobs) > 1:
+        why.append(f"mixed setup code ({len(blobs)} versions)")
+    return "; ".join(why) or None
+
+
+def merge_windows(windows, default=()):
+    """{symbol: [(start, end)]} with overlapping windows of one symbol merged (R-15); windows = [(start, end, symbols)]."""
+    per = {}
+    for w in windows:
+        s, e = w[0], w[1]
+        for sym in (w[2] if len(w) > 2 and w[2] else default):
+            per.setdefault(sym, []).append((s, e))
+    out = {}
+    for sym, ws in per.items():
+        merged = []
+        for s, e in sorted(ws):
+            if merged and s <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+            else:
+                merged.append((s, e))
+        out[sym] = merged
+    return out
 
 
 def board_q(pvals):
@@ -700,11 +780,12 @@ def data_loaders(spec, data_conn):
 
     def printed_usd(windows):
         total = 0.0
-        for s, e in sorted(set(windows)):
-            r = datadb.rows(data_conn, "SELECT coalesce(sum(px * qty), 0) FROM pf_trades WHERE venue = %s"
-                                       " AND symbol = ANY(%s) AND ts >= %s AND ts < %s",
-                            (venue, list(ds.get("instruments") or []), s.to_pydatetime(), e.to_pydatetime()))
-            total += float(r[0][0])
+        for sym, ws in merge_windows(windows, tuple(ds.get("instruments") or [])).items():
+            for s, e in ws:
+                r = datadb.rows(data_conn, "SELECT coalesce(sum(px * qty), 0) FROM pf_trades WHERE venue = %s"
+                                           " AND symbol = %s AND ts >= %s AND ts < %s",
+                                (venue, sym, s.to_pydatetime(), e.to_pydatetime()))
+                total += float(r[0][0])
         return total
 
     return prints_loader, printed_usd
