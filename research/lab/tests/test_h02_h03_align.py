@@ -97,3 +97,10 @@ def test_r12_h02_plan_is_made_from_the_trigger_print_and_impulse_goes_to_the_eng
     assert s.stop_px == pytest.approx(101.2 * (1 - 0.0020)) and s.target_px == pytest.approx(101.2 * (1 + 2.0 * 0.0020))
     assert s.time_exit_s == h02.TIME_EXIT_S and s.impulse_s == h02.IMPULSE_S and s.impulse_min == pytest.approx(0.5 * 0.0020 * 101.2)
     assert h02.HYPOTHESIS.signals(_h02_world(later_px=105.0), H02_PARAMS) == a  # nothing after the action print is read
+
+
+def test_r06_h02_recording_hole_is_not_known_to_the_signal():
+    t = T0 + 24 * 5 * MIN + 30_000
+    end = T0 + 36 * 5 * MIN
+    sig = h02.HYPOTHESIS.signals(_h02_world(segments=((T0 - 3_600_000, t + 10_000), (t + 20 * MIN, end))), H02_PARAMS)
+    assert len(sig) == 1 and sig[0].hole_exit_ms == t + 20 * MIN and sig[0].time_exit_s == h02.TIME_EXIT_S

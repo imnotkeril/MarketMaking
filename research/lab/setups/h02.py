@@ -111,8 +111,7 @@ class H02(P.PerpHypothesis):
             return None
         ref = float(p.px[i])  # planned from the trigger print (known at t), not the action print (R-12)
         side = 1 if up else -1
-        left_s = (seg_end - t) / 1000 - P.HOLE_MARGIN_S
-        if left_s < P.MIN_LEFT_S:
+        if seg_end - t < P.ACTION_ROOM_MS:  # a recording hole is not known to the signal (R-06)
             return None
         qty = P.size_usd(data.symbol, stop_frac) / ref
         import pandas as pd  # noqa: PLC0415
@@ -120,7 +119,7 @@ class H02(P.PerpHypothesis):
 
         return Signal(t=pd.Timestamp(t, unit="ms", tz="UTC"), side=side, entry="market",
                       stop_px=ref * (1 - side * stop_frac), target_px=ref * (1 + side * r * stop_frac),
-                      time_exit_s=min(TIME_EXIT_S, left_s), qty=qty, impulse_s=IMPULSE_S, impulse_min=0.5 * stop_frac * ref,
+                      time_exit_s=TIME_EXIT_S, qty=qty, hole_exit_ms=P.next_segment_start(data.segments, seg_end), impulse_s=IMPULSE_S, impulse_min=0.5 * stop_frac * ref,
                       tag=f"{lv.price:.8g}|touches={lv.touches}")
 
 
