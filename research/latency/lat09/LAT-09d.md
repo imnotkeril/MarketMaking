@@ -54,6 +54,45 @@ crash can lose grows from "the step in flight" to "the steps whose results were 
 Before live this is the same open point as J-03: the venue keeps its fills, so results must be
 journaled too or reconciled against the venue (G5).
 
-## Evidence
+## Evidence (2026-12-17, Docker f332-rust:1.96 --offline, target volume mm-lat09d, scratch DB mm-lat09-db)
 
-See section "Results" below (filled in after the runs).
+Test-first, each new test red on the LAT-09c `journal.rs`:
+
+| test | old code | new |
+|---|---|---|
+| lib `should_take_results_at_once_while_a_result_commit_is_slow` | FAILED (save waits) | ok |
+| lib `should_store_results_in_order_and_never_before_the_row_of_their_order` | hangs (save waits for line 2) | ok |
+| lib `should_refuse_new_orders_while_results_fail_and_store_them_once_the_database_is_back` | FAILED | ok |
+| lib `should_refuse_results_over_the_limit_of_what_waits` | hangs | ok |
+| `strategy_journal` `should_keep_taking_events_while_a_result_commit_is_slow` (0.5 s per result commit) | FAILED: 5 steps took 4.23 s | ok (< 0.5 s) |
+| `strategy_journal` `should_start_from_a_consistent_database_after_a_crash_with_results_not_stored` | - | ok |
+
+The LAT-09c lib test is replaced by the order test above (same rule, `save` no longer blocks). Existing
+`strategy_journal` tests read the database after the background writer (`statuses_become`), and the
+"file starts over" check appends one more step: the file starts over at the first append after the
+database caught up, which the runner no longer forces between two steps.
+
+- `cargo test -p bot_core --lib platform::runtime::journal`: 11 passed / 0 failed.
+- `--test strategy_journal --include-ignored --test-threads=1`: 9 passed / 0 failed.
+- `--test strategy_restore` (same flags): 24 passed / 0 failed.
+- workspace: 1448 passed / 0 failed / 65 ignored (develop 1445/0/63; +4 lib, -1 replaced, +2 ignored DB tests).
+- `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+
+Harness `LAT09_VOL=mm-lat09d LAT09_MODES=journal research/latency/lat09/run.sh 3 1000 60` (release, host's own
+`latency` reports, full windows only), microseconds:
+
+| journal mode | steps | queue p99 per window | send p50 | send p99 | total p50 / p99 |
+|---|---|---|---|---|---|
+| LAT-09c (before) | ~2.9k | 42,000 / 3,800 / 102,000 | 165-171 | 494-563 | - |
+| **LAT-09d (after)** | 2,948 | **149 / 127 / 153** | 117-119 | 244-283 | 243 / 447 |
+
+The stall is gone: queue p99 is 0.13-0.15 ms in every window (was up to 102 ms); `send` also fell
+(the loop no longer competes with result commits for the runtime).
+
+## G3 after the change
+
+Unchanged for orders: every order is in the journal before it executes, one client id, never sent twice
+after a restart. Results: stored in the order produced, each after its order's row, none twice; new
+orders refused while results fail (or > 1,024 wait); a clean stop drains them (5 s). A crash loses the
+results not yet stored as a suffix (was: the step in flight); the database stays a consistent prefix and
+the start closes what was never acknowledged. Journal off: identical to before.
