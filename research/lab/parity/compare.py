@@ -149,6 +149,11 @@ def _trip(c, time_exit_ms, closed):
             "closed": closed}
 
 
+def piece_dir(folder, k, p_from, p_to):
+    """Cache dir of one replay piece: start AND end (a piece that grows must not reuse the shorter run)."""
+    return folder / f"p{k}_{p_from:%Y%m%dT%H%M}_{p_to:%Y%m%dT%H%M}"
+
+
 def run_replays(jobs, bin_name, *, workers=3):
     """jobs: [(key, instance_file, start, end, warmup, out_dir)] -> {key: out_dir}. A finished output dir is reused."""
     def one(job):
@@ -346,7 +351,7 @@ def main(argv=None):
                 tag = f"{commit[:12]}/s{n}"
                 folder = OUT / "replay" / tag / sym
                 inst = instance_file(params, sym, n, folder)
-                out = folder / f"p{k}_{p_from:%Y%m%dT%H%M}"
+                out = piece_dir(folder, k, p_from, p_to)
                 jobs.append(((n, sym, k), inst, p_from, p_to, wu, out))
                 keys.append((n, sym, k))
     outs = run_replays(jobs, bin_name, workers=a.workers)
