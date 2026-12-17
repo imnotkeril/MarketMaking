@@ -2,6 +2,7 @@
 the bar open, exact Decimal cells and POC ties)."""
 import numpy as np
 import pandas as pd
+import pytest
 
 from lab.features import _common
 from lab.setups import _perp as P
@@ -10,6 +11,11 @@ from lab.setups import h04
 T0 = int(pd.Timestamp("2026-12-13T00:00:00Z").value // 1_000_000)
 MIN = 60_000
 PARAMS = {"bar_min": 5, "volume_x": 1.5, "target": "r3"}
+
+
+@pytest.fixture(autouse=True)
+def _fresh_footprints():
+    h04._FP_CACHE.clear()  # keyed by symbol / window / print count: synthetic tapes of one length would collide
 
 
 def _klines(n=22, swing_low_14=None, swing_low_7=99.2):
