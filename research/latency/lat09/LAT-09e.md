@@ -6,8 +6,11 @@ Date 2026-12-17. Paper only. Only with the F3-30 journal; without `journal:` the
 ## G5: results are journaled
 
 LAT-09d stored results in a background writer, so a crash lost the results not stored yet. Now
-`JournalStorage::save` appends each result as a line of the same journal file before it returns
-(`write(2)`, no flush, as the order lines), then hands it to the writer as before.
+`JournalStorage::save` encodes each result as a line of the same journal file and hands it to the
+writer as before; the lines of one runner flush are written with one `write(2)` at its end (new
+`Storage::sync`, no-op without a journal), or together with the next order line. A first version wrote
+each result on its own and cost queue p99 0.34 ms / send p99 0.37 ms in the harness (LAT-09d: 0.15 /
+0.25), see Evidence.
 
 - Line format: the order line of F3-30 is unchanged (`<checksum> {"instance","generation","seq","at","orders"}`).
   A result line is `<checksum> {"instance","generation","n","write"}` (`n` counted from 1 per run). A reader
@@ -21,7 +24,7 @@ LAT-09d stored results in a background writer, so a crash lost the results not s
   idempotent: `Exec` / `Reject` by their event, `Event` now by (instance, generation, ts, kind, detail),
   snapshots / equity / risk day / markouts are upserts. Results come after every row, in the order taken;
   a snapshot of the old generation still lands because recover runs before the generation is bumped.
-- What a crash loses now: nothing `save` accepted. Left as before: a result `save` refused (over
+- What a crash loses now: nothing of a finished flush (a kill inside one flush loses that step's results, as the step in flight before LAT-09d). Left as before: a result `save` refused (over
   `MAX_PENDING` = 1,024 waiting, which only a long outage reaches) stays in the runner's memory; a result
   the file cannot take (disk full, over `max_mb`) is still stored, only not crash-safe (warned once), so a
   bad disk refuses new orders but never freezes the results.
@@ -56,6 +59,28 @@ p50 / p99, slower than no journal. Without fsync a power loss (not a process cra
 lines; paper stays consistent because its venue is in the same process. Before live: `fsync` on a real
 (non-virtualised) disk, re-measured, or reconcile with the venue at start (G5 for live).
 
-## Evidence
+## Evidence (2026-12-17, Docker f332-rust:1.96 --offline, target volume mm-lat09e, scratch DB mm-lat09-db)
 
-See the report section below (tests, harness).
+Test-first: red on the LAT-09d code: lib `should_not_store_the_results_of_orders_whose_client_id_belongs_to_another_request`
+(J-04); `strategy_journal` `should_store_after_a_crash_every_result_it_took_in_order_and_once` (G5),
+`should_recover_the_journal_of_an_unclean_stop_after_it_was_switched_off`, `should_refuse_to_start_when_the_journal_of_an_unclean_stop_is_gone`,
+`should_start_without_the_journal_after_a_clean_stop` (J-01). New green: lib format / compaction / `.stored`
+tests, `should_not_store_twice_the_results_stored_before_the_crash`; `audit` also checks that no event is
+stored twice. Changed expectation: `should_store_and_close_an_order_that_executed_before_its_database_write`
+now keeps the fill (G5) instead of closing the order as never acknowledged.
+
+- lib `platform::runtime::journal`: 16 passed / 0 failed.
+- `strategy_journal` (`--include-ignored --test-threads=1`): 13 / 0; `strategy_restore`: 24 / 0.
+- workspace: 1454 passed / 0 failed / 69 ignored (develop 1449/0/65); `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+
+Harness `LAT09_VOL=... LAT09_MODES=journal research/latency/lat09/run.sh 3 1000 60` (release, 3 windows,
+~2,945 steps), microseconds, p50 / p99 over runs, develop (LAT-09d) re-run the same hour as the baseline:
+
+| build | queue p50 / p99 | send p50 / p99 | total p50 / p99 |
+|---|---|---|---|
+| develop LAT-09d (baseline, same hour) | 76 / 278 | 129 / 346 | 266 / 569 |
+| LAT-09e v1: one write(2) per result | 81 / 344 | 139 / 366 | 284 / 851 |
+| **LAT-09e: one write(2) per flush** | **77 / 177** | **131 / 267** | **268 / 572** |
+
+The LAT-09d note had queue p99 0.13-0.15 ms and send p99 0.24-0.28 ms on an earlier hour; the same code
+gave 0.28 / 0.35 ms now, so compare within the table. No segment got worse beyond run-to-run noise.

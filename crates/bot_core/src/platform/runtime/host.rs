@@ -575,6 +575,10 @@ pub trait Storage: Send {
     async fn settle(&mut self) -> Result<(), String> {
         Ok(())
     }
+
+    /// Makes the results `save` took since the last call durable (one write
+    /// for all of them, LAT-09e); the runner calls it at the end of each flush.
+    fn sync(&mut self) {}
 }
 
 /// [`Storage`] in `tm_*` (account `st:<instance>`) and `st_events`.
@@ -1433,10 +1437,12 @@ impl Runner {
                     warn!(instance = %self.cfg.id, error = %e, "results not stored; new orders are refused until they are");
                 }
                 self.failed_at = Some(self.clock.mono());
+                self.storage.sync();
                 return;
             }
             self.backlog.pop_front();
         }
+        self.storage.sync();
         if self.failed_at.take().is_some() {
             info!(instance = %self.cfg.id, "results stored again");
         }

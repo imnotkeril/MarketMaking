@@ -4,8 +4,8 @@
 //! before its orders execute. With it the orders of a step are appended to a
 //! local file first, one line per step, and executed; a background task stores
 //! them as `pending` rows of `tm_orders`, in order. Every result (`Exec`,
-//! `Reject`, snapshots, events) is appended as a line as well before `save`
-//! returns, and a second background task stores the results in the order they
+//! `Reject`, snapshots, events) is appended as a line as well: the results of
+//! one flush of the runner in one write at its end (`sync`), and a second background task stores the results in the order they
 //! came, each after the row of its orders, so no commit runs on the runner's
 //! loop (LAT-09d, see `research/latency/lat09/LAT-09d.md`). While results are
 //! not stored new orders are refused, as without the journal.
@@ -282,6 +282,9 @@ pub struct Journal {
     fsync: bool,
     /// End offset and kind of each line in the file.
     marks: VecDeque<(u64, Mark)>,
+    /// Lines to write with the next [`Journal::commit`], and their kinds.
+    staged: Vec<u8>,
+    staged_marks: Vec<(u64, Mark)>,
     /// Takes nothing any more, and why.
     broken: Option<String>,
 }
@@ -299,7 +302,7 @@ impl Journal {
                 (None, Some(format!("not opened: {e}")))
             }
         };
-        Self { file, path: path.to_owned(), len: 0, max: max_bytes, fsync, marks: VecDeque::new(), broken }
+        Self { file, path: path.to_owned(), len: 0, max: max_bytes, fsync, marks: VecDeque::new(), staged: Vec::new(), staged_marks: Vec::new(), broken }
     }
 
     #[must_use]
@@ -334,6 +337,33 @@ impl Journal {
     /// Nothing was appended (a line cut off by the error is taken back; if that
     /// fails too, the journal takes nothing any more).
     pub fn push(&mut self, line: &[u8], mark: Mark, have: Have) -> Result<(), String> {
+        self.stage(line, mark);
+        self.commit(have)
+    }
+
+    /// Keeps one encoded line for the next [`Journal::commit`].
+    pub fn stage(&mut self, line: &[u8], mark: Mark) {
+        self.staged.extend_from_slice(line);
+        self.staged_marks.push((line.len() as u64, mark));
+    }
+
+    /// Lines staged and not written yet.
+    #[must_use]
+    pub fn staged(&self) -> usize {
+        self.staged_marks.len()
+    }
+
+    /// Writes every staged line at once (see [`Journal::push`]); on an error
+    /// none of them is in the file.
+    ///
+    /// # Errors
+    /// See [`Journal::push`].
+    pub fn commit(&mut self, have: Have) -> Result<(), String> {
+        if self.staged.is_empty() {
+            return Ok(());
+        }
+        let line = std::mem::take(&mut self.staged);
+        let marks = std::mem::take(&mut self.staged_marks);
         if let Some(why) = &self.broken {
             return Err(why.clone());
         }
@@ -347,11 +377,13 @@ impl Journal {
             return Err(format!("full: {} bytes are not in the database yet, the limit is {}", self.len, self.max));
         }
         let file = self.file.as_mut().ok_or("not opened")?;
-        let written = file.write_all(line).and_then(|()| if self.fsync { file.sync_data() } else { Ok(()) });
+        let written = file.write_all(&line).and_then(|()| if self.fsync { file.sync_data() } else { Ok(()) });
         match written {
             Ok(()) => {
-                self.len += size;
-                self.marks.push_back((self.len, mark));
+                for (len, mark) in marks {
+                    self.len += len;
+                    self.marks.push_back((self.len, mark));
+                }
                 Ok(())
             }
             Err(e) => {
@@ -731,6 +763,15 @@ impl JournalStorage {
         Have(*self.stored.borrow(), *self.done.borrow())
     }
 
+    /// Results the file did not take are stored all the same, only not
+    /// crash-safe (as before LAT-09e): a journal that takes nothing must not
+    /// stop the results too.
+    fn not_journaled(&mut self, e: &str) {
+        if !std::mem::replace(&mut self.unjournaled, true) {
+            warn!(instance = %self.instance, error = %e, "journal: results not journaled, a crash may lose the ones not stored yet");
+        }
+    }
+
     /// Hands one result to the writer; returns its number.
     fn hand_over(&mut self, write: Write, retry: bool) -> Result<u64, String> {
         let line = if needs_rows(&write) { self.line_of(&write) } else { 0 };
@@ -872,7 +913,14 @@ impl Storage for JournalStorage {
         let seq = self.seq + 1;
         let entry = Entry { instance: self.instance.clone(), generation: self.generation, seq, at: now, orders: orders.to_vec() };
         let line = encode(&entry).map_err(IntentError::Journal)?;
-        self.journal.push(&line, Mark::Intent(seq), have).map_err(IntentError::Journal)?;
+        let results = self.journal.staged();
+        self.journal.stage(&line, Mark::Intent(seq));
+        if let Err(e) = self.journal.commit(have) {
+            if results > 0 {
+                self.not_journaled(&e);
+            }
+            return Err(IntentError::Journal(e));
+        }
         self.seq = seq;
         if all_lines {
             self.lines.clear();
@@ -882,7 +930,8 @@ impl Storage for JournalStorage {
         self.tx.send(Batch { seq, orders: entry.orders, at: now }).map_err(|_| IntentError::Journal("its writer stopped".into()))
     }
 
-    /// Journals the result and hands it to the results writer; refused (and
+    /// Journals the result (at the next `sync`, or with the next order line)
+    /// and hands it to the results writer; refused (and
     /// kept by the runner) while too many wait. While results fail they are
     /// still taken: new orders wait for them in `write_ahead`. A file that
     /// takes no line refuses new orders, not results.
@@ -893,22 +942,23 @@ impl Storage for JournalStorage {
         }
         let outcome = Outcome { instance: self.instance.clone(), generation: self.generation, n: self.queued + 1, write: write.clone() };
         let line = encode(&outcome)?;
-        let have = self.have();
-        if let Err(e) = self.journal.push(&line, Mark::Result(outcome.n), have) {
-            // Stored all the same, only not crash-safe (as before LAT-09e):
-            // a journal that takes nothing must not stop the results too.
-            if !std::mem::replace(&mut self.unjournaled, true) {
-                warn!(instance = %self.instance, error = %e, "journal: results not journaled, a crash may lose the ones not stored yet");
-            }
-        } else {
-            self.unjournaled = false;
-        }
+        // Written with the others of this flush in `sync` (one write(2)).
+        self.journal.stage(&line, Mark::Result(outcome.n));
         self.hand_over(outcome.write, retry).map(|_| ())
+    }
+
+    fn sync(&mut self) {
+        let have = self.have();
+        match self.journal.commit(have) {
+            Ok(()) => self.unjournaled = false,
+            Err(e) => self.not_journaled(&e),
+        }
     }
 
     /// A clean stop: waits for every line to be stored, says so in the
     /// database and starts the file over (J-01).
     async fn settle(&mut self) -> Result<(), String> {
+        self.sync();
         let queued = self.queued;
         if self.done.wait_for(|d| *d >= queued).await.is_err() {
             return Err(format!("{} results not stored: {}", self.pending(), self.outage().unwrap_or_else(|| "its writer stopped".into())));
@@ -1281,13 +1331,14 @@ mod tests {
         rig.js.write_ahead(&[order("a")], testkit::t(1)).await.unwrap();
         rig.js.save(&reject("a"), false).await.unwrap();
         rig.js.save(&event("x"), false).await.unwrap();
+        rig.js.sync();
         let path = rig.js.journal.path().to_owned();
         let until = std::time::Instant::now() + PATIENCE;
         while read_stored(&path) != Some((3, 2)) {
             assert!(std::time::Instant::now() < until, "{:?}", read_stored(&path));
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        assert_eq!(read(&path).unwrap().results.len(), 2, "journaled before save returned");
+        assert_eq!(read(&path).unwrap().results.len(), 2, "journaled by the sync");
         tokio::time::timeout(PATIENCE, rig.js.settle()).await.unwrap().unwrap();
         assert_eq!(read(&path).unwrap(), Contents::default());
     }

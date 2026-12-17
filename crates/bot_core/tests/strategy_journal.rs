@@ -221,6 +221,10 @@ impl Storage for Dying {
     async fn settle(&mut self) -> Result<(), String> {
         self.inner.settle().await
     }
+
+    fn sync(&mut self) {
+        self.inner.sync();
+    }
 }
 
 /// The database of the results; every `Exec` commit takes `slow_ms` (LAT-09d).
