@@ -5,7 +5,8 @@ level update goes to two `features.density.DensityTracker`s (k = 1.5 and 2.0 x t
 slots), every trade to both as a print. A trigger is the first time a live density has age >= 15 min, touches <= 3 and lies
 within [entry_offset + 5, 100] bps of the mid (offset 10 and 20 tracked separately); the eaten / pulled cancel times of the
 yaml are read from the same stream. The book is rebuilt from the hour before the window (warm-up: 6 volume slots, 15 min age).
-A hole (update-id gap, missing file) resets the trackers; a signal never lives across a hole.
+A hole (update-id gap, missing file) resets the trackers and cancels open orders; a trade still open at the next hole is
+closed by the engine at the first print after it (`Signal.hole_exit_ms`, R-06: the hole is not known to the signal).
 
 The result (tape, 250 ms top-5 books, triggers) is cached per instrument and day under `research/lab/data/.cache/h01`.
 
@@ -44,7 +45,6 @@ PULLED_SHARE = 0.5
 SPIKE_X = 3.0
 SPIKE_BAND = 0.002
 BOOK_EVERY_MS = 250
-HOLE_MARGIN_S = 30.0
 LAT_MS = 50
 CACHE = Path(__file__).resolve().parents[1] / "data" / ".cache" / "h01"
 
@@ -220,15 +220,10 @@ class H01(EventHypothesis):
             if life < 1.0:
                 continue
             nxt = int(holes[np.searchsorted(holes, t, side="right")]) if (holes > t).any() else None
-            exit_s = TIME_EXIT_S
-            if nxt is not None:
-                exit_s = min(exit_s, (nxt - t) / 1000 - life - HOLE_MARGIN_S)
-                if exit_s < 120:
-                    continue
             lim = price * (1 + off / 1e4) if bid else price * (1 - off / 1e4)
             out.append(Signal(t=pd.Timestamp(t, unit="ms", tz="UTC"), side=1 if bid else -1, entry="limit", limit_px=lim,
                               stop_px=price * (1 - STOP_BEHIND) if bid else price * (1 + STOP_BEHIND),
-                              target_px=lim * (1 + tgt / 1e4) if bid else lim * (1 - tgt / 1e4), time_exit_s=exit_s,
+                              target_px=lim * (1 + tgt / 1e4) if bid else lim * (1 - tgt / 1e4), time_exit_s=TIME_EXIT_S, hole_exit_ms=nxt,
                               order_life_s=life, tag=f"dens={price:.8g}"))
         return out
 

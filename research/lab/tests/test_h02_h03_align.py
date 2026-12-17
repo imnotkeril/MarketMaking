@@ -104,3 +104,17 @@ def test_r06_h02_recording_hole_is_not_known_to_the_signal():
     end = T0 + 36 * 5 * MIN
     sig = h02.HYPOTHESIS.signals(_h02_world(segments=((T0 - 3_600_000, t + 10_000), (t + 20 * MIN, end))), H02_PARAMS)
     assert len(sig) == 1 and sig[0].hole_exit_ms == t + 20 * MIN and sig[0].time_exit_s == h02.TIME_EXIT_S
+
+
+def test_r06_h01_recording_hole_is_not_known_to_the_signal():
+    from lab.setups import h01
+
+    t = T0 + 30 * MIN
+    hole = t + 30 * MIN
+    ts = pd.to_datetime([t - 40 * MIN, t - 20 * MIN, t + MIN], unit="ms", utc=True)
+    tape = pd.DataFrame({"ts": ts, "ts_local": ts, "px": [110.0, 110.0, 110.0], "qty": [1.0] * 3, "side": ["buy"] * 3})
+    data = h01._Data("binance_spot", "BTCUSDT", tape, pd.DataFrame(), cands={(1.5, 10): [(t, True, 100.0, 5.0, hole)]},
+                     holes=(hole,))
+    sig = h01.HYPOTHESIS.signals(data, {"density_min_x_vol5m": 1.5, "entry_offset_bps": 10, "target_bps": 5})
+    assert len(sig) == 1  # the order (cancelled by the hole) and the trade are kept; nothing is cut before the hole
+    assert sig[0].order_life_s == 1800.0 and sig[0].time_exit_s == h01.TIME_EXIT_S and sig[0].hole_exit_ms == hole
