@@ -41,8 +41,8 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::time::timeout;
 
 const HOUR: i64 = 3_600_000;
-/// Every wait ends long before this, or the test fails.
-const PATIENCE: Duration = Duration::from_secs(10);
+/// Every wait ends long before this, or the test fails (debug builds are several times slower).
+const PATIENCE: Duration = Duration::from_secs(if cfg!(debug_assertions) { 60 } else { 10 });
 
 // ---------------------------------------------------------------- wall clock
 
