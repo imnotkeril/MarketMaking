@@ -36,3 +36,9 @@ capture:
   dir: /captures
   max_mb: 1024
   max_mins: 65
+
+# Write-ahead journal of orders and fills (LAT-09b): an append returns after write(2), so a killed process loses nothing.
+# Paper: fsync off (the paper venue lives in the same process and dies with it). Before live: fsync on a real disk.
+# The directory must exist (named volume `strategy_journal` in docker-compose.yml), else the host refuses to start.
+journal:
+  dir: /journal
