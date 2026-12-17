@@ -92,11 +92,16 @@ def execute(spec, params, *, window, fold=None, conn=None, write=None, options=N
     return out
 
 
-def db_writer(conn):
+def db_writer(conn, aux=None):
+    """Row writer. `aux` (default: `registry.scratch_dsn()`, i.e. `LAB_DSN` set) stores the run as aux: counted as a trial,
+    never pooled by eval (F4-15 R-08: a scratch run of a registered id is not evidence)."""
     def write(spec, params, out, *, window, fold):
-        return registry.record_run(conn, spec["id"], spec["version"], params, engine=out["engine"], status=out["status"],
+        status, metrics = out["status"], out["metrics"]
+        if registry.scratch_dsn() if aux is None else aux:
+            status, metrics = registry.as_aux(status, metrics)
+        return registry.record_run(conn, spec["id"], spec["version"], params, engine=out["engine"], status=status,
                                    fold=fold, window=window, build_commit=out["build_commit"],
-                                   config_hash=out["config_hash"], digest=out["digest"], metrics=out["metrics"],
+                                   config_hash=out["config_hash"], digest=out["digest"], metrics=metrics,
                                    output_path=out["output_path"])
     return write
 
