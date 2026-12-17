@@ -5,9 +5,9 @@ filter); the 60 s tape speed / side share is the `tape.tape_acceleration` defini
 average per 60 s (the yaml's `tape_accel_x`), computed with cumulative sums at the one print that triggers.
 
 Deviations from the yaml, all forced by the engine interface (written in results/event/H02.md):
-- `no_impulse_exit` is resolved when the signal is built: from the prints in the 120 s after the action it decides whether
-  the position is closed at market 120 s after the entry (`time_exit_s` 120) or left to stop / target / 60 min. This is the
-  rule's own effect (the exit lands at the first print >= 120 s), not a look at the outcome.
+- `no_impulse_exit` is resolved by the engine (`Signal.impulse_s` / `impulse_min`): when the best print within 120 s of the
+  fill is not 0.5 stops in favour of the first print at the fill, the trade is closed at market (`no_impulse`). The stop,
+  target and size are planned from the trigger print (R-12), not from the action print.
 - `min_volume_24h_usd` is read from the 15-minute klines (quote volume of the 24 h closed before the trigger), not from
   `pf_trades`: the recorder has holes, a hole inside the 24 h would lower the sum and switch the filter by data loss.
 """
@@ -109,21 +109,18 @@ class H02(P.PerpHypothesis):
         ia = int(np.searchsorted(p.ts, t + LAT_MS, side="left"))
         if ia >= len(p):
             return None
-        ref = float(p.px[ia])
+        ref = float(p.px[i])  # planned from the trigger print (known at t), not the action print (R-12)
         side = 1 if up else -1
         left_s = (seg_end - t) / 1000 - P.HOLE_MARGIN_S
         if left_s < P.MIN_LEFT_S:
             return None
-        ie = int(np.searchsorted(p.ts, t + LAT_MS + int(IMPULSE_S * 1000), side="right"))
-        fav = (p.px[ia:ie].max() - ref) if up else (ref - p.px[ia:ie].min())
-        no_impulse = fav < 0.5 * stop_frac * ref
         qty = P.size_usd(data.symbol, stop_frac) / ref
         import pandas as pd  # noqa: PLC0415
         from lab.engine.event import Signal  # noqa: PLC0415
 
         return Signal(t=pd.Timestamp(t, unit="ms", tz="UTC"), side=side, entry="market",
                       stop_px=ref * (1 - side * stop_frac), target_px=ref * (1 + side * r * stop_frac),
-                      time_exit_s=min(IMPULSE_S if no_impulse else TIME_EXIT_S, left_s), qty=qty,
+                      time_exit_s=min(TIME_EXIT_S, left_s), qty=qty, impulse_s=IMPULSE_S, impulse_min=0.5 * stop_frac * ref,
                       tag=f"{lv.price:.8g}|touches={lv.touches}")
 
 

@@ -63,3 +63,37 @@ def test_r06_h03_recording_hole_is_not_known_to_the_signal(monkeypatch):
     sig = h03.HYPOTHESIS.signals(_feat(rows, segments=segs), H03_PARAMS)
     assert len(sig) == 1
     assert sig[0].time_exit_s == h03.TIME_EXIT_S and sig[0].hole_exit_ms == t + 20 * MIN
+
+
+H02_PARAMS = {"consolidation_h": 1, "stop": "tight", "target_r": 2.0}
+
+
+def _h02_world(later_px=101.0, segments=None):
+    """Quiet 100.0 tape for 3 h, a resistance 101.05 (two swing highs), a buy burst through it at T0 + 2 h + 30 s."""
+    k0 = T0 - 25 * 60 * MIN
+    rows_kl = []
+    for i in range(112):
+        hi = 100.5
+        if i == 94:
+            hi = 101.0
+        if i == 98:
+            hi = 101.05
+        rows_kl.append((k0 + i * 15 * MIN, hi, 99.5, 100.0, 1e7))
+    kl = pd.DataFrame(rows_kl, columns=["open_ms", "high", "low", "close", "quote_volume"])
+    rows = []
+    for b in range(36):
+        o = T0 + b * 5 * MIN
+        rows += [(o, 100.0, 0.5, "buy"), (o + 1000, 100.0, 0.5, "sell")]
+        if b == 24:
+            rows += [(o + 30_000, 101.2, 5.0, "buy"), (o + 30_100, 101.3, 1.0, "buy"), (o + 60_000, later_px, 1.0, "buy")]
+    rows.sort(key=lambda r: r[0])
+    return _feat(rows, kl=kl, start=T0 + 60 * MIN, segments=segments)
+
+
+def test_r12_h02_plan_is_made_from_the_trigger_print_and_impulse_goes_to_the_engine():
+    a = h02.HYPOTHESIS.signals(_h02_world(later_px=101.0), H02_PARAMS)
+    assert len(a) == 1
+    s = a[0]
+    assert s.stop_px == pytest.approx(101.2 * (1 - 0.0020)) and s.target_px == pytest.approx(101.2 * (1 + 2.0 * 0.0020))
+    assert s.time_exit_s == h02.TIME_EXIT_S and s.impulse_s == h02.IMPULSE_S and s.impulse_min == pytest.approx(0.5 * 0.0020 * 101.2)
+    assert h02.HYPOTHESIS.signals(_h02_world(later_px=105.0), H02_PARAMS) == a  # nothing after the action print is read
