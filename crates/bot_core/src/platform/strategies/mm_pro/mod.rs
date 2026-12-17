@@ -16,6 +16,11 @@
 //! - **hedge**: the residual spot inventory is hedged on one perp listed in the
 //!   instruments, taker or maker (`hedge_*`).
 //!
+//! The fast path of `mm` (F3-31) works the same way here (BIG-04b): `touch`
+//! requotes a venue on the BBO stream laid over the depth, `cancel_replace`
+//! replaces a resting order with one request instead of a cancel and a new
+//! order, `pace_from_budget` paces the cycle too. All off by default.
+//!
 //! The engine only knows its own quote per venue and side. Ladder orders are
 //! invisible to it: their fills change the position but do not tell the engine
 //! that its quote was hit. A pulled side is reported to the engine as a reject,
@@ -24,7 +29,7 @@
 mod overlay;
 mod pro;
 // The same parameter table as `mm` (its file, owned by the mm session): one source for both plug-ins.
-// mm_pro does not use every field of it (`fast` is `mm`'s F3-31 fast path), hence `dead_code`.
+// mm_pro does not use every function of it, hence `dead_code`.
 #[allow(clippy::duplicate_mod, dead_code)]
 #[path = "../mm/settings.rs"]
 mod settings;
@@ -47,6 +52,7 @@ use crate::bus::PlaceReject;
 use crate::config::RegimeMultipliers;
 use crate::platform::account::RiskCfg;
 use crate::platform::connectors::legacy_spot::venue_name;
+use crate::platform::exec::ReplaceMode;
 use crate::platform::runtime::{Category, Ctx, Event, FieldError, InstanceCfg, LimitsCfg, NewOrder, Params, Strategy, StrategyMeta, TimerId};
 use crate::quoting::{QuoteAction, QuotingCore};
 use crate::regime::debounce::RegimeDebouncer;
@@ -254,6 +260,14 @@ struct MmPro {
     sent: VecDeque<(DateTime<Utc>, bool)>,
     /// Ladder levels of this batch, sent after every engine quote.
     deferred: Vec<(Venue, Side, u32, Decimal, Decimal)>,
+    /// Parameter `touch` (F3-31): requote on the BBO stream too.
+    touch: bool,
+    /// Parameter `cancel_replace` (F3-31).
+    replace: bool,
+    /// Resting orders of this batch that the next orders of their venue,
+    /// side and level replace (cancel-replace); the rest is cancelled at the
+    /// end of the batch.
+    replaced: Vec<(String, Venue, Side, u32)>,
     out: Vec<QuoteAction>,
     pulls: Pulls,
     hedge_order: Option<String>,
@@ -284,7 +298,7 @@ impl MmPro {
             markets,
             hedge_id,
             pro,
-            core: build_quoting_core(&s.inputs(), DateTime::UNIX_EPOCH, next_id),
+            core: build_quoting_core(&s.inputs(), DateTime::UNIX_EPOCH, next_id).with_paced_cycle(s.fast.pace_from_budget),
             regimes: (!s.recorded_regime).then(|| Regimes::new(&s)),
             multipliers: s.regime.multipliers.clone(),
             cycle: Duration::milliseconds(i64::try_from(s.quoting.cycle_interval_ms).unwrap_or(i64::MAX)),
@@ -296,6 +310,9 @@ impl MmPro {
             live: BTreeMap::new(),
             sent: VecDeque::new(),
             deferred: Vec::new(),
+            touch: s.fast.touch,
+            replace: s.fast.cancel_replace,
+            replaced: Vec::new(),
             out: Vec::new(),
             pulls: Pulls::new(pro.toxic),
             hedge_order: None,
@@ -352,17 +369,20 @@ impl MmPro {
                 if let Some(r) = &mut self.regimes {
                     r.on_book(&book, now);
                 }
-                self.core.on_orderbook(book);
-                let mode = Self::mode(ctx);
-                if self.core.has_pulls() {
-                    self.update_rooms(ctx);
-                    self.core.flush_pulls(mode, now, &mut self.out);
-                }
-                if self.core.book_event_due(venue, now) {
-                    self.update_rooms(ctx);
-                }
-                self.core.on_book_event(venue, mode, now, &mut self.out);
-                self.act(ctx);
+                // With the touch the runtime's book carries it on top (F3-31).
+                let book = match ctx.book(&ev.instrument) {
+                    Some(seen) if self.touch => Orderbook { bids: seen.bids.clone(), asks: seen.asks.clone(), ..book },
+                    _ => book,
+                };
+                self.on_book(venue, book, ctx);
+            }
+            // The signals keep to the depth stream; the engine quotes on the
+            // touch laid over it (F3-31).
+            MdPayload::Bbo(_) if self.touch => {
+                let Some(seen) = ctx.book(&ev.instrument) else { return };
+                let sequence = seen.sequence.unwrap_or(0);
+                let book = Orderbook { venue, bids: seen.bids.clone(), asks: seen.asks.clone(), timestamp: now, sequence };
+                self.on_book(venue, book, ctx);
             }
             MdPayload::Trade(t) => {
                 let trade = Trade {
@@ -386,6 +406,22 @@ impl MmPro {
             }
             _ => {}
         }
+    }
+
+    /// A new book of `venue`: pulls, then the event requote.
+    fn on_book(&mut self, venue: Venue, book: Orderbook, ctx: &mut Ctx<'_>) {
+        let now = ctx.now();
+        self.core.on_orderbook(book);
+        let mode = Self::mode(ctx);
+        if self.core.has_pulls() {
+            self.update_rooms(ctx);
+            self.core.flush_pulls(mode, now, &mut self.out);
+        }
+        if self.core.book_event_due(venue, now) {
+            self.update_rooms(ctx);
+        }
+        self.core.on_book_event(venue, mode, now, &mut self.out);
+        self.act(ctx);
     }
 
     fn on_exec(&mut self, e: &ExecEvent, ctx: &mut Ctx<'_>) {
@@ -501,8 +537,18 @@ impl MmPro {
         let actions = std::mem::take(&mut self.out);
         let wants = if self.pro.any_overlay() { self.wants(&actions, ctx) } else { Vec::new() };
         let kept = self.kept(&wants, ctx);
+        // Venues whose cancel is followed by new orders of theirs (F3-31).
+        let followed: Vec<bool> = (0..actions.len())
+            .map(|i| match actions[i] {
+                QuoteAction::Order(OrderCmd::CancelAllVenue(venue)) => {
+                    matches!(actions.get(i + 1), Some(QuoteAction::Order(OrderCmd::Place(p))) if p.venue == venue)
+                }
+                _ => false,
+            })
+            .collect();
         for (i, action) in actions.into_iter().enumerate() {
             match action {
+                QuoteAction::Order(OrderCmd::CancelAllVenue(venue)) if self.replace && followed[i] => self.replace(venue, &kept, ctx),
                 QuoteAction::Order(OrderCmd::CancelAllVenue(venue)) => self.cancel(venue, &kept, ctx),
                 QuoteAction::Order(OrderCmd::Place(p)) => {
                     let want = wants.get(i).and_then(Option::as_ref);
@@ -521,6 +567,10 @@ impl MmPro {
             } else {
                 self.shown.counters.ladder_skipped += 1;
             }
+        }
+        // What has no successor is cancelled alone.
+        for (old, ..) in std::mem::take(&mut self.replaced) {
+            ctx.cancel(old);
         }
         let now = ctx.now();
         self.shown.pulled = [Side::Buy, Side::Sell].into_iter().filter(|s| self.pulls.pulled(*s, now)).collect();
@@ -574,6 +624,27 @@ impl MmPro {
         }
     }
 
+    /// The venue's orders that are not kept are replaced by the new orders of
+    /// this batch (F3-31): each new order of a side and level replaces a
+    /// resting one of the same side and level in one request, which costs one
+    /// order of the budget like a new order and spares the separate cancel.
+    /// Orders of the instrument the plug-in does not know take the plain way.
+    fn replace(&mut self, venue: Venue, kept: &BTreeMap<Key, String>, ctx: &mut Ctx<'_>) {
+        let Some(id) = self.instrument(venue) else { return };
+        if ctx.open_orders().any(|o| o.req.instrument == id && !self.live.contains_key(&o.req.client_id)) {
+            self.cancel(venue, kept, ctx);
+            return;
+        }
+        self.shown.quotes.remove(venue.as_str());
+        let keep: BTreeSet<&String> = kept.values().collect();
+        let gone: Vec<String> = self.live.iter().filter(|(k, o)| o.venue == venue && !keep.contains(k)).map(|(k, _)| k.clone()).collect();
+        for k in gone {
+            if let Some(o) = self.live.remove(&k) {
+                self.replaced.push((k, o.venue, o.side, o.level));
+            }
+        }
+    }
+
     fn place(&mut self, venue: Venue, side: Side, (price, size): (Decimal, Decimal), (place, level): (Uuid, u32), ctx: &mut Ctx<'_>) -> Result<(), String> {
         let id = self.instrument(venue).ok_or("no instrument on this venue")?;
         let meta = ctx.instrument(&id).ok_or("unknown instrument")?;
@@ -587,7 +658,14 @@ impl MmPro {
         }
         let mid = ctx.book(&id).and_then(BookSnapshot::mid).filter(|m| *m > Decimal::ZERO).ok_or("no book")?;
         self.check_net(side, qty, mid)?;
-        let client_id = ctx.submit(NewOrder { instrument: id, side, qty, kind: OrderKind::Limit { price }, tif: Tif::PostOnly, reduce_only: false });
+        let order = NewOrder { instrument: id, side, qty, kind: OrderKind::Limit { price }, tif: Tif::PostOnly, reduce_only: false };
+        let old = self.replaced.iter().position(|(_, v, s, l)| *v == venue && *s == side && *l == level).map(|i| self.replaced.remove(i).0);
+        // The same as a cancel followed by a new order: when the old one has
+        // filled before the request arrives, the new one is placed all the same.
+        let client_id = match old {
+            Some(old) => ctx.cancel_replace(old, order, ReplaceMode::AllowFailure),
+            None => ctx.submit(order),
+        };
         self.sent.push_back((ctx.now(), level > 0));
         self.live.insert(client_id, Live { place, venue, side, level, price, left: qty });
         Ok(())
@@ -723,7 +801,8 @@ impl Strategy for MmPro {
 
     fn subscriptions(&self) -> Vec<Subscription> {
         let instruments = self.markets.iter().map(|(_, id)| id.clone()).collect();
-        let mut subs = vec![Subscription { instruments, streams: vec![Stream::Book, Stream::Trades] }];
+        let streams = if self.touch { vec![Stream::Book, Stream::Bbo, Stream::Trades] } else { vec![Stream::Book, Stream::Trades] };
+        let mut subs = vec![Subscription { instruments, streams }];
         if let Some(id) = &self.hedge_id {
             subs.push(Subscription { instruments: vec![id.clone()], streams: vec![Stream::Book] });
         }
