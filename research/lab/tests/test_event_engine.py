@@ -249,7 +249,7 @@ def test_run_is_deterministic_and_has_hourly_returns():
     md = walk_data()
     spec = {"id": "HX", "version": 1, "kind": "event",
             "data_spec": {"venue": "binance_usdm", "instruments": ["BTCUSDT"]},
-            "engine": {"latency_ms": {"value": 50}, "notional_usd": {"value": 100},
+            "engine": {"latency_ms": {"value": 50}, "notional_usd": {"value": 100}, "deposit_usd": 100,
                        "fees": {"verdict_tier": "retail", "beside": ["vip3"]}}}
     window = (at(0), at(7200))
     a = ev.run(spec, {"bps": 10}, window=window, hypothesis=Momentum(), data={("binance_usdm", "BTCUSDT"): md})
@@ -357,3 +357,27 @@ def test_taker_price_never_better_than_book_at_arrival():
                      fees={"retail": (0.0, 0.0)})
     assert tr.iloc[0]["entry_px"] >= 100.1
     assert tr.iloc[0]["entry_t"] == at(1.0) + pd.Timedelta(milliseconds=50)
+
+
+def test_r14_exit_exactly_at_funding_time_still_pays():
+    # the venue charges the position open at the funding timestamp; an exit stamped at that instant held it
+    ft = int(at(10).value)
+    tr = {"side": 1, "entry_px": 100.0, "qty": 1.0, "_fills": [(int(at(0).value), 1.0, 100.0, False)],
+          "_exits": [(ft, 1.0, 100.0, False)]}
+    ev._costs(tr, {"retail": (0.0, 0.0)}, np.array([ft]), np.array([0.0001]))
+    assert tr["funding_bps"] == pytest.approx(1.0)
+    tr = {"side": 1, "entry_px": 100.0, "qty": 1.0, "_fills": [(int(at(0).value), 1.0, 100.0, False)],
+          "_exits": [(ft - 1, 1.0, 100.0, False)]}
+    ev._costs(tr, {"retail": (0.0, 0.0)}, np.array([ft]), np.array([0.0001]))
+    assert tr["funding_bps"] == 0.0
+
+
+def test_r11_hourly_returns_are_in_bps_of_a_fixed_deposit():
+    spec = {"id": "HX", "version": 1, "kind": "event", "data_spec": {"venue": "binance_usdm", "instruments": ["BTCUSDT"]},
+            "engine": {"notional_usd": {"value": 100}}}
+    cfg_ = ev.config_from_spec(spec, "binance_usdm", "BTCUSDT", {})
+    assert cfg_.deposit_usd == 16_000.0 and cfg_.notional_usd == 100.0
+    spec["engine"]["deposit_usd"] = 500
+    assert ev.config_from_spec(spec, "binance_usdm", "BTCUSDT", {}).deposit_usd == 500.0
+    h = ev.hourly(pd.DataFrame({"exit_t": [at(10)], "net_usd": [8.0]}), at(0), at(3600), notional=16_000.0)
+    assert h.iloc[0] == pytest.approx(5.0)

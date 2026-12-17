@@ -420,7 +420,7 @@ def _costs(tr, fees, fund_t, fund_r):
     fund = 0.0
     if len(fund_t):
         for ft, rate in zip(fund_t, fund_r, strict=True):
-            held = sum(f[1] for f in fills if f[0] < ft) - sum(e[1] for e in exits if e[0] <= ft)
+            held = sum(f[1] for f in fills if f[0] < ft) - sum(e[1] for e in exits if e[0] < ft)  # open at the timestamp pays (R-14)
             if held > 1e-12:
                 fund += side * rate * held * tr["entry_px"]
     tr["gross_bps"] = gross / notional * 1e4
