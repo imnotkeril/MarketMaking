@@ -129,6 +129,9 @@ impl Storage for Tap {
         }
         self.inner.save(write, retry).await
     }
+    async fn settle(&mut self) -> Result<(), String> {
+        self.inner.settle().await
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

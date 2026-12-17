@@ -3,8 +3,12 @@
 //! Without it every step waits for one database commit (~5 ms of disk flush)
 //! before its orders execute. With it the orders of a step are appended to a
 //! local file first, one line per step, and executed; a background task stores
-//! them as `pending` rows of `tm_orders`, in order. Results of an order (`Exec`,
-//! `Reject`) are stored only after its row, so no update can miss its row.
+//! them as `pending` rows of `tm_orders`, in order. A second background task
+//! stores the results (`Exec`, `Reject`, snapshots, events) in the order they
+//! came, each after the row of its orders, so no commit runs on the runner's
+//! loop (LAT-09d, see `research/latency/lat09/LAT-09d.md`). While results are
+//! not stored new orders are refused, as without the journal; a crash loses
+//! the results not stored yet as a suffix, the database stays consistent.
 //!
 //! - Durability: an append returns after `write(2)`, so a killed process loses
 //!   nothing. With `fsync` it also survives a power loss, at the cost of one
@@ -42,6 +46,8 @@ use super::store::{self, IntentError};
 /// Longest wait for one background write.
 const DB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// A failed background write is tried again this often.
+/// Results the background writer may hold; more are refused (LAT-09d).
+const MAX_PENDING: usize = 1_024;
 const RETRY_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// `journal:` of `config/strategies.yaml`. Without it every step waits for its
@@ -339,11 +345,30 @@ struct Batch {
 
 type Fault = Arc<Mutex<Option<String>>>;
 
-/// [`Storage`] whose write-ahead is the journal; everything else goes to
-/// `inner` once the rows it updates are stored.
+fn read_fault(fault: &Fault) -> Option<String> {
+    fault.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+fn set_fault(fault: &Fault, why: Option<String>) -> Option<String> {
+    std::mem::replace(&mut *fault.lock().unwrap_or_else(PoisonError::into_inner), why)
+}
+
+/// One result for the results writer.
+#[derive(Debug)]
+struct Job {
+    /// Number of this result, counted from 1.
+    n: u64,
+    /// Journal line it waits for (0: none).
+    line: u64,
+    write: Write,
+    retry: bool,
+}
+
+/// [`Storage`] whose write-ahead is the journal. Results are handed to a
+/// background writer that stores them in order, each after the row of its
+/// orders (LAT-09d), so no database commit runs on the runner's loop.
 pub struct JournalStorage {
     journal: Journal,
-    inner: Box<dyn Storage>,
     instance: String,
     generation: u64,
     /// Lines appended.
@@ -356,17 +381,46 @@ pub struct JournalStorage {
     stored: watch::Receiver<u64>,
     fault: Fault,
     task: JoinHandle<()>,
+    results: mpsc::UnboundedSender<Job>,
+    /// Results handed over.
+    queued: u64,
+    /// Results the results writer stored.
+    done: watch::Receiver<u64>,
+    /// Why results are not stored right now; new orders wait for them.
+    outage: Fault,
+    writer: JoinHandle<()>,
 }
 
 impl JournalStorage {
-    /// Starts the background task: call inside a Tokio runtime.
+    /// Starts the background tasks: call inside a Tokio runtime. `inner`
+    /// stores the results.
     #[must_use]
     pub fn new(journal: Journal, inner: Box<dyn Storage>, sink: Arc<dyn IntentSink>, instance: &str, generation: u64) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        let (done, stored) = watch::channel(0);
+        let (lines_done, stored) = watch::channel(0);
         let fault = Fault::default();
-        let task = tokio::spawn(writer(rx, sink, done, Arc::clone(&fault), instance.to_owned()));
-        Self { journal, inner, instance: instance.to_owned(), generation, seq: 0, lines: BTreeMap::new(), tx, stored, fault, task }
+        let task = tokio::spawn(intents(rx, sink, lines_done, Arc::clone(&fault), instance.to_owned()));
+        let (results, jobs) = mpsc::unbounded_channel();
+        let (results_done, done) = watch::channel(0);
+        let outage = Fault::default();
+        let writer =
+            tokio::spawn(results_writer(jobs, inner, stored.clone(), results_done, Arc::clone(&outage), instance.to_owned()));
+        Self {
+            journal,
+            instance: instance.to_owned(),
+            generation,
+            seq: 0,
+            lines: BTreeMap::new(),
+            tx,
+            stored,
+            fault,
+            task,
+            results,
+            queued: 0,
+            done,
+            outage,
+            writer,
+        }
     }
 
     /// The line a result must wait for: the newest line of the orders it
@@ -385,18 +439,30 @@ impl JournalStorage {
     }
 
     fn fault(&self) -> Option<String> {
-        self.fault.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        read_fault(&self.fault)
+    }
+
+    /// Why results are not stored right now.
+    fn outage(&self) -> Option<String> {
+        read_fault(&self.outage)
+    }
+
+    /// Results handed over and not stored yet.
+    fn pending(&self) -> u64 {
+        self.queued - *self.done.borrow()
     }
 }
 
 impl Drop for JournalStorage {
-    /// What is not stored yet stays in the file for the next start.
+    /// What is not stored yet stays in the file for the next start; results
+    /// not stored yet are lost, as on a crash.
     fn drop(&mut self) {
         self.task.abort();
+        self.writer.abort();
     }
 }
 
-async fn writer(mut rx: mpsc::UnboundedReceiver<Batch>, sink: Arc<dyn IntentSink>, done: watch::Sender<u64>, fault: Fault, instance: String) {
+async fn intents(mut rx: mpsc::UnboundedReceiver<Batch>, sink: Arc<dyn IntentSink>, done: watch::Sender<u64>, fault: Fault, instance: String) {
     while let Some(batch) = rx.recv().await {
         let mut retry = false;
         loop {
@@ -406,7 +472,7 @@ async fn writer(mut rx: mpsc::UnboundedReceiver<Batch>, sink: Arc<dyn IntentSink
                     // Executed already; somebody else's rows stay untouched.
                     let why = format!("client id already used in the database: {}", ids.join(", "));
                     error!(instance, why, "journal: new orders are refused until a restart");
-                    *fault.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
+                    set_fault(&fault, Some(why));
                     break;
                 }
                 Ok(Err(e)) if !retry => warn!(instance, error = %e, "journal: orders not stored yet, trying again"),
@@ -423,6 +489,47 @@ async fn writer(mut rx: mpsc::UnboundedReceiver<Batch>, sink: Arc<dyn IntentSink
     }
 }
 
+/// Stores the results in the order they came, each after its journal line,
+/// trying a failed one again (as a retry) until it is stored.
+async fn results_writer(
+    mut jobs: mpsc::UnboundedReceiver<Job>,
+    mut inner: Box<dyn Storage>,
+    mut lines: watch::Receiver<u64>,
+    done: watch::Sender<u64>,
+    outage: Fault,
+    instance: String,
+) {
+    while let Some(job) = jobs.recv().await {
+        let mut row = tokio::time::timeout(DB_TIMEOUT, lines.wait_for(|s| *s >= job.line)).await.map(|r| r.is_ok());
+        if row.is_err() {
+            // The row of its order is late: as a slow result, new orders wait.
+            set_fault(&outage, Some("the rows of its orders are not stored yet".into()));
+            row = Ok(lines.wait_for(|s| *s >= job.line).await.is_ok());
+        }
+        if row != Ok(true) {
+            set_fault(&outage, Some("the writer of the orders stopped".into()));
+            return;
+        }
+        let mut retry = job.retry;
+        loop {
+            let why = match tokio::time::timeout(DB_TIMEOUT, inner.save(&job.write, retry)).await {
+                Ok(Ok(())) => break,
+                Ok(Err(e)) => e,
+                Err(_) => "timeout".to_owned(),
+            };
+            if set_fault(&outage, Some(why.clone())).is_none() {
+                warn!(instance, error = %why, "journal: results not stored; new orders are refused until they are");
+            }
+            retry = true;
+            tokio::time::sleep(RETRY_EVERY).await;
+        }
+        if set_fault(&outage, None).is_some() {
+            info!(instance, "journal: results stored again");
+        }
+        done.send_replace(job.n);
+    }
+}
+
 /// Results that update order rows.
 const fn needs_rows(write: &Write) -> bool {
     matches!(write, Write::Exec { .. } | Write::Reject { .. })
@@ -433,6 +540,9 @@ impl Storage for JournalStorage {
     async fn write_ahead(&mut self, orders: &[OrderRequest], now: DateTime<Utc>) -> Result<(), IntentError> {
         if let Some(why) = self.fault() {
             return Err(IntentError::Journal(why));
+        }
+        if let Some(why) = self.outage() {
+            return Err(IntentError::Journal(format!("results not stored: {why}")));
         }
         let stored = *self.stored.borrow() >= self.seq;
         let seq = self.seq + 1;
@@ -447,12 +557,29 @@ impl Storage for JournalStorage {
         self.tx.send(Batch { seq, orders: entry.orders, at: now }).map_err(|_| IntentError::Journal("its writer stopped".into()))
     }
 
+    /// Hands the result to the results writer; refused (and kept by the
+    /// runner) while results are not stored or too many wait.
     async fn save(&mut self, write: &Write, retry: bool) -> Result<(), String> {
-        if needs_rows(write) {
-            let seq = self.line_of(write);
-            self.stored.wait_for(|s| *s >= seq).await.map_err(|_| "journal: its writer stopped".to_owned())?;
+        if let Some(why) = self.outage() {
+            return Err(format!("journal: results not stored: {why}"));
         }
-        self.inner.save(write, retry).await
+        let pending = self.pending();
+        if pending >= MAX_PENDING as u64 {
+            return Err(format!("journal: {pending} results not stored yet"));
+        }
+        let line = if needs_rows(write) { self.line_of(write) } else { 0 };
+        let n = self.queued + 1;
+        self.results.send(Job { n, line, write: write.clone(), retry }).map_err(|_| "journal: its results writer stopped".to_owned())?;
+        self.queued = n;
+        Ok(())
+    }
+
+    async fn settle(&mut self) -> Result<(), String> {
+        let queued = self.queued;
+        if self.done.wait_for(|d| *d >= queued).await.is_err() {
+            return Err(format!("{} results not stored: {}", self.pending(), self.outage().unwrap_or_else(|| "its writer stopped".into())));
+        }
+        Ok(())
     }
 }
 
@@ -563,21 +690,34 @@ mod tests {
         assert!(j.is_empty());
     }
 
-    // ------------------------------------------------------------ storage (LAT-09c)
+    // ------------------------------------------------------------ storage (LAT-09c, LAT-09d)
 
-    /// Takes every result; never asked for a write-ahead.
-    struct Mem(Arc<Mutex<Vec<String>>>);
+    /// The database of the results: records what it stored, holds every save
+    /// until opened and fails the first `fail` attempts.
+    struct Db {
+        saved: Arc<Mutex<Vec<(String, bool)>>>,
+        open: watch::Receiver<bool>,
+        fail: Arc<std::sync::atomic::AtomicUsize>,
+    }
 
     #[async_trait]
-    impl Storage for Mem {
+    impl Storage for Db {
         async fn write_ahead(&mut self, _orders: &[OrderRequest], _now: DateTime<Utc>) -> Result<(), IntentError> {
             unreachable!("the journal does the write-ahead")
         }
 
-        async fn save(&mut self, write: &Write, _retry: bool) -> Result<(), String> {
-            if let Write::Reject { client_id, .. } = write {
-                self.0.lock().unwrap().push(client_id.clone());
+        async fn save(&mut self, write: &Write, retry: bool) -> Result<(), String> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.fail.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+                return Err("database down".into());
             }
+            self.open.clone().wait_for(|o| *o).await.unwrap();
+            let name = match write {
+                Write::Reject { client_id, .. } => client_id.clone(),
+                Write::Event { kind, .. } => kind.clone(),
+                other => format!("{other:?}"),
+            };
+            self.saved.lock().unwrap().push((name, retry));
             Ok(())
         }
     }
@@ -598,29 +738,111 @@ mod tests {
         }
     }
 
+    struct Rig {
+        js: JournalStorage,
+        saved: Arc<Mutex<Vec<(String, bool)>>>,
+        /// Opens the database of the results.
+        db: watch::Sender<bool>,
+        /// Opens the database of the intents after their first line.
+        lines: watch::Sender<bool>,
+    }
+
+    impl Rig {
+        fn new(name: &str, db_open: bool, fail: usize) -> Self {
+            let (db, open) = watch::channel(db_open);
+            let (lines, lines_open) = watch::channel(false);
+            let saved = Arc::new(Mutex::new(Vec::new()));
+            let inner = Db { saved: Arc::clone(&saved), open, fail: Arc::new(fail.into()) };
+            let sink = Arc::new(Slow { calls: 0.into(), open: lines_open });
+            let file = Journal::create(&scratch(name), 1 << 20, false);
+            Self { js: JournalStorage::new(file, Box::new(inner), sink, "i", 3), saved, db, lines }
+        }
+
+        fn saved(&self) -> Vec<String> {
+            self.saved.lock().unwrap().iter().map(|(n, _)| n.clone()).collect()
+        }
+    }
+
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+    const SHORT: std::time::Duration = std::time::Duration::from_millis(200);
+
     fn reject(id: &str) -> Write {
         Write::Reject { client_id: id.into(), reason: "test".into(), at: testkit::t(0) }
     }
 
-    #[tokio::test]
-    async fn should_store_a_result_once_its_own_line_is_stored_while_a_later_line_waits() {
-        let (opener, open) = watch::channel(false);
-        let saved = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::new(Slow { calls: 0.into(), open });
-        let file = Journal::create(&scratch("own-line"), 1 << 20, false);
-        let mut js = JournalStorage::new(file, Box::new(Mem(Arc::clone(&saved))), sink, "i", 3);
-        let patience = std::time::Duration::from_secs(5);
-        let short = std::time::Duration::from_millis(200);
+    fn event(kind: &str) -> Write {
+        Write::Event { at: testkit::t(0), kind: kind.into(), detail: serde_json::Value::Null }
+    }
 
-        js.write_ahead(&[order("a")], testkit::t(1)).await.unwrap();
-        tokio::time::timeout(patience, js.save(&reject("a"), false)).await.expect("line 1 is stored at once").unwrap();
-        // Line 2 hangs in the database; a result of line 1 must not wait for it.
-        js.write_ahead(&[order("b")], testkit::t(2)).await.unwrap();
-        tokio::time::timeout(short, js.save(&reject("a"), false)).await.expect("waits only for its own line").unwrap();
-        // A result of line 2 still waits for its row (G3).
-        assert!(tokio::time::timeout(short, js.save(&reject("b"), false)).await.is_err(), "a result never goes before its row");
-        opener.send_replace(true);
-        tokio::time::timeout(patience, js.save(&reject("b"), false)).await.expect("stored once its line is").unwrap();
-        assert_eq!(*saved.lock().unwrap(), ["a", "a", "b"]);
+    #[tokio::test]
+    async fn should_take_results_at_once_while_a_result_commit_is_slow() {
+        let mut rig = Rig::new("slow-result", false, 0);
+        rig.js.write_ahead(&[order("a")], testkit::t(1)).await.unwrap();
+        // The runner hands its results over and goes on; none waits for the database.
+        for _ in 0..50 {
+            tokio::time::timeout(SHORT, rig.js.save(&reject("a"), false)).await.expect("save waits for the database").unwrap();
+        }
+        tokio::time::timeout(SHORT, rig.js.write_ahead(&[order("b")], testkit::t(2))).await.unwrap().unwrap();
+        assert!(tokio::time::timeout(SHORT, rig.js.settle()).await.is_err(), "nothing is stored yet");
+        assert!(rig.saved().is_empty());
+        rig.db.send_replace(true);
+        tokio::time::timeout(PATIENCE, rig.js.settle()).await.expect("stored once the database answers").unwrap();
+        assert_eq!(rig.saved().len(), 50);
+    }
+
+    #[tokio::test]
+    async fn should_store_results_in_order_and_never_before_the_row_of_their_order() {
+        let mut rig = Rig::new("order", true, 0);
+        rig.js.write_ahead(&[order("a")], testkit::t(1)).await.unwrap();
+        rig.js.save(&reject("a"), false).await.unwrap();
+        // Line 2 hangs in the database.
+        rig.js.write_ahead(&[order("b")], testkit::t(2)).await.unwrap();
+        rig.js.save(&reject("a"), false).await.unwrap();
+        rig.js.save(&event("x"), false).await.unwrap();
+        rig.js.save(&reject("b"), false).await.unwrap();
+        rig.js.save(&event("y"), false).await.unwrap();
+        tokio::time::sleep(SHORT).await;
+        // A result of line 1 does not wait for line 2 (LAT-09c); one of line 2
+        // waits for its row (G3), and everything after it waits too: no result
+        // overtakes another.
+        assert_eq!(rig.saved(), ["a", "a", "x"]);
+        assert!(tokio::time::timeout(SHORT, rig.js.settle()).await.is_err());
+        rig.lines.send_replace(true);
+        tokio::time::timeout(PATIENCE, rig.js.settle()).await.expect("stored once its line is").unwrap();
+        assert_eq!(rig.saved(), ["a", "a", "x", "b", "y"]);
+    }
+
+    #[tokio::test]
+    async fn should_refuse_new_orders_while_results_fail_and_store_them_once_the_database_is_back() {
+        let mut rig = Rig::new("outage", true, 1);
+        rig.lines.send_replace(true);
+        rig.js.write_ahead(&[order("a")], testkit::t(1)).await.unwrap();
+        rig.js.save(&reject("a"), false).await.unwrap();
+        let until = std::time::Instant::now() + PATIENCE;
+        while rig.js.outage().is_none() {
+            assert!(std::time::Instant::now() < until, "the failure is never seen");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // As without the journal: no new order while results are not stored.
+        let e = rig.js.write_ahead(&[order("b")], testkit::t(2)).await.unwrap_err();
+        assert!(matches!(&e, IntentError::Journal(why) if why.contains("results not stored")), "{e}");
+        assert!(rig.js.save(&event("x"), false).await.unwrap_err().contains("results not stored"));
+        tokio::time::timeout(PATIENCE, rig.js.settle()).await.expect("tried again").unwrap();
+        assert_eq!(*rig.saved.lock().unwrap(), [("a".to_owned(), true)], "stored once, as a retry");
+        assert!(rig.js.outage().is_none());
+        rig.js.write_ahead(&[order("c")], testkit::t(3)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn should_refuse_results_over_the_limit_of_what_waits() {
+        let mut rig = Rig::new("cap", false, 0);
+        for _ in 0..MAX_PENDING {
+            rig.js.save(&event("x"), false).await.unwrap();
+        }
+        let e = rig.js.save(&event("x"), false).await.unwrap_err();
+        assert!(e.contains("results not stored yet"), "{e}");
+        rig.db.send_replace(true);
+        tokio::time::timeout(PATIENCE, rig.js.settle()).await.unwrap().unwrap();
+        rig.js.save(&event("x"), false).await.unwrap();
     }
 }

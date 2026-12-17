@@ -218,6 +218,9 @@ impl Storage for Dying {
     async fn save(&mut self, write: &Write, retry: bool) -> Result<(), String> {
         self.inner.save(write, retry).await
     }
+    async fn settle(&mut self) -> Result<(), String> {
+        self.inner.settle().await
+    }
 }
 
 // ---------------------------------------------------------------- one run
