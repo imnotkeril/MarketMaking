@@ -71,6 +71,8 @@ const DB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const RETRY_EVERY_MS: i64 = 1_000;
 /// How long a stopping instance waits for its cancels to land.
 const STOP_WAIT_MS: i64 = 3_000;
+/// Longest wait at the stop for results a background writer holds.
+const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const PUBLISH_EVERY_MS: i64 = 1_000;
 /// State for a restart; also stored after every execution and at the end.
 const SNAPSHOT_EVERY_MS: i64 = 10_000;
@@ -563,6 +565,15 @@ pub trait Storage: Send {
     /// Stores one result. With `retry`, an earlier attempt failed but may have
     /// been committed all the same: it must not be stored twice.
     async fn save(&mut self, write: &Write, retry: bool) -> Result<(), String>;
+
+    /// Waits until every result `save` took is in the database. A storage that
+    /// stores in `save` itself has nothing to wait for.
+    ///
+    /// # Errors
+    /// How many results are not stored and why.
+    async fn settle(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// [`Storage`] in `tm_*` (account `st:<instance>`) and `st_events`.
@@ -1445,6 +1456,11 @@ impl Runner {
         let detail = json!({ "digest": self.core.digest(), "open_orders": self.open_orders() });
         self.queue(Write::Event { at: self.core.now(), kind: "stop".into(), detail });
         self.flush(true).await;
+        // Results a background writer still holds (LAT-09d).
+        let settled = tokio::time::timeout(SETTLE_WAIT, self.storage.settle()).await;
+        if let Err(e) = settled.unwrap_or_else(|_| Err("timeout".into())) {
+            error!(instance = %self.cfg.id, error = %e, "results lost: the database did not take them before the stop");
+        }
         if !self.backlog.is_empty() {
             error!(instance = %self.cfg.id, lost = self.backlog.len(), "results lost: the database did not take them before the stop");
         }
