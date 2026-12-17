@@ -24,7 +24,6 @@ MIN_RISK = 10e-4
 MAX_RISK = 100e-4
 MIN_RR = 3.0
 TIME_EXIT_S = 14_400.0
-ACTION_ROOM_MS = 1_000  # the action print must fall inside the segment of the signal
 
 
 class H04(P.PerpHypothesis):
@@ -67,10 +66,10 @@ class H04(P.PerpHypothesis):
                     break
                 # a recording hole is not known to a live trader (R-06): the trade keeps its full time exit and the engine
                 # closes it at the first print after the hole; only a signal with no room for its action print is dropped
-                if seg_end - t >= ACTION_ROOM_MS:
+                if seg_end - t >= P.ACTION_ROOM_MS:
                     out.append(Signal(t=pd.Timestamp(t, unit="ms", tz="UTC"), clock="ts", side=fb.side, entry="market",
                                       stop_px=sig[0], target_px=sig[1], time_exit_s=TIME_EXIT_S, qty=sig[2],
-                                      hole_exit_ms=_next_start(data.segments, seg_end),
+                                      hole_exit_ms=P.next_segment_start(data.segments, seg_end),
                                       tag=f"lvl={fb.level:.8g}|touches={fb.touches}|stab={fb.stab_bps:.1f}"))
                 break  # one plan per bar
         return out
@@ -93,12 +92,6 @@ def _plan(fb, bar, tl, kl_close, params, symbol):
     else:
         target = ref * (1 + MIN_RR * risk) if long else ref * (1 - MIN_RR * risk)
     return stop, target, P.size_usd(symbol, risk) / ref
-
-
-def _next_start(segments, seg_end):
-    """Start (ms) of the first segment after the one ending at `seg_end`, or None."""
-    nxt = [a for a, _ in segments if a > seg_end]
-    return int(min(nxt)) if nxt else None
 
 
 def _exchange_prints(md):

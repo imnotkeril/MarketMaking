@@ -56,6 +56,10 @@ class Signal:
     order_life_s: float | None = None  # unfilled limit is cancelled after this (from the action time)
     qty: float | None = None  # default: notional_usd / reference price
     tag: str = ""
+    # no-impulse rule: when the best print within `impulse_s` of the fill is less than `impulse_min` (price units) in the
+    # trade's favour from the first print at the fill, the trade is closed taker at the next print (`no_impulse`)
+    impulse_s: float | None = None
+    impulse_min: float = 0.0
     hole_exit_ms: int | None = None  # the recorded feed is down after the trade's segment until this time (ms): a trade
     # still open then is closed taker at the first print at or after it (`hole`), as a live position would have to sit it out
     clock: str | None = None  # clock of `t`: None = Config.clock, "ts" = exchange time (non-decreasing in recorded order)
@@ -352,6 +356,7 @@ def _one(tp, cfg, sig, ia, lat, cnt, arrive):
     touch_extra = False
     reason, trig_t = None, None
     j = i_fill
+    imp_ref, imp_best, imp_open = float(tp.px[i_fill]), float(tp.px[i_fill]), sig.impulse_s is not None
     while j < tp.n:
         tj, p, q = tp.t[j], tp.px[j], tp.qty[j]
         if entry_open and j > i_fill:
@@ -372,6 +377,14 @@ def _one(tp, cfg, sig, ia, lat, cnt, arrive):
         if sig.time_exit_s is not None and tj >= first_t + int(sig.time_exit_s * NS):
             reason, trig_t = "time", tj
             break
+        if imp_open:
+            if tj <= first_t + int(sig.impulse_s * NS):
+                imp_best = max(imp_best, float(p)) if side > 0 else min(imp_best, float(p))
+            else:
+                imp_open = False
+                if (imp_best - imp_ref) * side < sig.impulse_min:
+                    reason, trig_t = "no_impulse", tj
+                    break
         if sig.hole_exit_ms is not None and tj >= int(sig.hole_exit_ms) * 1_000_000 and tj > first_t:
             reason, trig_t = "hole", tj
             break
@@ -387,7 +400,7 @@ def _one(tp, cfg, sig, ia, lat, cnt, arrive):
                     break
         j += 1
     held = pos - sum(e[1] for e in exits)
-    if reason in ("stop", "time", "hole") and held > 1e-12:
+    if reason in ("stop", "time", "hole", "no_impulse") and held > 1e-12:
         ix = tp.first_at(trig_t + lat)
         if ix < tp.n:
             px, tx, f = _taker(tp, cfg, -side, held, trig_t + lat)

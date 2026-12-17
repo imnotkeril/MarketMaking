@@ -392,3 +392,16 @@ def test_r06_trade_open_across_a_recording_hole_is_closed_at_the_first_print_aft
     # without the hole info the trade just rides on (no stop / target / time exit here) until the data ends
     tr, _ = simulate(md, [Signal(t=at(0.5), side=1, entry="market", qty=1.0)], cfg())
     assert tr.iloc[0]["exit_reason"] == "end"
+
+
+def test_r12_no_impulse_rule_is_resolved_by_the_engine():
+    md = gap_data()  # long arrives at 1.05, first print at the fill is 100.2 (reference); nothing above it within 5 s
+    weak = Signal(t=at(0.5), side=1, entry="market", qty=1.0, impulse_s=5.0, impulse_min=0.1)
+    tr, _ = simulate(md, [weak], cfg())
+    assert tr.iloc[0]["exit_reason"] == "no_impulse" and tr.iloc[0]["exit_t"] == at(10.05)  # first print past fill + 5 s
+    ok = Signal(t=at(0.5), side=1, entry="market", qty=1.0, impulse_s=5.0, impulse_min=0.0)  # a zero move is enough
+    tr, _ = simulate(md, [ok], cfg())
+    assert tr.iloc[0]["exit_reason"] == "end"
+    short = Signal(t=at(0.5), side=-1, entry="market", qty=1.0, impulse_s=5.0, impulse_min=0.2)  # 100.2 -> 99.9 = 0.3 down
+    tr, _ = simulate(md, [short], cfg())
+    assert tr.iloc[0]["exit_reason"] == "end"
