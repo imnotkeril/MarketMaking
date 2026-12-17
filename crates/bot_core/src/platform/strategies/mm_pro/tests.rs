@@ -4,11 +4,11 @@
 use std::collections::BTreeSet;
 
 use rust_decimal_macros::dec;
-use shared_core::market::{Execution, Instrument, OrderRequest, TradePrint};
+use shared_core::market::{Bbo, Execution, Instrument, OrderRequest, TradePrint};
 use shared_core::types::Level;
 
 use super::*;
-use crate::platform::runtime::core::{build_account, Input, InputKind, InstanceCore, StepOut};
+use crate::platform::runtime::core::{build_account, Input, InputKind, InstanceCore, RecordKind, StepOut};
 use crate::platform::runtime::testkit::{self, drive, input, schedules, t};
 use crate::platform::strategies::registry;
 
@@ -267,3 +267,149 @@ fn should_list_the_parameters_of_mm_and_of_the_parts() {
     assert!(names.is_superset(&mm));
     assert_eq!(names.len(), mm.len() + pro::specs().len(), "no name used twice");
 }
+
+// Fast path (BIG-04b): `touch`, `cancel_replace` and `pace_from_budget` act as in `mm`.
+
+const FAST: &str = "event_driven: true, touch: true";
+const REPLACE: &str = "event_driven: true, touch: true, cancel_replace: true";
+
+/// A touch around `mid`, 0.02 wide.
+fn touch(ms: i64, on: &str, mid: Decimal) -> Input {
+    event(ms, on, MdPayload::Bbo(Bbo { bid: mid - dec!(0.01), bid_size: dec!(2), ask: mid + dec!(0.01), ask_size: dec!(2) }))
+}
+
+fn lines(out: &StepOut, text: &str) -> usize {
+    out.log.iter().filter(|r| r.kind == RecordKind::Action && r.line.contains(text)).count()
+}
+
+fn replaces(out: &StepOut) -> usize {
+    lines(out, "\"cancel_replace\"")
+}
+
+/// Cancels of a venue or of one order, not the cancel half of a cancel-replace.
+fn cancels(out: &StepOut) -> usize {
+    out.log.iter().filter(|r| r.kind == RecordKind::Action && r.line.contains("\"cancel") && !r.line.contains("\"cancel_replace\"")).count()
+}
+
+fn open(core: &InstanceCore) -> usize {
+    core.account().exec().open_orders().len()
+}
+
+#[test]
+fn should_subscribe_the_touch_only_when_asked() {
+    let streams = |params: &str| registry::build(&cfg("mm_pro", &[BINANCE], params)).unwrap().subscriptions()[0].streams.clone();
+    assert_eq!(streams(""), [Stream::Book, Stream::Trades]);
+    assert_eq!(streams(FAST), [Stream::Book, Stream::Bbo, Stream::Trades]);
+    let hedged = registry::build(&cfg("mm_pro", &[BINANCE, PERP], "event_driven: true, touch: true, hedge_enabled: true")).unwrap().subscriptions();
+    assert_eq!(hedged[1].streams, [Stream::Book], "the hedge perp keeps to its depth");
+}
+
+#[test]
+fn should_requote_on_the_touch_only_when_asked() {
+    let moved = |params: &str| {
+        let mut c = start(&cfg("mm_pro", &[BINANCE], params));
+        cycle(&mut c, 500, &[BINANCE], dec!(2000.05));
+        drive(&mut c, touch(700, BINANCE, dec!(2002.05))).intents.len()
+    };
+    assert_eq!(moved(FAST), 2, "the touch moved 10 bps: a requote of both sides");
+    assert_eq!(moved("event_driven: true"), 0, "without touch the BBO is not seen");
+}
+
+#[test]
+fn should_replace_resting_quotes_with_one_request_per_side() {
+    let mut c = start(&cfg("mm_pro", &[BINANCE], REPLACE));
+    let first = cycle(&mut c, 500, &[BINANCE], dec!(2000.05));
+    assert_eq!((replaces(&first), first.intents.len()), (0, 2), "nothing rests yet: plain orders");
+    let out = drive(&mut c, touch(700, BINANCE, dec!(2002.05)));
+    assert_eq!((replaces(&out), cancels(&out), out.intents.len()), (2, 0, 2), "one request per side, no cancel");
+    assert_eq!(open(&c), 2, "the old pair is gone, the new one rests");
+    // Off: a cancel of the venue and two new orders, as before.
+    let mut slow = start(&cfg("mm_pro", &[BINANCE], FAST));
+    cycle(&mut slow, 500, &[BINANCE], dec!(2000.05));
+    let out = drive(&mut slow, touch(700, BINANCE, dec!(2002.05)));
+    assert_eq!((replaces(&out), cancels(&out), out.intents.len()), (0, 1, 2));
+}
+
+#[test]
+fn should_replace_the_ladder_levels_too() {
+    let mut cfg = cfg("mm_pro", &[BINANCE], "event_driven: true, touch: true, cancel_replace: true, ladder_levels: 3, ladder_step_bps: \"10\"");
+    cfg.limits.max_orders_per_sec = 100; // room for the ladder in the same second
+    let mut c = start(&cfg);
+    cycle(&mut c, 500, &[BINANCE], dec!(2000.05));
+    assert_eq!(open(&c), 6);
+    let out = drive(&mut c, touch(700, BINANCE, dec!(2002.05)));
+    assert_eq!((replaces(&out), cancels(&out), out.intents.len()), (6, 0, 6), "{out:?}");
+    assert_eq!(open(&c), 6);
+}
+
+#[test]
+fn should_replace_only_what_the_keep_part_lets_go() {
+    // A 1 bps band: a 10 bps move lets both quotes go, the same prices keep them.
+    let params = "event_driven: true, touch: true, cancel_replace: true, keep_queue: true, keep_band_bps: \"1\"";
+    let mut c = start(&cfg("mm_pro", &[BINANCE], params));
+    cycle(&mut c, 500, &[BINANCE], dec!(2000.05));
+    let first = ids_of(&c);
+    let out = drive(&mut c, touch(700, BINANCE, dec!(2002.05)));
+    assert_eq!((replaces(&out), cancels(&out)), (2, 0));
+    assert!(first.is_disjoint(&ids_of(&c)));
+    assert_eq!(open(&c), 2);
+}
+
+#[test]
+fn should_replace_only_the_side_that_is_not_pulled() {
+    let params = "event_driven: true, touch: true, cancel_replace: true, tox_pull: true, tox_flow_usd: \"100000\", tox_hold_ms: 60000";
+    let mut c = start(&cfg("mm_pro", &[BINANCE], params));
+    cycle(&mut c, 500, &[BINANCE], dec!(2000.05));
+    drive(&mut c, print(600, BINANCE, dec!(2000.05), Side::Buy)); // the ask is pulled
+    let out = drive(&mut c, touch(700, BINANCE, dec!(2002.05)));
+    assert_eq!((replaces(&out), out.intents.len()), (1, 1), "{out:?}");
+    assert!(out.intents.iter().all(|o| o.side == Side::Buy), "{out:?}");
+    let sides: Vec<Side> = book_of(&c).iter().map(|o| o.1).collect();
+    assert_eq!(sides, [Side::Buy]);
+}
+
+#[test]
+fn should_replace_with_latency_and_still_end_with_one_pair() {
+    let mut cfg = cfg("mm_pro", &[BINANCE], REPLACE);
+    cfg.latency.values_mut().for_each(|l| (l.order_ms, l.cancel_ms) = (80, 80));
+    let mut c = start(&cfg);
+    cycle(&mut c, 500, &[BINANCE], dec!(2000.05));
+    drive(&mut c, input(600, InputKind::Tick));
+    assert_eq!(open(&c), 2);
+    let out = drive(&mut c, touch(700, BINANCE, dec!(2002.05)));
+    assert_eq!(replaces(&out), 2);
+    assert_eq!(open(&c), 4, "both pairs count until the request arrives");
+    for ms in (710..=900).step_by(10) {
+        drive(&mut c, touch(ms, BINANCE, dec!(2002.05)));
+    }
+    assert_eq!(open(&c), 2, "one pair after arrival");
+}
+
+/// With every part off `mm_pro` on the fast path sends what `mm` sends.
+#[test]
+fn should_send_what_mm_sends_on_the_fast_path() {
+    let params = "event_driven: true, touch: true, cancel_replace: true, pace_from_budget: true";
+    let run = |strategy: &str| {
+        let mut cfg = cfg(strategy, &[BINANCE, KRAKEN], params);
+        cfg.limits.order_window = Some(crate::platform::account::risk::OrderWindow { max_orders: 46, secs: 10 });
+        let mut c = start(&cfg);
+        let mut seen = Vec::new();
+        for ms in (1..=6_000).step_by(5) {
+            let mid = if (ms / 5) % 2 == 0 { dec!(2000.05) } else { dec!(2002.05) };
+            let mut out = drive(&mut c, touch(ms, BINANCE, mid));
+            if ms % 100 == 1 {
+                out = drive(&mut c, book_sized(ms, BINANCE, mid, dec!(5.1234), dec!(5.1234)));
+                drive(&mut c, book_sized(ms, KRAKEN, dec!(2000.05), dec!(5.1234), dec!(5.1234)));
+            }
+            if ms % 500 == 0 {
+                out = drive(&mut c, input(ms, InputKind::Tick));
+            }
+            seen.push((ms, replaces(&out), out.intents.len(), book_of(&c)));
+        }
+        seen
+    };
+    let (pro, mm) = (run("mm_pro"), run("mm"));
+    assert!(mm.iter().map(|s| s.1).sum::<usize>() > 0, "mm replaces");
+    assert_eq!(pro, mm);
+}
+
