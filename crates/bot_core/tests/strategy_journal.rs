@@ -13,7 +13,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -223,6 +223,27 @@ impl Storage for Dying {
     }
 }
 
+/// The database of the results; every `Exec` commit takes `slow_ms` (LAT-09d).
+struct Sluggish {
+    pg: PgStorage,
+    slow_ms: Arc<AtomicU64>,
+}
+
+#[async_trait]
+impl Storage for Sluggish {
+    async fn write_ahead(&mut self, orders: &[OrderRequest], now: DateTime<Utc>) -> Result<(), IntentError> {
+        self.pg.write_ahead(orders, now).await
+    }
+
+    async fn save(&mut self, write: &Write, retry: bool) -> Result<(), String> {
+        let slow = self.slow_ms.load(Ordering::SeqCst);
+        if slow > 0 && matches!(write, Write::Exec { .. }) {
+            tokio::time::sleep(Duration::from_millis(slow)).await;
+        }
+        self.pg.save(write, retry).await
+    }
+}
+
 // ---------------------------------------------------------------- one run
 
 struct Run {
@@ -235,6 +256,7 @@ struct Run {
     after_append: Arc<AtomicBool>,
     reached: Arc<Notify>,
     hold: Arc<AtomicBool>,
+    slow_ms: Arc<AtomicU64>,
     generation: u64,
 }
 
@@ -349,7 +371,8 @@ impl Lab {
         let clock = HostClock::new(wall);
         let (after_append, reached, hold) = (Arc::<AtomicBool>::default(), Arc::<Notify>::default(), Arc::<AtomicBool>::default());
         let gate = Gate { pg: PgSink::new(self.pool.clone(), &self.cfg.id), hold: Arc::clone(&hold) };
-        let pg = PgStorage::new(self.pool.clone(), &self.cfg.id, generation);
+        let slow_ms = Arc::<AtomicU64>::default();
+        let pg = Sluggish { pg: PgStorage::new(self.pool.clone(), &self.cfg.id, generation), slow_ms: Arc::clone(&slow_ms) };
         let file = Journal::create(file.unwrap_or(&path), 1 << 20, false);
         let inner = JournalStorage::new(file, Box::new(pg), Arc::new(gate), &self.cfg.id, generation);
         let storage = Dying { inner, after_append: Arc::clone(&after_append), reached: Arc::clone(&reached) };
@@ -370,7 +393,7 @@ impl Lab {
         });
         let id = self.instrument.id.clone();
         let task = tokio::spawn(runner.run());
-        Ok(Run { id, handle, task, clock, hub, filled, after_append, reached, hold, generation })
+        Ok(Run { id, handle, task, clock, hub, filled, after_append, reached, hold, slow_ms, generation })
     }
 
     async fn boot(&self) -> Run {
@@ -401,6 +424,19 @@ impl Lab {
 
     async fn statuses(&self) -> Vec<String> {
         self.orders().await.into_iter().map(|(_, s, _)| s).collect()
+    }
+
+    /// Waits until the statuses are `want`: results are stored in the background.
+    async fn statuses_become(&self, want: &[&str]) {
+        let until = Instant::now() + PATIENCE;
+        loop {
+            let now = self.statuses().await;
+            if now == want {
+                return;
+            }
+            assert!(Instant::now() < until, "statuses {now:?}, not {want:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     async fn fills(&self) -> usize {
@@ -558,12 +594,63 @@ async fn should_store_in_the_background_what_it_executed_at_once() {
         run.act(Do::Submit(lab.market(Side::Buy, dec!(1))), MID).await;
     }
     run.act(Do::Submit(lab.limit(Side::Buy, dec!(1), dec!(99.9))), MID).await;
-    assert_eq!(lab.statuses().await, ["filled", "filled", "filled", "filled", "filled", "open"]);
-    // Only what the database may lack stays in the file.
+    lab.statuses_become(&["filled", "filled", "filled", "filled", "filled", "open"]).await;
+    // Only what the database may lack stays in the file: it starts over at the
+    // first append after the database caught up (LAT-09d: the runner no longer
+    // waits for that between two steps).
+    run.act(Do::Submit(lab.limit(Side::Buy, dec!(1), dec!(99.8))), MID).await;
     assert!(lab.journaled().len() <= 1, "{:?}", lab.journaled());
+    lab.statuses_become(&["filled", "filled", "filled", "filled", "filled", "open", "open"]).await;
     run.stop().await;
     assert_eq!((lab.qty().await, lab.fills().await), (dec!(5), 5));
     lab.audit().await;
+}
+
+// ---------------------------------------------------------------- results off the loop (LAT-09d)
+
+#[tokio::test]
+#[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+async fn should_keep_taking_events_while_a_result_commit_is_slow() {
+    let lab = Lab::new("slowres").await;
+    let run = lab.boot().await;
+    // Each commit of a result takes 0.5 s; under the 2 s that would refuse
+    // orders, and 5 of them drain within the 5 s a stop waits.
+    run.slow_ms.store(500, Ordering::SeqCst);
+    let started = Instant::now();
+    for _ in 0..5 {
+        run.act(Do::Submit(lab.market(Side::Buy, dec!(1))), MID).await;
+    }
+    let took = started.elapsed();
+    assert_eq!(hub(&run.hub).fills, 5, "every order executed: {:?}", hub(&run.hub).refused);
+    assert!(took < Duration::from_millis(500), "the runner waited for a result commit: {took:?}");
+    assert!(lab.fills().await < 5, "the results are still being stored");
+    // Stored in order once the writer catches up, all before the stop ends.
+    run.stop().await;
+    assert_eq!(lab.statuses().await, ["filled"; 5]);
+    assert_eq!((lab.qty().await, lab.fills().await), (dec!(5), 5));
+    lab.audit().await;
+}
+
+#[tokio::test]
+#[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+async fn should_start_from_a_consistent_database_after_a_crash_with_results_not_stored() {
+    let lab = Lab::new("lostres").await;
+    let run = lab.boot().await;
+    run.slow_ms.store(1_500, Ordering::SeqCst);
+    run.act(Do::Submit(lab.limit(Side::Buy, dec!(1), dec!(99.9))), MID).await;
+    run.act(Do::Submit(lab.market(Side::Buy, dec!(2))), MID).await;
+    assert_eq!(hub(&run.hub).fills, 1);
+    // Both rows are there (journal lines), neither result is.
+    lab.rows(2).await;
+    run.crash().await;
+    assert_eq!(lab.statuses().await, ["pending", "pending"]);
+    assert_eq!(lab.fills().await, 0, "the fill died with the paper venue before its commit");
+    lab.audit().await;
+
+    // The next start closes both, as orders never acknowledged, and goes on.
+    lab.go_on(&["rejected", "rejected"]).await;
+    let orders = lab.orders().await;
+    assert!(orders[..2].iter().all(|o| o.2.contains("never acknowledged")), "{orders:?}");
 }
 
 // ---------------------------------------------------------------- a journal that cannot take more
@@ -575,7 +662,7 @@ async fn should_refuse_new_orders_and_still_cancel_when_the_journal_is_full() {
     let lab = Lab::new("full").await;
     let run = lab.boot().await;
     run.act(Do::Submit(lab.limit(Side::Buy, dec!(1), dec!(99.9))), MID).await;
-    assert_eq!(lab.statuses().await, ["open"]);
+    lab.statuses_become(&["open"]).await;
     run.crash().await;
 
     // Every write to `/dev/full` fails as on a full disk.
@@ -589,7 +676,8 @@ async fn should_refuse_new_orders_and_still_cancel_when_the_journal_is_full() {
     assert!(refused[0].1.contains("journal: not written"), "{refused:?}");
     run.act(Do::CancelAll, MID).await;
     run.quote(MID).await;
-    assert_eq!(lab.statuses().await, ["cancelled"], "the cancel landed, the refused order has no row");
+    // The cancel landed, the refused order has no row.
+    lab.statuses_become(&["cancelled"]).await;
     run.stop().await;
     lab.audit().await;
 }
@@ -602,6 +690,7 @@ async fn should_refuse_to_start_when_journal_and_database_disagree() {
     let lab = Lab::new("disagree").await;
     let run = lab.boot().await;
     run.act(Do::Submit(lab.limit(Side::Buy, dec!(1), dec!(99.9))), MID).await;
+    lab.statuses_become(&["open"]).await;
     run.crash().await;
     let mut contents = journal::read(&lab.journal()).unwrap();
     assert_eq!(contents.entries.len(), 1);
