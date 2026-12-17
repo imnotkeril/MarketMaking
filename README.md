@@ -97,7 +97,7 @@ python -m lab run ...   # replay it over recorded data
 python -m pytest lab/tests
 ```
 
-The lab reads the recorder's TimescaleDB read-only (connection from `LAB_DATA_DSN` or the `POSTGRES_*` variables of `.env`); the data comes from the recorder's TimescaleDB, see [`research/lab/DATA.md`](research/lab/DATA.md) for what it holds and how long. Seven hypotheses (H01-H07) are registered and none has been evaluated yet. The dashboard shows the board at `/lab` and a hypothesis at `/lab/<id>`; the read API is `GET /api/lab/*`.
+The lab reads the recorder's TimescaleDB read-only (connection from `LAB_DATA_DSN` or the `POSTGRES_*` variables of `.env`); the data comes from the recorder's TimescaleDB, see [`research/lab/DATA.md`](research/lab/DATA.md) for what it holds and how long. Seven hypotheses (H01-H07) are registered and evaluated; the first board has no `evidence` verdict (H03 and H06 negative, the rest no evidence). The dashboard shows the board at `/lab` and a hypothesis at `/lab/<id>`; the read API is `GET /api/lab/*`.
 
 ![Lab: seven registered hypotheses, none evaluated yet, with the three steps of new, run and eval.](docs/img/lab.png)
 

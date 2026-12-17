@@ -238,6 +238,13 @@ phase F2.
 - Leaderboard: per strategy/hypothesis, OOS stats from forward windows only, retail-tier and chosen-tier PnL, DSR,
   PBO, trials, capacity note.
 
+**Addendum (F4-17, as built, 2026-12-17).** Registry and evaluation live in `research/lab` (`lab new / run / eval / board`),
+not in a Rust engine: the event engine is Python (`lab.engine.event`, 16000 USD deposit basis for hourly bps), the quote/queue
+engine is the Rust `replay` binary driven through `lab.run` for plugin hypotheses (taker fills repriced at eval). One fold = one
+UTC day, forward only. Verdict rule is fixed in `eval.py` (retail CI, DSR >= 0.95, PBO <= 0.2, q <= 0.10, >= 30 OOS trades,
+parity for event kind). Runs against a scratch `LAB_DSN` are aux (trials, not data). First board (H01-H07): no `evidence`
+verdict; H03 and H06 negative, the rest no evidence. Rules in `knowledge/validation.md`.
+
 ### ADR-P9: process and deployment model
 
 **Decision.** One new binary `platform` (StrategyHost + connectors + recorder + catalog + API on :8080) grows phase by
