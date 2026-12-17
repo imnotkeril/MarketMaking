@@ -41,13 +41,16 @@ def main() -> None:
                   f"| {f(x['mo5']['mean'])} (sd {x['mo5']['sd']:.2f}) | {f(x['edge']['mean'])} (sd {x['edge']['sd']:.2f}) |")
     if "touch" in next(iter(P.values()))["levels"]["250"]:
         print("\n### At the touch and USD (mean over blocks; sd over blocks)\n")
-        print("| pair | latency ms | notional / block USD | share of fill notional quoted at the touch | net USD / block |")
-        print("|---|---:|---:|---:|---:|")
+        cr = "cr" in next(iter(P.values()))["levels"]["250"]
+        print("| pair | latency ms | notional / block USD | share of fill notional quoted at the touch |"
+              + (" share via cancel-replace | net bps / fill |" if cr else "") + " net USD / block |")
+        print("|---|---:|---:|---:|" + ("---:|---:|" if cr else "") + "---:|")
         for p, v in P.items():
             for L in LATS:
                 x = v["levels"][L]
-                print(f"| {p.upper()} | {L} | {x['notional']['mean']:,.0f} | {100 * x['touch']['mean']:.1f} % (sd {100 * x['touch']['sd']:.1f}) "
-                      f"| {x['usd']['mean']:+,.1f} (sd {x['usd']['sd']:,.1f}) |")
+                extra = f" {100 * x['cr']['mean']:.1f} % (sd {100 * x['cr']['sd']:.1f}) | {f(x['net']['mean'])} (sd {x['net']['sd']:.2f}) |" if cr else ""
+                print(f"| {p.upper()} | {L} | {x['notional']['mean']:,.0f} | {100 * x['touch']['mean']:.1f} % (sd {100 * x['touch']['sd']:.1f}) |"
+                      + extra + f" {x['usd']['mean']:+,.1f} (sd {x['usd']['sd']:,.1f}) |")
     print("\n### Gain from 250 ms, paired per block: mean (replicate sd over blocks, n blocks)\n")
     usd = "usd" in next(iter(P.values()))["deltas"]["10"]
     print("| pair | to ms | net bps / fill | 5 s markout bps | edge bps | fills / block |" + (" net USD / block |" if usd else ""))
