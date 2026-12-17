@@ -69,14 +69,19 @@ class Touch:
         return np.sqrt(np.maximum(self.csq[k] - self.csq[k0], 0.0))
 
 
-def placements(path: str) -> dict[str, tuple[int, float, float]]:
-    """client id -> (decision time us, order price, order notional) from the Intent lines of decisions.log."""
+def placements(path: str) -> tuple[dict[str, tuple[int, float, float]], set[str]]:
+    """client id -> (decision time us, order price, order notional) from the Intent lines of decisions.log,
+    and the client ids sent as the new half of a cancel-replace (LAT-05c)."""
     out: dict[str, tuple[int, float, float]] = {}
+    replaced: set[str] = set()
     if not os.path.exists(path):
-        return out
+        return out, replaced
     with gzip.open(path, "rt") as fh:
         for line in fh:
             ts, _, rest = line.partition(" ")
+            if rest.startswith('Action {"type":"cancel_replace"'):
+                replaced.add(json.loads(rest[7:])["data"]["order"]["client_id"])
+                continue
             if not rest.startswith("Intent "):
                 continue
             o = json.loads(rest[7:])
@@ -85,7 +90,7 @@ def placements(path: str) -> dict[str, tuple[int, float, float]]:
                 continue
             px = float(k["price"])
             out[o["client_id"]] = (int(pd.Timestamp(ts).value // 1000), px, px * float(o["qty"]))
-    return out
+    return out, replaced
 
 
 def run_frame(pair: str, block: str, lat: int, tag: str, touch: Touch) -> pd.DataFrame | None:
@@ -103,7 +108,7 @@ def run_frame(pair: str, block: str, lat: int, tag: str, touch: Touch) -> pd.Dat
     bid, ask, mid = touch.at(t)
     mid5 = touch.at(t + 5_000_000)[2]
     notional = px * qty
-    pl = placements(os.path.join(d, "decisions.log.gz"))
+    pl, replaced = placements(os.path.join(d, "decisions.log.gz"))
     dist = np.full(len(f), np.nan)
     size = notional.copy()
     if pl:
@@ -125,6 +130,7 @@ def run_frame(pair: str, block: str, lat: int, tag: str, touch: Touch) -> pd.Dat
             "spread": np.rint((ask - bid) / TICK[pair]),
             "dist": dist,
             "size": size,
+            "cr": f["client_id"].astype(str).isin(replaced).to_numpy(float),
         }
     )
 
@@ -148,6 +154,8 @@ def per_block(df: pd.DataFrame) -> pd.DataFrame:
                 "net": wmean(g.assign(net=g["mo5"] - g["fee"]), "net"),
                 # notional share of fills whose order was decided at the own-side touch (dist <= 0.5 tick)
                 "touch": wmean(g.assign(touch=(g["dist"] <= 0.5).astype(float)), "touch"),
+                # notional share of fills whose order was the new half of a cancel-replace (LAT-05c)
+                "cr": wmean(g, "cr"),
                 # net USD of the block's fills (5 s markout - fee), not bps
                 "usd": float(np.sum(g["notional"] * (g["mo5"] - g["fee"])) / 1e4),
             }
@@ -196,7 +204,7 @@ def main() -> None:
         for lat in LATS:
             g = pb[pb["lat"] == lat]
             out["levels"][lat] = {
-                k: {"mean": float(g[k].mean()), "sd": float(g[k].std(ddof=1))} for k in ("fills", "notional", "edge", "mo5", "net", "touch", "usd")
+                k: {"mean": float(g[k].mean()), "sd": float(g[k].std(ddof=1))} for k in ("fills", "notional", "edge", "mo5", "net", "touch", "cr", "usd")
             }
         for lat in LATS[1:]:
             out["deltas"][lat] = {k: delta_stats(pb, k, 250, lat) for k in ("net", "mo5", "edge", "fills", "usd")}
