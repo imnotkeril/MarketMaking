@@ -6,7 +6,8 @@ entry mode, stop, target and sizing are the yaml's rules.
 
 Engine interface notes: market mode plans the risk distance and the target from the bar close (known at the signal; R-12);
 the fill itself is rule 2; limit mode rests at the cell's inner edge for 10 minutes.
-The time exit is capped so the trade ends >= 30 s before the end of its usable segment (no trade held through a hole).
+A recording hole is not known to the signal (R-06): the trade keeps its time exit and the engine closes it at the first
+print after the hole (`Signal.hole_exit_ms`).
 """
 from __future__ import annotations
 
@@ -63,12 +64,11 @@ class H03(P.PerpHypothesis):
                 continue
             stop = ref * (1 - risk) if long else ref * (1 + risk)
             target = ref + (r * risk * ref if long else -r * risk * ref)
-            left_s = (seg_end - t) / 1000 - P.HOLE_MARGIN_S - (LIMIT_LIFE_S if limit else 0.0)
-            if left_s < P.MIN_LEFT_S:
+            if seg_end - t < P.ACTION_ROOM_MS:  # a recording hole is not known to the signal (R-06)
                 continue
             out.append(Signal(t=pd.Timestamp(t, unit="ms", tz="UTC"), side=1 if long else -1,
                               entry="limit" if limit else "market", limit_px=ref if limit else None, stop_px=stop,
-                              target_px=target, time_exit_s=min(TIME_EXIT_S, left_s),
+                              target_px=target, time_exit_s=TIME_EXIT_S, hole_exit_ms=P.next_segment_start(data.segments, seg_end),
                               order_life_s=LIMIT_LIFE_S if limit else None, qty=P.size_usd(data.symbol, risk) / ref,
                               tag=f"cell={cell:.8g}|imb={a.imbalance:.2f}"))
         return out

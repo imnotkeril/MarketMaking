@@ -53,3 +53,13 @@ def test_r12_h03_market_plan_is_made_from_the_bar_close(monkeypatch):
     assert sig[0].target_px == pytest.approx(100.0 * (1 + 2.0 * risk))
     other = h03.HYPOTHESIS.signals(_feat(_h03_rows(action_px=101.3)), H03_PARAMS)
     assert other == sig
+
+
+def test_r06_h03_recording_hole_is_not_known_to_the_signal(monkeypatch):
+    _fake_absorption(monkeypatch)
+    t = T0 + 49 * 5 * MIN
+    rows = _h03_rows()
+    segs = ((T0 - 3_600_000, t + 10_000), (t + 20 * MIN, rows[-1][0] + 1))
+    sig = h03.HYPOTHESIS.signals(_feat(rows, segments=segs), H03_PARAMS)
+    assert len(sig) == 1
+    assert sig[0].time_exit_s == h03.TIME_EXIT_S and sig[0].hole_exit_ms == t + 20 * MIN
