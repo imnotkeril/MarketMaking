@@ -574,6 +574,8 @@ export async function unlock(pin: string): Promise<{ ok: boolean; message?: stri
 }
 
 export function lockTrading(): void {
+  // The server revokes every trade token issued so far (S-03); a copied token stops working too.
+  void call("POST", "/api/tm/lock", {});
   try {
     window.sessionStorage.removeItem(TOKEN_KEY);
   } catch {

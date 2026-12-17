@@ -101,3 +101,11 @@ test("v1 layouts scale x2; applyGeometry clamps and keeps identity when unchange
   const t = m.widgets.find((w) => w.id === "tape");
   assert.deepEqual([t.x, t.w, t.h], [22, 2, 3]);
 });
+
+test("a linked chart symbol that is not an instrument does not move the feed (R-11)", async () => {
+  const { linkedTradingSymbol } = await import("./workspace.ts");
+  const l = retarget(defaultLayout("BTCUSDT"), "c1", "GONEUSDT").layout;
+  assert.equal(linkedTradingSymbol(l), "GONEUSDT");
+  assert.equal(linkedTradingSymbol(l, ["BTCUSDT", "ETHUSDT"]), null);
+  assert.equal(linkedTradingSymbol(l, ["GONEUSDT"]), "GONEUSDT");
+});

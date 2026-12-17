@@ -18,6 +18,7 @@
 //! - `POST /api/tm/watch {symbol, step?, density?: {mode, big, huge, ice_mult?, ice_min?}}`: stream this symbol + its deep book at `step` ticks (idle ones drop after 5 min);
 //!   429 `{ok: false, reason}` above the `watch` limits of `config/terminal.yaml` (S-04)
 //! - `POST /api/tm/unlock {pin}`
+//! - `POST /api/tm/lock`: revokes every trade token issued so far (S-03)
 //! - `POST /api/tm/order {trade_token, client_id, symbol, side, qty, kind, price?, trigger?, tif?, reduce_only?}`
 //! - `POST /api/tm/reverse {trade_token, symbol, client_id}`
 //! - `POST /api/tm/{cancel {client_id}, cancel_all {symbol?}, close {symbol, client_id}}`
@@ -30,6 +31,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -220,6 +222,8 @@ pub struct TmApiDeps {
     pub out_tx: broadcast::Sender<Arc<Vec<u8>>>,
     pub trade_token_secs: u64,
     pub pin_failures: Mutex<VecDeque<chrono::DateTime<Utc>>>,
+    /// Trade tokens issued at or before this second (unix) are revoked by a lock (S-03).
+    pub trade_floor: AtomicI64,
     /// `None`: klines endpoint answers 503.
     pub klines: Option<KlinesFn>,
     /// `None`: footprint / profile endpoints answer 503.
@@ -244,9 +248,17 @@ pub fn encode_ws(msg: &TmWsOut) -> Option<Arc<Vec<u8>>> {
 /// # Errors
 /// When JWT encoding fails.
 pub fn issue_trade_token(secret: &str, secs: u64) -> Result<TmUnlockDto, String> {
+    issue_trade_token_after(secret, secs, 0)
+}
+
+/// Issues a trade token that is newer than a lock at second `floor` (its `iat` is above it).
+///
+/// # Errors
+/// When JWT encoding fails.
+pub fn issue_trade_token_after(secret: &str, secs: u64, floor: i64) -> Result<TmUnlockDto, String> {
     let now = Utc::now();
     let exp = now + chrono::Duration::seconds(i64::try_from(secs).unwrap_or(i64::MAX / 2));
-    let claims = Claims { sub: TRADE_SUBJECT.into(), exp: exp.timestamp(), iat: now.timestamp() };
+    let claims = Claims { sub: TRADE_SUBJECT.into(), exp: exp.timestamp(), iat: now.timestamp().max(floor.saturating_add(1)) };
     let token = encode(&Header::default(), &claims, &EncodingKey::from_secret(secret.as_bytes())).map_err(|e| e.to_string())?;
     Ok(TmUnlockDto { trade_token: token, expires_at: exp.timestamp_millis() })
 }
@@ -254,8 +266,28 @@ pub fn issue_trade_token(secret: &str, secs: u64) -> Result<TmUnlockDto, String>
 /// `true` for a valid, unexpired token with the trade subject.
 #[must_use]
 pub fn valid_trade_token(token: &str, secret: &str) -> bool {
+    valid_trade_token_after(token, secret, 0)
+}
+
+/// Like [`valid_trade_token`], and issued after the lock at second `floor` (S-03).
+#[must_use]
+pub fn valid_trade_token_after(token: &str, secret: &str, floor: i64) -> bool {
     decode::<Claims>(token, &DecodingKey::from_secret(secret.as_bytes()), &Validation::default())
-        .is_ok_and(|d| d.claims.sub == TRADE_SUBJECT)
+        .is_ok_and(|d| d.claims.sub == TRADE_SUBJECT && d.claims.iat > floor)
+}
+
+fn trade_ok(deps: &TmApiDeps, token: &str) -> bool {
+    valid_trade_token_after(token, &deps.cfg.jwt_secret, deps.trade_floor.load(Ordering::Relaxed))
+}
+
+/// `POST /api/tm/lock`: every trade token issued so far stops working.
+async fn lock(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap) -> Response {
+    if let Err(s) = require_jwt(&deps, &headers) {
+        return s.into_response();
+    }
+    deps.trade_floor.fetch_max(Utc::now().timestamp(), Ordering::Relaxed);
+    info!("terminal locked: trade tokens revoked");
+    Json(serde_json::json!({ "ok": true })).into_response()
 }
 
 async fn guard(State(deps): State<Arc<TmApiDeps>>, req: Request, next: Next) -> Response {
@@ -669,7 +701,7 @@ async fn unlock(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b):
             return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "Incorrect PIN" }))).into_response();
         }
     }
-    match issue_trade_token(&deps.cfg.jwt_secret, deps.trade_token_secs) {
+    match issue_trade_token_after(&deps.cfg.jwt_secret, deps.trade_token_secs, deps.trade_floor.load(Ordering::Relaxed)) {
         Ok(t) => {
             info!("terminal unlocked for paper trading");
             Json(t).into_response()
@@ -744,7 +776,7 @@ pub fn parse_order(venue: &VenueId, b: &OrderBody) -> Result<OrderRequest, Strin
 
 async fn order(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b): Json<OrderBody>) -> Result<Json<TmOrderResultDto>, StatusCode> {
     require_jwt(&deps, &headers)?;
-    if !valid_trade_token(&b.trade_token, &deps.cfg.jwt_secret) {
+    if !trade_ok(&deps, &b.trade_token) {
         return Err(StatusCode::FORBIDDEN);
     }
     let req = match parse_order(&deps.venue, &b) {
@@ -764,7 +796,7 @@ pub struct PositionBody {
 
 async fn reverse(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b): Json<PositionBody>) -> Result<Json<TmOrderResultDto>, StatusCode> {
     require_jwt(&deps, &headers)?;
-    if !b.trade_token.as_deref().is_some_and(|t| valid_trade_token(t, &deps.cfg.jwt_secret)) {
+    if !b.trade_token.as_deref().is_some_and(|t| trade_ok(&deps, t)) {
         return Err(StatusCode::FORBIDDEN);
     }
     if !valid_client_id(&b.client_id) {
@@ -846,6 +878,7 @@ pub fn router(deps: Arc<TmApiDeps>) -> Router {
         .route("/api/tm/symbol_settings", get(symbol_settings).post(put_symbol_settings))
         .route("/api/tm/watch", post(watch_symbol))
         .route("/api/tm/unlock", post(unlock))
+        .route("/api/tm/lock", post(lock))
         .route("/api/tm/order", post(order))
         .route("/api/tm/reverse", post(reverse))
         .route("/api/tm/close", post(close))
@@ -927,6 +960,7 @@ mod tests {
             out_tx: broadcast::channel(4).0,
             trade_token_secs: 3600,
             pin_failures: Mutex::new(VecDeque::new()),
+            trade_floor: AtomicI64::new(0),
             klines: Some(Arc::new(|_, _, limit| {
                 Box::pin(async move { Ok((0..i64::from(limit)).map(|t| TmKlineDto { t, ..TmKlineDto::default() }).collect()) })
             })),
@@ -1057,6 +1091,30 @@ mod tests {
         assert_eq!(call(&d, req(Method::POST, "/api/tm/close", Some(&j), Some(pos))).await.0, StatusCode::OK);
         let (s, _) = call(&d, req(Method::POST, "/api/tm/cancel_all", Some(&j), Some(serde_json::json!({})))).await;
         assert_eq!(s, StatusCode::OK);
+    }
+
+    /// S-03: locking the screen revokes the trade tokens issued so far, on the server.
+    #[tokio::test]
+    async fn lock_revokes_the_trade_tokens_issued_before() {
+        let d = deps();
+        let j = jwt();
+        let unlock = || req(Method::POST, "/api/tm/unlock", Some(&j), Some(serde_json::json!({ "pin": PIN })));
+        let (_, v) = call(&d, unlock()).await;
+        let old = v["trade_token"].as_str().expect("token").to_string();
+        assert_eq!(call(&d, req(Method::POST, "/api/tm/order", Some(&j), Some(order_body(&old)))).await.0, StatusCode::OK);
+        // lock needs the dashboard JWT
+        assert_eq!(call(&d, req(Method::POST, "/api/tm/lock", None, Some(serde_json::json!({})))).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&d, req(Method::POST, "/api/tm/lock", Some(&j), Some(serde_json::json!({})))).await.0, StatusCode::OK);
+        assert_eq!(call(&d, req(Method::POST, "/api/tm/order", Some(&j), Some(order_body(&old)))).await.0, StatusCode::FORBIDDEN);
+        let pos = serde_json::json!({ "symbol": "BTCUSDT", "client_id": "c-2", "trade_token": old });
+        assert_eq!(call(&d, req(Method::POST, "/api/tm/reverse", Some(&j), Some(pos))).await.0, StatusCode::FORBIDDEN);
+        // unlocking again right away (same second) gives a working token
+        let (s, v) = call(&d, unlock()).await;
+        assert_eq!(s, StatusCode::OK);
+        let fresh = v["trade_token"].as_str().expect("token").to_string();
+        assert_eq!(call(&d, req(Method::POST, "/api/tm/order", Some(&j), Some(order_body(&fresh)))).await.0, StatusCode::OK);
+        // and the old one stays dead
+        assert_eq!(call(&d, req(Method::POST, "/api/tm/order", Some(&j), Some(order_body(&old)))).await.0, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

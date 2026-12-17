@@ -201,6 +201,8 @@ export function Workspace() {
   useEffect(() => setLocked(readKey(LOCK_KEY) === "1"), []);
   /** Changes to persist (false while a layout is being loaded). */
   const dirty = useRef(false);
+  /** The layout list could not be read: the shown default must not overwrite a stored layout (R-10). */
+  const unsafe = useRef(false);
   // rows: the first GRID fill the visible area (but never below MIN_ROW_PX), extra rows scroll
   const area = useRef<HTMLDivElement>(null);
   const [areaH, setAreaH] = useState(0);
@@ -241,6 +243,7 @@ export function Workspace() {
       const want = readKey(ACTIVE_KEY);
       const row = list.find((r) => r.name === want) ?? list[0];
       const l = row ? sanitize(row.body, sym) : null;
+      unsafe.current = rows === null;
       dirty.current = rows !== null && !row; // first run: store the default
       setName(row?.name ?? DEFAULT_NAME);
       setLayoutState(l ? adopt(l) : defaultLayout(sym));
@@ -253,7 +256,7 @@ export function Workspace() {
 
   // Persist the active layout (debounced).
   useEffect(() => {
-    if (!layout || !dirty.current) return;
+    if (!layout || !dirty.current || unsafe.current) return;
     const t = window.setTimeout(() => {
       dirty.current = false;
       writeKey(ACTIVE_KEY, name);
@@ -277,7 +280,7 @@ export function Workspace() {
 
   /** A loaded layout brings its trading symbol (charts linked to the ladder group). */
   const adopt = (l: Layout) => {
-    const s = linkedTradingSymbol(l);
+    const s = linkedTradingSymbol(l, useTmStore.getState().instruments.map((i) => i.symbol));
     if (s && s !== useTmStore.getState().symbol) useTmStore.getState().setSymbol(s);
     return l;
   };
@@ -286,6 +289,9 @@ export function Workspace() {
     const rows = await loadLayouts();
     const row = rows?.find((r) => r.name === n);
     if (!row) return say(`Layout "${n}" not found`, "err");
+    // an edit still waiting for its debounce goes to the old layout first (R-10)
+    if (dirty.current && layout && !unsafe.current) void saveLayout(name, layout);
+    unsafe.current = false;
     dirty.current = false;
     writeKey(ACTIVE_KEY, n);
     setName(n);

@@ -326,6 +326,7 @@ fn api_deps(
         out_tx,
         trade_token_secs: cfg.api.trade_token_hours.saturating_mul(3600),
         pin_failures: Mutex::new(VecDeque::new()),
+        trade_floor: std::sync::atomic::AtomicI64::new(0),
         klines: Some(klines::fetcher(budget)?),
         footprint: Some(footprint),
         profile: Some(profile),
