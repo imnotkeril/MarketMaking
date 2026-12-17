@@ -13,8 +13,7 @@ being all behind us. It is the neutral estimate; all-cancels-ahead is not modell
 ## Verdict
 
 - `pro_rata` is +0.03..+0.10 bps per fill better than `cancels_behind` at every latency, pair and size (paired per
-  block, sd 0.04-0.15, n 19), with 2-7 % fewer fills (an order that moves up sooner fills before the touch moves away
-  less often against it, and drops out of more adverse prints).
+  block, sd 0.04-0.15, n 19), with 2-7 % fewer fills (not analysed further).
 - 250 -> 10 ms under `pro_rata`: 1k BTC -0.047 (sd 0.188), ETH -0.039 (sd 0.090); 5k BTC +0.003 (sd 0.081), ETH -0.010
   (sd 0.072) bps per fill, n 19. Same as `cancels_behind` (-0.029 / -0.016 / -0.017 / +0.004) within sd: speed still
   pays < 0.05 bps per fill, far below the 0.3 bps mark, at every latency down to 2 ms.
