@@ -4,8 +4,8 @@ Feature (F4-10): `absorption.absorptions` over `footprint.footprint_bars` (2 bps
 average of the 12 bars before, held, no book refill: `refilled` stays None, rule 4). The signal is the close of the bar;
 entry mode, stop, target and sizing are the yaml's rules.
 
-Engine interface notes: market mode takes the price of the first print at or after close + latency as the entry reference
-for the risk distance and the target (the fill itself is rule 2); limit mode rests at the cell's inner edge for 10 minutes.
+Engine interface notes: market mode plans the risk distance and the target from the bar close (known at the signal; R-12);
+the fill itself is rule 2; limit mode rests at the cell's inner edge for 10 minutes.
 The time exit is capped so the trade ends >= 30 s before the end of its usable segment (no trade held through a hole).
 """
 from __future__ import annotations
@@ -54,7 +54,7 @@ class H03(P.PerpHypothesis):
             ia = int(np.searchsorted(p.ts, t + LAT_MS, side="left"))
             if ia >= len(p) or (not limit and ia < nh):
                 continue
-            ref = inner if limit else float(p.px[ia])
+            ref = inner if limit else float(bar.close)  # planned from the bar close (R-12), not the action print
             risk = abs(ref - stop0) / ref
             if (ref - stop0) * (1 if long else -1) <= 0:
                 risk = 0.0

@@ -1,0 +1,55 @@
+"""F4 review R-06 / R-12 for H02 and H03: a plan is made from what is known at the decision (bar close / trigger print), a
+recording hole is not known to the signal (the engine closes at the first print after it)."""
+import pandas as pd
+import pytest
+
+from lab.features.absorption import Absorption
+from lab.setups import _perp as P
+from lab.setups import h02, h03
+
+T0 = int(pd.Timestamp("2026-12-13T00:00:00Z").value // 1_000_000)
+MIN = 60_000
+
+
+@pytest.fixture(autouse=True)
+def _fresh():
+    h03._FP_CACHE.clear()
+
+
+def _feat(rows, segments=None, kl=None, start=None, end=None):
+    """rows: (ts ms, px, qty, side). Tape in recorded order."""
+    t = pd.to_datetime([r[0] for r in rows], unit="ms", utc=True)
+    tape = pd.DataFrame({"ts": t, "ts_local": t, "px": [r[1] for r in rows], "qty": [r[2] for r in rows],
+                         "side": [r[3] for r in rows]})
+    end = end or rows[-1][0] + 1
+    return P.FeatData("binance_usdm", "XYZUSDT", tape, pd.DataFrame(), hist=tape.iloc[0:0],
+                      segments=segments or ((T0 - 3_600_000, end),),
+                      kl=kl if kl is not None else pd.DataFrame(), start_ms=start or T0 + 1, end_ms=end)
+
+
+def _h03_rows(action_px=100.5, last_bar=60):
+    rows = []
+    for b in range(last_bar):
+        o = T0 + b * 5 * MIN
+        rows += [(o, 100.0, 0.5, "buy"), (o + 1000, 100.0, 0.5, "buy")]
+        if b == 49:  # the first print after the bar-48 close is the decision print; the next one is the action print
+            rows[-1] = (o + 1000, action_px, 0.5, "buy")
+    return rows
+
+
+def _fake_absorption(monkeypatch, bar=48):
+    monkeypatch.setattr(h03, "absorptions", lambda p, bars, **kw: [Absorption(bar, 1, 99.9, 1.0, 0.7, 2.0, None, 0)])
+
+
+H03_PARAMS = {"cluster_share": 0.4, "entry_mode": "market", "target_r": 2.0}
+
+
+def test_r12_h03_market_plan_is_made_from_the_bar_close(monkeypatch):
+    _fake_absorption(monkeypatch)
+    sig = h03.HYPOTHESIS.signals(_feat(_h03_rows(action_px=100.5)), H03_PARAMS)
+    assert len(sig) == 1
+    risk = max((100.0 - 99.9 * (1 - h03.STOP_BEYOND)) / 100.0, h03.MIN_RISK)  # from the bar close 100.0, not the action print
+    assert sig[0].stop_px == pytest.approx(100.0 * (1 - risk))
+    assert sig[0].target_px == pytest.approx(100.0 * (1 + 2.0 * risk))
+    other = h03.HYPOTHESIS.signals(_feat(_h03_rows(action_px=101.3)), H03_PARAMS)
+    assert other == sig
