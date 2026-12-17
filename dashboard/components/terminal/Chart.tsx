@@ -75,7 +75,6 @@ export function CandleChart(props: ChartProps = {}) {
   const lines = useRef<IPriceLine[]>([]);
   /** Last bar (live); null until history is in. */
   const last = useRef<TmKline | null>(null);
-  usePositionTool(symbol, box, candles);
 
   useEffect(() => {
     if (props.interval !== undefined) return;
@@ -135,6 +134,9 @@ export function CandleChart(props: ChartProps = {}) {
       lines.current = [];
     };
   }, []);
+
+  // After the chart-lifetime effect: its effects must see the created series (R-09).
+  usePositionTool(symbol, box, candles);
 
   // Price format follows the instrument tick.
   useEffect(() => {
