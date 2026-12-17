@@ -56,6 +56,8 @@ class Signal:
     order_life_s: float | None = None  # unfilled limit is cancelled after this (from the action time)
     qty: float | None = None  # default: notional_usd / reference price
     tag: str = ""
+    hole_exit_ms: int | None = None  # the recorded feed is down after the trade's segment until this time (ms): a trade
+    # still open then is closed taker at the first print at or after it (`hole`), as a live position would have to sit it out
     clock: str | None = None  # clock of `t`: None = Config.clock, "ts" = exchange time (non-decreasing in recorded order)
 
 
@@ -370,6 +372,9 @@ def _one(tp, cfg, sig, ia, lat, cnt, arrive):
         if sig.time_exit_s is not None and tj >= first_t + int(sig.time_exit_s * NS):
             reason, trig_t = "time", tj
             break
+        if sig.hole_exit_ms is not None and tj >= int(sig.hole_exit_ms) * 1_000_000 and tj > first_t:
+            reason, trig_t = "hole", tj
+            break
         if sig.target_px is not None and j > i_fill and tj >= first_t + lat:
             tgt = float(sig.target_px)
             if (p - tgt) * side > 0:  # strictly through, rule 1
@@ -382,7 +387,7 @@ def _one(tp, cfg, sig, ia, lat, cnt, arrive):
                     break
         j += 1
     held = pos - sum(e[1] for e in exits)
-    if reason in ("stop", "time") and held > 1e-12:
+    if reason in ("stop", "time", "hole") and held > 1e-12:
         ix = tp.first_at(trig_t + lat)
         if ix < tp.n:
             px, tx, f = _taker(tp, cfg, -side, held, trig_t + lat)

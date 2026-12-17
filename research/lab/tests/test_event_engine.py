@@ -381,3 +381,14 @@ def test_r11_hourly_returns_are_in_bps_of_a_fixed_deposit():
     assert ev.config_from_spec(spec, "binance_usdm", "BTCUSDT", {}).deposit_usd == 500.0
     h = ev.hourly(pd.DataFrame({"exit_t": [at(10)], "net_usd": [8.0]}), at(0), at(3600), notional=16_000.0)
     assert h.iloc[0] == pytest.approx(5.0)
+
+
+def test_r06_trade_open_across_a_recording_hole_is_closed_at_the_first_print_after_it():
+    md = gap_data()  # prints at 0 1 2 3 5 10 10.5 10.6 20 s; the feed is down from 5 s to 10 s
+    sig = Signal(t=at(0.5), side=1, entry="market", qty=1.0, hole_exit_ms=int(at(10).value // 1_000_000))
+    tr, _ = simulate(md, [sig], cfg())
+    t = tr.iloc[0]
+    assert t["exit_reason"] == "hole" and t["exit_t"] == at(10.05)
+    # without the hole info the trade just rides on (no stop / target / time exit here) until the data ends
+    tr, _ = simulate(md, [Signal(t=at(0.5), side=1, entry="market", qty=1.0)], cfg())
+    assert tr.iloc[0]["exit_reason"] == "end"

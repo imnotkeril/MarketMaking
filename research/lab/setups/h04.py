@@ -6,7 +6,7 @@ the bar's close; stop = the bar's extreme +/- 2 bps (risk moved out to 10 bps, >
 the far side of the 12 h range (outermost opposite confirmed swing beyond the entry) when it is >= 3 risks away, else no trade.
 Bars run on exchange time made non-decreasing in recorded order (as the Rust twin `fbo`); the signal is stated on that
 clock (`Signal.clock = "ts"`: the engine decides at the bar-closing print). Stop, target and size are planned from the
-bar close (F4-13b, as `fbo`). A level is used up when a plan is made from it (also one that could not be traded); short side first, one plan per bar. The time exit is capped so the trade ends >= 30 s before the end of its usable segment.
+bar close (F4-13b, as `fbo`). A level is used up when a plan is made from it (also one that could not be traded); short side first, one plan per bar. A recording hole is not known to the signal (R-06): the trade keeps its time exit and the engine closes it at the first print after the hole (`Signal.hole_exit_ms`).
 """
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ MIN_RISK = 10e-4
 MAX_RISK = 100e-4
 MIN_RR = 3.0
 TIME_EXIT_S = 14_400.0
+ACTION_ROOM_MS = 1_000  # the action print must fall inside the segment of the signal
 
 
 class H04(P.PerpHypothesis):
@@ -64,10 +65,12 @@ class H04(P.PerpHypothesis):
                 used.add((fb.side, round(fb.level, 10)))  # a plan uses the level up, also when it cannot be traded
                 if t <= data.start_ms:
                     break
-                left_s = (seg_end - t) / 1000 - P.HOLE_MARGIN_S
-                if left_s >= P.MIN_LEFT_S:
+                # a recording hole is not known to a live trader (R-06): the trade keeps its full time exit and the engine
+                # closes it at the first print after the hole; only a signal with no room for its action print is dropped
+                if seg_end - t >= ACTION_ROOM_MS:
                     out.append(Signal(t=pd.Timestamp(t, unit="ms", tz="UTC"), clock="ts", side=fb.side, entry="market",
-                                      stop_px=sig[0], target_px=sig[1], time_exit_s=min(TIME_EXIT_S, left_s), qty=sig[2],
+                                      stop_px=sig[0], target_px=sig[1], time_exit_s=TIME_EXIT_S, qty=sig[2],
+                                      hole_exit_ms=_next_start(data.segments, seg_end),
                                       tag=f"lvl={fb.level:.8g}|touches={fb.touches}|stab={fb.stab_bps:.1f}"))
                 break  # one plan per bar
         return out
@@ -90,6 +93,12 @@ def _plan(fb, bar, tl, kl_close, params, symbol):
     else:
         target = ref * (1 + MIN_RR * risk) if long else ref * (1 - MIN_RR * risk)
     return stop, target, P.size_usd(symbol, risk) / ref
+
+
+def _next_start(segments, seg_end):
+    """Start (ms) of the first segment after the one ending at `seg_end`, or None."""
+    nxt = [a for a, _ in segments if a > seg_end]
+    return int(min(nxt)) if nxt else None
 
 
 def _exchange_prints(md):
