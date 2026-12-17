@@ -6,7 +6,7 @@ the bar's close; stop = the bar's extreme +/- 2 bps (risk moved out to 10 bps, >
 the far side of the 12 h range (outermost opposite confirmed swing beyond the entry) when it is >= 3 risks away, else no trade.
 Bars run on exchange time made non-decreasing in recorded order (as the Rust twin `fbo`); the signal is stated on that
 clock (`Signal.clock = "ts"`: the engine decides at the bar-closing print). Stop, target and size are planned from the
-bar close (F4-13b, as `fbo`). One trade per level. The time exit is capped so the trade ends >= 30 s before the end of its usable segment.
+bar close (F4-13b, as `fbo`). A level is used up when a plan is made from it (also one that could not be traded); short side first, one plan per bar. The time exit is capped so the trade ends >= 30 s before the end of its usable segment.
 """
 from __future__ import annotations
 
@@ -38,43 +38,58 @@ class H04(P.PerpHypothesis):
         need = 13 * bar_ms
         used: set = set()
         out = []
-        for fb in false_breakouts(bars, tl.at_ms, stab_min_bps=5.0, volume_bars=12, volume_x=float(params["volume_x"])):
-            bar = bars[fb.bar]
+        # bars that qualify with some level; the free-level check (as `fbo`: used up only by a plan) is made per bar
+        cand = sorted({fb.bar for fb in false_breakouts(bars, tl.at_ms, stab_min_bps=5.0, volume_bars=12,
+                                                        volume_x=float(params["volume_x"]))})
+        opens = np.array([b.open_ms for b in bars])
+        for i in cand:
+            bar = bars[i]
             t = bar.end_ms
-            if t <= data.start_ms or t >= data.end_ms:
+            if t >= data.end_ms:
                 continue
-            key = (fb.side, round(fb.level, 10))
-            if key in used:
-                continue
-            seg_end = P.segment_of(data.segments, t, need)
+            seg_end = P.segment_of(data.segments, t, need) if t > data.start_ms else 0
             if seg_end is None:
                 continue
-            used.add(key)
             if int(np.searchsorted(p.ts, t, side="left")) >= len(p):
                 continue  # no print closes the bar
-            ref = float(bar.close)
-            long = fb.side > 0
-            stop0 = fb.extreme * (1 - STOP_BEYOND) if long else fb.extreme * (1 + STOP_BEYOND)
-            risk = (ref - stop0) / ref if long else (stop0 - ref) / ref
-            risk = max(risk, MIN_RISK)
-            if risk > MAX_RISK:
-                continue
-            stop = ref * (1 - risk) if long else ref * (1 + risk)
-            if params["target"] == "range":
-                far = _far_side(tl, kl_close, t, long, ref)
-                if far is None or abs(far - ref) / ref < MIN_RR * risk:
+            j = max(0, int(np.searchsorted(opens, bar.open_ms - 12 * bar_ms, side="right")) - 1)
+            free = lambda ms: [x for x in tl.at_ms(ms) if (-1 if x.resistance else 1, round(x.price, 10)) not in used]  # noqa: E731
+            fbs = sorted((e for e in false_breakouts(bars[j:i + 1], free, stab_min_bps=5.0, volume_bars=12,
+                                                     volume_x=float(params["volume_x"])) if e.bar == i - j),
+                         key=lambda e: e.side)  # short (-1) first
+            for fb in fbs:
+                sig = _plan(fb, bar, tl, kl_close, params, data.symbol)
+                if sig is None:
                     continue
-                target = far
-            else:
-                target = ref * (1 + MIN_RR * risk) if long else ref * (1 - MIN_RR * risk)
-            left_s = (seg_end - t) / 1000 - P.HOLE_MARGIN_S
-            if left_s < P.MIN_LEFT_S:
-                continue
-            out.append(Signal(t=pd.Timestamp(t, unit="ms", tz="UTC"), clock="ts", side=fb.side, entry="market", stop_px=stop,
-                              target_px=target, time_exit_s=min(TIME_EXIT_S, left_s),
-                              qty=P.size_usd(data.symbol, risk) / ref,
-                              tag=f"lvl={fb.level:.8g}|touches={fb.touches}|stab={fb.stab_bps:.1f}"))
+                used.add((fb.side, round(fb.level, 10)))  # a plan uses the level up, also when it cannot be traded
+                if t <= data.start_ms:
+                    break
+                left_s = (seg_end - t) / 1000 - P.HOLE_MARGIN_S
+                if left_s >= P.MIN_LEFT_S:
+                    out.append(Signal(t=pd.Timestamp(t, unit="ms", tz="UTC"), clock="ts", side=fb.side, entry="market",
+                                      stop_px=sig[0], target_px=sig[1], time_exit_s=min(TIME_EXIT_S, left_s), qty=sig[2],
+                                      tag=f"lvl={fb.level:.8g}|touches={fb.touches}|stab={fb.stab_bps:.1f}"))
+                break  # one plan per bar
         return out
+
+
+def _plan(fb, bar, tl, kl_close, params, symbol):
+    """(stop, target, qty) planned from the bar close, or None (risk too large, range target too near)."""
+    ref = float(bar.close)
+    long = fb.side > 0
+    stop0 = fb.extreme * (1 - STOP_BEYOND) if long else fb.extreme * (1 + STOP_BEYOND)
+    risk = max((ref - stop0) / ref if long else (stop0 - ref) / ref, MIN_RISK)
+    if risk > MAX_RISK:
+        return None
+    stop = ref * (1 - risk) if long else ref * (1 + risk)
+    if params["target"] == "range":
+        far = _far_side(tl, kl_close, bar.open_ms, long, ref)
+        if far is None or abs(far - ref) / ref < MIN_RR * risk:
+            return None
+        target = far
+    else:
+        target = ref * (1 + MIN_RR * risk) if long else ref * (1 - MIN_RR * risk)
+    return stop, target, P.size_usd(symbol, risk) / ref
 
 
 def _exchange_prints(md):
@@ -89,10 +104,11 @@ def _exchange_prints(md):
                        np.concatenate([h.buy, w.buy])), len(h)
 
 
-def _far_side(tl, kl_close, t, long, ref):
-    """Outermost opposite swing of the last 48 closed 15-minute klines (confirmed: swing bar <= k - 2) beyond the entry."""
+def _far_side(tl, kl_close, open_ms, long, ref):
+    """Outermost opposite swing of the last 48 15-minute klines closed at or before the signal bar OPEN (as `fbo`:
+    confirmed, swing bar <= k - 2) beyond the bar close."""
     m = tl.map
-    k = int(np.searchsorted(kl_close, t, side="right")) - 1
+    k = int(np.searchsorted(kl_close, open_ms, side="right")) - 1
     lo = max(0, k - 47)
     idx = np.arange(lo, k - 1)  # swing bars lo .. k - 2
     if long:  # long fades a stab below a support: far side = the highest swing high above the entry
