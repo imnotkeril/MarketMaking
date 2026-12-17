@@ -578,15 +578,21 @@ impl Engine {
                 let _ = reply.send(list);
             }
             TmCommand::DayStats { reply } => {
-                let cs: HashMap<String, Decimal> = self.instruments.iter().map(|(k, i)| (k.clone(), i.contract_size)).collect();
-                let dto = match &self.pool {
-                    Some(pool) => super::journal::day_stats_dto(pool, self.account.id(), now, &cs).await.unwrap_or_else(|e| {
-                        warn!(error = %e, "day stats failed");
-                        TmDayStatsDto { day: now.date_naive().to_string(), ..TmDayStatsDto::default() }
-                    }),
-                    None => TmDayStatsDto { day: now.date_naive().to_string(), ..TmDayStatsDto::default() },
+                // Off the engine loop: the read covers up to 50 000 fills (R-04).
+                let empty = TmDayStatsDto { day: now.date_naive().to_string(), ..TmDayStatsDto::default() };
+                let Some(pool) = self.pool.clone() else {
+                    let _ = reply.send(empty);
+                    return;
                 };
-                let _ = reply.send(dto);
+                let cs: HashMap<String, Decimal> = self.instruments.iter().map(|(k, i)| (k.clone(), i.contract_size)).collect();
+                let account = self.account.id().to_string();
+                tokio::spawn(async move {
+                    let dto = super::journal::day_stats_dto(&pool, &account, now, &cs).await.unwrap_or_else(|e| {
+                        warn!(error = %e, "day stats failed");
+                        empty
+                    });
+                    let _ = reply.send(dto);
+                });
             }
         }
     }
@@ -1050,5 +1056,30 @@ mod tests {
         limit_reason(watch_cmd(&mut e, "BTCUSDT", at(1)).await);
         assert_eq!(venue.1.load(Ordering::Relaxed), 2, "the venue is not asked again");
         assert!(watched(&e).is_empty());
+    }
+
+    /// R-04: a slow day-stats read must not stop the engine loop.
+    #[tokio::test]
+    #[ignore = "needs a scratch Postgres (TM_TEST_DATABASE_URL)"]
+    async fn a_slow_day_stats_read_does_not_hold_the_engine() {
+        let url = std::env::var("TM_TEST_DATABASE_URL").expect("TM_TEST_DATABASE_URL");
+        let pool = PgPool::connect(&url).await.unwrap();
+        store::ensure_schema(&pool).await.unwrap();
+        let (mut e, _rx) = engine();
+        e.pool = Some(pool.clone());
+        // another session holds tm_fills: the read waits until it ends
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE tm_fills IN ACCESS EXCLUSIVE MODE").execute(&mut *blocker).await.unwrap();
+        let (tx, rx) = oneshot::channel();
+        let handled = tokio::time::timeout(Duration::from_secs(2), e.on_command(TmCommand::DayStats { reply: tx }, Utc::now())).await;
+        assert!(handled.is_ok(), "on_command waited for the database");
+        // meanwhile the engine still takes other commands
+        let (ctx, crx) = oneshot::channel();
+        let r = tokio::time::timeout(Duration::from_secs(2), e.on_command(TmCommand::Cancel { client_id: "none".into(), reply: ctx }, Utc::now())).await;
+        assert!(r.is_ok(), "engine stopped while the read waited");
+        drop(crx);
+        blocker.rollback().await.unwrap();
+        let dto = tokio::time::timeout(Duration::from_secs(10), rx).await.expect("reply after the lock ends").unwrap();
+        assert_eq!(dto.trades, 0);
     }
 }
