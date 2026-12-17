@@ -66,6 +66,23 @@ trades are not counted as cancels; never more ahead than shown; cancel-replace a
 price takes the new level's queue. Config: `paper_queue` parses, defaults, stays out of the stored config when default,
 reaches the paper venue through `build_account`.
 
-## Results
+## Results: one LAT-05c block (1214-12, `mmpro-1k`, 4 h), commit 5bebce6
 
-See the end of this file (block rerun) when run.
+`VOL=mm-q1-lat INSTANCE=mmpro-1k LATS="250 10" TAG=q1-<cb|pr> QUEUE=<cancels_behind|pro_rata> bash run.sh 2`.
+Net bps per fill = 5 s markout - fee, notional weighted (analyze.py definitions). One block: no replicate sd.
+
+| pair | model | latency ms | fills | notional USD | net bps / fill | digest |
+|---|---|---:|---:|---:|---:|---|
+| BTC | cancels_behind | 250 | 7476 | 348,520 | -8.547 | 5ba548d41668f644 (= LAT-05c) |
+| BTC | cancels_behind | 10 | 7521 | 350,384 | -8.572 | a06f36cda8b1ac17 (= LAT-05c) |
+| BTC | pro_rata | 250 | 7401 | 353,599 | -8.484 | a2491e854b3639db |
+| BTC | pro_rata | 10 | 7255 | 355,048 | -8.499 | 244d36bb64c0f96b |
+| ETH | cancels_behind | 250 | 7421 | 351,145 | -8.608 | b77c2060dc72eee9 (= LAT-05c) |
+| ETH | cancels_behind | 10 | 7073 | 347,201 | -8.767 | 2e63b8c8a4c2517f (= LAT-05c) |
+| ETH | pro_rata | 250 | 6900 | 353,325 | -8.541 | 9a8afdbe9140ae37 |
+| ETH | pro_rata | 10 | 6625 | 349,643 | -8.668 | 5fb79ae0447b2369 |
+
+- Flag off reproduces the LAT-05c runs bit for bit (same digests).
+- `pro_rata` vs `cancels_behind`: +0.06..+0.10 bps per fill, fewer but larger fills, at both latencies.
+- 250 -> 10 ms under `pro_rata`: BTC -0.015, ETH -0.127 bps per fill (cancels_behind: -0.025, -0.159). On this block
+  queue position from cancels does not make speed pay; one block only, the full grid gives the sd.
