@@ -36,3 +36,19 @@ disk. Most likely a timing limit, not a logic bug; not checked further.
 **Yes: safe to enable `journal: { dir: /journal }` (fsync off) on strategy-host in paper.** Nothing must be fixed first. Conditions:
 (1) the config and the compose volume land in one change (J-05); (2) runbook rule: switch it off only after a clean stop (J-01).
 J-02 is the next latency fix; J-01, J-03 and J-04 must be settled before any live run.
+
+## LAT-09c (2026-12-17): J-02 fixed, the stall is not gone
+
+`JournalStorage` now keeps the line of each order appended since the database last had every line. An `Exec` / `Reject` waits only
+for the newest line of the orders it updates, and orders from stored lines do not wait at all (`journal.rs` `line_of`). Test
+`should_store_a_result_once_its_own_line_is_stored_while_a_later_line_waits`: red before the fix, green after. A result of the held
+line still waits for its row (G3).
+
+Harness, journal mode, 3 x 1000 books, gap 60 ms, queue p99 per window: before 0.6 / 2.8 / 1,212 ms, after 42 / 3.8 / 102 ms
+(send p50 165-171 us, p99 494-563 us, unchanged). Stalls remain. Every requote's `Exec` (the acks of the orders it just placed) needs
+the line of that same step, so the runner still awaits that line's commit in `flush`. Only moving the result writes off the runner
+loop removes the stall (next item). That change touches G3 (results order and loss on crash) and is not cheap: not done here.
+
+`strategy_restore` `should_store_the_last_fill_of_an_order_older_than_the_retained_ones`: passes in a release build (4.0 s) and
+fails in debug at its 10 s PATIENCE on this disk. It uses no journal. It is a timing limit of the debug run, not a logic bug, and the
+same on develop.

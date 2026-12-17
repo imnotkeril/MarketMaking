@@ -21,6 +21,7 @@
 //! - The file only holds what the database may not have: once every line is
 //!   stored, the next append starts it over.
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
@@ -347,6 +348,9 @@ pub struct JournalStorage {
     generation: u64,
     /// Lines appended.
     seq: u64,
+    /// Line of each order appended since the database last had every line;
+    /// an order not here is in a stored line (LAT-09c).
+    lines: BTreeMap<String, u64>,
     tx: mpsc::UnboundedSender<Batch>,
     /// Lines stored by the background task.
     stored: watch::Receiver<u64>,
@@ -362,7 +366,22 @@ impl JournalStorage {
         let (done, stored) = watch::channel(0);
         let fault = Fault::default();
         let task = tokio::spawn(writer(rx, sink, done, Arc::clone(&fault), instance.to_owned()));
-        Self { journal, inner, instance: instance.to_owned(), generation, seq: 0, tx, stored, fault, task }
+        Self { journal, inner, instance: instance.to_owned(), generation, seq: 0, lines: BTreeMap::new(), tx, stored, fault, task }
+    }
+
+    /// The line a result must wait for: the newest line of the orders it
+    /// updates, so a slow later line does not hold it (LAT-09c). Results of
+    /// unknown shape wait for every line.
+    fn line_of(&self, write: &Write) -> u64 {
+        let ids: Vec<&str> = match write {
+            Write::Exec { events, .. } => events.iter().map(|e| e.client_id.as_str()).collect(),
+            Write::Reject { client_id, .. } => vec![client_id.as_str()],
+            _ => Vec::new(),
+        };
+        if ids.is_empty() {
+            return self.seq;
+        }
+        ids.iter().filter_map(|id| self.lines.get(*id).copied()).max().unwrap_or(0)
     }
 
     fn fault(&self) -> Option<String> {
@@ -420,13 +439,17 @@ impl Storage for JournalStorage {
         let entry = Entry { instance: self.instance.clone(), generation: self.generation, seq, at: now, orders: orders.to_vec() };
         self.journal.append(&entry, stored).map_err(IntentError::Journal)?;
         self.seq = seq;
+        if stored {
+            self.lines.clear();
+        }
+        self.lines.extend(entry.orders.iter().map(|o| (o.client_id.clone(), seq)));
         // Appended but not executed: the next start stores and closes it.
         self.tx.send(Batch { seq, orders: entry.orders, at: now }).map_err(|_| IntentError::Journal("its writer stopped".into()))
     }
 
     async fn save(&mut self, write: &Write, retry: bool) -> Result<(), String> {
         if needs_rows(write) {
-            let seq = self.seq;
+            let seq = self.line_of(write);
             self.stored.wait_for(|s| *s >= seq).await.map_err(|_| "journal: its writer stopped".to_owned())?;
         }
         self.inner.save(write, retry).await
@@ -538,5 +561,66 @@ mod tests {
         let e = j.append(&entry(1), true).unwrap_err();
         assert!(e.starts_with("not written"), "{e}");
         assert!(j.is_empty());
+    }
+
+    // ------------------------------------------------------------ storage (LAT-09c)
+
+    /// Takes every result; never asked for a write-ahead.
+    struct Mem(Arc<Mutex<Vec<String>>>);
+
+    #[async_trait]
+    impl Storage for Mem {
+        async fn write_ahead(&mut self, _orders: &[OrderRequest], _now: DateTime<Utc>) -> Result<(), IntentError> {
+            unreachable!("the journal does the write-ahead")
+        }
+
+        async fn save(&mut self, write: &Write, _retry: bool) -> Result<(), String> {
+            if let Write::Reject { client_id, .. } = write {
+                self.0.lock().unwrap().push(client_id.clone());
+            }
+            Ok(())
+        }
+    }
+
+    /// Stores the first batch at once and holds every later one until opened.
+    struct Slow {
+        calls: std::sync::atomic::AtomicUsize,
+        open: watch::Receiver<bool>,
+    }
+
+    #[async_trait]
+    impl IntentSink for Slow {
+        async fn store(&self, _orders: &[OrderRequest], _at: DateTime<Utc>, _retry: bool) -> Result<(), IntentError> {
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                self.open.clone().wait_for(|o| *o).await.unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    fn reject(id: &str) -> Write {
+        Write::Reject { client_id: id.into(), reason: "test".into(), at: testkit::t(0) }
+    }
+
+    #[tokio::test]
+    async fn should_store_a_result_once_its_own_line_is_stored_while_a_later_line_waits() {
+        let (opener, open) = watch::channel(false);
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::new(Slow { calls: 0.into(), open });
+        let file = Journal::create(&scratch("own-line"), 1 << 20, false);
+        let mut js = JournalStorage::new(file, Box::new(Mem(Arc::clone(&saved))), sink, "i", 3);
+        let patience = std::time::Duration::from_secs(5);
+        let short = std::time::Duration::from_millis(200);
+
+        js.write_ahead(&[order("a")], testkit::t(1)).await.unwrap();
+        tokio::time::timeout(patience, js.save(&reject("a"), false)).await.expect("line 1 is stored at once").unwrap();
+        // Line 2 hangs in the database; a result of line 1 must not wait for it.
+        js.write_ahead(&[order("b")], testkit::t(2)).await.unwrap();
+        tokio::time::timeout(short, js.save(&reject("a"), false)).await.expect("waits only for its own line").unwrap();
+        // A result of line 2 still waits for its row (G3).
+        assert!(tokio::time::timeout(short, js.save(&reject("b"), false)).await.is_err(), "a result never goes before its row");
+        opener.send_replace(true);
+        tokio::time::timeout(patience, js.save(&reject("b"), false)).await.expect("stored once its line is").unwrap();
+        assert_eq!(*saved.lock().unwrap(), ["a", "a", "b"]);
     }
 }
