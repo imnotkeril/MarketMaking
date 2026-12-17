@@ -25,3 +25,11 @@ def test_runtime_clock_interpolates_and_keeps_jumps():
     # across a jump (> 250 ms): the offset nearer to the exchange time (= local here)
     assert runtime_clock(clock, t0 + pd.Timedelta(milliseconds=1500)) == t0 + pd.Timedelta(milliseconds=1700)
     assert runtime_clock((np.array([], dtype=np.int64), np.array([], dtype=np.int64)), t0) == t0
+
+
+def test_piece_cache_dir_keyed_by_start_and_end():
+    from pathlib import Path
+
+    from lab.parity.compare import piece_dir
+    a, b, c = (pd.Timestamp(x) for x in ("2026-12-14T06:03Z", "2026-12-16T00:00Z", "2026-12-16T09:34Z"))
+    assert piece_dir(Path("x"), 4, a, b) != piece_dir(Path("x"), 4, a, c)
