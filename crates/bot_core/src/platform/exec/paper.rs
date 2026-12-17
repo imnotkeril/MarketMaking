@@ -5,6 +5,9 @@
 //!   queue at its price. Prints at our price eat the queue ahead first, then
 //!   us; the displayed size shrinking below the queue ahead moves us up
 //!   (cancels ahead of us). A print through our price fills us.
+//!   An order at a price with no displayed size (it creates the level) is
+//!   first. How a shrinking displayed size moves us up is the queue model
+//!   (MM-Q1, [`QueueModel`]): by default every cancel is assumed behind us.
 //!   Every fill is capped by the printed volume: one print never fills more
 //!   than its own size across all our orders.
 //! - A marketable order (market, crossing limit, triggered stop) walks the
@@ -107,6 +110,23 @@ pub enum ReplaceMode {
     StopOnFailure,
     /// The new order is placed anyway.
     AllowFailure,
+}
+
+/// How cancels at our price move a resting order up (MM-Q1). Trades at our
+/// price eat the queue ahead first under both; an order that creates its
+/// level is first under both; a cancel-replace is a new order (new priority)
+/// under both, also at the same price, as Binance `order.cancelReplace`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueModel {
+    /// Every cancel is behind us: the queue ahead only drops when the
+    /// displayed size falls below it (the model of every run before MM-Q1).
+    #[default]
+    CancelsBehind,
+    /// A cancel is ahead of us in proportion to our queue ahead within the
+    /// level: a fall of the displayed size by `d` that trades do not explain
+    /// moves us up by `d x ahead / shown before`.
+    ProRata,
 }
 
 /// The order a cancel-replace cancels on arrival.
@@ -233,6 +253,9 @@ struct Order {
     notional: Decimal,
     /// Cancel-replace: the order to cancel when this one arrives.
     replaces: Option<Replace>,
+    /// Displayed size of others at our price after the last book and trades
+    /// (MM-Q1, [`QueueModel::ProRata`]); `None` until it rests.
+    shown: Option<Decimal>,
 }
 
 /// `price` is at least as aggressive as `other` for an order of `side`.
@@ -247,6 +270,7 @@ fn at_or_better(side: Side, price: Decimal, other: Decimal) -> bool {
 #[derive(Debug)]
 pub struct PaperExecution {
     cfg: PaperConfig,
+    queue: QueueModel,
     /// Venues with their own latency; the rest use `cfg`.
     latency: HashMap<VenueId, VenueLatency>,
     fees: FeeBook,
@@ -274,6 +298,7 @@ impl PaperExecution {
     pub fn new(cfg: PaperConfig, fees: FeeBook) -> Self {
         Self {
             cfg,
+            queue: QueueModel::default(),
             latency: HashMap::new(),
             fees,
             instruments: HashMap::new(),
@@ -286,6 +311,18 @@ impl PaperExecution {
             positions: BTreeMap::new(),
             seq: 0,
         }
+    }
+
+    /// Sets the queue model (MM-Q1); the default is [`QueueModel::CancelsBehind`].
+    #[must_use]
+    pub const fn with_queue_model(mut self, queue: QueueModel) -> Self {
+        self.queue = queue;
+        self
+    }
+
+    #[must_use]
+    pub const fn queue_model(&self) -> QueueModel {
+        self.queue
     }
 
     /// Sets the latency of one venue.
@@ -368,7 +405,7 @@ impl PaperExecution {
         self.open.insert(self.seq);
         self.orders.insert(
             self.seq,
-            Order { view: OrderView { status, queue_ahead: None, updated_at: now, ..view }, activate_at: Some(now), cancel_at: None, at_venue, notional, replaces: None },
+            Order { view: OrderView { status, queue_ahead: None, updated_at: now, ..view }, activate_at: Some(now), cancel_at: None, at_venue, notional, replaces: None, shown: None },
         );
     }
 
@@ -585,6 +622,7 @@ impl PaperExecution {
             o.view.status = OrderStatus::Open;
         }
         o.view.queue_ahead = queue_ahead;
+        o.shown = queue_ahead;
         o.view.updated_at = ts;
         out.push(Self::ev(&o.view, ts, ExecKind::Ack));
     }
@@ -604,6 +642,7 @@ impl PaperExecution {
 
     fn on_book(&mut self, id: &InstrumentId) {
         let Some(m) = self.markets.get(id) else { return };
+        let pro_rata = self.queue == QueueModel::ProRata;
         for seq in &self.open {
             let o = self.orders.get_mut(seq).expect("open order exists");
             if o.view.req.instrument != *id || !matches!(o.view.status, OrderStatus::Open | OrderStatus::PartiallyFilled) {
@@ -614,6 +653,13 @@ impl PaperExecution {
             let shown = book.iter().find(|l| l.price == price).map(|l| l.size);
             let better_than_best = book.first().is_none_or(|b| at_or_better(o.view.req.side, price, b.price) && b.price != price);
             let new_ahead = match shown {
+                Some(s) if pro_rata => {
+                    let before = o.shown.unwrap_or(s);
+                    o.shown = Some(s);
+                    let cancelled = before - s;
+                    let moved = if cancelled > Decimal::ZERO && before > Decimal::ZERO { cancelled * ahead / before } else { Decimal::ZERO };
+                    (ahead - moved).min(s).max(Decimal::ZERO)
+                }
                 Some(s) => ahead.min(s),
                 None if better_than_best => Decimal::ZERO,
                 None => ahead, // deeper than the snapshot: unknown, keep
@@ -652,6 +698,8 @@ impl PaperExecution {
                         print_left
                     } else if at_px {
                         let o = self.orders.get_mut(&seq).expect("order exists");
+                        // The whole print left the displayed size: it was no cancel.
+                        o.shown = o.shown.map(|s| (s - qty).max(Decimal::ZERO));
                         let ahead = o.view.queue_ahead.unwrap_or_default();
                         let eaten = ahead.min(print_left);
                         o.view.queue_ahead = Some(ahead - eaten);
@@ -716,7 +764,7 @@ impl PaperExecution {
         };
         self.by_client.insert(view.req.client_id.clone(), seq);
         let activate_at = Some(now + self.order_delay(&view.req.instrument.venue));
-        self.orders.insert(seq, Order { view, activate_at, cancel_at: None, at_venue: false, notional: Decimal::ZERO, replaces });
+        self.orders.insert(seq, Order { view, activate_at, cancel_at: None, at_venue: false, notional: Decimal::ZERO, replaces, shown: None });
         self.open.insert(seq);
         if let Err(reason) = check {
             let replacing = self.orders[&seq].replaces.is_some();

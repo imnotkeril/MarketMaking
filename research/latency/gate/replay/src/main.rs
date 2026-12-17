@@ -2,14 +2,16 @@
 //!
 //! ```text
 //! lat05_replay --instance FILE --rows FILE.rows.gz --from T --to T --warmup-mins N \
-//!              --latency-ms L --catalog FILE.json --out DIR
+//!              --latency-ms L --catalog FILE.json --out DIR [--queue cancels_behind|pro_rata]
 //! ```
 //!
 //! `--latency-ms L` sets the `binance_spot` latency of the instance: market data L/2 (rounded
 //! down), order and cancel the rest, so the paper venue waits exactly L from the event the
 //! strategy reacted to until the order or cancel works. Rows come on the exchange's time axis
 //! (see ../prep.py); `at` never goes back (as in `source_md`). `--catalog` caches the venue's
-//! instrument metadata (public REST, fetched once when the file is missing). Paper only.
+//! instrument metadata (public REST, fetched once when the file is missing). `--queue` sets the
+//! paper queue model (MM-Q1, `paper_queue` of the instance; default: the instance's, else
+//! `cancels_behind`). Paper only.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
@@ -98,6 +100,9 @@ async fn main() -> anyhow::Result<()> {
     let mut cfg = InstanceCfg::from_yaml(&std::fs::read_to_string(need(&a, "instance")?)?).map_err(|e| anyhow!("{e:?}"))?;
     ensure!(cfg.instruments.len() == 1, "one instrument (binance_spot) expected");
     let id = cfg.instruments[0].clone();
+    if let Some(q) = a.get("queue") {
+        cfg.paper_queue = serde_json::from_value(serde_json::Value::String(q.clone())).map_err(|e| anyhow!("--queue {q}: {e}"))?;
+    }
     let lat: u32 = need(&a, "latency-ms")?.parse()?;
     let md = lat / 2;
     cfg.latency.insert(id.venue.clone(), LatencyCfg { order_ms: lat - md, cancel_ms: lat - md, market_data_ms: md });
@@ -134,7 +139,7 @@ async fn main() -> anyhow::Result<()> {
     host.feed_rows(chunk)?;
     let summary = host.finish()?;
     let mut v = serde_json::to_value(&summary)?;
-    v["lat05"] = serde_json::json!({ "latency_ms": lat, "rows": rows, "raised": raised });
+    v["lat05"] = serde_json::json!({ "latency_ms": lat, "rows": rows, "raised": raised, "queue": cfg.paper_queue });
     std::fs::write(out.join("summary.json"), serde_json::to_string_pretty(&v)? + "\n")?;
     println!("{}", serde_json::to_string(&v["lat05"])?);
     Ok(())
