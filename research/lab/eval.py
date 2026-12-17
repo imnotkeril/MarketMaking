@@ -303,7 +303,8 @@ def usable(runs):
     """Newest `ok` row per (params_hash, window); windows inside one UTC day. Returns (kept, ignored ids)."""
     kept, ignored = {}, []
     for r in sorted(runs, key=lambda r: r["id"]):
-        if r["status"] != "ok" or r.get("window_start") is None or r.get("window_end") is None:
+        if r["status"] != "ok" or (r.get("metrics") or {}).get("aux") or r.get("window_start") is None \
+                or r.get("window_end") is None:  # aux = a scratch run, never data (R-08)
             continue
         s, e = _ts(r["window_start"]), _ts(r["window_end"])
         if e > s.floor("D") + DAY:
@@ -632,6 +633,7 @@ def evaluate(spec, runs, *, created_at=None, family_trials=None, trial_sharpes=N
         "capacity_share": cap, "capacity_exact": all(rd.traded_exact for rd in oos_runs) if oos_runs else None,
         "engine_parity": par, "taker_repriced": repriced, "code_ok": code_issue is None, "code_issue": code_issue,
         "taker_reprice_bps": (float(np.mean([rd.reprice_bps for rd in oos_runs])) if kind == "plugin" and oos_runs else None),
+        "runs_aux": sum(1 for r in runs if (r.get("metrics") or {}).get("aux")),
         "runs_total": len(runs), "runs_used": sum(len(x) for x in data.values()), "ignored_runs": ignored,
         "runs_outside_grid": outside,
         "oos_equity": [{"ts": t.isoformat(), "net_bps": round(float(x), 6), "fold": fold_of.get(t)} for t, x in eq.items()],

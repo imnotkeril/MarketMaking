@@ -196,3 +196,52 @@ def test_r07_eval_flags_dirty_and_mixed_code_and_never_upgrades_to_evidence():
         r["metrics"]["code_blob"] = "x" if r["id"] % 2 else "y"
     m = ev.evaluate(sp, runs, family_trials=4, parity="passed")
     assert m["verdict"] == "no evidence" and any("mixed" in w for w in m["verdict_reasons"])
+
+
+# -- R-08: scratch runs are aux (counted as trials, never data) ----------------------------------------------------------
+
+def test_r08_scratch_dsn_is_detected_from_the_environment(monkeypatch):
+    monkeypatch.delenv("LAB_DSN", raising=False)
+    assert registry.scratch_dsn() is False
+    monkeypatch.setenv("LAB_DSN", "postgresql://scratch")
+    assert registry.scratch_dsn() is True
+
+
+def test_r08_aux_rows_keep_the_outcome_but_are_stored_as_aborted_with_a_marker():
+    st, m = registry.as_aux("ok", {"trades": 7})
+    assert st == "aborted" and m == {"trades": 7, "aux": "scratch", "aux_status": "ok"}  # counts as a trial, never data
+
+
+def test_r08_db_writer_records_scratch_runs_as_aux(monkeypatch):
+    seen = {}
+
+    def fake(conn, hid, ver, params, **kw):
+        seen.update(kw)
+        return 1
+
+    monkeypatch.setattr(registry, "record_run", fake)
+    out = {"engine": "e", "status": "ok", "build_commit": "c", "config_hash": "h", "digest": "d", "metrics": {"trades": 3},
+           "output_path": None}
+    monkeypatch.setenv("LAB_DSN", "postgresql://scratch")
+    lab_run.db_writer(None)({"id": "H", "version": 1}, {}, out, window=None, fold=None)
+    assert seen["status"] == "aborted" and seen["metrics"]["aux"] == "scratch" and seen["metrics"]["aux_status"] == "ok"
+    monkeypatch.delenv("LAB_DSN")
+    lab_run.db_writer(None)({"id": "H", "version": 1}, {}, out, window=None, fold=None)
+    assert seen["status"] == "ok" and "aux" not in seen["metrics"]
+    lab_run.db_writer(None, aux=True)({"id": "H", "version": 1}, {}, out, window=None, fold=None)
+    assert seen["status"] == "aborted"
+
+
+def test_r08_eval_never_pools_aux_runs_even_when_stored_ok():
+    sp = spec()
+    runs = make_runs(sp, [0.0, 3.0, 0.0, 0.0], seed=1)
+    base = ev.evaluate(sp, runs, family_trials=4, parity="passed")
+    extra = make_runs(sp, [50.0, 50.0, 50.0, 50.0], seed=2, start_id=1000)
+    for r in extra:
+        r["metrics"]["aux"] = "scratch"
+        r["params_hash"] = runs[0]["params_hash"]
+    both = ev.evaluate(sp, runs + extra, family_trials=4, parity="passed")
+    assert both["net_bps_retail"] == base["net_bps_retail"] and both["oos_trades"] == base["oos_trades"]
+    assert both["runs_aux"] == len(extra) and base["runs_aux"] == 0
+    aborted = [dict(r, status="aborted") for r in extra]
+    assert ev.evaluate(sp, runs + aborted, family_trials=4, parity="passed")["oos_trades"] == base["oos_trades"]

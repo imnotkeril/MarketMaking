@@ -27,6 +27,18 @@ class RegistryError(Exception):
     pass
 
 
+def scratch_dsn():
+    """True when `LAB_DSN` redirects the registry away from the main database (a scratch one). Results computed there must not
+    become evidence for a registered id (F4-15 R-08): such runs are stored as aux (`as_aux`)."""
+    return bool(os.environ.get("LAB_DSN"))
+
+
+def as_aux(status, metrics):
+    """(status, metrics) of an aux run: stored as `aborted` (a trial, never data: eval pools `ok` rows only) with the marker
+    and the real outcome kept, so nothing needs a new status in the database."""
+    return "aborted", {**(metrics or {}), "aux": "scratch", "aux_status": status}
+
+
 def connect(dsn=None):
     dsn = dsn or os.environ.get("LAB_DSN")
     if dsn:
