@@ -7,6 +7,7 @@ LAT-02 reader tuples into that shape.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import ROUND_FLOOR, Decimal
 
 import numpy as np
 
@@ -52,8 +53,17 @@ def prints_from_lat02(rows) -> Prints:
 
 
 def bucket(price: float, step: float) -> float:
-    """Floor of ``price`` to a multiple of ``step`` (Rust ``indicators::bucket``); ``step <= 0`` returns the price."""
+    """Floor of ``price`` to a multiple of ``step`` (Rust ``indicators::bucket``, exact Decimal); ``step <= 0`` returns
+    the price. Floats are read by their shortest repr (what the recorded Decimal was); only a quotient within 1e-6 of
+    a whole number needs the exact division."""
     if step <= 0:
         return price
-    # Small epsilon so 100.0 / 0.01 does not floor to 9999.
-    return round(float(np.floor(price / step + 1e-9) * step), 10)
+    x = price / step
+    if abs(x - round(x)) > 1e-6:
+        return _exact(step, np.floor(x))
+    d = (Decimal(repr(float(price))) / Decimal(repr(float(step)))).to_integral_value(rounding=ROUND_FLOOR)
+    return float(d * Decimal(repr(float(step))))
+
+
+def _exact(step: float, q: float) -> float:
+    return float(Decimal(int(q)) * Decimal(repr(float(step))))

@@ -84,6 +84,8 @@ def test_bucket_is_exact_decimal():
     assert _common.bucket(100.0, 0.01) == 100.0
     assert _common.bucket(1.1, 0.1) == 1.1
     assert _common.bucket(1.19999, 0.1) == 1.1
+    # no epsilon: 1.0999999999 / 0.1 is 10.999999999 -> cell 1.0 (the +1e-9 of the float version gave 1.1)
+    assert _common.bucket(1.0999999999, 0.1) == 1.0
 
 
 def test_poc_tie_uses_the_lowest_cell_after_rounding():
