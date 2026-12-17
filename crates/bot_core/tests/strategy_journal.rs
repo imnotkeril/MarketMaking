@@ -221,6 +221,10 @@ impl Storage for Dying {
     async fn settle(&mut self) -> Result<(), String> {
         self.inner.settle().await
     }
+
+    fn sync(&mut self) {
+        self.inner.sync();
+    }
 }
 
 /// The database of the results; every `Exec` commit takes `slow_ms` (LAT-09d).
@@ -350,6 +354,11 @@ impl Lab {
     /// The start of `bin/strategy_host.rs` with a journal; `file` is where the
     /// new run appends (the journal itself if `None`).
     async fn boot_at(&self, file: Option<&Path>) -> Result<Run, String> {
+        self.start(file, true).await
+    }
+
+    /// Without `journaled` the host runs with no `journal:` configured.
+    async fn start(&self, file: Option<&Path>, journaled: bool) -> Result<Run, String> {
         let halts = Halts::load(&self.pool, wall()).await.unwrap();
         let desk = Desk::new([self.cfg.id.clone()].into(), halts, Notifier::default(), wall);
         let only_close = match restore::way(&self.pool, &self.cfg, &desk, wall()).await.unwrap() {
@@ -361,8 +370,9 @@ impl Lab {
         let filled = Arc::new(Notify::new());
         let strategy = Box::new(Puppet { hub: Arc::clone(&hub), filled: Arc::clone(&filled), id: self.instrument.id.clone() });
         let path = self.journal();
+        let configured = journaled.then_some(path.as_path());
         let begun =
-            restore::begin_journaled(&self.pool, &self.cfg, self.account(), strategy, &desk, wall(), only_close, Some(&path)).await.unwrap();
+            restore::begin_journaled(&self.pool, &self.cfg, self.account(), strategy, &desk, wall(), only_close, configured).await.unwrap();
         assert!(desk.flush(&mut PgLedger(self.pool.clone())).await);
         let Start { core, generation, state, closing } = begun?;
 
@@ -373,9 +383,13 @@ impl Lab {
         let gate = Gate { pg: PgSink::new(self.pool.clone(), &self.cfg.id), hold: Arc::clone(&hold) };
         let slow_ms = Arc::<AtomicU64>::default();
         let pg = Sluggish { pg: PgStorage::new(self.pool.clone(), &self.cfg.id, generation), slow_ms: Arc::clone(&slow_ms) };
-        let file = Journal::create(file.unwrap_or(&path), 1 << 20, false);
-        let inner = JournalStorage::new(file, Box::new(pg), Arc::new(gate), &self.cfg.id, generation);
-        let storage = Dying { inner, after_append: Arc::clone(&after_append), reached: Arc::clone(&reached) };
+        let storage: Box<dyn Storage> = if journaled {
+            let file = Journal::create(file.unwrap_or(&path), 1 << 20, false);
+            let inner = JournalStorage::new(file, Box::new(pg), Arc::new(gate), &self.cfg.id, generation);
+            Box::new(Dying { inner, after_append: Arc::clone(&after_append), reached: Arc::clone(&reached) })
+        } else {
+            Box::new(pg)
+        };
         let wants = Wants::from([(self.instrument.id.clone(), [Stream::Book, Stream::Trades].into())]);
         let (runner, handle) = launch(Spec {
             planned: Planned { cfg: self.cfg.clone(), wants },
@@ -383,7 +397,7 @@ impl Lab {
             generation,
             stats: state.stats,
             closing,
-            storage: Box::new(storage),
+            storage,
             capture: None,
             clock,
             queue: 1_024,
@@ -397,7 +411,11 @@ impl Lab {
     }
 
     async fn boot(&self) -> Run {
-        let run = self.boot_at(None).await.expect("starts");
+        self.boot_with(true).await
+    }
+
+    async fn boot_with(&self, journaled: bool) -> Run {
+        let run = self.start(None, journaled).await.expect("starts");
         // The first book is the one the strategy starts on.
         run.sync().await;
         run
@@ -502,6 +520,14 @@ impl Lab {
         .await
         .unwrap();
         assert!(off.is_empty(), "fills without their order: {off:?}");
+        let twice: Vec<(String,)> = sqlx::query_as(
+            "SELECT kind FROM st_events WHERE instance = $1 GROUP BY generation, ts, kind, detail::text HAVING COUNT(*) > 1",
+        )
+        .bind(&self.cfg.id)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap();
+        assert!(twice.is_empty(), "events stored twice: {twice:?}");
     }
 
     /// The next run trades under new ids and every id has one order.
@@ -579,10 +605,16 @@ async fn should_store_and_close_an_order_that_executed_before_its_database_write
     assert!(lab.orders().await.is_empty(), "the database write was held");
     assert_eq!(lab.journaled().len(), 1);
 
-    // The fill of the dead run is gone with its paper venue; the order is
-    // closed and never sent again.
-    lab.go_on(&["rejected"]).await;
-    assert_eq!(lab.fills().await, 1);
+    // Its result was journaled before the crash (LAT-09e, G5): the next start
+    // stores the fill after the row, and the order is never sent again.
+    let run = lab.boot().await;
+    assert_eq!(lab.statuses().await, ["filled"]);
+    assert_eq!((lab.qty().await, lab.fills().await), (dec!(5), 1));
+    run.act(Do::Submit(lab.market(Side::Buy, dec!(1))), MID).await;
+    run.stop().await;
+    assert_eq!(lab.statuses().await, ["filled", "filled"]);
+    assert_eq!((lab.qty().await, lab.fills().await), (dec!(6), 2));
+    lab.audit().await;
 }
 
 #[tokio::test]
@@ -597,7 +629,9 @@ async fn should_store_in_the_background_what_it_executed_at_once() {
     lab.statuses_become(&["filled", "filled", "filled", "filled", "filled", "open"]).await;
     // Only what the database may lack stays in the file: it starts over at the
     // first append after the database caught up (LAT-09d: the runner no longer
-    // waits for that between two steps).
+    // waits for that between two steps). The results after the last status
+    // (its snapshot) are journaled too: give the writer time to store them.
+    tokio::time::sleep(Duration::from_millis(300)).await;
     run.act(Do::Submit(lab.limit(Side::Buy, dec!(1), dec!(99.8))), MID).await;
     assert!(lab.journaled().len() <= 1, "{:?}", lab.journaled());
     lab.statuses_become(&["filled", "filled", "filled", "filled", "filled", "open", "open"]).await;
@@ -631,26 +665,123 @@ async fn should_keep_taking_events_while_a_result_commit_is_slow() {
     lab.audit().await;
 }
 
-#[tokio::test]
-#[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
-async fn should_start_from_a_consistent_database_after_a_crash_with_results_not_stored() {
-    let lab = Lab::new("lostres").await;
+// ---------------------------------------------------------------- crash-safe results (LAT-09e, G5)
+
+/// A crash while the results writer lags: the executed order's results are
+/// in the journal only.
+async fn crash_with_results_in_the_journal_only(lab: &Lab) {
     let run = lab.boot().await;
+    run.act(Do::Submit(lab.market(Side::Buy, dec!(1))), MID).await;
+    lab.statuses_become(&["filled"]).await;
     run.slow_ms.store(1_500, Ordering::SeqCst);
     run.act(Do::Submit(lab.limit(Side::Buy, dec!(1), dec!(99.9))), MID).await;
     run.act(Do::Submit(lab.market(Side::Buy, dec!(2))), MID).await;
-    assert_eq!(hub(&run.hub).fills, 1);
-    // Both rows are there (journal lines), neither result is.
-    lab.rows(2).await;
+    assert_eq!(hub(&run.hub).fills, 2);
+    lab.rows(3).await;
     run.crash().await;
-    assert_eq!(lab.statuses().await, ["pending", "pending"]);
-    assert_eq!(lab.fills().await, 0, "the fill died with the paper venue before its commit");
-    lab.audit().await;
+    assert_eq!(lab.statuses().await, ["filled", "pending", "pending"]);
+    assert_eq!(lab.fills().await, 1, "the later results were not stored before the crash");
+}
 
-    // The next start closes both, as orders never acknowledged, and goes on.
-    lab.go_on(&["rejected", "rejected"]).await;
-    let orders = lab.orders().await;
-    assert!(orders[..2].iter().all(|o| o.2.contains("never acknowledged")), "{orders:?}");
+#[tokio::test]
+#[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+async fn should_store_after_a_crash_every_result_it_took_in_order_and_once() {
+    let lab = Lab::new("lostres").await;
+    crash_with_results_in_the_journal_only(&lab).await;
+
+    // The next start stores the results the journal holds, after their rows,
+    // the stored ones not again: the fill of the dead run is not lost.
+    let run = lab.boot().await;
+    assert_eq!((lab.qty().await, lab.fills().await), (dec!(3), 2));
+    let statuses = lab.statuses().await;
+    assert_eq!(statuses[2], "filled", "{statuses:?}");
+    assert_ne!(statuses[1], "pending", "{statuses:?}");
+    lab.audit().await;
+    run.act(Do::Submit(lab.market(Side::Buy, dec!(1))), MID).await;
+    run.stop().await;
+    assert_eq!((lab.qty().await, lab.fills().await), (dec!(4), 3));
+    lab.audit().await;
+}
+
+#[tokio::test]
+#[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+async fn should_not_store_twice_the_results_stored_before_the_crash() {
+    let lab = Lab::new("twice").await;
+    let run = lab.boot().await;
+    for _ in 0..3 {
+        run.act(Do::Submit(lab.market(Side::Buy, dec!(1))), MID).await;
+    }
+    lab.statuses_become(&["filled", "filled", "filled"]).await;
+    // Everything stored; the lines are still in the file.
+    run.crash().await;
+    assert!(!journal::read(&lab.journal()).unwrap().results.is_empty(), "the results are journaled");
+    let events = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM st_events WHERE instance = $1")
+        .bind(&lab.cfg.id)
+        .fetch_one(&lab.pool)
+        .await
+        .unwrap();
+
+    let run = lab.boot().await;
+    assert_eq!((lab.qty().await, lab.fills().await), (dec!(3), 3));
+    lab.audit().await;
+    run.stop().await;
+    let after = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM st_events WHERE instance = $1 AND generation = 1")
+        .bind(&lab.cfg.id)
+        .fetch_one(&lab.pool)
+        .await
+        .unwrap();
+    assert!(after <= events, "events of the dead run stored again: {after} > {events}");
+    lab.audit().await;
+}
+
+// ---------------------------------------------------------------- journal switched off after an unclean stop (J-01)
+
+#[tokio::test]
+#[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+async fn should_recover_the_journal_of_an_unclean_stop_after_it_was_switched_off() {
+    let lab = Lab::new("off").await;
+    crash_with_results_in_the_journal_only(&lab).await;
+
+    let run = lab.boot_with(false).await;
+    assert_eq!((lab.qty().await, lab.fills().await), (dec!(3), 2));
+    lab.audit().await;
+    assert!(journal::read(&lab.journal()).unwrap().entries.is_empty(), "stored, so the file is emptied");
+    run.act(Do::Submit(lab.market(Side::Buy, dec!(1))), MID).await;
+    run.stop().await;
+    assert_eq!((lab.qty().await, lab.fills().await), (dec!(4), 3));
+    lab.audit().await;
+}
+
+#[tokio::test]
+#[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+async fn should_refuse_to_start_when_the_journal_of_an_unclean_stop_is_gone() {
+    let lab = Lab::new("gone").await;
+    crash_with_results_in_the_journal_only(&lab).await;
+    let away = lab.dir.with_extension("away");
+    std::fs::rename(&lab.dir, &away).unwrap();
+
+    let why = lab.start(None, false).await.err().expect("must not start");
+    assert!(why.contains("journal") && why.contains("unclean stop"), "{why}");
+    assert_eq!(lab.fills().await, 1, "nothing changed");
+    let kept = journal::read(&journal::path(&away, &lab.cfg.id)).unwrap();
+    assert!(!kept.results.is_empty(), "the journal is kept for the next start");
+}
+
+#[tokio::test]
+#[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+async fn should_start_without_the_journal_after_a_clean_stop() {
+    let lab = Lab::new("clean").await;
+    let run = lab.boot().await;
+    run.act(Do::Submit(lab.market(Side::Buy, dec!(1))), MID).await;
+    run.stop().await;
+    assert!(journal::read(&lab.journal()).unwrap().entries.is_empty(), "a clean stop empties the file");
+    std::fs::rename(&lab.dir, lab.dir.with_extension("away")).unwrap();
+
+    let run = lab.boot_with(false).await;
+    run.act(Do::Submit(lab.market(Side::Buy, dec!(1))), MID).await;
+    run.stop().await;
+    assert_eq!((lab.qty().await, lab.fills().await), (dec!(2), 2));
+    lab.audit().await;
 }
 
 // ---------------------------------------------------------------- a journal that cannot take more
