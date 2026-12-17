@@ -2,6 +2,7 @@
 the bar open, exact Decimal cells and POC ties)."""
 import numpy as np
 import pandas as pd
+import pytest
 
 from lab.features import _common
 from lab.setups import _perp as P
@@ -10,6 +11,11 @@ from lab.setups import h04
 T0 = int(pd.Timestamp("2026-12-13T00:00:00Z").value // 1_000_000)
 MIN = 60_000
 PARAMS = {"bar_min": 5, "volume_x": 1.5, "target": "r3"}
+
+
+@pytest.fixture(autouse=True)
+def _fresh_footprints():
+    h04._FP_CACHE.clear()  # keyed by symbol / window / print count: synthetic tapes of one length would collide
 
 
 def _klines(n=22, swing_low_14=None, swing_low_7=99.2):
@@ -93,3 +99,31 @@ def test_poc_tie_uses_the_lowest_cell_after_rounding():
     cells = {1.0: Cell(bid=0.1 + 0.2), 2.0: Cell(bid=0.3)}  # equal in exact arithmetic
     bar = Bar(0, 1, 1.0, 1.0, 2.0, 1.0, 2.0, 0, 1, cells=cells)
     assert bar.poc == 1.0
+
+
+def test_r06_recording_hole_is_not_known_to_the_signal():
+    # signal at the end of bar 50 (T0 + 255 min); the segment ends 10 s later, the next starts 20 min after that:
+    # a live trader does not know the feed will drop -> the signal stays, full time exit, the engine closes at the hole
+    data = _data({50: (101.5, 8.0, 100.9)})
+    t = T0 + 51 * 5 * MIN
+    two = ((T0 - 3_600_000, t + 10_000), (t + 20 * MIN, data.end_ms))
+    data = P.FeatData(data.venue, data.symbol, data.tape, data.books, hist=data.hist, segments=two, kl=data.kl,
+                      start_ms=data.start_ms, end_ms=data.end_ms)
+    sig = h04.HYPOTHESIS.signals(data, PARAMS)
+    assert len(sig) == 1
+    assert sig[0].time_exit_s == h04.TIME_EXIT_S and sig[0].hole_exit_ms == t + 20 * MIN
+
+
+def test_r12_h04_plan_uses_only_data_up_to_the_decision_print():
+    # stop / target / size come from the bar close, not from the action print: cutting the tape at the print that closes
+    # the bar (the decision print) leaves the signal unchanged
+    for target in ("r3", "range"):
+        kl = _klines()
+        kl.loc[12, "low"] = 98.0
+        full = _data({50: (101.5, 8.0, 100.9)}, kl=kl)
+        t = pd.Timestamp(T0 + 51 * 5 * MIN, unit="ms", tz="UTC")
+        cut = P.FeatData(full.venue, full.symbol, full.tape[full.tape["ts_local"] <= t].reset_index(drop=True), full.books,
+                         hist=full.hist, segments=full.segments, kl=full.kl, start_ms=full.start_ms, end_ms=full.end_ms)
+        a = h04.HYPOTHESIS.signals(full, {**PARAMS, "target": target})
+        b = h04.HYPOTHESIS.signals(cut, {**PARAMS, "target": target})
+        assert len(a) == 1 and a == b

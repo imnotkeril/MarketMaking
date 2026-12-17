@@ -56,6 +56,8 @@ class Signal:
     order_life_s: float | None = None  # unfilled limit is cancelled after this (from the action time)
     qty: float | None = None  # default: notional_usd / reference price
     tag: str = ""
+    hole_exit_ms: int | None = None  # the recorded feed is down after the trade's segment until this time (ms): a trade
+    # still open then is closed taker at the first print at or after it (`hole`), as a live position would have to sit it out
     clock: str | None = None  # clock of `t`: None = Config.clock, "ts" = exchange time (non-decreasing in recorded order)
 
 
@@ -98,6 +100,7 @@ class Config:
     symbol: str
     latency_ms: float = 50.0
     notional_usd: float = 1000.0
+    deposit_usd: float = 16_000.0  # hourly returns are in bps of this fixed deposit, whatever the trade size (R-11)
     fee_tiers: tuple = ("retail",)  # first = verdict tier
     clock: str = "ts_local"  # replay runs on ts_local
     max_book_age_s: float = 5.0  # older book at an entry: signal skipped (`stale_book`)
@@ -369,6 +372,9 @@ def _one(tp, cfg, sig, ia, lat, cnt, arrive):
         if sig.time_exit_s is not None and tj >= first_t + int(sig.time_exit_s * NS):
             reason, trig_t = "time", tj
             break
+        if sig.hole_exit_ms is not None and tj >= int(sig.hole_exit_ms) * 1_000_000 and tj > first_t:
+            reason, trig_t = "hole", tj
+            break
         if sig.target_px is not None and j > i_fill and tj >= first_t + lat:
             tgt = float(sig.target_px)
             if (p - tgt) * side > 0:  # strictly through, rule 1
@@ -381,7 +387,7 @@ def _one(tp, cfg, sig, ia, lat, cnt, arrive):
                     break
         j += 1
     held = pos - sum(e[1] for e in exits)
-    if reason in ("stop", "time") and held > 1e-12:
+    if reason in ("stop", "time", "hole") and held > 1e-12:
         ix = tp.first_at(trig_t + lat)
         if ix < tp.n:
             px, tx, f = _taker(tp, cfg, -side, held, trig_t + lat)
@@ -420,7 +426,7 @@ def _costs(tr, fees, fund_t, fund_r):
     fund = 0.0
     if len(fund_t):
         for ft, rate in zip(fund_t, fund_r, strict=True):
-            held = sum(f[1] for f in fills if f[0] < ft) - sum(e[1] for e in exits if e[0] <= ft)
+            held = sum(f[1] for f in fills if f[0] < ft) - sum(e[1] for e in exits if e[0] < ft)  # open at the timestamp pays (R-14)
             if held > 1e-12:
                 fund += side * rate * held * tr["entry_px"]
     tr["gross_bps"] = gross / notional * 1e4
@@ -474,7 +480,7 @@ def metrics(trades, cnt, cfg, start, end, hyp=None):
         c = f"markout_{h}s_bps"
         m[f"mean_{c}"] = float(trades[c].mean()) if n and trades[c].notna().any() else None
     m["exit_reasons"] = {str(k): int(v) for k, v in trades["exit_reason"].value_counts().items()} if n else {}
-    hr = hourly(trades, start, end, notional=cfg.notional_usd)
+    hr = hourly(trades, start, end, notional=cfg.deposit_usd)
     m["hours"] = len(hr)
     m["hourly_mean_bps"] = float(hr.mean()) if len(hr) else None
     m["hourly_std_bps"] = float(hr.std(ddof=1)) if len(hr) > 1 else None
@@ -518,10 +524,12 @@ def config_from_spec(spec, venue, symbol, params):
     lat = lat["value"] if isinstance(lat, dict) else lat
     nu = eng.get("notional_usd", 1000)
     nu = nu["value"] if isinstance(nu, dict) else nu
+    dep = eng.get("deposit_usd", Config.deposit_usd)
+    dep = dep["value"] if isinstance(dep, dict) else dep
     fees = eng.get("fees") or {}
     tiers = (fees.get("verdict_tier", "retail"), *[t for t in fees.get("beside", []) if t != fees.get("verdict_tier")])
     return Config(venue=venue, symbol=symbol, latency_ms=float(params.get("latency_ms", lat)),
-                  notional_usd=float(nu), fee_tiers=tuple(tiers))
+                  notional_usd=float(nu), deposit_usd=float(dep), fee_tiers=tuple(tiers))
 
 
 def instruments(spec):
@@ -551,12 +559,12 @@ def run(spec, params, *, window, conn=None, hypothesis=None, data=None, out_dir=
     trades = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["venue", "symbol", "net_bps",
                                                                                          "net_usd", "exit_t"])
     cfg0 = cfgs[0]
-    hr = hourly(trades, start, end, notional=cfg0.notional_usd)
+    hr = hourly(trades, start, end, notional=cfg0.deposit_usd)
     m = {"instruments": per, "trades": len(trades),
          f"mean_net_bps_{cfg0.fee_tiers[0]}": float(trades["net_bps"].mean()) if len(trades) else None,
          "per_trade_net_bps": [round(float(x), 6) for x in trades["net_bps"]],
          "per_hour_net_bps": [round(float(x), 6) for x in hr], "fee_tiers": list(cfg0.fee_tiers),
-         "latency_ms": cfg0.latency_ms, "notional_usd": cfg0.notional_usd, "clock": cfg0.clock}
+         "latency_ms": cfg0.latency_ms, "notional_usd": cfg0.notional_usd, "deposit_usd": cfg0.deposit_usd, "clock": cfg0.clock}
     m = _clean(m)
     conf = {"cfg": [asdict(c) for c in cfgs], "fees": {c.venue: fees_file_hash(c.venue) for c in cfgs}}
     out_path = None
