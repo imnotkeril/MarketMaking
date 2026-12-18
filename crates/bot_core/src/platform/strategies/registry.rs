@@ -1,6 +1,6 @@
 //! Static list of compiled-in strategies.
 
-use super::{cvd_div, fbo, grid, mm, mm_pro, pairs, probe};
+use super::{absorb, cvd_div, fbo, grid, mm, mm_pro, pairs, probe};
 use crate::platform::runtime::{FieldError, InstanceCfg, Params, Strategy, StrategyMeta};
 
 /// A ready strategy, or the config field that prevents it.
@@ -14,7 +14,7 @@ pub struct Entry {
 }
 
 /// Every plug-in, in display order.
-pub const ALL: [Entry; 7] = [
+pub const ALL: [Entry; 8] = [
     Entry { meta: probe::meta, build: probe::build },
     Entry { meta: mm::meta, build: mm::build },
     Entry { meta: grid::meta, build: grid::build },
@@ -22,6 +22,7 @@ pub const ALL: [Entry; 7] = [
     Entry { meta: pairs::meta, build: pairs::build },
     Entry { meta: mm_pro::meta, build: mm_pro::build },
     Entry { meta: fbo::meta, build: fbo::build },
+    Entry { meta: absorb::meta, build: absorb::build },
 ];
 
 /// Entry by strategy name.
@@ -63,7 +64,7 @@ mod tests {
     #[test]
     fn should_have_unique_names_and_find_each() {
         let names: BTreeSet<_> = ALL.iter().map(|e| (e.meta)().name).collect();
-        assert_eq!(names, BTreeSet::from(["probe", "mm", "grid", "cvd_div", "pairs", "mm_pro", "fbo"]));
+        assert_eq!(names, BTreeSet::from(["probe", "mm", "grid", "cvd_div", "pairs", "mm_pro", "fbo", "absorb"]));
         for name in names {
             assert_eq!((find(name).unwrap().meta)().name, name);
         }
