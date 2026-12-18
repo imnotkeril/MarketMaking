@@ -356,6 +356,7 @@ services:
       PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       PGDATABASE: ${POSTGRES_DB:-mm_bot}
       BACKUP_AT_UTC: ${MM_BACKUP_AT_UTC:-03:15}
+      BACKUP_KEEP: ${MM_BACKUP_KEEP:-3}
     volumes:
       - ./scripts/backup.sh:/scripts/backup.sh:ro
       - ./backups:/backups
