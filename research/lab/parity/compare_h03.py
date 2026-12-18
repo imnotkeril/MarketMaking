@@ -183,11 +183,7 @@ def main(argv=None):
         "sets": per_set, "created_at": _iso(pd.Timestamp.now(tz="UTC")),
     }
     path = Path(a.result)
-    old = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    if "hypotheses" not in old:  # a single H04 record from compare.py: move it under its key
-        old = {"hypotheses": {f"H04@v1": old}} if old.get("hypothesis") else {"hypotheses": {}}
-    old["hypotheses"]["H03@v1"] = record
-    path.write_text(json.dumps(old, indent=2, default=str) + "\n", encoding="utf-8")
+    C.write_record(path, "H03@v1", record)
     for n, v in per_set.items():
         print(f"set {n}: {v['status']} | event {v['trades_event']} replay {v['trades_replay']} matched {v['matched']}"
               f" ({v['matched_share']}) | px better>2bps {v['entry_px_diff_bps']['event_better_gt_2bps']}"

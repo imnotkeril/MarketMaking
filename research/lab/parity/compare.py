@@ -311,6 +311,18 @@ def given_binary(name):
 
 # -- main ----------------------------------------------------------------------------------------------------------------
 
+def write_record(path, key, record):
+    """Writes `record` under `hypotheses[key]` of the parity file, keeping the other hypotheses' records. A file that holds
+    one bare record (older `compare.py`) is moved under its own key first (`eval.parity_record` reads both shapes)."""
+    path = Path(path)
+    old = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    if not isinstance(old.get("hypotheses"), dict):
+        h = str(old.get("hypothesis", "")).split()
+        old = {"hypotheses": {f"{h[0]}@v{h[1].lstrip('v')}": old} if len(h) == 2 else {}}
+    old["hypotheses"][key] = record
+    path.write_text(json.dumps(old, indent=2, default=str) + "\n", encoding="utf-8")
+
+
 def _iso(t):
     return pd.Timestamp(t).tz_convert("UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -409,7 +421,7 @@ def main(argv=None):
         "sets": per_set,
         "created_at": _iso(pd.Timestamp.now(tz="UTC")),
     }
-    Path(a.result).write_text(json.dumps(result, indent=2, default=str) + "\n", encoding="utf-8")
+    write_record(a.result, "H04@v1", result)
     for n, v in per_set.items():
         print(f"set {n}: {v['status']} | event {v['trades_event']} replay {v['trades_replay']} matched {v['matched']}"
               f" ({v['matched_share']}) | px better>2bps {v['entry_px_diff_bps']['event_better_gt_2bps']}"
