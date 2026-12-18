@@ -130,6 +130,8 @@ def main(argv=None):
                 inst = instance_file(params, sym, n, folder)
                 jobs.append(((n, sym, k), inst, p_from, p_to, wu, C.piece_dir(folder, k, p_from, p_to)))
     outs = C.run_replays(jobs, bin_name, workers=a.workers)
+    conn.close()
+    conn = db.connect()  # the first one idles through the replays and may be dropped
     clock = C.load_clock(conn, start, end)
 
     per_set = {}
