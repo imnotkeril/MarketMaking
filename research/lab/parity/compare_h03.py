@@ -99,7 +99,7 @@ def main(argv=None):
     ap.add_argument("--from", dest="start")
     ap.add_argument("--to", dest="end")
     ap.add_argument("--symbols")
-    ap.add_argument("--sets", default="1,3,5,7", help="market entry sets of H03.yaml (1, 3, 5, 7)")
+    ap.add_argument("--sets", default="1,2,5,6", help="market entry sets of H03.yaml (1, 2, 5, 6)")
     ap.add_argument("--warmup-mins", type=int, default=180)
     ap.add_argument("--workers", type=int, default=3)
     ap.add_argument("--no-build", action="store_true")
@@ -172,7 +172,7 @@ def main(argv=None):
         "status": status, "task": "F4-13f", "hypothesis": "H03 v1",
         "engines": {"event": "research/lab/engine/event.py", "replay": f"absorb plug-in, replay --source pf, {bin_name}"},
         "setup": "research/lab/setups/h03.py (F4-11) via research/lab/parity/h03_setup.py (piece prints only)",
-        "not_ported": "entry_mode limit (sets 2, 4, 6, 8): no Rust twin; this record covers the market entry sets",
+        "not_ported": "entry_mode limit (sets 3, 4, 7, 8): no Rust twin; this record covers the market entry sets",
         "commit": commit,
         "window": {"from": _iso(start), "to": _iso(end), "warmup_mins": a.warmup_mins,
                    "pieces": [{"from": _iso(f), "to": _iso(t)} for f, t, _ in pieces], "skipped": skipped},
