@@ -50,7 +50,7 @@ def zero(points: list[tuple[float, float]]) -> str:
     for (x0, y0), (x1, y1) in zip(points, points[1:]):
         if y0 >= 0 > y1 or y0 < 0 <= y1:
             return f"${x0 + (x1 - x0) * (0 - y0) / (y1 - y0):,.0f}"
-    return "none (net > 0 at every size)" if points and points[0][1] >= 0 else "none (net < 0 at every size)"
+    return "none (> 0 at every size)" if points and points[0][1] >= 0 else "none (< 0 at every size)"
 
 
 def main() -> int:
@@ -68,7 +68,7 @@ def main() -> int:
                   f"{c['usd_day']:+,.0f} ({c['usd_day_se']:,.0f}) | {c['gross_bps']:+.2f} |")
     for v in sorted({k[0] for k in cells}):
         for p in ("btc", "eth"):
-            for imp in ("off", "on"):
+            for imp in ("off", "on", "full"):
                 pts = [(dep * QUOTE_PCT, c["net_bps"]) for (vv, pp, dep, ii), c in sorted(cells.items()) if (vv, pp, ii) == (v, p, imp)]
                 gp = [(dep * QUOTE_PCT, c["gross_bps"]) for (vv, pp, dep, ii), c in sorted(cells.items()) if (vv, pp, ii) == (v, p, imp)]
                 if pts:
@@ -86,7 +86,7 @@ def main() -> int:
                                           (axes[1], "gross_bps", "net_bps_se", "gross bps = break-even maker fee")):
             for v in sorted({k[0] for k in cells}):
                 for p in ("btc", "eth"):
-                    for imp, ls in (("off", ":"), ("on", "-")):
+                    for imp, ls in (("off", ":"), ("on", "-"), ("full", "--")):
                         ks = sorted(k for k in cells if k[:2] == (v, p) and k[3] == imp)
                         if not ks:
                             continue
