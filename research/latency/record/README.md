@@ -45,3 +45,10 @@ by itself after a crash and when Docker starts again. Docker Desktop itself must
   `serverShutdown`) a second socket takes over before the first closes, so no gap.
 - Disk: recording stops when free space is under `MIN_FREE_GB` (25) or `data/` passes
   `MAX_DATA_GB` (90), and resumes when there is room. About 0.6 GB a day in a calm hour.
+
+## BIG-01 queue share on real orders
+
+`queue_real.py --data <path to data> --window <since>,<until> ...` compares the price of every real `mm` paper order
+on `binance_spot` (`tm_orders`, read-only) with the rebuilt book at its creation time and reports the share resting beyond
+the top 20 / 100 / 1000 / 5000 levels (queue unknown). Result 2026-12-20, 4 windows of 1 h (12-15 01 and 15 UTC,
+12-16 02, 12-17 08): BTC 97.6 / 76.7 / 0 / 0 %, ETH 89.9 / 7.7 / 0 / 0 %. The old proxy `queue_share.py` stays.
