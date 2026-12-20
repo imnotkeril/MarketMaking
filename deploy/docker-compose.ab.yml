@@ -11,12 +11,19 @@
 # Paper only: config.yaml execution.mode stays paper; no keys are passed.
 name: mm-ab
 
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 x-variant: &variant
   image: marketmaking-bot:latest
   volumes:
     - ./config:/app/config:ro
   networks: [mm]
   restart: unless-stopped
+  logging: *default-logging
   healthcheck:
     test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /api/health HTTP/1.0\\r\\nHost: localhost:8080\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
     interval: 15s

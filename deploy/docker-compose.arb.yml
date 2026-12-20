@@ -6,6 +6,12 @@
 # PAPER / PUBLIC DATA ONLY: arb_bot has no key, account or order-entry code.
 name: mm-arb
 
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   arb-db:
     image: timescale/timescaledb:latest-pg16
@@ -23,6 +29,7 @@ services:
       timeout: 3s
       retries: 10
     restart: unless-stopped
+    logging: *default-logging
 
   arb-bot:
     build:
@@ -50,6 +57,7 @@ services:
       retries: 3
       start_period: 40s
     restart: unless-stopped
+    logging: *default-logging
 
 volumes:
   arb_db:

@@ -4,6 +4,12 @@
 # Backend API/WS: http://localhost:8080. Paper trading by default.
 # Every host port is published on 127.0.0.1 only; infra passwords come from .env (no defaults).
 
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   timescaledb:
     image: timescale/timescaledb:latest-pg16
@@ -23,6 +29,7 @@ services:
       timeout: 3s
       retries: 10
     restart: unless-stopped
+    logging: *default-logging
 
   redis:
     image: redis:7-alpine
@@ -34,6 +41,7 @@ services:
     volumes:
       - redis_data:/data
     restart: unless-stopped
+    logging: *default-logging
 
   bot:
     build:
@@ -78,6 +86,7 @@ services:
       retries: 3
       start_period: 40s
     restart: unless-stopped
+    logging: *default-logging
 
   # 2nd pair instance (multi-pair). Same image, different MM_SYMBOL + port.
   # Shares DB/Redis/JWT — the dashboard pair-switcher repoints to :8081.
@@ -120,6 +129,7 @@ services:
       retries: 3
       start_period: 40s
     restart: unless-stopped
+    logging: *default-logging
 
   # S5 Polymarket paper rewards maker (PAPER ONLY: public CLOB data, simulated
   # quotes; no wallet, keys or order entry). Same image, binary pm_bot, own
@@ -152,6 +162,7 @@ services:
       retries: 3
       start_period: 40s
     restart: unless-stopped
+    logging: *default-logging
 
   screener:
     # S6 market-making coin screener (ADR-S6): public REST market data only (Gate.io, MEXC, Binance), no keys.
@@ -180,6 +191,7 @@ services:
       retries: 3
       start_period: 40s
     restart: unless-stopped
+    logging: *default-logging
 
   arb-bot:
     # S6-ARB live arbitrage monitor (ADR-S6-ARB): public WS books + public REST funding, no keys, no orders.
@@ -208,6 +220,7 @@ services:
       retries: 3
       start_period: 40s
     restart: unless-stopped
+    logging: *default-logging
 
   platform:
     # F1 platform data layer (BLUEPRINT ADR-P9): public WS/REST market data of 5 venues -> pf_* tables + catalog.
@@ -237,6 +250,7 @@ services:
       retries: 3
       start_period: 120s
     restart: unless-stopped
+    logging: *default-logging
 
   terminal:
     # F2 manual PAPER trading terminal (BLUEPRINT ADR-P7 addendum): public market data + in-process paper engine.
@@ -266,6 +280,7 @@ services:
       retries: 3
       start_period: 60s
     restart: unless-stopped
+    logging: *default-logging
 
   strategy-host:
     # F3 strategy instances (BLUEPRINT ADR-P2): public market data + in-process paper engine, config/strategies.yaml.
@@ -300,6 +315,7 @@ services:
       retries: 3
       start_period: 60s
     restart: unless-stopped
+    logging: *default-logging
 
   dashboard:
     build:
@@ -325,6 +341,7 @@ services:
       retries: 3
       start_period: 30s
     restart: unless-stopped
+    logging: *default-logging
 
   prometheus:
     image: prom/prometheus
@@ -333,6 +350,7 @@ services:
     ports:
       - "127.0.0.1:9090:9090"
     restart: unless-stopped
+    logging: *default-logging
 
   grafana:
     image: grafana/grafana
@@ -344,6 +362,7 @@ services:
     volumes:
       - grafana_data:/var/lib/grafana
     restart: unless-stopped
+    logging: *default-logging
 
   # Daily pg_dump -Fc into ./backups (gitignored), newest 7 kept. See
   # docs/RUNBOOK.md section 8. One-off run: docker compose exec backup sh /scripts/backup.sh
@@ -364,6 +383,7 @@ services:
       timescaledb:
         condition: service_healthy
     restart: unless-stopped
+    logging: *default-logging
 
   # Heartbeat watchdog (O-07, OPS-01, OPS-04): polls the database, /api/health of
   # the bots, recorders, terminal and strategy-host and the age of their newest rows, writes ONE CRITICAL
@@ -386,6 +406,7 @@ services:
       timescaledb:
         condition: service_healthy
     restart: unless-stopped
+    logging: *default-logging
 
 volumes:
   tsdb_data:
