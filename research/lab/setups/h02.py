@@ -29,6 +29,8 @@ IMPULSE_S = 120.0
 
 
 class H02(P.PerpHypothesis):
+    vol24_gate = True  # engine parity (F4-13g) switches the 24 h kline volume gate off: the replay has no klines
+
     def signals(self, data, params):
         p, nh = P.all_prints(data)
         if len(p) == nh or data.kl.empty:
@@ -101,7 +103,7 @@ class H02(P.PerpHypothesis):
         # coin volume of the 24 h closed before the trigger
         k1 = int(np.searchsorted(kl_close, t, side="right"))
         k0 = int(np.searchsorted(kl_close, t - 86_400_000, side="right"))
-        if k1 - k0 < 90 or cum_qv[k1] - cum_qv[k0] < MIN_VOL24:
+        if self.vol24_gate and (k1 - k0 < 90 or cum_qv[k1] - cum_qv[k0] < MIN_VOL24):
             return None
         # approach filter: the last 5-minute close-to-close move against 3 x NATR
         if nat[j - 1] == nat[j - 1] and abs(c[j - 1] - c[j - 2]) / c[j - 2] * 100 > 3 * nat[j - 1]:
