@@ -222,6 +222,9 @@ pub fn build_account(
     let fees = cfg.fee_tier.iter().fold(FeeBook::new(schedules, tier.clone()), |f, (venue, tier)| f.with_venue_tier(venue, tier.clone()));
     let mut exec = PaperExecution::new(PaperConfig { retain_terminal: RETAIN_TERMINAL, ..PaperConfig::default() }, fees)
         .with_queue_model(cfg.paper_queue);
+    for (venue, model) in &cfg.paper_impact {
+        exec = exec.with_impact(venue.clone(), *model);
+    }
     for (venue, l) in &cfg.latency {
         let ms = |v: u32| Duration::milliseconds(v.into());
         let latency = VenueLatency { order: ms(l.order_ms), cancel: ms(l.cancel_ms), market_data: ms(l.market_data_ms) };

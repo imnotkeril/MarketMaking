@@ -10,7 +10,7 @@ use shared_core::market::{InstrumentId, VenueId};
 
 use super::params::FieldError;
 use crate::platform::account::OrderWindow;
-use crate::platform::exec::QueueModel;
+use crate::platform::exec::{ImpactModel, QueueModel};
 
 /// Simulated latency towards one venue, milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +116,10 @@ pub struct InstanceCfg {
     /// default, so configs and their hashes from before MM-Q1 stay the same.
     #[serde(default, skip_serializing_if = "is_default_queue")]
     pub paper_queue: QueueModel,
+    /// Paper own-impact model per venue (BIG-03). Empty = none, and left out of
+    /// the stored config, so older configs and their hashes stay the same.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub paper_impact: BTreeMap<VenueId, ImpactModel>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde `skip_serializing_if` passes a reference
@@ -268,6 +272,19 @@ limits: { max_order_usd: "500" }
         let json = serde_json::to_string(&c).unwrap();
         assert_eq!(serde_json::from_str::<InstanceCfg>(&json).unwrap(), c);
         assert!(InstanceCfg::from_yaml(&format!("{GOOD}paper_queue: front\n")).is_err());
+    }
+
+    #[test]
+    fn should_read_the_paper_impact_model_and_store_it_only_when_set() {
+        let c = InstanceCfg::from_yaml(GOOD).unwrap();
+        assert!(c.paper_impact.is_empty());
+        assert!(!serde_json::to_string(&c).unwrap().contains("paper_impact"), "no impact leaves the stored config as it was");
+        let c = InstanceCfg::from_yaml(&format!("{GOOD}paper_impact: {{ binance_usdm: {{ a_bps: 0.5, d: 0.4 }} }}\n")).unwrap();
+        let m = c.paper_impact.values().next().unwrap();
+        assert_eq!((m.a_bps, m.d, m.ref_usd, m.rest_bps), (Decimal::new(5, 1), Decimal::new(4, 1), Decimal::from(100_000), Decimal::ZERO));
+        let json = serde_json::to_string(&c).unwrap();
+        assert_eq!(serde_json::from_str::<InstanceCfg>(&json).unwrap(), c);
+        assert!(InstanceCfg::from_yaml(&format!("{GOOD}paper_impact: {{ binance_usdm: {{ a_bps: 0.5 }} }}\n")).is_err());
     }
 
     #[test]

@@ -17,7 +17,7 @@ use shared_core::market::{
 };
 use shared_core::types::{Level, Side};
 
-use super::{FeeBook, PaperConfig, PaperExecution, QueueModel, ReplaceMode};
+use super::{FeeBook, ImpactModel, PaperConfig, PaperExecution, QueueModel, ReplaceMode};
 
 const LATENCY_MS: i64 = 10;
 
@@ -197,4 +197,31 @@ fn should_lose_priority_on_cancel_replace_also_at_the_same_price() {
         e.advance(t(50 + LATENCY_MS));
         assert_eq!(ahead(&e, "moved"), Some(dec!(2)), "{q:?}: behind the 100.0 level");
     }
+}
+
+/// BIG-03: own impact prices a maker fill worse by the print law (fill size) plus the resting law (order size), and
+/// nothing changes for a venue without a model.
+#[test]
+fn should_price_a_maker_fill_worse_by_the_impact_model_of_its_venue_only() {
+    // a = 1 bps at $100 (the fill: 0.4 x 100.1 = $40.04), d = 1, rest = 2 bps at $100 (the order: 1 x 100.1 = $100.1).
+    let m = ImpactModel { a_bps: dec!(1), d: dec!(1), ref_usd: dec!(100), rest_bps: dec!(2) };
+    let want_bps = dec!(0.4004) + dec!(2.002);
+    assert_eq!(m.bps(dec!(40.04), dec!(100.1), Role::Maker), want_bps);
+    assert_eq!(m.bps(dec!(40.04), dec!(100.1), Role::Taker), dec!(0.4004), "a taker shows no resting size");
+    let fill = |impact: Option<ImpactModel>, venue: &str| {
+        let mut e = engine(QueueModel::CancelsBehind);
+        if let Some(m) = impact {
+            e = e.with_impact(VenueId::new(venue).unwrap(), m);
+        }
+        e.submit(bid("b", dec!(100.1)), t(0));
+        e.advance(t(LATENCY_MS));
+        let f = fills(&e.on_market(&sell_print(40, dec!(100.1), dec!(0.4))));
+        assert_eq!(f.len(), 1);
+        (f[0].price, e.position(&btc()).qty)
+    };
+    assert_eq!(fill(None, "binance_usdm").0, dec!(100.1), "no model: the recorded price");
+    assert_eq!(fill(Some(m), "bybit_linear").0, dec!(100.1), "a model of another venue does nothing here");
+    let (px, qty) = fill(Some(m), "binance_usdm");
+    assert_eq!(px, dec!(100.1) + dec!(100.1) * want_bps / dec!(10000), "a buy pays more");
+    assert_eq!(qty, dec!(0.4), "impact changes the price, never the quantity");
 }
