@@ -407,6 +407,607 @@
           }
         }
       }
+    },
+    "H03@v1": {
+      "status": "passed",
+      "task": "F4-13f",
+      "hypothesis": "H03 v1",
+      "engines": {
+        "event": "research/lab/engine/event.py",
+        "replay": "absorb plug-in, replay --source pf, replay_lab_af175acb08f5"
+      },
+      "setup": "research/lab/setups/h03.py (F4-11) via research/lab/parity/h03_setup.py (piece prints only)",
+      "not_ported": "entry_mode limit (sets 3, 4, 7, 8): no Rust twin; this record covers the market entry sets",
+      "commit": "af175acb08f5743d91940b03f08198a914927af7",
+      "window": {
+        "from": "2026-12-07T01:49:00Z",
+        "to": "2026-12-17T00:00:00Z",
+        "warmup_mins": 180,
+        "pieces": [
+          {
+            "from": "2026-12-07T04:49:00Z",
+            "to": "2026-12-07T15:22:00Z"
+          },
+          {
+            "from": "2026-12-08T06:19:00Z",
+            "to": "2026-12-08T07:53:00Z"
+          },
+          {
+            "from": "2026-12-12T10:59:00Z",
+            "to": "2026-12-12T12:19:00Z"
+          },
+          {
+            "from": "2026-12-13T00:37:00Z",
+            "to": "2026-12-13T17:51:00Z"
+          },
+          {
+            "from": "2026-12-14T06:03:00Z",
+            "to": "2026-12-16T09:34:00Z"
+          },
+          {
+            "from": "2026-12-16T16:25:00Z",
+            "to": "2026-12-17T00:00:00Z"
+          }
+        ],
+        "skipped": [
+          {
+            "from": "2026-12-11T22:43:00Z",
+            "to": "2026-12-12T00:45:00Z",
+            "reason": "under 1 h left after the 180 min warmup"
+          }
+        ]
+      },
+      "symbols": [
+        "BTCUSDT",
+        "ETHUSDT",
+        "SOLUSDT",
+        "XRPUSDT",
+        "DOGEUSDT",
+        "LINKUSDT",
+        "AVAXUSDT",
+        "ADAUSDT",
+        "LTCUSDT",
+        "SUIUSDT"
+      ],
+      "tolerance": {
+        "matched_share_min": 0.9,
+        "match_s": 1.0,
+        "entry_px_bps": 2.0,
+        "total_net": "event - replay <= 1 SE of the replay total",
+        "min_trades": 10,
+        "worse_in_event": "allowed"
+      },
+      "sets": {
+        "1": {
+          "status": "passed",
+          "checks": {
+            "entries_matched": true,
+            "entry_price": true,
+            "total_net": true
+          },
+          "trades_event": 193,
+          "trades_replay": 192,
+          "matched": 181,
+          "matched_share": 0.9378238341968912,
+          "entry_dt_s_max": 0.924877,
+          "entry_px_diff_bps": {
+            "median": 9.88943371638129e-07,
+            "max_abs": 3.8414604773251426,
+            "event_better_gt_2bps": 0,
+            "event_worse_gt_2bps": 5
+          },
+          "exit_reason_same": 165,
+          "matched_net_bps_diff_mean": -0.6929567110294512,
+          "total_net_usd": {
+            "event": -23709.728596403016,
+            "replay": -22144.430018294002,
+            "event_minus_replay": -1565.2985781090138,
+            "se_replay": 2389.9444801287764,
+            "closed_event": 189,
+            "closed_replay": 189
+          },
+          "total_net_bps": {
+            "event": -3057.057740281217,
+            "replay": -2815.555505817083
+          },
+          "params": {
+            "cluster_share": 0.1,
+            "entry_mode": "market",
+            "target_r": 2.0
+          },
+          "event_counters": {
+            "BTCUSDT": {
+              "signals": 6,
+              "skipped_busy": 0,
+              "skipped_stale": 0
+            },
+            "ETHUSDT": {
+              "signals": 4,
+              "skipped_busy": 0,
+              "skipped_stale": 0
+            },
+            "SOLUSDT": {
+              "signals": 13,
+              "skipped_busy": 0,
+              "skipped_stale": 0
+            },
+            "XRPUSDT": {
+              "signals": 16,
+              "skipped_busy": 1,
+              "skipped_stale": 0
+            },
+            "DOGEUSDT": {
+              "signals": 18,
+              "skipped_busy": 2,
+              "skipped_stale": 0
+            },
+            "LINKUSDT": {
+              "signals": 22,
+              "skipped_busy": 1,
+              "skipped_stale": 0
+            },
+            "AVAXUSDT": {
+              "signals": 25,
+              "skipped_busy": 1,
+              "skipped_stale": 0
+            },
+            "ADAUSDT": {
+              "signals": 50,
+              "skipped_busy": 6,
+              "skipped_stale": 0
+            },
+            "LTCUSDT": {
+              "signals": 16,
+              "skipped_busy": 1,
+              "skipped_stale": 0
+            },
+            "SUIUSDT": {
+              "signals": 41,
+              "skipped_busy": 6,
+              "skipped_stale": 0
+            }
+          },
+          "per_instrument": {
+            "BTCUSDT": {
+              "event": 6,
+              "replay": 6
+            },
+            "ETHUSDT": {
+              "event": 4,
+              "replay": 5
+            },
+            "SOLUSDT": {
+              "event": 13,
+              "replay": 12
+            },
+            "XRPUSDT": {
+              "event": 15,
+              "replay": 14
+            },
+            "DOGEUSDT": {
+              "event": 16,
+              "replay": 15
+            },
+            "LINKUSDT": {
+              "event": 21,
+              "replay": 21
+            },
+            "AVAXUSDT": {
+              "event": 24,
+              "replay": 24
+            },
+            "ADAUSDT": {
+              "event": 44,
+              "replay": 45
+            },
+            "LTCUSDT": {
+              "event": 15,
+              "replay": 15
+            },
+            "SUIUSDT": {
+              "event": 35,
+              "replay": 35
+            }
+          }
+        },
+        "2": {
+          "status": "passed",
+          "checks": {
+            "entries_matched": true,
+            "entry_price": true,
+            "total_net": true
+          },
+          "trades_event": 190,
+          "trades_replay": 190,
+          "matched": 179,
+          "matched_share": 0.9421052631578948,
+          "entry_dt_s_max": 0.924877,
+          "entry_px_diff_bps": {
+            "median": 9.88943371638129e-07,
+            "max_abs": 3.8414604773251426,
+            "event_better_gt_2bps": 0,
+            "event_worse_gt_2bps": 5
+          },
+          "exit_reason_same": 177,
+          "matched_net_bps_diff_mean": -0.6181242166825843,
+          "total_net_usd": {
+            "event": -21529.674910882517,
+            "replay": -20988.239381674997,
+            "event_minus_replay": -541.4355292075197,
+            "se_replay": 2846.7629260467115,
+            "closed_event": 185,
+            "closed_replay": 186
+          },
+          "total_net_bps": {
+            "event": -2734.38584632716,
+            "replay": -2673.5410331874555
+          },
+          "params": {
+            "cluster_share": 0.1,
+            "entry_mode": "market",
+            "target_r": 3.0
+          },
+          "event_counters": {
+            "BTCUSDT": {
+              "signals": 6,
+              "skipped_busy": 0,
+              "skipped_stale": 0
+            },
+            "ETHUSDT": {
+              "signals": 4,
+              "skipped_busy": 0,
+              "skipped_stale": 0
+            },
+            "SOLUSDT": {
+              "signals": 13,
+              "skipped_busy": 0,
+              "skipped_stale": 0
+            },
+            "XRPUSDT": {
+              "signals": 16,
+              "skipped_busy": 2,
+              "skipped_stale": 0
+            },
+            "DOGEUSDT": {
+              "signals": 18,
+              "skipped_busy": 2,
+              "skipped_stale": 0
+            },
+            "LINKUSDT": {
+              "signals": 22,
+              "skipped_busy": 2,
+              "skipped_stale": 0
+            },
+            "AVAXUSDT": {
+              "signals": 25,
+              "skipped_busy": 1,
+              "skipped_stale": 0
+            },
+            "ADAUSDT": {
+              "signals": 50,
+              "skipped_busy": 6,
+              "skipped_stale": 0
+            },
+            "LTCUSDT": {
+              "signals": 16,
+              "skipped_busy": 1,
+              "skipped_stale": 0
+            },
+            "SUIUSDT": {
+              "signals": 41,
+              "skipped_busy": 7,
+              "skipped_stale": 0
+            }
+          },
+          "per_instrument": {
+            "BTCUSDT": {
+              "event": 6,
+              "replay": 6
+            },
+            "ETHUSDT": {
+              "event": 4,
+              "replay": 5
+            },
+            "SOLUSDT": {
+              "event": 13,
+              "replay": 12
+            },
+            "XRPUSDT": {
+              "event": 14,
+              "replay": 14
+            },
+            "DOGEUSDT": {
+              "event": 16,
+              "replay": 15
+            },
+            "LINKUSDT": {
+              "event": 20,
+              "replay": 20
+            },
+            "AVAXUSDT": {
+              "event": 24,
+              "replay": 24
+            },
+            "ADAUSDT": {
+              "event": 44,
+              "replay": 45
+            },
+            "LTCUSDT": {
+              "event": 15,
+              "replay": 15
+            },
+            "SUIUSDT": {
+              "event": 34,
+              "replay": 34
+            }
+          }
+        },
+        "5": {
+          "status": "passed",
+          "checks": {
+            "entries_matched": true,
+            "entry_price": true,
+            "total_net": true
+          },
+          "trades_event": 43,
+          "trades_replay": 44,
+          "matched": 43,
+          "matched_share": 0.9772727272727273,
+          "entry_dt_s_max": 0.569,
+          "entry_px_diff_bps": {
+            "median": 1.1678036315743157e-06,
+            "max_abs": 1.1187798747791522,
+            "event_better_gt_2bps": 0,
+            "event_worse_gt_2bps": 0
+          },
+          "exit_reason_same": 40,
+          "matched_net_bps_diff_mean": -0.3361431581033972,
+          "total_net_usd": {
+            "event": -4628.688781544226,
+            "replay": -4716.937241135,
+            "event_minus_replay": 88.24845959077356,
+            "se_replay": 1103.3949675791978,
+            "closed_event": 42,
+            "closed_replay": 43
+          },
+          "total_net_bps": {
+            "event": -639.2400839552354,
+            "replay": -650.210935426456
+          },
+          "params": {
+            "cluster_share": 0.2,
+            "entry_mode": "market",
+            "target_r": 2.0
+          },
+          "event_counters": {
+            "BTCUSDT": {
+              "signals": 1,
+              "skipped_busy": 0,
+              "skipped_stale": 0
+            },
+            "ETHUSDT": {
+              "signals": 0,
+              "skipped_busy": 0,
+              "skipped_stale": 0
+            },
+            "SOLUSDT": {
+              "signals": 0,
+              "skipped_busy": 0,
+              "skipped_stale": 0
+            },
+            "XRPUSDT": {
+              "signals": 4,
+              "skipped_busy": 0,
+              "skipped_stale": 0
+            },
+            "DOGEUSDT": {
+              "signals": 4,
+              "skipped_busy": 1,
+              "skipped_stale": 0
+            },
+            "LINKUSDT": {
+              "signals": 8,
+              "skipped_busy": 1,
+              "skipped_stale": 0
+            },
+            "AVAXUSDT": {
+              "signals": 7,
+              "skipped_busy": 0,
+              "skipped_stale": 0
+            },
+            "ADAUSDT": {
+              "signals": 12,
+              "skipped_busy": 0,
+              "skipped_stale": 0
+            },
+            "LTCUSDT": {
+              "signals": 0,
+              "skipped_busy": 0,
+              "skipped_stale": 0
+            },
+            "SUIUSDT": {
+              "signals": 9,
+              "skipped_busy": 0,
+              "skipped_stale": 0
+            }
+          },
+          "per_instrument": {
+            "BTCUSDT": {
+              "event": 1,
+              "replay": 1
+            },
+            "ETHUSDT": {
+              "event": 0,
+              "replay": 0
+            },
+            "SOLUSDT": {
+              "event": 0,
+              "replay": 0
+            },
+            "XRPUSDT": {
+              "event": 4,
+              "replay": 4
+            },
+            "DOGEUSDT": {
+              "event": 3,
+              "replay": 3
+            },
+            "LINKUSDT": {
+              "event": 7,
+              "replay": 7
+            },
+            "AVAXUSDT": {
+              "event": 7,
+              "replay": 7
+            },
+            "ADAUSDT": {
+              "event": 12,
+              "replay": 13
+            },
+            "LTCUSDT": {
+              "event": 0,
+              "replay": 0
+            },
+            "SUIUSDT": {
+              "event": 9,
+              "replay": 9
+            }
+          }
+        },
+        "6": {
+          "status": "passed",
+          "checks": {
+            "entries_matched": true,
+            "entry_price": true,
+            "total_net": true
+          },
+          "trades_event": 43,
+          "trades_replay": 44,
+          "matched": 43,
+          "matched_share": 0.9772727272727273,
+          "entry_dt_s_max": 0.569,
+          "entry_px_diff_bps": {
+            "median": 1.1678036315743157e-06,
+            "max_abs": 1.1187798747791522,
+            "event_better_gt_2bps": 0,
+            "event_worse_gt_2bps": 0
+          },
+          "exit_reason_same": 42,
+          "matched_net_bps_diff_mean": -0.3449159312667785,
+          "total_net_usd": {
+            "event": -4049.2700766173098,
+            "replay": -4137.991844049,
+            "event_minus_replay": 88.7217674316903,
+            "se_replay": 1351.8688174353208,
+            "closed_event": 41,
+            "closed_replay": 42
+          },
+          "total_net_bps": {
+            "event": -574.3627698291494,
+            "replay": -585.3100807587747
+          },
+          "params": {
+            "cluster_share": 0.2,
+            "entry_mode": "market",
+            "target_r": 3.0
+          },
+          "event_counters": {
+            "BTCUSDT": {
+              "signals": 1,
+              "skipped_busy": 0,
+              "skipped_stale": 0
+            },
+            "ETHUSDT": {
+              "signals": 0,
+              "skipped_busy": 0,
+              "skipped_stale": 0
+            },
+            "SOLUSDT": {
+              "signals": 0,
+              "skipped_busy": 0,
+              "skipped_stale": 0
+            },
+            "XRPUSDT": {
+              "signals": 4,
+              "skipped_busy": 0,
+              "skipped_stale": 0
+            },
+            "DOGEUSDT": {
+              "signals": 4,
+              "skipped_busy": 1,
+              "skipped_stale": 0
+            },
+            "LINKUSDT": {
+              "signals": 8,
+              "skipped_busy": 1,
+              "skipped_stale": 0
+            },
+            "AVAXUSDT": {
+              "signals": 7,
+              "skipped_busy": 0,
+              "skipped_stale": 0
+            },
+            "ADAUSDT": {
+              "signals": 12,
+              "skipped_busy": 0,
+              "skipped_stale": 0
+            },
+            "LTCUSDT": {
+              "signals": 0,
+              "skipped_busy": 0,
+              "skipped_stale": 0
+            },
+            "SUIUSDT": {
+              "signals": 9,
+              "skipped_busy": 0,
+              "skipped_stale": 0
+            }
+          },
+          "per_instrument": {
+            "BTCUSDT": {
+              "event": 1,
+              "replay": 1
+            },
+            "ETHUSDT": {
+              "event": 0,
+              "replay": 0
+            },
+            "SOLUSDT": {
+              "event": 0,
+              "replay": 0
+            },
+            "XRPUSDT": {
+              "event": 4,
+              "replay": 4
+            },
+            "DOGEUSDT": {
+              "event": 3,
+              "replay": 3
+            },
+            "LINKUSDT": {
+              "event": 7,
+              "replay": 7
+            },
+            "AVAXUSDT": {
+              "event": 7,
+              "replay": 7
+            },
+            "ADAUSDT": {
+              "event": 12,
+              "replay": 13
+            },
+            "LTCUSDT": {
+              "event": 0,
+              "replay": 0
+            },
+            "SUIUSDT": {
+              "event": 9,
+              "replay": 9
+            }
+          }
+        }
+      },
+      "created_at": "2026-12-20T05:09:44Z"
     }
   }
 }
