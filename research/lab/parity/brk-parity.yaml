@@ -1,0 +1,40 @@
+# F4-13g engine parity: base instance of the Rust plug-in `brk` (H02 v1, breakout) for `replay` only.
+# Kept out of config/strategies/ on purpose: strategy-host starts every *.yaml there at its next start.
+# PAPER ONLY. compare_h02.py sets `instruments`, the grid keys of `params` (stop_pct, target_r, consolidation_h) and
+# max_notional_usd per instrument (H02 size rule: 80,000 on alts, 320,000 on BTC / ETH; stop 0.08 / 0.10 % there);
+# everything else is fixed here and equals research/lab/hypotheses/H02.yaml.
+id: brk-parity
+strategy: brk
+params:
+  level_bar_min: 15
+  swing_bars: 2
+  level_lookback_bars: 48 # 12 h of 15-minute bars
+  level_tol_pct: "0.15" # touch tolerance and level grouping
+  min_touches: 2
+  consolidation_h: 1
+  band_pct: "1"
+  break_bps: "2"
+  tape_s: 60
+  tape_x: "2"
+  atr_n: 14
+  approach_x: "3"
+  stop_pct: "0.2"
+  target_r: "2"
+  time_exit_min: 60
+  impulse_s: 120
+  impulse_x: "0.5"
+  risk_usd: "160"
+  max_notional_usd: "80000"
+instruments: ["binance_usdm:BTCUSDT:perp"]
+# Large enough that neither margin nor the loss limits ever stop a trade the event engine takes.
+deposit: "10000000"
+fee_tier: { binance_usdm: retail }
+latency: { binance_usdm: { order_ms: 50, cancel_ms: 50 } }
+limits:
+  max_position_usd: "320000"
+  max_order_usd: "320000"
+  collar_bps: "2000"
+  daily_loss_pct: "0.9"
+  max_drawdown_pct: "0.9"
+# A book gap up to the 16 s hole rule of the lab is not stale.
+stale_ms: 16000

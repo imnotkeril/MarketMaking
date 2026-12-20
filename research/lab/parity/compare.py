@@ -167,10 +167,12 @@ def run_replays(jobs, bin_name, *, workers=3):
 
 # -- event side ----------------------------------------------------------------------------------------------------------
 
-def event_trades(conn, symbol, start, trade_from, end, params, setup="h04", clock=None):
+def event_trades(conn, symbol, start, trade_from, end, params, setup="h04", clock=None, sig_fn=None):
     md = ev.load_pf(conn, VENUE, symbol, start, end)
     gaps = h04_setup.trades_gaps(conn, VENUE, symbol, start, end)  # fbo starts anew at each (Flow::new)
-    if setup == "h04":
+    if sig_fn is not None:  # another hypothesis (compare_h02): signals(md, start, end, params, trade_from, gaps)
+        sigs = sig_fn(md, start, end, params, trade_from, gaps)
+    elif setup == "h04":
         sigs = h04_setup.signals(md, start, end, params, trade_from, gaps)
     else:
         sigs = [x for part, _, _ in h04_setup.split(md, start, end, gaps)
