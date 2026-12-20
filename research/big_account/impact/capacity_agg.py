@@ -15,7 +15,7 @@ import statistics as st
 import sys
 from pathlib import Path
 
-OUT = Path(__file__).resolve().parents[1] / "out" / "capacity"
+OUT = Path(__file__).resolve().parents[1] / "out" / (sys.argv[1] if len(sys.argv) > 1 else "capacity")
 QUOTE_PCT = 0.05
 
 
