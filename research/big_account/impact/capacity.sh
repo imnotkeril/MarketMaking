@@ -6,6 +6,7 @@
 # Sizes: deposit 10k / 50k / 250k / 1M; quote = 5 % of the deposit (mm default quote_notional_pct), max order 10 %,
 # max position 50 % (the mm-<pair>.yaml ratios). Impact: square-root law a * sqrt(notional / 100k) bps per fill, a from
 # impact/prints.py at h = 30 s (out/impact/prints.json); IMPACTS=full VENUES=binance adds the resting term. See REPORT.md. Fees: retail (binance retail_bnb).
+# Env: CAP_SET (output set, default capacity), WINDOWS (file), SCHEMA (md schema, default golden).
 # Outputs: research/big_account/out/capacity/<venue>_<pair>_<deposit>_<impact>/<label>/ (git-ignored).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -14,8 +15,9 @@ repo="${MM_REPO:-$(dirname "$(git rev-parse --path-format=absolute --git-common-
 vol="${BT_TARGET_VOL:-mm-build-1}"
 bin=replay_big03
 image=f332-rust:1.96
-rel=research/big_account/out/capacity
-windows="$root/research/s3_backtest/windows.txt"
+rel="research/big_account/out/${CAP_SET:-capacity}"
+windows="${WINDOWS:-$root/research/s3_backtest/windows.txt}"
+schema="${SCHEMA:-golden}"
 DEPOSITS="${DEPOSITS:-10000 50000 250000 1000000}"
 VENUES="${VENUES:-binance coinbase kraken}"
 IMPACTS="${IMPACTS:-off on}"
@@ -90,10 +92,10 @@ one() { # "<cell> <label> <from> <to>"
     unset RUST_LOG
     db="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}"
     set -e
-    "./target/release/$BIN" --db-url "$db" --instance "$1" --source md --md-schema golden --from "$2" --to "$3" \
+    "./target/release/$BIN" --db-url "$db" --instance "$1" --source md --md-schema "$5" --from "$2" --to "$3" \
       --warmup-mins 15 --out "$4" >/dev/null
     rm -f "$4/decisions.log"
-  ' x "$rel/$cell/instance.yaml" "$start" "$to" "$dir" 2>"$root/$dir/stderr.txt" \
+  ' x "$rel/$cell/instance.yaml" "$start" "$to" "$dir" "$schema" 2>"$root/$dir/stderr.txt" \
     && touch "$root/$dir/done" || echo "FAILED $dir: $(tail -1 "$root/$dir/stderr.txt")" >&2
 }
 
@@ -110,7 +112,7 @@ case "${1:-}" in
   build) build ;;
   run)
     export -f one in_rust
-    export root repo vol bin image rel
+    export root repo vol bin image rel schema
     jobs_of | grep -E "${ONLY:-.}" | xargs -r -P "${2:-4}" -d '\n' -n1 bash -c 'one "$1"' _
     echo "missing after the run: $(jobs_of | wc -l)"
     ;;
