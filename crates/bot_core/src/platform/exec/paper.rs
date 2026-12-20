@@ -129,6 +129,52 @@ pub enum QueueModel {
     ProRata,
 }
 
+/// Own impact (BIG-03), per venue: every fill is priced worse than the
+/// recorded book by `a_bps x (fill notional / ref_usd)^d` bps, and a maker
+/// fill also by `rest_bps x (order notional / ref_usd)^d` bps for the size it
+/// displayed. The recorded book itself never moves: the model charges what
+/// the market would have moved against us, at the price of the fill, so
+/// position, equity and markout all see it. Coefficients come from
+/// `research/big_account/impact`. A venue without an entry has no impact,
+/// which is the model of every run before BIG-03.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImpactModel {
+    /// Adverse move in bps of a fill of `ref_usd` notional.
+    pub a_bps: Decimal,
+    /// Exponent of the size law.
+    pub d: Decimal,
+    /// Notional the coefficients refer to.
+    #[serde(default = "default_impact_ref")]
+    pub ref_usd: Decimal,
+    /// Adverse bps of a maker fill from an order of `ref_usd` displayed.
+    #[serde(default)]
+    pub rest_bps: Decimal,
+}
+
+fn default_impact_ref() -> Decimal {
+    Decimal::from(100_000)
+}
+
+impl ImpactModel {
+    /// Adverse bps of one fill.
+    #[must_use]
+    pub fn bps(&self, fill_notional: Decimal, order_notional: Decimal, role: Role) -> Decimal {
+        use rust_decimal::prelude::ToPrimitive;
+        let law = |coef: Decimal, n: Decimal| -> f64 {
+            let (Some(c), Some(n), Some(r), Some(d)) = (coef.to_f64(), n.abs().to_f64(), self.ref_usd.to_f64(), self.d.to_f64()) else {
+                return 0.0;
+            };
+            if c == 0.0 || n == 0.0 || r <= 0.0 {
+                return 0.0;
+            }
+            c * (n / r).powf(d)
+        };
+        let rest = if role == Role::Maker { law(self.rest_bps, order_notional) } else { 0.0 };
+        Decimal::try_from(law(self.a_bps, fill_notional) + rest).unwrap_or_default().round_dp(6)
+    }
+}
+
 /// The order a cancel-replace cancels on arrival.
 #[derive(Debug, Clone)]
 struct Replace {
@@ -271,6 +317,8 @@ fn at_or_better(side: Side, price: Decimal, other: Decimal) -> bool {
 pub struct PaperExecution {
     cfg: PaperConfig,
     queue: QueueModel,
+    /// Own impact per venue (BIG-03); empty = none.
+    impact: HashMap<VenueId, ImpactModel>,
     /// Venues with their own latency; the rest use `cfg`.
     latency: HashMap<VenueId, VenueLatency>,
     fees: FeeBook,
@@ -299,6 +347,7 @@ impl PaperExecution {
         Self {
             cfg,
             queue: QueueModel::default(),
+            impact: HashMap::new(),
             latency: HashMap::new(),
             fees,
             instruments: HashMap::new(),
@@ -323,6 +372,13 @@ impl PaperExecution {
     #[must_use]
     pub const fn queue_model(&self) -> QueueModel {
         self.queue
+    }
+
+    /// Sets the own-impact model of one venue (BIG-03).
+    #[must_use]
+    pub fn with_impact(mut self, venue: VenueId, model: ImpactModel) -> Self {
+        self.impact.insert(venue, model);
+        self
     }
 
     /// Sets the latency of one venue.
@@ -492,6 +548,17 @@ impl PaperExecution {
         let id = o.view.req.instrument.clone();
         let side = o.view.req.side;
         let inst = &self.instruments[&id];
+        let price = match self.impact.get(&id.venue) {
+            Some(m) => {
+                let bps = m.bps(inst.notional(qty, price), inst.notional(o.view.req.qty, price), role);
+                let adverse = price * bps / Decimal::from(10_000);
+                match side {
+                    Side::Buy => price + adverse,
+                    Side::Sell => price - adverse,
+                }
+            }
+            None => price,
+        };
         let notional = inst.notional(qty, price);
         let fee = self.fees.fee(&id, role, notional).unwrap_or_default();
         o.view.filled_qty += qty;
