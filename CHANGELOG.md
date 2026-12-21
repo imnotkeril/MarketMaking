@@ -5,6 +5,7 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 ## [Unreleased]
 
 ### Added
+- `demo_replay` binary: self-contained paper replay of 4 minutes of recorded BTCUSDT data (no database, network or Docker); runs the same input twice and a changed parameter once, and fails if the digests do not behave as expected.
 - Strategy platform (`strategy-host`, port 8087): paper instances of market making, grid, pairs and CVD divergence, plus two probes. One file per instance in `config/strategies/`.
 - Limits over all instances, a kill switch (breach or kill file) and a health gate for venue clocks and halted instruments.
 - Restore after a restart: positions, orders, strategy state and statistics (migration 023).
