@@ -59,6 +59,41 @@ impl FromStr for Schema {
     }
 }
 
+/// Which pair of tables is read: the three core venues of `md_*`, or the
+/// extra venues of `mdx_*` (MM-V01, MEXC), same columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tables {
+    Core,
+    Extra,
+}
+
+impl Tables {
+    const fn book(self) -> &'static str {
+        match self {
+            Self::Core => "md_book",
+            Self::Extra => "mdx_book",
+        }
+    }
+
+    const fn trades(self) -> &'static str {
+        match self {
+            Self::Core => "md_trades",
+            Self::Extra => "mdx_trades",
+        }
+    }
+}
+
+impl FromStr for Tables {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "core" => Ok(Self::Core),
+            "mdx" => Ok(Self::Extra),
+            other => Err(anyhow!("md tables must be core or mdx, got {other:?}")),
+        }
+    }
+}
+
 /// One replayed row.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
@@ -86,10 +121,15 @@ impl MdRow {
     }
 }
 
-/// Instrument of a recorded venue name, if it was asked for.
+/// Instrument of a recorded venue name, if it was asked for. The three core
+/// venues map through [`venue_name`]; any other recorded name (`mexc`) is the
+/// venue `<name>_spot`.
 fn instrument<'a>(ids: &'a [InstrumentId], recorded: &str) -> Option<&'a InstrumentId> {
-    let venue = Venue::ALL.into_iter().find(|v| v.as_str().eq_ignore_ascii_case(recorded))?;
-    ids.iter().find(|i| i.venue.as_str() == venue_name(venue))
+    if let Some(venue) = Venue::ALL.into_iter().find(|v| v.as_str().eq_ignore_ascii_case(recorded)) {
+        return ids.iter().find(|i| i.venue.as_str() == venue_name(venue));
+    }
+    let name = format!("{}_spot", recorded.to_ascii_lowercase());
+    ids.iter().find(|i| i.venue.as_str() == name)
 }
 
 fn side(s: &str) -> Option<Side> {
@@ -146,6 +186,7 @@ fn never_back(rows: &mut [MdRow], reached: &mut DateTime<Utc>) {
 pub struct MdSource {
     conn: PgConnection,
     schema: Schema,
+    tables: Tables,
     /// The `bot`'s spelling, e.g. `ETH/USDT`.
     symbol: String,
     instruments: Vec<InstrumentId>,
@@ -177,6 +218,7 @@ impl MdSource {
         Self {
             conn,
             schema,
+            tables: Tables::Core,
             symbol: symbol.to_string(),
             instruments,
             regimes,
@@ -186,6 +228,13 @@ impl MdSource {
             carry: Vec::new(),
             reached: start,
         }
+    }
+
+    /// Reads `mdx_book` / `mdx_trades` instead of `md_*` (schema `public` only).
+    #[must_use]
+    pub const fn with_tables(mut self, tables: Tables) -> Self {
+        self.tables = tables;
+        self
     }
 
     /// Next rows in order of arrival (may be empty); `None` after the window.
@@ -207,12 +256,13 @@ impl MdSource {
     /// Rows with `ts` in `[from, to)`: books, then prints, then regimes.
     async fn load(&mut self, from: DateTime<Utc>, to: DateTime<Utc>) -> anyhow::Result<Vec<MdRow>> {
         let schema = self.schema.as_str();
+        let (book_t, trades_t) = (self.tables.book(), self.tables.trades());
         let books = format!(
-            "SELECT ts, venue, bid_px, bid_sz, ask_px, ask_sz FROM {schema}.md_book
+            "SELECT ts, venue, bid_px, bid_sz, ask_px, ask_sz FROM {schema}.{book_t}
              WHERE symbol = $1 AND ts >= $2 AND ts < $3 ORDER BY ts, venue"
         );
         let trades = format!(
-            "SELECT ts, recv_ts, venue, price, size, side, trade_id FROM {schema}.md_trades
+            "SELECT ts, recv_ts, venue, price, size, side, trade_id FROM {schema}.{trades_t}
              WHERE symbol = $1 AND ts >= $2 AND ts < $3
              ORDER BY recv_ts, ts, venue, length(trade_id), trade_id, price, size, side"
         );
@@ -278,6 +328,19 @@ mod tests {
         assert_eq!(instrument(&ids, "bybit"), None);
         assert_eq!(instrument(&ids[..1], "kraken"), None, "not asked for");
         assert_eq!((side("buy"), side("SELL"), side("?")), (Some(Side::Buy), Some(Side::Sell), None));
+    }
+
+    #[test]
+    fn should_map_the_extra_venue_and_pick_its_tables() {
+        let mexc: Vec<InstrumentId> = vec!["mexc_spot:BTCUSDT:spot".parse().unwrap()];
+        assert_eq!(instrument(&mexc, "mexc"), Some(&mexc[0]));
+        assert_eq!(instrument(&mexc, "MEXC"), Some(&mexc[0]));
+        assert_eq!(instrument(&mexc, "binance"), None);
+        assert_eq!(instrument(&ids(), "mexc"), None, "not asked for");
+        assert_eq!((Tables::Core.book(), Tables::Core.trades()), ("md_book", "md_trades"));
+        assert_eq!((Tables::Extra.book(), Tables::Extra.trades()), ("mdx_book", "mdx_trades"));
+        assert_eq!("mdx".parse::<Tables>().unwrap(), Tables::Extra);
+        assert!("md_book; drop".parse::<Tables>().is_err());
     }
 
     #[test]

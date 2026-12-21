@@ -282,6 +282,27 @@ services:
     restart: unless-stopped
     logging: *default-logging
 
+  record-mexc:
+    # MM-V01 public market-data recorder for MEXC spot (maker fee 0): top-20 book + trades of BTCUSDT / ETHUSDT into
+    # mdx_book / mdx_trades. PUBLIC WEBSOCKET ONLY: no keys, no order endpoints. Profile `mexc`: a plain `docker compose up`
+    # does not start it, `docker compose up -d record-mexc` does.
+    profiles: ["mexc"]
+    build:
+      context: .
+      dockerfile: Dockerfile.bot
+    command: ["record_mexc"]
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@timescaledb:5432/${POSTGRES_DB:-mm_bot}
+      RUST_LOG: ${RUST_LOG:-info}
+      MDX_SYMBOLS: ${MDX_SYMBOLS:-BTCUSDT,ETHUSDT}
+      MDX_DEPTH: ${MDX_DEPTH:-20}
+      MDX_SNAPSHOT_MS: ${MDX_SNAPSHOT_MS:-250}
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    restart: unless-stopped
+    logging: *default-logging
+
   strategy-host:
     # F3 strategy instances (BLUEPRINT ADR-P2): public market data + in-process paper engine, config/strategies.yaml.
     # PAPER ONLY, no keys, no venue order calls. Own service so its deploys never restart the recorder or the terminal.

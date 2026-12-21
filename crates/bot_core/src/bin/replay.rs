@@ -4,7 +4,7 @@
 //! replay --capture FILE --out DIR [--instance FILE]
 //! replay --instance FILE --from 2026-12-11T23:00:00Z --to 2026-12-12T00:00:00Z --out DIR \
 //!        [--warmup-mins N] [--source pf] [--chunk-mins 10] [--db-url URL] [--fees config/fees]
-//! replay --instance FILE --from T --to T --out DIR --source md [--md-schema public|golden] [--chunk-mins 30]
+//! replay --instance FILE --from T --to T --out DIR --source md [--md-schema public|golden] [--md-tables core|mdx] [--chunk-mins 30]
 //! replay --instance FILE --from T --to T --out DIR --scenarios config/fees/scenarios
 //!        [--deposits 10000,100000,1000000] [--scale-params order_usd]
 //! ```
@@ -15,7 +15,7 @@
 //! nothing here can reach a venue.
 //!
 //! `--source md` replays what the `bot` recorded (`md_book`, `md_trades`) on the
-//! three spot venues; ticks and lots come from their public REST endpoints. A
+//! three spot venues (`--md-tables mdx`: the MEXC recording of `record_mexc`); ticks and lots come from their public REST endpoints. A
 //! strategy with the parameter `regime_source` gets the recorded regimes unless
 //! its file says otherwise.
 //!
@@ -30,7 +30,7 @@ use bot_core::platform::connectors::{self, ConnectorConfig};
 use bot_core::platform::fee_scenarios::{self, Plan, Runner};
 use bot_core::platform::fees;
 use bot_core::platform::runtime::replay::{replay_capture, HistoryHost, Summary, Window};
-use bot_core::platform::runtime::source_md::{MdRow, MdSource, BACKTEST_CHUNK_MINS};
+use bot_core::platform::runtime::source_md::{MdRow, MdSource, Tables, BACKTEST_CHUNK_MINS};
 use bot_core::platform::runtime::source_pf::{connect_read_only, load_instruments, PfSource, Timed};
 use bot_core::platform::runtime::InstanceCfg;
 use bot_core::platform::strategies::registry;
@@ -39,9 +39,9 @@ use rust_decimal::Decimal;
 use shared_core::fees::FeeSchedule;
 use shared_core::market::{Instrument, InstrumentId, Stream, Subscription};
 
-const OPTIONS: [&str; 14] = [
+const OPTIONS: [&str; 15] = [
     "instance", "capture", "from", "to", "warmup-mins", "out", "source", "chunk-mins", "db-url", "fees", "scenarios",
-    "deposits", "scale-params", "md-schema",
+    "deposits", "scale-params", "md-schema", "md-tables",
 ];
 
 /// Parameter that chooses between computed and recorded regimes.
@@ -60,7 +60,7 @@ impl Args {
             ensure!(map.insert(key.to_owned(), value).is_none(), "--{key} given twice");
         }
         let history =
-            ["from", "to", "warmup-mins", "source", "chunk-mins", "db-url", "fees", "scenarios", "deposits", "scale-params", "md-schema"];
+            ["from", "to", "warmup-mins", "source", "chunk-mins", "db-url", "fees", "scenarios", "deposits", "scale-params", "md-schema", "md-tables"];
         if map.contains_key("capture") {
             if let Some(k) = history.iter().find(|k| map.contains_key(**k)) {
                 bail!("--{k} does not apply to --capture");
@@ -73,6 +73,12 @@ impl Args {
         }
         if map.contains_key("md-schema") && map.get("source").is_none_or(|s| s != "md") {
             bail!("--md-schema needs --source md");
+        }
+        if map.contains_key("md-tables") && map.get("source").is_none_or(|s| s != "md") {
+            bail!("--md-tables needs --source md");
+        }
+        if map.get("md-tables").is_some_and(|t| t != "core") && map.get("md-schema").is_some_and(|s| s != "public") {
+            bail!("--md-tables mdx has only the public schema");
         }
         Ok(Self(map))
     }
@@ -161,13 +167,14 @@ async fn open(args: &Args) -> anyhow::Result<Recorded> {
     let subscriptions = registry::build(&cfg)?.subscriptions();
 
     if kind == "md" {
-        check_streams(&subscriptions)?;
+        let tables: Tables = args.get("md-tables").unwrap_or("core").parse()?;
+        check_streams(&subscriptions, tables)?;
         let schema = args.get("md-schema").unwrap_or("public").parse()?;
         let regimes = recorded_regimes(&mut cfg, args.get("scenarios").is_some());
         let catalog = venue_catalog(&cfg.instruments).await?;
         let chunk = args.minutes("chunk-mins", u32::try_from(BACKTEST_CHUNK_MINS)?)?;
         let conn = connect_read_only(&args.db_url()?).await?;
-        let source = Source::Md(MdSource::new(conn, schema, &pair(&catalog)?, cfg.instruments.clone(), regimes, span, chunk));
+        let source = Source::Md(MdSource::new(conn, schema, &pair(&catalog)?, cfg.instruments.clone(), regimes, span, chunk).with_tables(tables));
         return Ok(Recorded { cfg, window, schedules, catalog, source });
     }
     let mut conn = connect_read_only(&args.db_url()?).await?;
@@ -179,10 +186,12 @@ async fn open(args: &Args) -> anyhow::Result<Recorded> {
     Ok(Recorded { cfg, window, schedules, catalog, source: Source::Pf(source) })
 }
 
-/// The `bot` recorded books and prints of its three spot venues, nothing else.
-fn check_streams(subscriptions: &[Subscription]) -> anyhow::Result<()> {
+/// The `bot` recorded books and prints of its three spot venues (`md_*`), the
+/// MM-V01 recorder those of MEXC (`mdx_*`), nothing else.
+fn check_streams(subscriptions: &[Subscription], tables: Tables) -> anyhow::Result<()> {
+    let recorded: &[&str] = if tables == Tables::Extra { &["mexc_spot"] } else { &["binance_spot", "coinbase_spot", "kraken_spot"] };
     for sub in subscriptions {
-        if let Some(id) = sub.instruments.iter().find(|i| !matches!(i.venue.as_str(), "binance_spot" | "coinbase_spot" | "kraken_spot")) {
+        if let Some(id) = sub.instruments.iter().find(|i| !recorded.contains(&i.venue.as_str())) {
             bail!("--source md has no recording of {id}");
         }
         if let Some(s) = sub.streams.iter().find(|s| !matches!(s, Stream::Book | Stream::Trades)) {
@@ -313,6 +322,8 @@ mod tests {
             (&["--md-schema", "golden"][..], "needs --source md"),
             (&["--md-schema", "golden", "--source", "pf"][..], "needs --source md"),
             (&["--capture", "a", "--source", "md", "--md-schema", "golden"][..], "does not apply"),
+            (&["--md-tables", "mdx"][..], "needs --source md"),
+            (&["--source", "md", "--md-tables", "mdx", "--md-schema", "golden"][..], "only the public schema"),
         ] {
             let err = parse(args).err().expect("refused").to_string();
             assert!(err.contains(hint), "{err}");
@@ -361,11 +372,16 @@ mod tests {
     #[test]
     fn should_refuse_what_the_md_recording_does_not_have() {
         let subscriptions = |file| registry::build(&instance(file)).unwrap().subscriptions();
-        assert!(check_streams(&subscriptions("mm-btc.yaml")).is_ok());
-        assert!(check_streams(&subscriptions("probe-a.yaml")).unwrap_err().to_string().contains("binance_usdm"));
+        assert!(check_streams(&subscriptions("mm-btc.yaml"), Tables::Core).is_ok());
+        assert!(check_streams(&subscriptions("probe-a.yaml"), Tables::Core).unwrap_err().to_string().contains("binance_usdm"));
+        assert!(check_streams(&subscriptions("mm-btc.yaml"), Tables::Extra).unwrap_err().to_string().contains("binance_spot"));
+        let mut mexc = subscriptions("mm-btc.yaml");
+        mexc[0].instruments = vec!["mexc_spot:BTCUSDT:spot".parse().unwrap()];
+        assert!(check_streams(&mexc, Tables::Extra).is_ok());
+        assert!(check_streams(&mexc, Tables::Core).is_err());
         let mut marks = subscriptions("mm-eth.yaml");
         marks[0].streams.push(Stream::Mark);
-        assert!(check_streams(&marks).unwrap_err().to_string().contains("no stream"));
+        assert!(check_streams(&marks, Tables::Core).unwrap_err().to_string().contains("no stream"));
     }
 
     #[test]

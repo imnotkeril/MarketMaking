@@ -100,6 +100,7 @@ pub fn build(venue: &VenueId, cfg: ConnectorConfig) -> Result<Arc<dyn MarketData
         "okx_swap" => Arc::new(OkxSwap::new(cfg)?),
         "gate" => Arc::new(GateSpot::new(cfg)?),
         "mexc" => Arc::new(MexcSpot::new(cfg)?),
+        "mexc_spot" => Arc::new(MexcSpot::named(cfg, "mexc_spot")?),
         "binance_spot" => Arc::new(LegacySpot::new(Venue::Binance, cfg)?),
         "coinbase_spot" => Arc::new(LegacySpot::new(Venue::Coinbase, cfg)?),
         "kraken_spot" => Arc::new(LegacySpot::new(Venue::Kraken, cfg)?),
@@ -587,7 +588,7 @@ mod tests {
 
     #[test]
     fn should_build_the_connector_of_each_venue_and_refuse_others() {
-        for venue in ["binance_usdm", "bybit_linear", "okx_swap", "gate", "mexc", "binance_spot", "coinbase_spot", "kraken_spot"] {
+        for venue in ["binance_usdm", "bybit_linear", "okx_swap", "gate", "mexc", "mexc_spot", "binance_spot", "coinbase_spot", "kraken_spot"] {
             let id = VenueId::new(venue).unwrap();
             assert_eq!(build(&id, ConnectorConfig::default()).unwrap().venue(), &id);
         }
