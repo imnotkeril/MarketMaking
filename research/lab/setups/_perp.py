@@ -109,6 +109,15 @@ def segment_of(segments, t_ms, need_ms):
     return None
 
 
+ACTION_ROOM_MS = 1_000  # a signal needs this much of its segment left for the action print (the only hole rule, R-06)
+
+
+def next_segment_start(segments, seg_end):
+    """Start (ms) of the first segment after the one ending at `seg_end` (the feed is down in between), or None."""
+    nxt = [a for a, _ in segments if a > seg_end]
+    return int(min(nxt)) if nxt else None
+
+
 def size_usd(symbol, risk_frac):
     cap = CAP_USD["big" if symbol in BIG else "alt"]
     return min(RISK_USD / risk_frac, cap)

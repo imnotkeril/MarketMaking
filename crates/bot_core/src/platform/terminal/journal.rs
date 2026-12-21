@@ -211,26 +211,41 @@ pub fn day_stats(trips: &[RoundTrip], day: NaiveDate) -> DayStats {
 /// Days of fills read back to find the entries of trips closed today.
 pub const LOOKBACK_DAYS: i64 = 7;
 
+/// Most fills one read returns.
+const FILL_LIMIT: i64 = 50_000;
+
+fn jfill(f: super::store::FillRow) -> JFill {
+    JFill {
+        client_id: f.client_id,
+        // `venue:SYMBOL:kind`, as the engine's fills list reads it
+        symbol: f.instrument.split(':').nth(1).unwrap_or_default().to_string(),
+        buy: f.side.eq_ignore_ascii_case("buy"),
+        price: f.price,
+        qty: f.qty,
+        fee: f.fee,
+        ts: f.ts,
+    }
+}
+
 /// Fills of `account` since `from`, oldest first.
+///
+/// The cut is not flat in general (a position held over the window, or the
+/// [`FILL_LIMIT`] newest fills only): the older fills of every instrument still
+/// open at the cut are read too, so no exit fill is taken for an opening (R-05).
 ///
 /// # Errors
 /// On any SQL error.
 pub async fn load_fills(pool: &PgPool, account: &str, from: DateTime<Utc>) -> Result<Vec<JFill>, sqlx::Error> {
-    let rows = super::store::fills(pool, account, from, 50_000).await?;
-    Ok(rows
-        .into_iter()
-        .rev()
-        .map(|f| JFill {
-            client_id: f.client_id,
-            // `venue:SYMBOL:kind`, as the engine's fills list reads it
-            symbol: f.instrument.split(':').nth(1).unwrap_or_default().to_string(),
-            buy: f.side.eq_ignore_ascii_case("buy"),
-            price: f.price,
-            qty: f.qty,
-            fee: f.fee,
-            ts: f.ts,
-        })
-        .collect())
+    let rows = super::store::fills(pool, account, from, FILL_LIMIT).await?;
+    // newest first: the last row is the oldest one read
+    let cut = match rows.last() {
+        Some(last) if rows.len() as i64 >= FILL_LIMIT => last.ts,
+        _ => from,
+    };
+    let open = super::store::open_before(pool, account, cut).await?;
+    let older = if open.is_empty() { Vec::new() } else { super::store::fills_before(pool, account, &open, cut, FILL_LIMIT).await? };
+    // both lists are newest first: window, then older, reversed = oldest first
+    Ok(rows.into_iter().chain(older).rev().map(jfill).collect())
 }
 
 fn start_of_day(now: DateTime<Utc>) -> DateTime<Utc> {
@@ -293,22 +308,36 @@ pub fn trip_dto(t: &RoundTrip) -> TmRoundTripDto {
 /// Most trips one journal list returns (newest first).
 pub const MAX_ROWS: usize = 500;
 
-/// Recorded low / high price of `symbol` in `[from, to]` (`pf_trades`).
-async fn range(pool: &PgPool, venue: &str, symbol: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Option<(f64, f64)>, sqlx::Error> {
+/// Recorded low / high price of each `(symbol, from, to)` (`pf_trades`), in the order asked,
+/// from one query (R-07). `None` where nothing was recorded.
+async fn ranges(pool: &PgPool, venue: &str, asks: &[(String, DateTime<Utc>, DateTime<Utc>)]) -> Result<Vec<Option<(f64, f64)>>, sqlx::Error> {
+    if asks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let symbols: Vec<String> = asks.iter().map(|a| a.0.clone()).collect();
+    let from: Vec<DateTime<Utc>> = asks.iter().map(|a| a.1).collect();
+    let to: Vec<DateTime<Utc>> = asks.iter().map(|a| a.2).collect();
     // Fills carry host time, so filter on ts_local (R-06); the wider `ts`
     // bound keeps chunk pruning on the hypertable's time column.
-    let r: (Option<f64>, Option<f64>) = sqlx::query_as(
-        "SELECT min(px), max(px) FROM pf_trades WHERE venue = $1 AND symbol = $2 \
-         AND ts >= $3 - interval '1 minute' AND ts <= $4 + interval '1 minute' \
-         AND ts_local >= $3 AND ts_local <= $4",
+    let rows: Vec<(i64, Option<f64>, Option<f64>)> = sqlx::query_as(
+        "SELECT a.i, x.lo, x.hi FROM unnest($2::text[], $3::timestamptz[], $4::timestamptz[]) WITH ORDINALITY AS a(sym, f, e, i) \
+         CROSS JOIN LATERAL (SELECT min(px) AS lo, max(px) AS hi FROM pf_trades WHERE venue = $1 AND symbol = a.sym \
+           AND ts >= a.f - interval '1 minute' AND ts <= a.e + interval '1 minute' \
+           AND ts_local >= a.f AND ts_local <= a.e) x ORDER BY a.i",
     )
-        .bind(venue)
-        .bind(symbol)
-        .bind(from)
-        .bind(to)
-        .fetch_one(pool)
-        .await?;
-    Ok(r.0.zip(r.1))
+    .bind(venue)
+    .bind(&symbols)
+    .bind(&from)
+    .bind(&to)
+    .fetch_all(pool)
+    .await?;
+    let mut out = vec![None; asks.len()];
+    for (i, lo, hi) in rows {
+        if let (Some(slot), Some(lo), Some(hi)) = (usize::try_from(i - 1).ok().and_then(|k| out.get_mut(k)), lo, hi) {
+            *slot = Some((lo, hi));
+        }
+    }
+    Ok(out)
 }
 
 /// Worst and best open P&L of a trip at its largest size, from the recorded price range.
@@ -397,9 +426,11 @@ pub async fn journal_op<S: std::hash::BuildHasher + Sync>(
             .into_iter()
             .map(|n| (n.trip_id.clone(), n))
             .collect();
+            let asks: Vec<(String, DateTime<Utc>, DateTime<Utc>)> = list.iter().map(|t| (t.symbol.clone(), t.open_ts, t.close_ts.unwrap_or(now))).collect();
+            let spans = ranges(pool, venue, &asks).await.map_err(e)?;
             let mut rows = Vec::with_capacity(list.len());
-            for t in &list {
-                let ex = range(pool, venue, &t.symbol, t.open_ts, t.close_ts.unwrap_or(now)).await.map_err(e)?.map(|(lo, hi)| excursions(t, lo, hi));
+            for (t, span) in list.iter().zip(spans) {
+                let ex = span.map(|(lo, hi)| excursions(t, lo, hi));
                 let note = notes.get(&t.id).cloned();
                 let r = note.as_ref().and_then(|n| n.risk).filter(|r| *r > 0.0).map(|risk| to_f64(t.net) / risk);
                 rows.push(TmJournalRowDto { trip: trip_dto(t), mae: ex.map(|x| x.0), mfe: ex.map(|x| x.1), r, note });
@@ -500,5 +531,64 @@ mod tests {
         assert_eq!(s.max_dd, dec!(5)); // peak 3 -> -2
         assert_eq!((s.best, s.worst), (dec!(3), dec!(-5)));
         assert_eq!(day_stats(&t, NaiveDate::from_ymd_opt(2001, 1, 1).unwrap()), DayStats::default());
+    }
+
+    async fn scratch() -> PgPool {
+        let url = std::env::var("TM_TEST_DATABASE_URL").expect("TM_TEST_DATABASE_URL");
+        let pool = PgPool::connect(&url).await.unwrap();
+        super::super::store::ensure_schema(&pool).await.unwrap();
+        pool
+    }
+
+    async fn put_fill(pool: &PgPool, acct: &str, id: &str, buy: bool, price: Decimal, qty: Decimal, ts: DateTime<Utc>) {
+        sqlx::query("INSERT INTO tm_fills (account, client_id, instrument, side, price, qty, role, fee, ts) VALUES ($1, $2, 'binance_usdm:XUSDT:perp', $3, $4, $5, 'taker', 0, $6)")
+            .bind(acct)
+            .bind(id)
+            .bind(if buy { "BUY" } else { "SELL" })
+            .bind(price)
+            .bind(qty)
+            .bind(ts)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// R-05: a position opened before the window must not turn its exit fill into a phantom opposite trip.
+    #[tokio::test]
+    #[ignore = "needs a scratch Postgres (TM_TEST_DATABASE_URL)"]
+    async fn a_position_held_over_the_window_closes_its_own_trip() {
+        let pool = scratch().await;
+        let acct = format!("test-{}", uuid::Uuid::new_v4());
+        let now = Utc::now();
+        put_fill(&pool, &acct, "open", true, dec!(100), dec!(1), now - chrono::Duration::days(10)).await;
+        put_fill(&pool, &acct, "exit", false, dec!(110), dec!(1), now - chrono::Duration::hours(1)).await;
+        let t = trips(&pool, &acct, now, LOOKBACK_DAYS, &HashMap::new()).await.unwrap();
+        assert_eq!(t.len(), 1, "one trip, not a phantom short: {t:?}");
+        assert!(t[0].long);
+        assert!(t[0].close_ts.is_some());
+        assert_eq!(t[0].net, dec!(10));
+        sqlx::query("DELETE FROM tm_fills WHERE account = $1").bind(&acct).execute(&pool).await.unwrap();
+    }
+
+    /// R-07: the price ranges of all trips come from one query, in the order asked, `None` where nothing was recorded.
+    #[tokio::test]
+    #[ignore = "needs a scratch Postgres (TM_TEST_DATABASE_URL)"]
+    async fn ranges_of_many_trips_come_from_one_query() {
+        let pool = scratch().await;
+        sqlx::query("CREATE TABLE IF NOT EXISTS pf_trades (ts TIMESTAMPTZ NOT NULL, ts_local TIMESTAMPTZ NOT NULL, venue TEXT NOT NULL, symbol TEXT NOT NULL, px DOUBLE PRECISION NOT NULL, qty DOUBLE PRECISION NOT NULL, side TEXT NOT NULL, trade_id TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let venue = format!("v-{}", uuid::Uuid::new_v4());
+        let t0 = Utc.timestamp_opt(1_800_000_000, 0).unwrap();
+        for (sec, px) in [(1, 10.0), (2, 14.0), (3, 12.0), (100, 50.0)] {
+            let ts = t0 + chrono::Duration::seconds(sec);
+            sqlx::query("INSERT INTO pf_trades VALUES ($1, $1, $2, 'AAA', $3, 1, 'buy', 'x')").bind(ts).bind(&venue).bind(px).execute(&pool).await.unwrap();
+        }
+        let s = chrono::Duration::seconds;
+        let asks = [("AAA".to_string(), t0, t0 + s(5)), ("BBB".to_string(), t0, t0 + s(5)), ("AAA".to_string(), t0 + s(90), t0 + s(110))];
+        let r = ranges(&pool, &venue, &asks).await.unwrap();
+        assert_eq!(r, vec![Some((10.0, 14.0)), None, Some((50.0, 50.0))]);
+        assert!(ranges(&pool, &venue, &[]).await.unwrap().is_empty());
     }
 }

@@ -1,0 +1,40 @@
+# LAT-05b: mm_pro (BIG-04 chosen set: toxic pull + queue keep) on Binance spot alone, F3-31 fast-path flags on,
+# quoting at the touch, quote ~1,000 USD (quote_notional_pct x deposit, times the regime size multiplier).
+# Latency is set per run by lat05_replay --latency-ms. Research instance, not in config/strategies. Paper only.
+id: lat05b-mmpro-1k-eth
+strategy: mm_pro
+instruments: ["binance_spot:ETHUSDT:spot"]
+deposit: "10000"
+fee_tier: { binance_spot: retail_bnb }
+latency:
+  binance_spot: { order_ms: 125, cancel_ms: 125, market_data_ms: 125 }
+params:
+  regime_source: computed
+  # At the touch: no own spread, follow the touch on every tick (mm: 10 bps and 1 bps).
+  base_spread_bps: "0"
+  requote_threshold_bps: "0"
+  quote_notional_pct: "0.1"
+  # F3-31 fast path. mm_pro reads event_driven, min_requote_ms and pace_from_budget (shared settings); touch and
+  # cancel_replace are accepted but only mm acts on them (the replay feeds every bookTicker as a book event anyway).
+  event_driven: true
+  touch: true
+  pace_from_budget: true
+  cancel_replace: true
+  # BIG-04 chosen set (research/big_account/mm_pro/configs_holdout.txt, toxkeep).
+  tox_pull: true
+  tox_window_ms: 2000
+  tox_flow_usd: "40000"
+  tox_hold_ms: 3000
+  keep_queue: true
+limits:
+  max_position_usd: 5000
+  max_order_usd: 1000
+  max_open_orders: 6
+  max_venue_orders: 6
+  max_orders_per_sec: 60
+  # F3-31 budget: venue limit 200,000 orders a day = 23 per 10 s (pace_from_budget -> 1112 ms per two-sided requote).
+  order_window: { max_orders: 23, secs: 10 }
+  collar_bps: 50
+  daily_loss_pct: "0.03"
+  max_drawdown_pct: "0.20"
+stale_ms: 2000

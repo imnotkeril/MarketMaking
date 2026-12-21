@@ -3,6 +3,8 @@
 //! Plug-ins are deterministic event handlers; a test in `runtime::strategy`
 //! scans this directory for clocks, randomness and I/O.
 
+pub mod absorb;
+pub mod brk;
 pub mod cvd_div;
 pub mod fbo;
 pub mod grid;

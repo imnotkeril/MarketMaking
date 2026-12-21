@@ -27,6 +27,18 @@ class RegistryError(Exception):
     pass
 
 
+def scratch_dsn():
+    """True when `LAB_DSN` redirects the registry away from the main database (a scratch one). Results computed there must not
+    become evidence for a registered id (F4-15 R-08): such runs are stored as aux (`as_aux`)."""
+    return bool(os.environ.get("LAB_DSN"))
+
+
+def as_aux(status, metrics):
+    """(status, metrics) of an aux run: stored as `aborted` (a trial, never data: eval pools `ok` rows only) with the marker
+    and the real outcome kept, so nothing needs a new status in the database."""
+    return "aborted", {**(metrics or {}), "aux": "scratch", "aux_status": status}
+
+
 def connect(dsn=None):
     dsn = dsn or os.environ.get("LAB_DSN")
     if dsn:
@@ -126,7 +138,7 @@ def register(conn, spec):
             raise RegistryError(f"{hid}@v{ver} is frozen (it has runs) and its spec changed; register version {ver + 1}")
         cur.execute(
             "UPDATE lab_hypotheses SET family = %s, statement = %s, data_spec = %s, grid = %s, objective = %s,"
-            " exposure = %s, spec = %s, spec_hash = %s WHERE id = %s AND version = %s", (*cols, hid, ver))
+            " exposure = %s, spec = %s, spec_hash = %s, created_at = now() WHERE id = %s AND version = %s", (*cols, hid, ver))
         return "updated"
 
 

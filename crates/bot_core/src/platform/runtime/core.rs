@@ -220,7 +220,11 @@ pub fn build_account(
 ) -> Result<Account, FieldError> {
     let (_, tier) = cfg.fee_tier.iter().next().ok_or_else(|| FieldError::new("fee_tier", "no venue"))?;
     let fees = cfg.fee_tier.iter().fold(FeeBook::new(schedules, tier.clone()), |f, (venue, tier)| f.with_venue_tier(venue, tier.clone()));
-    let mut exec = PaperExecution::new(PaperConfig { retain_terminal: RETAIN_TERMINAL, ..PaperConfig::default() }, fees);
+    let mut exec = PaperExecution::new(PaperConfig { retain_terminal: RETAIN_TERMINAL, ..PaperConfig::default() }, fees)
+        .with_queue_model(cfg.paper_queue);
+    for (venue, model) in &cfg.paper_impact {
+        exec = exec.with_impact(venue.clone(), *model);
+    }
     for (venue, l) in &cfg.latency {
         let ms = |v: u32| Duration::milliseconds(v.into());
         let latency = VenueLatency { order: ms(l.order_ms), cancel: ms(l.cancel_ms), market_data: ms(l.market_data_ms) };
@@ -800,6 +804,7 @@ fn panic_text(panic: &(dyn Any + Send)) -> String {
 mod tests {
     use super::*;
     use crate::platform::account::OrderWindow;
+    use crate::platform::exec::QueueModel;
     use crate::platform::runtime::config::LimitsCfg;
     use crate::platform::runtime::testkit::{
         book, btc, cfg, core, drive, input, instrument, limit, market, schedules, t, trade, Scripted,
@@ -1272,6 +1277,15 @@ mod tests {
             let back: Input = rmp_serde::from_slice(&rmp_serde::to_vec_named(&i).unwrap()).unwrap();
             assert_eq!(serde_json::to_string(&back).unwrap(), serde_json::to_string(&i).unwrap());
         }
+    }
+
+    #[test]
+    fn should_give_the_paper_venue_the_configured_queue_model() {
+        let meta = [instrument()];
+        let a = build_account(&cfg(0), &meta, schedules(), t(0)).unwrap();
+        assert_eq!(a.exec().queue_model(), QueueModel::CancelsBehind);
+        let c = InstanceCfg { paper_queue: QueueModel::ProRata, ..cfg(0) };
+        assert_eq!(build_account(&c, &meta, schedules(), t(0)).unwrap().exec().queue_model(), QueueModel::ProRata);
     }
 
     #[test]

@@ -6,8 +6,10 @@
 
 mod paper;
 #[cfg(test)]
+mod queue_tests;
+#[cfg(test)]
 mod replace_tests;
 #[cfg(test)]
 mod venue_tests;
 
-pub use paper::{with_touch, FeeBook, PaperConfig, PaperExecution, ReplaceMode, VenueLatency};
+pub use paper::{with_touch, FeeBook, ImpactModel, PaperConfig, PaperExecution, QueueModel, ReplaceMode, VenueLatency};

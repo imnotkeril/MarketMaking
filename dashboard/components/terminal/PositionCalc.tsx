@@ -8,7 +8,6 @@
  */
 "use client";
 
-import { useEffect } from "react";
 import { create } from "zustand";
 import { currentInstrument, decimalsOf, useTmStore } from "@/lib/tmApi";
 import { sizePosition, type CalcError, type CalcResult } from "@/lib/positionMath";
@@ -95,6 +94,22 @@ export function calcResult(): { r: CalcResult | CalcError; dp: number } | null {
   return { r, dp: decimalsOf(inst.tick) };
 }
 
+/** An applied size follows the levels (never a stale size above the risk budget); invalid levels drop it.
+ * Module level, so it holds with no calc widget mounted and while a chart line is dragged (R-08). */
+function followSize(): void {
+  const st = useTmStore.getState();
+  const o = st.sizeOverride;
+  if (!o || o.symbol !== st.symbol) return;
+  const r = usePosCalc.getState().symbol === st.symbol ? calcResult()?.r : null;
+  const qty = r && typeof r !== "string" ? r.qty : null;
+  if (o.qty === qty) return;
+  useTmStore.setState({ sizeOverride: qty ? { symbol: o.symbol, qty } : null });
+}
+if (typeof window !== "undefined") {
+  usePosCalc.subscribe(followSize);
+  useTmStore.subscribe(followSize);
+}
+
 const ERR: Record<CalcError, string> = {
   inputs: "enter deposit, risk, entry and stop",
   stop: "stop equals entry",
@@ -134,13 +149,6 @@ export function PositionCalc() {
   const r = res?.r;
   const ok = r && typeof r !== "string" ? r : null;
   const inst = currentInstrument();
-  // An applied size follows the levels (never a stale size above the risk budget); invalid levels drop it.
-  const qty = ok?.qty ?? null;
-  useEffect(() => {
-    const o = useTmStore.getState().sizeOverride;
-    if (!o || o.symbol !== symbol || o.qty === qty) return;
-    useTmStore.setState({ sizeOverride: qty ? { symbol, qty } : null });
-  }, [qty, symbol]);
 
   const chip = "rounded border px-2 py-0.5";
   return (

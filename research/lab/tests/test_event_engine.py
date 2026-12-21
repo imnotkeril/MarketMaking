@@ -54,12 +54,12 @@ def yaml_tier(venue, tier):
 def gap_data():
     tp = tape([
         (0.0, 100.0, 1, "sell"),
-        (1.0, 100.15, 5, "buy"),   # action print (signal 0.5 + 50 ms); prints worse than the book ask 100.1
+        (1.0, 100.15, 5, "buy"),   # decision print (first at or after the signal 0.5); the order arrives at 1.05
         (2.0, 100.2, 5, "buy"),
         (3.0, 100.0, 1, "sell"),
         (5.0, 99.9, 1, "sell"),
         (10.0, 98.0, 1, "sell"),   # gaps through the stop 99.5 -> trigger at 10.0
-        (10.5, 97.95, 2, "sell"),  # exit action print (10.0 + 50 ms)
+        (10.5, 97.95, 2, "sell"),  # first sell print after the exit order arrives (10.0 + 50 ms)
         (10.6, 97.9, 3, "sell"),
         (20.0, 98.0, 1, "buy"),
     ])
@@ -74,21 +74,21 @@ def test_known_answer_stop_gapped_through():
     tr, cnt = simulate(md, [sig], cfg())
     assert len(tr) == 1 and cnt["signals"] == 1
     t = tr.iloc[0]
-    assert t["entry_t"] == at(1.0)
-    assert t["entry_px"] == pytest.approx(100.15)  # worse of book 100.1 and buy prints 100.15
+    assert t["entry_t"] == at(1.05)  # stamped at arrival
+    assert t["entry_px"] == pytest.approx(100.2)  # worse of book 100.1 and the buy prints from arrival (100.2)
     assert t["exit_reason"] == "stop"
-    assert t["exit_t"] == at(10.5)
-    # sell taker at 10.5: book bid 97.9 (book of t=10), sell prints 97.95 -> the worse (lower) = 97.9, far below the stop
+    assert t["exit_t"] == at(10.05)
+    # sell taker arriving 10.05: book bid 97.9 (book of t=10), sell prints 97.95 -> the worse (lower) = 97.9
     assert t["exit_px"] == pytest.approx(97.9)
-    gross = (97.9 - 100.15) / 100.15 * 1e4
+    gross = (97.9 - 100.2) / 100.2 * 1e4
     assert t["gross_bps"] == pytest.approx(gross)
     _, tk = (float(yaml_tier("binance_usdm", "retail")["maker_bps"]), float(yaml_tier("binance_usdm", "retail")["taker_bps"]))
-    fee = (100.15 + 97.9) * tk / 1e4 / 100.15 * 1e4
+    fee = (100.2 + 97.9) * tk / 1e4 / 100.2 * 1e4
     assert t["fee_bps"] == pytest.approx(fee)
     assert t["funding_bps"] == pytest.approx(1.0)  # long pays 1 bp held across 6 s
     assert t["net_bps"] == pytest.approx(gross - fee - 1.0)
-    # markout 5 s: mid of the book at 6 s = 100.0
-    assert t["markout_5s_bps"] == pytest.approx((100.0 - 100.15) / 100.15 * 1e4)
+    # markout 5 s: mid of the book at 6.05 s = 100.0
+    assert t["markout_5s_bps"] == pytest.approx((100.0 - 100.2) / 100.2 * 1e4)
     assert math.isnan(t["markout_300s_bps"])  # no book that late: no number, not a made-up one
 
 
@@ -99,14 +99,16 @@ def test_rule2_book_worse_than_prints_short_entry():
     tr, _ = simulate(md, [Signal(t=at(0.5), side=-1, time_exit_s=1.5, qty=1.0)], cfg())
     assert tr.iloc[0]["entry_px"] == pytest.approx(99.8)
     assert tr.iloc[0]["exit_reason"] == "time"
-    assert tr.iloc[0]["exit_t"] == at(4) and tr.iloc[0]["exit_px"] == pytest.approx(100.2)  # no buy print: book ask
+    # time exit due 2.55 (1.05 + 1.5): triggered by the 3.0 print, arrives 3.05; no buy print: book ask
+    assert tr.iloc[0]["exit_t"] == at(3.05) and tr.iloc[0]["exit_px"] == pytest.approx(100.2)
 
 
-def test_action_waits_for_first_print_after_latency():
+def test_order_arrives_latency_after_decision_print():
     tp = tape([(0.0, 100, 1, "buy"), (0.04, 100.1, 1, "buy"), (0.7, 100.3, 1, "buy"), (5, 100, 1, "sell")])
     md = MarketData("binance_usdm", "BTCUSDT", tp, books([(-5, 10, 99.9, 100.05, 10)]))
     tr, _ = simulate(md, [Signal(t=at(0.0), side=1, qty=1.0)], cfg())
-    assert tr.iloc[0]["entry_t"] == at(0.7)  # the 0.04 print is inside the 50 ms latency
+    # decided on the 0.0 print, arrives 0.05: the 0.04 print is before arrival, the 0.7 one prices it
+    assert tr.iloc[0]["entry_t"] == at(0.05)
     assert tr.iloc[0]["entry_px"] == pytest.approx(100.3)
 
 
@@ -247,7 +249,7 @@ def test_run_is_deterministic_and_has_hourly_returns():
     md = walk_data()
     spec = {"id": "HX", "version": 1, "kind": "event",
             "data_spec": {"venue": "binance_usdm", "instruments": ["BTCUSDT"]},
-            "engine": {"latency_ms": {"value": 50}, "notional_usd": {"value": 100},
+            "engine": {"latency_ms": {"value": 50}, "notional_usd": {"value": 100}, "deposit_usd": 100,
                        "fees": {"verdict_tier": "retail", "beside": ["vip3"]}}}
     window = (at(0), at(7200))
     a = ev.run(spec, {"bps": 10}, window=window, hypothesis=Momentum(), data={("binance_usdm", "BTCUSDT"): md})
@@ -320,3 +322,86 @@ def test_lab_runs_row_on_scratch_db(db):
         cur.execute("SELECT status, digest, metrics->'trades' FROM lab_runs WHERE id = %s", (out["run_id"],))
         status, dig, n = cur.fetchone()
     assert status == "ok" and dig == out["digest"] and n == out["metrics"]["trades"]
+
+
+# -- F4-13b: decision at the bar-closing print, order arrives `latency` later, never better than the book there ------------
+
+def _close_print_data():
+    df = tape([
+        (59.9, 100.0, 1, "buy"),
+        (61.0, 100.0, 1, "sell"),   # exchange 61.0 closes the bar ending at 60; recorded late below
+        (61.2, 100.5, 1, "buy"),
+    ])
+    df.loc[1, "ts_local"] = at(61.3)
+    df.loc[2, "ts_local"] = at(61.25)  # arrives first but its exchange time 61.2 also closes the bar
+    df = df.sort_values("ts_local", kind="stable").reset_index(drop=True)
+    bk = books([(0, 61.3, 99.9, 100.1, 10), (61.3, 70, 100.4, 100.6, 10)], step=0.1)
+    return MarketData("binance_usdm", "BTCUSDT", df, bk)
+
+
+def test_exchange_clock_signal_decides_at_closing_print_and_fills_at_arrival():
+    md = _close_print_data()
+    sig = Signal(t=at(60), side=1, entry="market", time_exit_s=1.0, qty=1.0, clock="ts")
+    tr, _ = simulate(md, [sig], cfg(), fees={"retail": (0.0, 0.0)})
+    # decision print = first in recorded order with exchange ts >= 60: the one recorded at 61.25 -> arrival 61.30
+    assert tr.iloc[0]["entry_t"] == at(61.30)
+    # book at arrival = the last one strictly before 61.30 (ask 100.1); the buy print 100.5 is not at / after arrival
+    assert tr.iloc[0]["entry_px"] >= 100.1
+
+
+def test_taker_price_never_better_than_book_at_arrival():
+    df = tape([(0.0, 100.0, 1, "sell"), (1.0, 99.0, 5, "buy"), (3.0, 99.0, 1, "sell")])
+    bk = books([(0, 10, 99.9, 100.1, 10)])
+    md = MarketData("binance_usdm", "BTCUSDT", df, bk)
+    tr, _ = simulate(md, [Signal(t=at(0.5), side=1, entry="market", time_exit_s=1.0, qty=1.0)], cfg(),
+                     fees={"retail": (0.0, 0.0)})
+    assert tr.iloc[0]["entry_px"] >= 100.1
+    assert tr.iloc[0]["entry_t"] == at(1.0) + pd.Timedelta(milliseconds=50)
+
+
+def test_r14_exit_exactly_at_funding_time_still_pays():
+    # the venue charges the position open at the funding timestamp; an exit stamped at that instant held it
+    ft = int(at(10).value)
+    tr = {"side": 1, "entry_px": 100.0, "qty": 1.0, "_fills": [(int(at(0).value), 1.0, 100.0, False)],
+          "_exits": [(ft, 1.0, 100.0, False)]}
+    ev._costs(tr, {"retail": (0.0, 0.0)}, np.array([ft]), np.array([0.0001]))
+    assert tr["funding_bps"] == pytest.approx(1.0)
+    tr = {"side": 1, "entry_px": 100.0, "qty": 1.0, "_fills": [(int(at(0).value), 1.0, 100.0, False)],
+          "_exits": [(ft - 1, 1.0, 100.0, False)]}
+    ev._costs(tr, {"retail": (0.0, 0.0)}, np.array([ft]), np.array([0.0001]))
+    assert tr["funding_bps"] == 0.0
+
+
+def test_r11_hourly_returns_are_in_bps_of_a_fixed_deposit():
+    spec = {"id": "HX", "version": 1, "kind": "event", "data_spec": {"venue": "binance_usdm", "instruments": ["BTCUSDT"]},
+            "engine": {"notional_usd": {"value": 100}}}
+    cfg_ = ev.config_from_spec(spec, "binance_usdm", "BTCUSDT", {})
+    assert cfg_.deposit_usd == 16_000.0 and cfg_.notional_usd == 100.0
+    spec["engine"]["deposit_usd"] = 500
+    assert ev.config_from_spec(spec, "binance_usdm", "BTCUSDT", {}).deposit_usd == 500.0
+    h = ev.hourly(pd.DataFrame({"exit_t": [at(10)], "net_usd": [8.0]}), at(0), at(3600), notional=16_000.0)
+    assert h.iloc[0] == pytest.approx(5.0)
+
+
+def test_r06_trade_open_across_a_recording_hole_is_closed_at_the_first_print_after_it():
+    md = gap_data()  # prints at 0 1 2 3 5 10 10.5 10.6 20 s; the feed is down from 5 s to 10 s
+    sig = Signal(t=at(0.5), side=1, entry="market", qty=1.0, hole_exit_ms=int(at(10).value // 1_000_000))
+    tr, _ = simulate(md, [sig], cfg())
+    t = tr.iloc[0]
+    assert t["exit_reason"] == "hole" and t["exit_t"] == at(10.05)
+    # without the hole info the trade just rides on (no stop / target / time exit here) until the data ends
+    tr, _ = simulate(md, [Signal(t=at(0.5), side=1, entry="market", qty=1.0)], cfg())
+    assert tr.iloc[0]["exit_reason"] == "end"
+
+
+def test_r12_no_impulse_rule_is_resolved_by_the_engine():
+    md = gap_data()  # long arrives at 1.05, first print at the fill is 100.2 (reference); nothing above it within 5 s
+    weak = Signal(t=at(0.5), side=1, entry="market", qty=1.0, impulse_s=5.0, impulse_min=0.1)
+    tr, _ = simulate(md, [weak], cfg())
+    assert tr.iloc[0]["exit_reason"] == "no_impulse" and tr.iloc[0]["exit_t"] == at(10.05)  # first print past fill + 5 s
+    ok = Signal(t=at(0.5), side=1, entry="market", qty=1.0, impulse_s=5.0, impulse_min=0.0)  # a zero move is enough
+    tr, _ = simulate(md, [ok], cfg())
+    assert tr.iloc[0]["exit_reason"] == "end"
+    short = Signal(t=at(0.5), side=-1, entry="market", qty=1.0, impulse_s=5.0, impulse_min=0.2)  # 100.2 -> 99.9 = 0.3 down
+    tr, _ = simulate(md, [short], cfg())
+    assert tr.iloc[0]["exit_reason"] == "end"

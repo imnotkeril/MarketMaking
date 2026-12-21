@@ -16,6 +16,7 @@ Differences from Rust:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from decimal import Decimal
 
 import numpy as np
 
@@ -71,8 +72,8 @@ class Bar:
 
     @property
     def poc(self) -> float:
-        best = max(c.volume for c in self.cells.values())
-        return min(p for p, c in self.cells.items() if c.volume == best)
+        best = max(round(c.volume, 9) for c in self.cells.values())  # a tie is a tie in exact arithmetic
+        return min(p for p, c in self.cells.items() if round(c.volume, 9) == best)
 
 
 def footprint_bars(p: Prints, *, bar_ms: int, step: float | None = None, bucket_bps: float | None = None,
@@ -91,7 +92,7 @@ def footprint_bars(p: Prints, *, bar_ms: int, step: float | None = None, bucket_
             bars.append(cur)
             cur = None
         if cur is None:
-            st = step if step is not None else px * bucket_bps / 1e4
+            st = step if step is not None else float(Decimal(repr(px)) * Decimal(repr(float(bucket_bps))) / 10000)  # exact, as Rust
             cur = Bar(o, o + bar_ms, st, px, px, px, px, i, i)
         cur.high, cur.low, cur.close, cur.last_row = max(cur.high, px), min(cur.low, px), px, i
         c = cur.cells.setdefault(cur.bucket(px), Cell())

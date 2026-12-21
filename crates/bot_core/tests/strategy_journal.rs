@@ -13,7 +13,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -218,6 +218,34 @@ impl Storage for Dying {
     async fn save(&mut self, write: &Write, retry: bool) -> Result<(), String> {
         self.inner.save(write, retry).await
     }
+    async fn settle(&mut self) -> Result<(), String> {
+        self.inner.settle().await
+    }
+
+    fn sync(&mut self) {
+        self.inner.sync();
+    }
+}
+
+/// The database of the results; every `Exec` commit takes `slow_ms` (LAT-09d).
+struct Sluggish {
+    pg: PgStorage,
+    slow_ms: Arc<AtomicU64>,
+}
+
+#[async_trait]
+impl Storage for Sluggish {
+    async fn write_ahead(&mut self, orders: &[OrderRequest], now: DateTime<Utc>) -> Result<(), IntentError> {
+        self.pg.write_ahead(orders, now).await
+    }
+
+    async fn save(&mut self, write: &Write, retry: bool) -> Result<(), String> {
+        let slow = self.slow_ms.load(Ordering::SeqCst);
+        if slow > 0 && matches!(write, Write::Exec { .. }) {
+            tokio::time::sleep(Duration::from_millis(slow)).await;
+        }
+        self.pg.save(write, retry).await
+    }
 }
 
 // ---------------------------------------------------------------- one run
@@ -232,6 +260,7 @@ struct Run {
     after_append: Arc<AtomicBool>,
     reached: Arc<Notify>,
     hold: Arc<AtomicBool>,
+    slow_ms: Arc<AtomicU64>,
     generation: u64,
 }
 
@@ -325,6 +354,11 @@ impl Lab {
     /// The start of `bin/strategy_host.rs` with a journal; `file` is where the
     /// new run appends (the journal itself if `None`).
     async fn boot_at(&self, file: Option<&Path>) -> Result<Run, String> {
+        self.start(file, true).await
+    }
+
+    /// Without `journaled` the host runs with no `journal:` configured.
+    async fn start(&self, file: Option<&Path>, journaled: bool) -> Result<Run, String> {
         let halts = Halts::load(&self.pool, wall()).await.unwrap();
         let desk = Desk::new([self.cfg.id.clone()].into(), halts, Notifier::default(), wall);
         let only_close = match restore::way(&self.pool, &self.cfg, &desk, wall()).await.unwrap() {
@@ -336,8 +370,9 @@ impl Lab {
         let filled = Arc::new(Notify::new());
         let strategy = Box::new(Puppet { hub: Arc::clone(&hub), filled: Arc::clone(&filled), id: self.instrument.id.clone() });
         let path = self.journal();
+        let configured = journaled.then_some(path.as_path());
         let begun =
-            restore::begin_journaled(&self.pool, &self.cfg, self.account(), strategy, &desk, wall(), only_close, Some(&path)).await.unwrap();
+            restore::begin_journaled(&self.pool, &self.cfg, self.account(), strategy, &desk, wall(), only_close, configured).await.unwrap();
         assert!(desk.flush(&mut PgLedger(self.pool.clone())).await);
         let Start { core, generation, state, closing } = begun?;
 
@@ -346,10 +381,15 @@ impl Lab {
         let clock = HostClock::new(wall);
         let (after_append, reached, hold) = (Arc::<AtomicBool>::default(), Arc::<Notify>::default(), Arc::<AtomicBool>::default());
         let gate = Gate { pg: PgSink::new(self.pool.clone(), &self.cfg.id), hold: Arc::clone(&hold) };
-        let pg = PgStorage::new(self.pool.clone(), &self.cfg.id, generation);
-        let file = Journal::create(file.unwrap_or(&path), 1 << 20, false);
-        let inner = JournalStorage::new(file, Box::new(pg), Arc::new(gate), &self.cfg.id, generation);
-        let storage = Dying { inner, after_append: Arc::clone(&after_append), reached: Arc::clone(&reached) };
+        let slow_ms = Arc::<AtomicU64>::default();
+        let pg = Sluggish { pg: PgStorage::new(self.pool.clone(), &self.cfg.id, generation), slow_ms: Arc::clone(&slow_ms) };
+        let storage: Box<dyn Storage> = if journaled {
+            let file = Journal::create(file.unwrap_or(&path), 1 << 20, false);
+            let inner = JournalStorage::new(file, Box::new(pg), Arc::new(gate), &self.cfg.id, generation);
+            Box::new(Dying { inner, after_append: Arc::clone(&after_append), reached: Arc::clone(&reached) })
+        } else {
+            Box::new(pg)
+        };
         let wants = Wants::from([(self.instrument.id.clone(), [Stream::Book, Stream::Trades].into())]);
         let (runner, handle) = launch(Spec {
             planned: Planned { cfg: self.cfg.clone(), wants },
@@ -357,7 +397,7 @@ impl Lab {
             generation,
             stats: state.stats,
             closing,
-            storage: Box::new(storage),
+            storage,
             capture: None,
             clock,
             queue: 1_024,
@@ -367,11 +407,15 @@ impl Lab {
         });
         let id = self.instrument.id.clone();
         let task = tokio::spawn(runner.run());
-        Ok(Run { id, handle, task, clock, hub, filled, after_append, reached, hold, generation })
+        Ok(Run { id, handle, task, clock, hub, filled, after_append, reached, hold, slow_ms, generation })
     }
 
     async fn boot(&self) -> Run {
-        let run = self.boot_at(None).await.expect("starts");
+        self.boot_with(true).await
+    }
+
+    async fn boot_with(&self, journaled: bool) -> Run {
+        let run = self.start(None, journaled).await.expect("starts");
         // The first book is the one the strategy starts on.
         run.sync().await;
         run
@@ -398,6 +442,19 @@ impl Lab {
 
     async fn statuses(&self) -> Vec<String> {
         self.orders().await.into_iter().map(|(_, s, _)| s).collect()
+    }
+
+    /// Waits until the statuses are `want`: results are stored in the background.
+    async fn statuses_become(&self, want: &[&str]) {
+        let until = Instant::now() + PATIENCE;
+        loop {
+            let now = self.statuses().await;
+            if now == want {
+                return;
+            }
+            assert!(Instant::now() < until, "statuses {now:?}, not {want:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     async fn fills(&self) -> usize {
@@ -463,6 +520,14 @@ impl Lab {
         .await
         .unwrap();
         assert!(off.is_empty(), "fills without their order: {off:?}");
+        let twice: Vec<(String,)> = sqlx::query_as(
+            "SELECT kind FROM st_events WHERE instance = $1 GROUP BY generation, ts, kind, detail::text HAVING COUNT(*) > 1",
+        )
+        .bind(&self.cfg.id)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap();
+        assert!(twice.is_empty(), "events stored twice: {twice:?}");
     }
 
     /// The next run trades under new ids and every id has one order.
@@ -540,10 +605,16 @@ async fn should_store_and_close_an_order_that_executed_before_its_database_write
     assert!(lab.orders().await.is_empty(), "the database write was held");
     assert_eq!(lab.journaled().len(), 1);
 
-    // The fill of the dead run is gone with its paper venue; the order is
-    // closed and never sent again.
-    lab.go_on(&["rejected"]).await;
-    assert_eq!(lab.fills().await, 1);
+    // Its result was journaled before the crash (LAT-09e, G5): the next start
+    // stores the fill after the row, and the order is never sent again.
+    let run = lab.boot().await;
+    assert_eq!(lab.statuses().await, ["filled"]);
+    assert_eq!((lab.qty().await, lab.fills().await), (dec!(5), 1));
+    run.act(Do::Submit(lab.market(Side::Buy, dec!(1))), MID).await;
+    run.stop().await;
+    assert_eq!(lab.statuses().await, ["filled", "filled"]);
+    assert_eq!((lab.qty().await, lab.fills().await), (dec!(6), 2));
+    lab.audit().await;
 }
 
 #[tokio::test]
@@ -555,11 +626,161 @@ async fn should_store_in_the_background_what_it_executed_at_once() {
         run.act(Do::Submit(lab.market(Side::Buy, dec!(1))), MID).await;
     }
     run.act(Do::Submit(lab.limit(Side::Buy, dec!(1), dec!(99.9))), MID).await;
-    assert_eq!(lab.statuses().await, ["filled", "filled", "filled", "filled", "filled", "open"]);
-    // Only what the database may lack stays in the file.
+    lab.statuses_become(&["filled", "filled", "filled", "filled", "filled", "open"]).await;
+    // Only what the database may lack stays in the file: it starts over at the
+    // first append after the database caught up (LAT-09d: the runner no longer
+    // waits for that between two steps). The results after the last status
+    // (its snapshot) are journaled too: give the writer time to store them.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    run.act(Do::Submit(lab.limit(Side::Buy, dec!(1), dec!(99.8))), MID).await;
     assert!(lab.journaled().len() <= 1, "{:?}", lab.journaled());
+    lab.statuses_become(&["filled", "filled", "filled", "filled", "filled", "open", "open"]).await;
     run.stop().await;
     assert_eq!((lab.qty().await, lab.fills().await), (dec!(5), 5));
+    lab.audit().await;
+}
+
+// ---------------------------------------------------------------- results off the loop (LAT-09d)
+
+#[tokio::test]
+#[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+async fn should_keep_taking_events_while_a_result_commit_is_slow() {
+    let lab = Lab::new("slowres").await;
+    let run = lab.boot().await;
+    // Each commit of a result takes 0.5 s; under the 2 s that would refuse
+    // orders, and 5 of them drain within the 5 s a stop waits.
+    run.slow_ms.store(500, Ordering::SeqCst);
+    let started = Instant::now();
+    for _ in 0..5 {
+        run.act(Do::Submit(lab.market(Side::Buy, dec!(1))), MID).await;
+    }
+    let took = started.elapsed();
+    assert_eq!(hub(&run.hub).fills, 5, "every order executed: {:?}", hub(&run.hub).refused);
+    assert!(took < Duration::from_millis(500), "the runner waited for a result commit: {took:?}");
+    assert!(lab.fills().await < 5, "the results are still being stored");
+    // Stored in order once the writer catches up, all before the stop ends.
+    run.stop().await;
+    assert_eq!(lab.statuses().await, ["filled"; 5]);
+    assert_eq!((lab.qty().await, lab.fills().await), (dec!(5), 5));
+    lab.audit().await;
+}
+
+// ---------------------------------------------------------------- crash-safe results (LAT-09e, G5)
+
+/// A crash while the results writer lags: the executed order's results are
+/// in the journal only.
+async fn crash_with_results_in_the_journal_only(lab: &Lab) {
+    let run = lab.boot().await;
+    run.act(Do::Submit(lab.market(Side::Buy, dec!(1))), MID).await;
+    lab.statuses_become(&["filled"]).await;
+    run.slow_ms.store(1_500, Ordering::SeqCst);
+    run.act(Do::Submit(lab.limit(Side::Buy, dec!(1), dec!(99.9))), MID).await;
+    run.act(Do::Submit(lab.market(Side::Buy, dec!(2))), MID).await;
+    assert_eq!(hub(&run.hub).fills, 2);
+    lab.rows(3).await;
+    run.crash().await;
+    assert_eq!(lab.statuses().await, ["filled", "pending", "pending"]);
+    assert_eq!(lab.fills().await, 1, "the later results were not stored before the crash");
+}
+
+#[tokio::test]
+#[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+async fn should_store_after_a_crash_every_result_it_took_in_order_and_once() {
+    let lab = Lab::new("lostres").await;
+    crash_with_results_in_the_journal_only(&lab).await;
+
+    // The next start stores the results the journal holds, after their rows,
+    // the stored ones not again: the fill of the dead run is not lost.
+    let run = lab.boot().await;
+    assert_eq!((lab.qty().await, lab.fills().await), (dec!(3), 2));
+    let statuses = lab.statuses().await;
+    assert_eq!(statuses[2], "filled", "{statuses:?}");
+    assert_ne!(statuses[1], "pending", "{statuses:?}");
+    lab.audit().await;
+    run.act(Do::Submit(lab.market(Side::Buy, dec!(1))), MID).await;
+    run.stop().await;
+    assert_eq!((lab.qty().await, lab.fills().await), (dec!(4), 3));
+    lab.audit().await;
+}
+
+#[tokio::test]
+#[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+async fn should_not_store_twice_the_results_stored_before_the_crash() {
+    let lab = Lab::new("twice").await;
+    let run = lab.boot().await;
+    for _ in 0..3 {
+        run.act(Do::Submit(lab.market(Side::Buy, dec!(1))), MID).await;
+    }
+    lab.statuses_become(&["filled", "filled", "filled"]).await;
+    // Everything stored; the lines are still in the file.
+    run.crash().await;
+    assert!(!journal::read(&lab.journal()).unwrap().results.is_empty(), "the results are journaled");
+    let events = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM st_events WHERE instance = $1")
+        .bind(&lab.cfg.id)
+        .fetch_one(&lab.pool)
+        .await
+        .unwrap();
+
+    let run = lab.boot().await;
+    assert_eq!((lab.qty().await, lab.fills().await), (dec!(3), 3));
+    lab.audit().await;
+    run.stop().await;
+    let after = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM st_events WHERE instance = $1 AND generation = 1")
+        .bind(&lab.cfg.id)
+        .fetch_one(&lab.pool)
+        .await
+        .unwrap();
+    assert!(after <= events, "events of the dead run stored again: {after} > {events}");
+    lab.audit().await;
+}
+
+// ---------------------------------------------------------------- journal switched off after an unclean stop (J-01)
+
+#[tokio::test]
+#[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+async fn should_recover_the_journal_of_an_unclean_stop_after_it_was_switched_off() {
+    let lab = Lab::new("off").await;
+    crash_with_results_in_the_journal_only(&lab).await;
+
+    let run = lab.boot_with(false).await;
+    assert_eq!((lab.qty().await, lab.fills().await), (dec!(3), 2));
+    lab.audit().await;
+    assert!(journal::read(&lab.journal()).unwrap().entries.is_empty(), "stored, so the file is emptied");
+    run.act(Do::Submit(lab.market(Side::Buy, dec!(1))), MID).await;
+    run.stop().await;
+    assert_eq!((lab.qty().await, lab.fills().await), (dec!(4), 3));
+    lab.audit().await;
+}
+
+#[tokio::test]
+#[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+async fn should_refuse_to_start_when_the_journal_of_an_unclean_stop_is_gone() {
+    let lab = Lab::new("gone").await;
+    crash_with_results_in_the_journal_only(&lab).await;
+    let away = lab.dir.with_extension("away");
+    std::fs::rename(&lab.dir, &away).unwrap();
+
+    let why = lab.start(None, false).await.err().expect("must not start");
+    assert!(why.contains("journal") && why.contains("unclean stop"), "{why}");
+    assert_eq!(lab.fills().await, 1, "nothing changed");
+    let kept = journal::read(&journal::path(&away, &lab.cfg.id)).unwrap();
+    assert!(!kept.results.is_empty(), "the journal is kept for the next start");
+}
+
+#[tokio::test]
+#[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+async fn should_start_without_the_journal_after_a_clean_stop() {
+    let lab = Lab::new("clean").await;
+    let run = lab.boot().await;
+    run.act(Do::Submit(lab.market(Side::Buy, dec!(1))), MID).await;
+    run.stop().await;
+    assert!(journal::read(&lab.journal()).unwrap().entries.is_empty(), "a clean stop empties the file");
+    std::fs::rename(&lab.dir, lab.dir.with_extension("away")).unwrap();
+
+    let run = lab.boot_with(false).await;
+    run.act(Do::Submit(lab.market(Side::Buy, dec!(1))), MID).await;
+    run.stop().await;
+    assert_eq!((lab.qty().await, lab.fills().await), (dec!(2), 2));
     lab.audit().await;
 }
 
@@ -572,7 +793,7 @@ async fn should_refuse_new_orders_and_still_cancel_when_the_journal_is_full() {
     let lab = Lab::new("full").await;
     let run = lab.boot().await;
     run.act(Do::Submit(lab.limit(Side::Buy, dec!(1), dec!(99.9))), MID).await;
-    assert_eq!(lab.statuses().await, ["open"]);
+    lab.statuses_become(&["open"]).await;
     run.crash().await;
 
     // Every write to `/dev/full` fails as on a full disk.
@@ -586,7 +807,8 @@ async fn should_refuse_new_orders_and_still_cancel_when_the_journal_is_full() {
     assert!(refused[0].1.contains("journal: not written"), "{refused:?}");
     run.act(Do::CancelAll, MID).await;
     run.quote(MID).await;
-    assert_eq!(lab.statuses().await, ["cancelled"], "the cancel landed, the refused order has no row");
+    // The cancel landed, the refused order has no row.
+    lab.statuses_become(&["cancelled"]).await;
     run.stop().await;
     lab.audit().await;
 }
@@ -599,6 +821,7 @@ async fn should_refuse_to_start_when_journal_and_database_disagree() {
     let lab = Lab::new("disagree").await;
     let run = lab.boot().await;
     run.act(Do::Submit(lab.limit(Side::Buy, dec!(1), dec!(99.9))), MID).await;
+    lab.statuses_become(&["open"]).await;
     run.crash().await;
     let mut contents = journal::read(&lab.journal()).unwrap();
     assert_eq!(contents.entries.len(), 1);

@@ -17,6 +17,7 @@ from pathlib import Path
 import zstandard
 
 DATA = Path(__file__).resolve().parent / "data"
+HOLE_S = 60  # a silence longer than this is a hole (down time), not recorded time
 
 
 def read_lines(path, torn):
@@ -108,6 +109,7 @@ def main():
     torn, rows, size = Counter(), Counter(), Counter()
     first_r, last_r = 2**63, 0
     gaps, stats = [], {}
+    holes = Counter()  # seconds without depth rows (silence over HOLE_S), per symbol
     symbols = sorted({p.name.split("-")[0] for p in files})
 
     for symbol in symbols:
@@ -141,7 +143,10 @@ def main():
                         rows[kind] += 1
                         first_r, last_r = min(first_r, r), max(last_r, r)
                         if kind in last_recv:
-                            max_silence[kind] = max(max_silence[kind], (r - last_recv[kind]) / 1e9)
+                            silence = (r - last_recv[kind]) / 1e9
+                            max_silence[kind] = max(max_silence[kind], silence)
+                            if kind == "depth" and silence > HOLE_S:
+                                holes[symbol] += silence
                         last_recv[kind] = r
                         new_id = d["t"] if kind == "trade" else d["u"]
                         first = d["U"] if kind == "depth" else new_id
@@ -180,7 +185,9 @@ def main():
     if not last_r:
         raise SystemExit("no rows in the window")
     span = (last_r - first_r) / 1e9
-    print(f"window (UTC): {stamp(first_r)} -> {stamp(last_r)} = {span / 3600:.2f} h")
+    # Rates are per second of RECORDED time: holes (Docker down, disk stop) would dilute them.
+    recorded = max(span - max(holes.values(), default=0), 1)
+    print(f"window (UTC): {stamp(first_r)} -> {stamp(last_r)} = {span / 3600:.2f} h, recorded {recorded / 3600:.2f} h")
 
     # A file counts whole, so size per day is only exact for windows of full hours or all data.
     total = sum(size.values())
@@ -188,10 +195,10 @@ def main():
     for kind in ("bookTicker", "trade", "depth"):
         print(
             f"{kind:<12}{rows[kind]:>12}{size[kind] / 1e6:>10.1f}"
-            f"{rows[kind] / span * 86400:>14.0f}{size[kind] / span * 86400 / 1e6:>10.0f}"
+            f"{rows[kind] / recorded * 86400:>14.0f}{size[kind] / recorded * 86400 / 1e6:>10.0f}"
         )
     free = shutil.disk_usage(args.data).free / 1e9
-    month = total / span * 86400 * 30 / 1e9
+    month = total / recorded * 86400 * 30 / 1e9
     print(f"total {total / 1e6:.1f} MB | projected 30 days {month:.1f} GB | free disk {free:.0f} GB | fits: {'yes' if month < free - 25 else 'NO'}")
 
     print(f"\nupdate-id gaps (trade, depth): {len(gaps)}, unexplained: {sum(not g[5] for g in gaps)}")

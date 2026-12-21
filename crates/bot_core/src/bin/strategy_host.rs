@@ -937,14 +937,45 @@ mod tests {
         assert!(seen, "{what}: {:?}", status.borrow());
     }
 
+    /// The shipped config minus its `journal:` block (the directory is a compose volume that tests do not have).
+    fn without_journal(yaml: &str) -> String {
+        let mut skip = false;
+        let mut out = Vec::new();
+        for line in yaml.lines() {
+            if line.starts_with("journal:") {
+                skip = true;
+            } else if skip && !(line.starts_with(' ') || line.starts_with('\t')) {
+                skip = false;
+            }
+            if !skip {
+                out.push(line);
+            }
+        }
+        out.join("\n")
+    }
+
+    /// The shipped config journals to the `/journal` volume of the compose file, fsync off (paper, LAT-09b).
+    #[test]
+    fn should_ship_a_paper_journal_on_the_compose_volume() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let yaml = std::fs::read_to_string(root.join("config/strategies.yaml")).unwrap();
+        let compose = std::fs::read_to_string(root.join("docker-compose.yml")).unwrap();
+        assert!(compose.contains("strategy_journal:/journal"), "compose has no journal volume");
+        assert!(yaml.contains("dir: /journal"));
+        let with_dir = yaml.replace("dir: /journal", &format!("dir: {}", std::env::temp_dir().display()));
+        let cfg = HostCfg::from_yaml(&with_dir.replace("config/KILL", "KILL")).unwrap();
+        assert!(!cfg.journal.expect("config/strategies.yaml has no journal block").fsync, "paper: fsync off");
+        assert!(HostCfg::from_yaml(&without_journal(&yaml).replace("config/KILL", "KILL")).unwrap().journal.is_none());
+    }
+
     /// A host on the scratch database with these venues and instances.
     async fn scratch_host(fakes: &[&Arc<Fake>], planned: &[Planned]) -> (Arc<Host>, Venues) {
         let db_url = std::env::var("ST_TEST_DATABASE_URL").expect("ST_TEST_DATABASE_URL");
         let pool = PgPool::connect(&db_url).await.unwrap();
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let yaml = std::fs::read_to_string(root.join("config/strategies.yaml")).unwrap();
-        // Tests run in the directory of the crate.
-        let cfg = HostCfg::from_yaml(&yaml.replace("config/KILL", "KILL")).unwrap();
+        // Tests run in the directory of the crate, and have no `/journal` volume: the journal stays off here.
+        let cfg = HostCfg::from_yaml(&without_journal(&yaml).replace("config/KILL", "KILL")).unwrap();
         let desk = Desk::new(planned.iter().map(|p| p.cfg.id.clone()).collect(), Halts::default(), Notifier::default(), Utc::now);
         let sources = sources(fakes);
         let mut venues = Venues::default();

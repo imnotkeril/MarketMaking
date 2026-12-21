@@ -1,3 +1,57 @@
+# BIG-05 - verdict: no deposit x tier x venue makes `mm_pro` net positive (2026-12-20)
+
+**Answer: no.** On every venue (Binance, Coinbase, Kraken spot), pair (BTC, ETH), deposit ($10k .. $1M) and fee tier we
+can read, `mm_pro` (toxkeep, the BIG-04 chosen set) with own impact (BIG-03) loses money: 0 of 64 dev cells and 0 of 16
+hold-out cells are net > 0. The quotes lose **before** fees (gross -0.4 .. -2.5 bps on Binance), so no fee tier with a
+non-negative maker fee can fix them, and the account size makes it worse (impact, adverse selection of larger quotes).
+**Stop the line** for plain touch quoting with `mm_pro`. Paper / recorded data only.
+
+The one open cell: **Binance Spot Liquidity Provider program** (rebate for a weekly maker share >= 0.05 %, rates not
+read, FEES.md). It would need a maker rebate above the cell's -gross: **> 1.2 bps at a $10k deposit, > 2.0-2.5 bps at
+$1M** (dev); the hold-out asks > 0.4-1.6 bps. Every published spot MM rebate we know is smaller (Bybit MM3 -0.75,
+KuCoin tier A -1.0, OKX VIP8 -0.5 bps) and those books are not recorded here. What would have to be applied for: the
+Binance spot LP program, and only together with a quoting change that lifts gross by >= 1 bps first.
+
+## Table (research/big_account/out/verdict.md, `python research/big_account/verdict.py`)
+Gross = BIG-03 capacity runs with impact (Binance `full` = prints + resting size, others `on`), 8 golden dev windows
+(6 h, 2026-11-23 .. 12-07) and the 2 BIG-04 hold-out windows (h14a / h14b, 2026-12-14, Binance only). Every fill is
+maker, so a tier is applied after the run: net = gross - maker fee. Reachability: 30-day volume of BTC + ETH together.
+
+| venue | deposit (quote) | gross bps BTC / ETH dev | hold-out | best readable tier | net bps BTC / ETH | reachable |
+|---|---|---|---|---|---|---|
+| binance | $10k ($500) | -1.23 / -1.27 | -0.54 / -1.51 | vip9 1.1 | -2.33 / -2.37 | no ($52M of $4B / 30 d) |
+| binance | $50k ($2.5k) | -1.30 / -1.61 | -0.38 / -1.64 | vip9 1.1 | -2.40 / -2.71 | no ($208M) |
+| binance | $250k ($12.5k) | -1.58 / -2.06 | -0.83 / -2.95 | vip9 1.1 | -2.68 / -3.16 | no ($654M) |
+| binance | $1M ($50k) | -2.47 / -1.98 | -1.79 / -2.82 | vip9 1.1 | -3.57 / -3.08 | no ($1.35B) |
+| coinbase | $10k .. $1M | -4.7 .. -8.9 / -11.4 .. -22.9, $1M ETH +7.6 (SE ~10) | - | retail_intl 9 | -13.7 .. -17.9 / -1.4 .. -31.9 | by residence |
+| kraken | $10k .. $1M | -4.4 .. -11.2 / -7.3 .. -13.4 | - | t3 22 | -26 .. -33 / -29 .. -35 | yes |
+
+Retail rows (Binance 7.5 with BNB, Coinbase 25, Kraken 40) are in verdict.md: -8.7 .. -51 bps.
+
+## Statistics
+- Sharpe per 6 h window of the window net $, PSR(SR > 0) and the deflated Sharpe ratio with N = 48 trials (dev cells x
+  tiers) and SR0 = 0.856 from their Sharpe variance. Best cell of all: Coinbase ETH $1M retail_intl, net -1.36 bps,
+  **DSR 0.009**; every Binance cell has PSR and DSR 0.000.
+- Hold-out (read for the chosen set only, as fixed in BIG-04): gross -0.38 .. -2.95 bps, same sign and size as dev.
+  Caveat: the impact coefficients were estimated on 12-12 .. 12-18, which contains the hold-out day 12-14; impact moves
+  gross by only 0.03-0.3 bps on Binance, so this does not change the sign.
+
+## Evidence used
+- BIG-02 (this file below): fee per tier checked by hand, reachability rules; at $10k no better tier is earned anywhere.
+- BIG-04 (mm_pro/REPORT.md): toxkeep is the best set, gross -0.91 (hold-out, 3 venues), ladder / imbalance / hedge fail.
+- LAT-05b / 05c and MM-Q1 v3 (research/latency/gate/REPORT-mm_pro-v3.md): latency 250 -> 2 ms pays < 0.05 bps per fill,
+  the pro-rata queue model +0.03..0.10 bps; net stays -8.6 .. -8.8 bps per fill. Neither speed nor queue fixes gross.
+- BIG-03 (impact/REPORT.md): own impact 0.1-0.3 bps (Binance) .. 0.4-2.6 bps (Coinbase / Kraken) at a $50k quote;
+  notional saturates with size (Binance BTC x31 for x100).
+
+## What would reopen the line
+1. A quoting change that makes gross >= 0 at retail sizes (tox moved gross by +0.3; another +1.2 bps is needed), tested
+   on these windows with this table.
+2. Real rates of the Binance spot LP program above ~1.5 bps rebate (then the $50k-$250k rows become the candidates).
+3. Recorded books of a venue with a published spot MM rebate (Bybit, KuCoin) for a direct replay.
+
+---
+
 # BIG-02 - deposit x fee tier scenarios (2026-12-13)
 
 **Question:** what does a bigger deposit change through fees alone, and which tiers would the account really earn?

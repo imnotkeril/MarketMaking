@@ -1,0 +1,15 @@
+# name|params added to the BIG-04 toxkeep base. {eth/btc} = value per pair. Fixed 2026-12-21 before any replay of a candidate.
+# as = adverse-selection skew (flow: net print flow over all venues; micro = touch microprice offset), vw = vol_widen, ia = inv_asym, fc = flip_cancel.
+base|
+as1|as_skew: true, as_window_ms: 2000, as_flow_usd: "{40000/100000}", as_flow_bps: "1"
+as2|as_skew: true, as_window_ms: 2000, as_flow_usd: "{40000/100000}", as_flow_bps: "2"
+as3|as_skew: true, as_flow_bps: "0", as_micro_weight: "1"
+as4|as_skew: true, as_window_ms: 2000, as_flow_usd: "{40000/100000}", as_flow_bps: "1", as_micro_weight: "1"
+vw1|vol_widen: true, vw_window_ms: 5000, vw_range_bps: "3", vw_widen_bps: "1", vw_cap: "3"
+vw2|vol_widen: true, vw_window_ms: 5000, vw_range_bps: "3", vw_widen_bps: "2", vw_cap: "3"
+vw3|vol_widen: true, vw_window_ms: 5000, vw_range_bps: "6", vw_widen_bps: "2", vw_cap: "3"
+ia1|inv_asym: true, ia_bps: "2"
+ia2|inv_asym: true, ia_bps: "6"
+fc1|flip_cancel: true, fc_levels: 3, fc_threshold: "0.6", fc_hold_ms: 1000
+fc2|flip_cancel: true, fc_levels: 5, fc_threshold: "0.8", fc_hold_ms: 500
+fc3|flip_cancel: true, fc_levels: 1, fc_threshold: "0.9", fc_hold_ms: 500

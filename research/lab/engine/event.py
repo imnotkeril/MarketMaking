@@ -1,10 +1,14 @@
 """Event engine (F4-04, ADR-P8 kind `event`): a hypothesis + recorded prints and books -> trades -> one `lab_runs` row.
 
 Fill rules (plan F4, "What the 1 s top-20 books rule out"):
-- Action happens at the first print at or after signal time + latency (never at the signal time itself).
-- Rule 2, taker: price = the worse of (a) a walk of the last book at or before the action print and (b) the volume-weighted
-  price of the first prints of the taker's side (buy prints for a buy) from the action print on, up to the order size,
-  within `taker_print_window_s`. A stop that gaps is therefore filled where the market actually traded, not at the stop.
+- Decision at the first print, in recorded order, that tells the strategy the signal happened: the first print at or after
+  the signal time on its clock (`Signal.clock`; "ts" = exchange time, made non-decreasing in recorded order, so the print
+  that closes an exchange-time bar). The order arrives `latency` after that print (F4-13b, as the replay's paper venue);
+  the fill is stamped at arrival.
+- Rule 2, taker: price = the worse of (a) a walk of the last book strictly before arrival and (b) the volume-weighted
+  price of the first prints of the taker's side (buy prints for a buy) from arrival on, up to the order size, within
+  `taker_print_window_s`: never better than the book at arrival. A stop that gaps is therefore filled where the market
+  actually traded, not at the stop.
 - Rule 1, passive: a resting limit fills only on prints strictly through it (below a buy limit, above a sell limit), the filled
   size capped by the size of those prints. A touch (print at the limit) never fills. The run reports how many orders a
   touch rule would have filled differently (`touch_rule_changed_share`).
@@ -52,6 +56,13 @@ class Signal:
     order_life_s: float | None = None  # unfilled limit is cancelled after this (from the action time)
     qty: float | None = None  # default: notional_usd / reference price
     tag: str = ""
+    # no-impulse rule: when the best print within `impulse_s` of the fill is less than `impulse_min` (price units) in the
+    # trade's favour from the first print at the fill, the trade is closed taker at the next print (`no_impulse`)
+    impulse_s: float | None = None
+    impulse_min: float = 0.0
+    hole_exit_ms: int | None = None  # the recorded feed is down after the trade's segment until this time (ms): a trade
+    # still open then is closed taker at the first print at or after it (`hole`), as a live position would have to sit it out
+    clock: str | None = None  # clock of `t`: None = Config.clock, "ts" = exchange time (non-decreasing in recorded order)
 
 
 @dataclass(frozen=True)
@@ -93,6 +104,7 @@ class Config:
     symbol: str
     latency_ms: float = 50.0
     notional_usd: float = 1000.0
+    deposit_usd: float = 16_000.0  # hourly returns are in bps of this fixed deposit, whatever the trade size (R-11)
     fee_tiers: tuple = ("retail",)  # first = verdict tier
     clock: str = "ts_local"  # replay runs on ts_local
     max_book_age_s: float = 5.0  # older book at an entry: signal skipped (`stale_book`)
@@ -164,6 +176,8 @@ class _Tape:
         self.px = tape["px"].to_numpy(dtype=float)
         self.qty = tape["qty"].to_numpy(dtype=float)
         self.side = np.where(tape["side"].to_numpy() == "buy", 1, -1)
+        self.clock = cfg.clock
+        self.xmax = np.maximum.accumulate(_ns(tape["ts"])) if len(tape) else np.zeros(0, dtype=np.int64)
         books = data.books.sort_values(cfg.clock, kind="stable").reset_index(drop=True)
         self.books = books
         self.bt = _ns(books[cfg.clock]) if len(books) else np.zeros(0, dtype=np.int64)
@@ -173,8 +187,17 @@ class _Tape:
         """Index of the first print at or after t (n if none)."""
         return int(np.searchsorted(self.t, t_ns, side="left"))
 
-    def book(self, t_ns, max_age_ns):
-        i = int(np.searchsorted(self.bt, t_ns, side="right")) - 1
+    def decision(self, t_ns, clock):
+        """Index of the first print (recorded order) at or after t on `clock` (n if none)."""
+        if clock in (None, self.clock):
+            return self.first_at(t_ns)
+        if clock != "ts":
+            raise ValueError(f"unknown signal clock {clock!r}")
+        return int(np.searchsorted(self.xmax, t_ns, side="left"))
+
+    def book(self, t_ns, max_age_ns, strict=False):
+        """Last book at or before t (strictly before with `strict`: an order arriving at t meets it)."""
+        i = int(np.searchsorted(self.bt, t_ns, side="left" if strict else "right")) - 1
         if i < 0 or t_ns - self.bt[i] > max_age_ns:
             return None
         return self.books.iloc[i]
@@ -209,11 +232,11 @@ def _walk(levels_px, levels_sz, qty):
     return (cost + left * float(levels_px[-1])) / qty, False
 
 
-def _taker(tp, cfg, side, qty, i0):
-    """Rule 2 fill of a taker order of `side` acting at print i0. Returns (price, time_ns, flags)."""
-    t0 = tp.t[i0]
+def _taker(tp, cfg, side, qty, t0):
+    """Rule 2 fill of a taker order of `side` arriving at t0 (ns). Returns (price, time_ns, flags)."""
+    i0 = tp.first_at(t0)
     flags = []
-    b = tp.book(t0, int(cfg.max_book_age_s * NS))
+    b = tp.book(t0, int(cfg.max_book_age_s * NS), strict=True)
     book_px = math.nan
     if b is not None:
         book_px, deep = _walk(b["ask_px"] if side > 0 else b["bid_px"], b["ask_sz"] if side > 0 else b["bid_sz"], qty)
@@ -234,7 +257,7 @@ def _taker(tp, cfg, side, qty, i0):
         flags.append("no_prints")
     cands = [p for p in (book_px, print_px) if not math.isnan(p)]
     if not cands:
-        price = tp.px[i0]  # neither book nor same-side print: the action print itself
+        price = tp.px[min(i0, tp.n - 1)]  # neither book nor same-side print: the print at arrival
         flags.append("print_only")
     else:
         price = max(cands) if side > 0 else min(cands)
@@ -263,14 +286,19 @@ def simulate(data: MarketData, signals, cfg: Config, fees: dict | None = None):
         if last_t is not None and st < last_t:
             raise ValueError("signals out of order")
         last_t = st
-        if st < busy_until:
+        idx = tp.decision(st, sig.clock)
+        if idx >= tp.n:
+            cnt["skipped_no_print"] += 1
+            continue
+        arrive = int(tp.t[idx]) + lat
+        if tp.t[idx] < busy_until:
             cnt["skipped_busy"] += 1
             continue
-        ia = tp.first_at(st + lat)
+        ia = tp.first_at(arrive)
         if ia >= tp.n:
             cnt["skipped_no_print"] += 1
             continue
-        res = _one(tp, cfg, sig, ia, lat, cnt)
+        res = _one(tp, cfg, sig, ia, lat, cnt, arrive)
         if res is None:
             continue
         trade, busy_until = res
@@ -283,7 +311,7 @@ def simulate(data: MarketData, signals, cfg: Config, fees: dict | None = None):
     return df, cnt
 
 
-def _one(tp, cfg, sig, ia, lat, cnt):
+def _one(tp, cfg, sig, ia, lat, cnt, arrive):
     side = 1 if sig.side > 0 else -1
     ref = tp.px[ia]
     qty = sig.qty or cfg.notional_usd / ref
@@ -292,16 +320,16 @@ def _one(tp, cfg, sig, ia, lat, cnt):
     flags = []
     i = ia
     if sig.entry == "market":
-        if tp.book(tp.t[ia], int(cfg.max_book_age_s * NS)) is None:
+        if tp.book(arrive, int(cfg.max_book_age_s * NS), strict=True) is None:
             cnt["skipped_stale"] += 1
             return None
-        px, t_fill, f = _taker(tp, cfg, side, qty, ia)
+        px, t_fill, f = _taker(tp, cfg, side, qty, arrive)
         flags += [f"entry_{x}" for x in f]
         fills.append((t_fill, qty, px, False))
     elif sig.entry == "limit":
         cnt["limit_orders"] += 1
         lim = float(sig.limit_px)
-        life_end = tp.t[ia] + int(sig.order_life_s * NS) if sig.order_life_s else None
+        life_end = arrive + int(sig.order_life_s * NS) if sig.order_life_s else None
         touched = False
         while i < tp.n and (life_end is None or tp.t[i] <= life_end):
             p = tp.px[i]
@@ -324,10 +352,11 @@ def _one(tp, cfg, sig, ia, lat, cnt):
     i_fill = i if sig.entry == "limit" else ia
     pos = fills[0][1]
     entry_open = sig.entry == "limit" and pos < qty
-    life_end = tp.t[ia] + int(sig.order_life_s * NS) if (sig.entry == "limit" and sig.order_life_s) else None
+    life_end = arrive + int(sig.order_life_s * NS) if (sig.entry == "limit" and sig.order_life_s) else None
     touch_extra = False
     reason, trig_t = None, None
     j = i_fill
+    imp_ref, imp_best, imp_open = float(tp.px[i_fill]), float(tp.px[i_fill]), sig.impulse_s is not None
     while j < tp.n:
         tj, p, q = tp.t[j], tp.px[j], tp.qty[j]
         if entry_open and j > i_fill:
@@ -348,6 +377,17 @@ def _one(tp, cfg, sig, ia, lat, cnt):
         if sig.time_exit_s is not None and tj >= first_t + int(sig.time_exit_s * NS):
             reason, trig_t = "time", tj
             break
+        if imp_open:
+            if tj <= first_t + int(sig.impulse_s * NS):
+                imp_best = max(imp_best, float(p)) if side > 0 else min(imp_best, float(p))
+            else:
+                imp_open = False
+                if (imp_best - imp_ref) * side < sig.impulse_min:
+                    reason, trig_t = "no_impulse", tj
+                    break
+        if sig.hole_exit_ms is not None and tj >= int(sig.hole_exit_ms) * 1_000_000 and tj > first_t:
+            reason, trig_t = "hole", tj
+            break
         if sig.target_px is not None and j > i_fill and tj >= first_t + lat:
             tgt = float(sig.target_px)
             if (p - tgt) * side > 0:  # strictly through, rule 1
@@ -360,10 +400,10 @@ def _one(tp, cfg, sig, ia, lat, cnt):
                     break
         j += 1
     held = pos - sum(e[1] for e in exits)
-    if reason in ("stop", "time") and held > 1e-12:
+    if reason in ("stop", "time", "hole", "no_impulse") and held > 1e-12:
         ix = tp.first_at(trig_t + lat)
         if ix < tp.n:
-            px, tx, f = _taker(tp, cfg, -side, held, ix)
+            px, tx, f = _taker(tp, cfg, -side, held, trig_t + lat)
             flags += [f"exit_{x}" for x in f]
             exits.append((tx, held, px, False))
         else:
@@ -399,7 +439,7 @@ def _costs(tr, fees, fund_t, fund_r):
     fund = 0.0
     if len(fund_t):
         for ft, rate in zip(fund_t, fund_r, strict=True):
-            held = sum(f[1] for f in fills if f[0] < ft) - sum(e[1] for e in exits if e[0] <= ft)
+            held = sum(f[1] for f in fills if f[0] < ft) - sum(e[1] for e in exits if e[0] < ft)  # open at the timestamp pays (R-14)
             if held > 1e-12:
                 fund += side * rate * held * tr["entry_px"]
     tr["gross_bps"] = gross / notional * 1e4
@@ -453,7 +493,7 @@ def metrics(trades, cnt, cfg, start, end, hyp=None):
         c = f"markout_{h}s_bps"
         m[f"mean_{c}"] = float(trades[c].mean()) if n and trades[c].notna().any() else None
     m["exit_reasons"] = {str(k): int(v) for k, v in trades["exit_reason"].value_counts().items()} if n else {}
-    hr = hourly(trades, start, end, notional=cfg.notional_usd)
+    hr = hourly(trades, start, end, notional=cfg.deposit_usd)
     m["hours"] = len(hr)
     m["hourly_mean_bps"] = float(hr.mean()) if len(hr) else None
     m["hourly_std_bps"] = float(hr.std(ddof=1)) if len(hr) > 1 else None
@@ -497,10 +537,12 @@ def config_from_spec(spec, venue, symbol, params):
     lat = lat["value"] if isinstance(lat, dict) else lat
     nu = eng.get("notional_usd", 1000)
     nu = nu["value"] if isinstance(nu, dict) else nu
+    dep = eng.get("deposit_usd", Config.deposit_usd)
+    dep = dep["value"] if isinstance(dep, dict) else dep
     fees = eng.get("fees") or {}
     tiers = (fees.get("verdict_tier", "retail"), *[t for t in fees.get("beside", []) if t != fees.get("verdict_tier")])
     return Config(venue=venue, symbol=symbol, latency_ms=float(params.get("latency_ms", lat)),
-                  notional_usd=float(nu), fee_tiers=tuple(tiers))
+                  notional_usd=float(nu), deposit_usd=float(dep), fee_tiers=tuple(tiers))
 
 
 def instruments(spec):
@@ -530,12 +572,12 @@ def run(spec, params, *, window, conn=None, hypothesis=None, data=None, out_dir=
     trades = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["venue", "symbol", "net_bps",
                                                                                          "net_usd", "exit_t"])
     cfg0 = cfgs[0]
-    hr = hourly(trades, start, end, notional=cfg0.notional_usd)
+    hr = hourly(trades, start, end, notional=cfg0.deposit_usd)
     m = {"instruments": per, "trades": len(trades),
          f"mean_net_bps_{cfg0.fee_tiers[0]}": float(trades["net_bps"].mean()) if len(trades) else None,
          "per_trade_net_bps": [round(float(x), 6) for x in trades["net_bps"]],
          "per_hour_net_bps": [round(float(x), 6) for x in hr], "fee_tiers": list(cfg0.fee_tiers),
-         "latency_ms": cfg0.latency_ms, "notional_usd": cfg0.notional_usd, "clock": cfg0.clock}
+         "latency_ms": cfg0.latency_ms, "notional_usd": cfg0.notional_usd, "deposit_usd": cfg0.deposit_usd, "clock": cfg0.clock}
     m = _clean(m)
     conf = {"cfg": [asdict(c) for c in cfgs], "fees": {c.venue: fees_file_hash(c.venue) for c in cfgs}}
     out_path = None

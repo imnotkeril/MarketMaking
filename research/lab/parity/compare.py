@@ -1,6 +1,7 @@
 """Engine parity (F4-13): H04 through the Rust replay (plug-in `fbo`) and through the Python event engine, trade by trade.
 
     PYTHONPATH=research python research/lab/parity/compare.py [--from T] [--to T] [--symbols A,B] [--sets 1,2]
+        [--setup h04|local] [--bin replay_lab_<commit>]
 
 Windows: the H04 data window (`data_spec.from` .. the end of the last full UTC day), cut at the holes of the recording
 (`lab.data.pf.segments`, a gap > 16 s), each piece cold with a `--warmup-mins` warmup inside it in BOTH engines (the
@@ -10,8 +11,11 @@ same in both.
 
 Replay: `replay --source pf` in Docker `f332-rust:1.96` (`cargo --offline`, registry `mm-cargo-reg`, target volume
 `mm-f413`, `-j 3`, `--memory 6g`), read-only database, base instance `fbo-parity.yaml`. Event engine:
-`lab.engine.event.simulate` with the local H04 adapter `h04_local.H04Local` (F4-11's `setups/H04.py` was not in develop
-when this was written).
+`lab.engine.event.simulate` with `--setup`:
+- `h04` (default): F4-11's real setup `lab.setups.h04`, fed through `h04_setup` with the replay's input (no history
+  before the piece, level klines = 15-minute bars of the piece prints as `fbo` builds them), so the levels are identical;
+- `local`: `h04_local.H04Local`, a line-by-line twin of `fbo` (engine-only check: the trade plans are the same).
+`--bin` reuses a built replay binary when crates/ has not changed since its commit.
 
 Tolerance (plan F4-13, fixed before the first run):
 - >= 95 % of entries matched: same instrument and side, entry times within 1 s; share = matched / max(event, replay);
@@ -45,6 +49,7 @@ import yaml  # noqa: E402
 from lab.data import db, pf  # noqa: E402
 from lab.engine import event as ev  # noqa: E402
 from lab.engine import replay_runner as rr  # noqa: E402
+from lab.parity import h04_setup  # noqa: E402
 from lab.parity.h04_local import H04Local, Rules, max_notional  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -144,6 +149,11 @@ def _trip(c, time_exit_ms, closed):
             "closed": closed}
 
 
+def piece_dir(folder, k, p_from, p_to):
+    """Cache dir of one replay piece: start AND end (a piece that grows must not reuse the shorter run)."""
+    return folder / f"p{k}_{p_from:%Y%m%dT%H%M}_{p_to:%Y%m%dT%H%M}"
+
+
 def run_replays(jobs, bin_name, *, workers=3):
     """jobs: [(key, instance_file, start, end, warmup, out_dir)] -> {key: out_dir}. A finished output dir is reused."""
     def one(job):
@@ -157,23 +167,66 @@ def run_replays(jobs, bin_name, *, workers=3):
 
 # -- event side ----------------------------------------------------------------------------------------------------------
 
-def event_trades(conn, symbol, start, trade_from, end, params):
+def event_trades(conn, symbol, start, trade_from, end, params, setup="h04", clock=None, sig_fn=None):
     md = ev.load_pf(conn, VENUE, symbol, start, end)
-    hyp = H04Local()
-    sigs = hyp.signals(md, {**params, "trade_from": trade_from})
+    gaps = h04_setup.trades_gaps(conn, VENUE, symbol, start, end)  # fbo starts anew at each (Flow::new)
+    if sig_fn is not None:  # another hypothesis (compare_h02): signals(md, start, end, params, trade_from, gaps)
+        sigs = sig_fn(md, start, end, params, trade_from, gaps)
+    elif setup == "h04":
+        sigs = h04_setup.signals(md, start, end, params, trade_from, gaps)
+    else:
+        sigs = [x for part, _, _ in h04_setup.split(md, start, end, gaps)
+                for x in H04Local().signals(part, {**params, "trade_from": trade_from})]
     cfg = ev.Config(venue=VENUE, symbol=symbol, latency_ms=50.0, fee_tiers=("retail",))
     trades, cnt = ev.simulate(md, sigs, cfg)
     rows = []
     for r in trades.to_dict("records"):
         notional = r["entry_px"] * r["qty"]
-        closed = r["exit_reason"] != "end"
+        # the setup caps the time exit 30 s before its segment (= piece) end; the replay leaves such a trade open
+        closed = r["exit_reason"] != "end" and not (
+            r["exit_reason"] == "time" and pd.Timestamp(r["exit_t"]) >= pd.Timestamp(end) - timedelta(seconds=90))
         net = r["net_usd"] + r["funding_bps"] / 1e4 * notional  # without funding, as the replay fills
-        rows.append({"entry_t": r["entry_t"], "side": int(r["side"]), "entry_px": float(r["entry_px"]),
-                     "qty": float(r["qty"]), "exit_t": r["exit_t"], "exit_px": float(r["exit_px"]),
+        rt = (lambda x: runtime_clock(clock, x)) if clock is not None else (lambda x: x)
+        rows.append({"entry_t": rt(r["entry_t"]), "side": int(r["side"]), "entry_px": float(r["entry_px"]),
+                     "qty": float(r["qty"]), "exit_t": rt(r["exit_t"]), "exit_px": float(r["exit_px"]),
                      "exit_reason": r["exit_reason"], "net_usd": net if closed else math.nan,
                      "net_bps": net / notional * 1e4 if closed else math.nan, "closed": closed,
                      "funding_bps": float(r["funding_bps"])})
     return rows, cnt, len(sigs)
+
+
+# -- clocks --------------------------------------------------------------------------------------------------------------
+
+JUMP_MS = 250  # source_pf.rs: neighbouring offsets further apart are a clock jump
+
+
+def load_clock(conn, start, end):
+    """`pf_clock` (ts, offset_ms = exchange - host) of the venue around [start, end)."""
+    df = db.frame(conn, "SELECT ts, offset_ms FROM pf_clock WHERE venue = %s AND ts >= %s AND ts < %s ORDER BY ts",
+                  (VENUE, pd.Timestamp(start) - timedelta(days=1), pd.Timestamp(end) + timedelta(days=1)))
+    return (pd.to_datetime(df["ts"], utc=True).astype("int64").to_numpy() // 1_000_000,
+            df["offset_ms"].to_numpy(dtype=np.int64))
+
+
+def runtime_clock(clock, t):
+    """The replay's runtime clock of a row received at `t` (`Offsets::runtime_clock`): local + the measured offset,
+    interpolated between two measurements, across a jump the one closer to the exchange time (taken = local here: the
+    recorded ts_local is within ~50 ms of exchange time)."""
+    ts, off = clock
+    t = pd.Timestamp(t)
+    if not len(ts):
+        return t
+    ms = t.value // 1_000_000
+    nxt = int(np.searchsorted(ts, ms, side="right"))
+    if nxt == 0 or nxt == len(ts):
+        add = float(off[min(nxt, len(ts) - 1)])
+    else:
+        (t0, a), (t1, b) = (ts[nxt - 1], off[nxt - 1]), (ts[nxt], off[nxt])
+        if abs(a - b) <= JUMP_MS:
+            add = a + (b - a) * (ms - t0) / max(t1 - t0, 1)
+        else:
+            add = float(a if abs(a) <= abs(b) else b)
+    return t + pd.Timedelta(milliseconds=add)
 
 
 # -- comparison ----------------------------------------------------------------------------------------------------------
@@ -240,7 +293,37 @@ def compare(event, replay):
     }
 
 
+SETUPS = {
+    "h04": "research/lab/setups/h04.py (F4-11) via research/lab/parity/h04_setup.py (piece prints only, level klines from "
+           "the same prints as fbo)",
+    "local": "research/lab/parity/h04_local.py (line-by-line twin of the fbo plug-in)",
+}
+
+
+def given_binary(name):
+    """(name, commit) of an already built `replay_lab_<commit12>`; crates/ must be unchanged since that commit."""
+    short = name.removeprefix("replay_lab_")
+    commit = rr._git("rev-parse", short, cwd=REPO)
+    if rr._git("diff", "--name-only", commit, "--", "crates", "Cargo.toml", "Cargo.lock", cwd=REPO):
+        raise SystemExit(f"crates/ changed since {short}: {name} does not match this checkout")
+    if rr._docker(rr._in_rust([], ["test", "-x", f"target/release/{name}"], REPO)).returncode:
+        raise SystemExit(f"{name} is not in volume {rr.TARGET_VOLUME}")
+    return name, commit
+
+
 # -- main ----------------------------------------------------------------------------------------------------------------
+
+def write_record(path, key, record):
+    """Writes `record` under `hypotheses[key]` of the parity file, keeping the other hypotheses' records. A file that holds
+    one bare record (older `compare.py`) is moved under its own key first (`eval.parity_record` reads both shapes)."""
+    path = Path(path)
+    old = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    if not isinstance(old.get("hypotheses"), dict):
+        h = str(old.get("hypothesis", "")).split()
+        old = {"hypotheses": {f"{h[0]}@v{h[1].lstrip('v')}": old} if len(h) == 2 else {}}
+    old["hypotheses"][key] = record
+    path.write_text(json.dumps(old, indent=2, default=str) + "\n", encoding="utf-8")
+
 
 def _iso(t):
     return pd.Timestamp(t).tz_convert("UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -256,6 +339,9 @@ def main(argv=None):
     ap.add_argument("--workers", type=int, default=3)
     ap.add_argument("--no-build", action="store_true")
     ap.add_argument("--result", default=str(RESULT))
+    ap.add_argument("--setup", choices=("h04", "local"), default="h04",
+                    help="event side: h04 = F4-11 lab.setups.h04 (default), local = h04_local (fbo twin)")
+    ap.add_argument("--bin", help="built replay binary replay_lab_<commit12> to reuse (crates/ unchanged since)")
     a = ap.parse_args(argv)
 
     spec = spec_h04()
@@ -269,7 +355,7 @@ def main(argv=None):
     conn = db.connect()
     pieces, skipped = rr.pieces((start, end), conn=conn, venue=VENUE, warmup=a.warmup_mins)
     print(f"window {_iso(start)} .. {_iso(end)}: {len(pieces)} pieces, {len(skipped)} skipped", flush=True)
-    bin_name, commit = rr.binary(REPO, build=not a.no_build)
+    bin_name, commit = given_binary(a.bin) if a.bin else rr.binary(REPO, build=not a.no_build)
     print(f"replay binary {bin_name}", flush=True)
 
     jobs, keys = [], []
@@ -279,10 +365,11 @@ def main(argv=None):
                 tag = f"{commit[:12]}/s{n}"
                 folder = OUT / "replay" / tag / sym
                 inst = instance_file(params, sym, n, folder)
-                out = folder / f"p{k}_{p_from:%Y%m%dT%H%M}"
+                out = piece_dir(folder, k, p_from, p_to)
                 jobs.append(((n, sym, k), inst, p_from, p_to, wu, out))
                 keys.append((n, sym, k))
     outs = run_replays(jobs, bin_name, workers=a.workers)
+    clock = load_clock(conn, start, end)  # replay stamps are on the runtime clock, event ones on ts_local
 
     per_set = {}
     for n, params in chosen:
@@ -294,7 +381,8 @@ def main(argv=None):
                 fills = fills.sort_values("ts", kind="stable")
                 rp = replay_trades(fills, r.time_exit_min * 60_000)
                 p_start = pd.Timestamp(p_from) - timedelta(minutes=wu)
-                et, cnt, nsig = event_trades(conn, sym, p_start, pd.Timestamp(p_from), pd.Timestamp(p_to), params)
+                et, cnt, nsig = event_trades(conn, sym, p_start, pd.Timestamp(p_from), pd.Timestamp(p_to), params,
+                                             a.setup, clock)
                 for t in rp:
                     t.update(symbol=sym, piece=k)
                 for t in et:
@@ -314,7 +402,7 @@ def main(argv=None):
         per_set[str(n)] = res
         tdir = OUT / "trades"
         tdir.mkdir(parents=True, exist_ok=True)
-        pd.DataFrame(ev_all).to_csv(tdir / f"event_s{n}.csv", index=False)
+        pd.DataFrame(ev_all).to_csv(tdir / f"event_{a.setup}_s{n}.csv", index=False)
         pd.DataFrame(rp_all).to_csv(tdir / f"replay_s{n}.csv", index=False)
 
     statuses = [v["status"] for v in per_set.values()]
@@ -324,7 +412,7 @@ def main(argv=None):
         "task": "F4-13",
         "hypothesis": "H04 v1",
         "engines": {"event": "research/lab/engine/event.py", "replay": f"fbo plug-in, replay --source pf, {bin_name}"},
-        "setup": "research/lab/parity/h04_local.py (local adapter; F4-11 setups/H04.py not in develop)",
+        "setup": SETUPS[a.setup],
         "commit": commit,
         "window": {"from": _iso(start), "to": _iso(end), "warmup_mins": a.warmup_mins,
                    "pieces": [{"from": _iso(f), "to": _iso(t)} for f, t, _ in pieces], "skipped": skipped},
@@ -335,7 +423,7 @@ def main(argv=None):
         "sets": per_set,
         "created_at": _iso(pd.Timestamp.now(tz="UTC")),
     }
-    Path(a.result).write_text(json.dumps(result, indent=2, default=str) + "\n", encoding="utf-8")
+    write_record(a.result, "H04@v1", result)
     for n, v in per_set.items():
         print(f"set {n}: {v['status']} | event {v['trades_event']} replay {v['trades_replay']} matched {v['matched']}"
               f" ({v['matched_share']}) | px better>2bps {v['entry_px_diff_bps']['event_better_gt_2bps']}"
