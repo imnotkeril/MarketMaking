@@ -2,7 +2,7 @@
 
 **Answer: no tier that exists makes it pay.** `mm_pro` (toxkeep, the BIG-04 chosen set) quoting one perp on `binance_usdm`
 or `bybit_linear` is net < 0 at every retail and VIP maker tier we can read in all but 2 of 60 dev cells; those 2 are
-not significant (DSR 0.003) and flip sign on the hold-out. Gross (before fees) is negative in the dev windows in 55 of 60
+not significant (DSR 0.003) and flip sign on the hold-out. Gross (before fees) is negative in the dev windows in 35 of 40
 cells (median -2.3 bps, impact off). Perps are better than Binance spot (-0.4 .. -2.9) only on Bybit BTC/ETH, where the
 gross is about -1 .. 0 bps; nothing is positive **and** stable. Break-even is a maker **rebate** (gross negative), not a
 fee: about 1-2 bps on Bybit BTC/ETH, 2-4 on SOL/XRP/DOGE, 12+ on Binance BTC. The only rebate tiers that exist (Bybit MM1
