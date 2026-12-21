@@ -43,7 +43,16 @@ impl MexcSpot {
     /// # Errors
     /// HTTP client construction failure.
     pub fn new(cfg: ConnectorConfig) -> Result<Self, BotError> {
-        let inner = Inner { venue: VenueId::new("mexc")?, http: http_client(&cfg)?, clock: Arc::new(ClockOffset::new()), cfg };
+        Self::named(cfg, "mexc")
+    }
+
+    /// The same connector under another venue id, e.g. `mexc_spot` (the name of its fee file and of the
+    /// `mdx_*` recording that `replay --md-tables mdx` reads).
+    ///
+    /// # Errors
+    /// HTTP client construction failure, an invalid venue id.
+    pub fn named(cfg: ConnectorConfig, venue: &str) -> Result<Self, BotError> {
+        let inner = Inner { venue: VenueId::new(venue)?, http: http_client(&cfg)?, clock: Arc::new(ClockOffset::new()), cfg };
         Ok(Self { inner: Arc::new(inner) })
     }
 

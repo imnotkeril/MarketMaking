@@ -1,0 +1,2 @@
+DROP TABLE IF EXISTS mdx_book;
+DROP TABLE IF EXISTS mdx_trades;
