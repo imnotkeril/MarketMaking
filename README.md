@@ -14,7 +14,7 @@ Inspect order flow, simulate fills, and replay the events behind each trade.</p>
 
 <p align="center">
   <a href="https://github.com/imnotkeril/MarketMaking/actions/workflows/ci.yml"><img src="https://github.com/imnotkeril/MarketMaking/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/tests-1422%20passing-brightgreen" alt="1422 Rust tests passing locally">
+  <img src="https://img.shields.io/badge/tests-1514%20passing-brightgreen" alt="1514 Rust tests passing locally">
   <img src="https://img.shields.io/badge/License-MIT-yellow" alt="License: MIT">
   <img src="https://img.shields.io/badge/Rust-stable-orange?logo=rust&logoColor=white" alt="Rust">
   <img src="https://img.shields.io/badge/Next.js-14-black?logo=nextdotjs&logoColor=white" alt="Next.js 14">
@@ -198,7 +198,7 @@ docker compose up -d --build --no-deps dashboard
 
 ## Testing
 
-On December 16, 2026, `cargo test --workspace` passed 1422 tests locally; 31 more are ignored by default. The Python lab has its own suite (`research/lab/tests`); some of its tests need Docker or a database and are skipped without one. See the [CI workflow](.github/workflows/ci.yml) for automated checks.
+On December 21, 2026, `cargo test --workspace` passed 1514 tests locally with 0 failures; 72 more are ignored by default. The Python lab has its own suite (`research/lab/tests`); some of its tests need Docker or a database and are skipped without one. See the [CI workflow](.github/workflows/ci.yml) for automated checks.
 
 ```bash
 # Rust workspace
