@@ -28,6 +28,7 @@
 
 mod overlay;
 mod pro;
+mod q01;
 // The same parameter table as `mm` (its file, owned by the mm session): one source for both plug-ins.
 // mm_pro does not use every function of it, hence `dead_code`.
 #[allow(clippy::duplicate_mod, dead_code)]
@@ -70,6 +71,7 @@ const CYCLE: TimerId = 2;
 const REGIME_INTERVAL_MS: i64 = 1_000;
 const CUM_DELTA_NORMALIZATION: f64 = 10_000.0;
 const PULL_REASON: &str = "toxic pull";
+const FLIP_REASON: &str = "book flip";
 
 /// Static description.
 #[must_use]
@@ -207,6 +209,15 @@ struct Counters {
     /// Ladder levels not sent because they would not fit the gates.
     #[serde(default)]
     ladder_skipped: u64,
+    /// Quotes that MM-Q01 moved (skew, widening, asymmetry).
+    #[serde(default)]
+    q01_moved: u64,
+    /// Side pulls started by flip_cancel.
+    #[serde(default)]
+    flips: u64,
+    /// Engine quotes not sent because flip_cancel held their side.
+    #[serde(default)]
+    flip_quotes: u64,
 }
 
 /// What the dashboard sees.
@@ -270,6 +281,7 @@ struct MmPro {
     replaced: Vec<(String, Venue, Side, u32)>,
     out: Vec<QuoteAction>,
     pulls: Pulls,
+    q01: q01::State,
     hedge_order: Option<String>,
     shown: Shown,
 }
@@ -315,6 +327,7 @@ impl MmPro {
             replaced: Vec::new(),
             out: Vec::new(),
             pulls: Pulls::new(pro.toxic),
+            q01: q01::State::default(),
             hedge_order: None,
             shown: Shown::default(),
         })
@@ -374,6 +387,7 @@ impl MmPro {
                     Some(seen) if self.touch => Orderbook { bids: seen.bids.clone(), asks: seen.asks.clone(), ..book },
                     _ => book,
                 };
+                self.q01_book(venue, b, ctx);
                 self.on_book(venue, book, ctx);
             }
             // The signals keep to the depth stream; the engine quotes on the
@@ -398,6 +412,9 @@ impl MmPro {
                     r.signals.on_trade_at(&trade, now);
                 }
                 self.core.on_trade(&trade, now);
+                if self.pro.q01.as_skew.enabled {
+                    self.q01.on_print(&self.pro.q01.as_skew, t.aggressor, t.price * t.qty, now);
+                }
                 if self.pro.toxic.enabled {
                     if let Some(side) = self.pulls.on_print(t.aggressor, t.price * t.qty, now) {
                         self.pull(side, ctx);
@@ -406,6 +423,58 @@ impl MmPro {
             }
             _ => {}
         }
+    }
+
+    /// MM-Q01 state from a new book of `venue`: the mid history, and the side the book leans against is pulled.
+    fn q01_book(&mut self, venue: Venue, b: &BookSnapshot, ctx: &mut Ctx<'_>) {
+        let (now, cfg) = (ctx.now(), self.pro.q01);
+        if cfg.vol_widen.enabled {
+            if let Some(mid) = b.mid() {
+                self.q01.on_mid(&cfg.vol_widen, venue, mid, now);
+            }
+        }
+        if let Some(side) = cfg.flip.enabled.then(|| q01::flip_side(&cfg.flip, b)).flatten() {
+            if self.q01.hold(venue, side, cfg.flip.hold_ms, now) {
+                self.shown.counters.flips = self.q01.flips;
+                self.pull_venue(venue, side, ctx);
+            }
+        }
+    }
+
+    /// Takes `side` off one venue now (flip_cancel); the engine sees its quote rejected.
+    fn pull_venue(&mut self, venue: Venue, side: Side, ctx: &mut Ctx<'_>) {
+        let now = ctx.now();
+        let gone: Vec<String> = self.live.iter().filter(|(_, o)| o.venue == venue && o.side == side).map(|(k, _)| k.clone()).collect();
+        for client_id in gone {
+            ctx.cancel(client_id.clone());
+            if let Some(o) = self.live.remove(&client_id) {
+                if o.level == 0 {
+                    self.reject(o.place, o.venue, o.side, FLIP_REASON, now);
+                }
+            }
+        }
+    }
+
+    /// A quote price after the MM-Q01 parts.
+    fn q01_price(&mut self, venue: Venue, side: Side, price: Decimal, ctx: &Ctx<'_>) -> Decimal {
+        let cfg = self.pro.q01;
+        let now = ctx.now();
+        let Some(book) = self.instrument(venue).and_then(|id| ctx.book(&id)) else { return price };
+        let skew = if cfg.as_skew.enabled { q01::skew_bps(&cfg.as_skew, self.q01.flow(&cfg.as_skew, now), book) } else { Decimal::ZERO };
+        let mut away = Decimal::ZERO;
+        if cfg.vol_widen.enabled {
+            away += q01::widen_bps(&cfg.vol_widen, self.q01.range_bps(venue));
+        }
+        if cfg.inv_asym.enabled {
+            if let Some(mid) = book.mid() {
+                away += q01::asym_bps(&cfg.inv_asym, side, self.shown.net * mid, self.limits.max_position_usd);
+            }
+        }
+        if skew.is_zero() && away.is_zero() {
+            return price;
+        }
+        self.shown.counters.q01_moved += 1;
+        q01::place(book, side, price, skew, away)
     }
 
     /// A new book of `venue`: pulls, then the event requote.
@@ -483,7 +552,7 @@ impl MmPro {
     }
 
     /// The engine's Places of this batch after the imbalance and ladder parts.
-    fn wants(&self, actions: &[QuoteAction], ctx: &Ctx<'_>) -> Vec<Option<Want>> {
+    fn wants(&mut self, actions: &[QuoteAction], ctx: &Ctx<'_>) -> Vec<Option<Want>> {
         actions
             .iter()
             .map(|a| {
@@ -493,6 +562,9 @@ impl MmPro {
                     if let Some(book) = self.instrument(p.venue).and_then(|id| ctx.book(&id)) {
                         (cmd.price, cmd.size) = overlay::shift_and_tilt(&self.pro.imbalance, book, p.side, p.price, p.size);
                     }
+                }
+                if self.pro.q01.any() {
+                    cmd.price = self.q01_price(p.venue, p.side, cmd.price, ctx);
                 }
                 let size = cmd.size * self.pro.ladder.size_mult;
                 let ladder = overlay::ladder_prices(&self.pro.ladder, p.side, cmd.price).into_iter().zip(1..).map(|(price, level)| (level, price, size)).collect();
@@ -580,6 +652,11 @@ impl MmPro {
         if self.pro.toxic.enabled && self.pulls.pulled(p.side, ctx.now()) {
             self.shown.counters.pulled_quotes += 1;
             self.reject(p.client_order_id, p.venue, p.side, PULL_REASON, ctx.now());
+            return;
+        }
+        if self.pro.q01.flip.enabled && self.q01.held(p.venue, p.side, ctx.now()) {
+            self.shown.counters.flip_quotes += 1;
+            self.reject(p.client_order_id, p.venue, p.side, FLIP_REASON, ctx.now());
             return;
         }
         let cmd = want.map_or(p, |w| &w.cmd);

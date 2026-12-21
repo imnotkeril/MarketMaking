@@ -413,3 +413,101 @@ fn should_send_what_mm_sends_on_the_fast_path() {
     assert_eq!(pro, mm);
 }
 
+
+/// MM-Q01: quotes (side, price) sent after `setup` on the same scripted market, for the parameters.
+fn q01_quotes(params: &str, max_position: Decimal, setup: impl Fn(&mut InstanceCore) -> StepOut) -> Vec<(Side, Decimal)> {
+    let mut cfg = cfg("mm_pro", &[BINANCE], params);
+    cfg.limits.max_position_usd = max_position;
+    let mut c = start(&cfg);
+    let out = setup(&mut c);
+    let mut v: Vec<_> = out.intents.iter().map(|o| (o.side, limit_of(o))).collect();
+    v.sort_by_key(|q| q.0 as u8);
+    v
+}
+
+#[test]
+fn should_send_what_mm_pro_sends_with_the_q01_parts_off() {
+    let run = |params: &str| {
+        let mut c = start(&cfg("mm_pro", &[BINANCE], params));
+        let mut seen = script(&mut c);
+        seen.push(book_of(&c));
+        seen
+    };
+    let off = run("");
+    // Every part set but its switch off.
+    let set = "as_flow_bps: \"9\", as_micro_weight: \"1\", vw_range_bps: \"0.1\", vw_widen_bps: \"9\", ia_bps: \"9\", fc_threshold: \"0.1\"";
+    assert_eq!(run(set), off);
+}
+
+#[test]
+fn should_skew_both_quotes_up_on_buying_flow() {
+    let setup = |c: &mut InstanceCore| {
+        drive(c, print(100, BINANCE, dec!(2000.05), Side::Buy)); // 200,005 USD of buying, no quote yet
+        cycle(c, 500, &[BINANCE], dec!(2000.05))
+    };
+    let off = q01_quotes("", dec!(5000), setup);
+    let on = q01_quotes("as_skew: true, as_flow_usd: \"100000\", as_flow_bps: \"5\"", dec!(5000), setup);
+    assert_eq!(off.len(), 2);
+    // +5 bps of 1999.04 / 2001.06 is 2000.0395 / 2002.0603, rounded to the tick away from the touch.
+    assert_eq!(off, [(Side::Buy, dec!(1999.04)), (Side::Sell, dec!(2001.06))]);
+    assert_eq!(on, [(Side::Buy, dec!(2000.03)), (Side::Sell, dec!(2002.07))]);
+    // The window is over: the flow no longer counts.
+    let later = |c: &mut InstanceCore| {
+        drive(c, print(100, BINANCE, dec!(2000.05), Side::Buy));
+        cycle(c, 3_000, &[BINANCE], dec!(2000.05))
+    };
+    assert_eq!(q01_quotes("as_skew: true, as_flow_usd: \"100000\", as_flow_bps: \"5\"", dec!(5000), later), q01_quotes("", dec!(5000), later));
+}
+
+#[test]
+fn should_widen_both_quotes_after_a_fast_move_only() {
+    let setup = |c: &mut InstanceCore| {
+        drive(c, book_sized(100, BINANCE, dec!(2000.05), dec!(5.1234), dec!(5.1234)));
+        cycle(c, 500, &[BINANCE], dec!(2002.05)) // 10 bps in 400 ms
+    };
+    let calm = |c: &mut InstanceCore| {
+        drive(c, book_sized(100, BINANCE, dec!(2002.05), dec!(5.1234), dec!(5.1234)));
+        cycle(c, 500, &[BINANCE], dec!(2002.05))
+    };
+    let params = "vol_widen: true, vw_range_bps: \"2\", vw_widen_bps: \"1\", vw_cap: \"3\"";
+    let (off, fast) = (q01_quotes("", dec!(5000), setup), q01_quotes(params, dec!(5000), setup));
+    assert!(fast[0].1 < off[0].1 && fast[1].1 > off[1].1, "wider: {off:?} -> {fast:?}");
+    assert_eq!(q01_quotes(params, dec!(5000), calm), q01_quotes("", dec!(5000), calm), "a calm market is quoted as before");
+}
+
+#[test]
+fn should_widen_the_inventory_adding_side_only() {
+    let setup = |c: &mut InstanceCore| {
+        cycle(c, 500, &[BINANCE], dec!(2000.05));
+        drive(c, print(600, BINANCE, dec!(1995), Side::Sell)); // our bid fills: long 0.2499 ETH ~ 500 USD
+        cycle(c, 1_000, &[BINANCE], dec!(2000.05))
+    };
+    // 500 USD of a 1000 USD cap: half of 10 bps.
+    let off = q01_quotes("", dec!(1000), setup);
+    let on = q01_quotes("inv_asym: true, ia_bps: \"10\"", dec!(1000), setup);
+    let sell = |v: &[(Side, Decimal)]| v.iter().find(|q| q.0 == Side::Sell).map(|q| q.1);
+    let buy = |v: &[(Side, Decimal)]| v.iter().find(|q| q.0 == Side::Buy).map(|q| q.1);
+    assert_eq!(sell(&on), sell(&off), "the reducing side stays");
+    assert!(buy(&on) < buy(&off), "the adding side moves away: {off:?} -> {on:?}");
+}
+
+#[test]
+fn should_take_a_side_off_when_its_book_leans_against_it_and_quote_it_after_the_hold() {
+    let on = [BINANCE];
+    let mut c = start(&cfg("mm_pro", &on, "flip_cancel: true, fc_levels: 1, fc_threshold: \"0.5\", fc_hold_ms: 2000"));
+    cycle(&mut c, 500, &on, dec!(2000.05));
+    assert_eq!(book_of(&c).len(), 2);
+    // Asks 20, bids 1: the bid is about to be run over.
+    drive(&mut c, book_sized(600, BINANCE, dec!(2000.05), dec!(1), dec!(20)));
+    let sides: Vec<Side> = book_of(&c).iter().map(|o| o.1).collect();
+    assert_eq!(sides, [Side::Sell], "the bid is pulled");
+    assert_eq!(c.snapshot().unwrap()["counters"]["flips"], json!(1));
+    let out = cycle_sized(&mut c, 1_000, &on, dec!(2000.05), (dec!(1), dec!(20)));
+    assert!(out.intents.iter().all(|o| o.side == Side::Sell), "held: {out:?}");
+    let mut back = false;
+    for ms in (3_000..=9_000).step_by(500) {
+        cycle(&mut c, ms, &on, dec!(2000.05));
+        back |= book_of(&c).iter().any(|o| o.1 == Side::Buy);
+    }
+    assert!(back, "the bid is quoted again after the hold, once the book is level");
+}

@@ -68,19 +68,19 @@ pub fn within_band(resting: Decimal, wanted: Decimal, band_bps: Decimal) -> bool
 
 /// Sum of values over a sliding time window.
 #[derive(Debug, Default)]
-struct Window {
+pub struct Window {
     items: VecDeque<(DateTime<Utc>, Decimal)>,
-    sum: Decimal,
+    pub sum: Decimal,
 }
 
 impl Window {
-    fn push(&mut self, at: DateTime<Utc>, v: Decimal, span: Duration) {
+    pub fn push(&mut self, at: DateTime<Utc>, v: Decimal, span: Duration) {
         self.items.push_back((at, v));
         self.sum += v;
         self.expire(at, span);
     }
 
-    fn expire(&mut self, now: DateTime<Utc>, span: Duration) {
+    pub fn expire(&mut self, now: DateTime<Utc>, span: Duration) {
         while self.items.front().is_some_and(|(at, _)| now - *at > span) {
             if let Some((_, v)) = self.items.pop_front() {
                 self.sum -= v;
