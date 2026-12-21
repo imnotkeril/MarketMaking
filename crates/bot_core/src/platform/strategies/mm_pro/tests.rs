@@ -261,6 +261,36 @@ fn should_refuse_a_perp_without_hedge_and_a_hedge_without_perp() {
 }
 
 #[test]
+fn should_quote_a_lone_perp_like_a_spot_market() {
+    let mut c = start(&cfg("mm_pro", &[PERP], ""));
+    let out = cycle(&mut c, 500, &[PERP], dec!(2000.05));
+    assert!(out.refused.is_empty(), "{:?}", out.refused);
+    // Same prices and sizes as the spot case of should_rest_ladder_levels_behind_each_quote, on the perp's instrument.
+    assert_eq!(
+        book_of(&c),
+        [(PERP.to_owned(), Side::Buy, dec!(1999.04), dec!(0.2499)), (PERP.to_owned(), Side::Sell, dec!(2001.06), dec!(0.2499))]
+    );
+    let subs = registry::build(&cfg("mm_pro", &[PERP], "")).unwrap().subscriptions();
+    assert_eq!(subs.len(), 1, "no separate hedge subscription");
+    assert_eq!(subs[0].instruments, [id(PERP)]);
+    // A print through the bid fills it: the position is on the perp, long.
+    drive(&mut c, print(600, PERP, dec!(1995), Side::Sell));
+    assert_eq!(c.snapshot().unwrap()["net"], json!("0.2499"));
+}
+
+#[test]
+fn should_not_quote_a_perp_whose_contract_is_not_one_unit() {
+    let ids = [PERP];
+    let cfg = cfg("mm_pro", &ids, "");
+    let catalog = vec![Instrument { contract_size: dec!(0.1), ..meta(PERP) }];
+    let account = build_account(&cfg, &catalog, schedules(), t(0)).unwrap();
+    let mut c = InstanceCore::new(&cfg, account, registry::build(&cfg).unwrap(), 1, t(0)).unwrap();
+    drive(&mut c, input(0, InputKind::Start { warmup: false }));
+    cycle(&mut c, 500, &[PERP], dec!(2000.05));
+    assert!(book_of(&c).is_empty(), "nothing is sent when sizes would be wrong");
+}
+
+#[test]
 fn should_list_the_parameters_of_mm_and_of_the_parts() {
     let names: BTreeSet<_> = super::meta().params.iter().map(|p| p.name).collect();
     let mm: BTreeSet<_> = crate::platform::strategies::mm::meta().params.iter().map(|p| p.name).collect();

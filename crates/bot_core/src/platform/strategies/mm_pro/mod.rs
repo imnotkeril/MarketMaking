@@ -70,6 +70,8 @@ const CYCLE: TimerId = 2;
 const REGIME_INTERVAL_MS: i64 = 1_000;
 const CUM_DELTA_NORMALIZATION: f64 = 10_000.0;
 const PULL_REASON: &str = "toxic pull";
+/// Engine slot of a perp that is quoted on its own (MM-P01).
+const PERP_SLOT: Venue = Venue::Binance;
 
 /// Static description.
 #[must_use]
@@ -106,10 +108,17 @@ fn markets(ids: &[InstrumentId], hedge: bool) -> Result<Markets, FieldError> {
     };
     let mut out: Vec<(Venue, InstrumentId)> = Vec::new();
     let mut perp: Option<InstrumentId> = None;
+    // MM-P01: a lone perp without the hedge is the quoted market itself. The engine keys its books by the three spot
+    // venues, so the perp takes the first slot (`PERP_SLOT`); orders and positions stay on the perp's own instrument.
+    if let [id] = ids {
+        if id.kind == Kind::Perp && !hedge {
+            return Ok((vec![(PERP_SLOT, id.clone())], None));
+        }
+    }
     for id in ids {
         if id.kind == Kind::Perp {
             if !hedge {
-                return fail(format!("{id}: a perp is the hedge leg; set hedge_enabled"));
+                return fail(format!("{id}: a perp is the hedge leg (set hedge_enabled) or the only instrument"));
             }
             if perp.is_some() {
                 return fail(format!("{id}: one hedge perp"));
@@ -648,6 +657,10 @@ impl MmPro {
     fn place(&mut self, venue: Venue, side: Side, (price, size): (Decimal, Decimal), (place, level): (Uuid, u32), ctx: &mut Ctx<'_>) -> Result<(), String> {
         let id = self.instrument(venue).ok_or("no instrument on this venue")?;
         let meta = ctx.instrument(&id).ok_or("unknown instrument")?;
+        // Quantities here are base units: a perp quoted on its own needs one contract = one unit (MM-P01).
+        if id.kind == Kind::Perp && meta.contract_size != Decimal::ONE {
+            return Err(format!("contract size {} is not supported when quoting a perp", meta.contract_size));
+        }
         let price = match side {
             Side::Buy => meta.floor_price(price),
             Side::Sell => meta.ceil_price(price),
