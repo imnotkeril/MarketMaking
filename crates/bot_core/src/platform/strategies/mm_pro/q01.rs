@@ -1,17 +1,17 @@
 //! MM-Q01: four quoting changes on top of the engine's quotes, each behind its own flag (all off by default).
 //!
-//! - **as_skew**: both quotes follow a short-horizon signal, the signed print flow of all venues in a window
+//! - **`as_skew`**: both quotes follow a short-horizon signal, the signed print flow of all venues in a window
 //!   and the touch microprice of the quoted venue (the engine quotes around a mid that lags both);
-//! - **vol_widen**: both quotes move away from the mid when the mid of the venue has moved more than a
+//! - **`vol_widen`**: both quotes move away from the mid when the mid of the venue has moved more than a
 //!   threshold within a window (a toxic, fast market), in proportion to the excess;
-//! - **inv_asym**: the side that would add to the inventory is quoted further away, the other side stays
+//! - **`inv_asym`**: the side that would add to the inventory is quoted further away, the other side stays
 //!   (the engine's own skew moves both quotes together);
-//! - **flip_cancel**: a side of a venue is taken off when the top of that venue's book leans against it
+//! - **`flip_cancel`**: a side of a venue is taken off when the top of that venue's book leans against it
 //!   (bids thin, asks heavy -> the bid is about to be run over), for a hold time.
 //!
 //! Plain functions and small windows, no orders: `mod.rs` applies them.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
@@ -140,12 +140,16 @@ pub fn flip_side(cfg: &FlipCancel, book: &BookSnapshot) -> Option<Side> {
     }
 }
 
+/// Mid samples of one venue, oldest first.
+type MidWindow = VecDeque<(DateTime<Utc>, Decimal)>;
+
 /// State read by the quotes: print flow, mid history per venue, flip holds.
 #[derive(Debug, Default)]
 pub struct State {
     flow: Window,
-    mids: HashMap<Venue, VecDeque<(DateTime<Utc>, Decimal)>>,
-    until: HashMap<(Venue, bool), DateTime<Utc>>,
+    /// Per venue (three at most, so a list).
+    mids: Vec<(Venue, MidWindow)>,
+    until: Vec<((Venue, bool), DateTime<Utc>)>,
     /// Pulls started by the flip part.
     pub flips: u64,
 }
@@ -162,7 +166,11 @@ impl State {
     }
 
     pub fn on_mid(&mut self, cfg: &VolWiden, venue: Venue, mid: Decimal, now: DateTime<Utc>) {
-        let w = self.mids.entry(venue).or_default();
+        let i = self.mids.iter().position(|(v, _)| *v == venue).unwrap_or_else(|| {
+            self.mids.push((venue, VecDeque::new()));
+            self.mids.len() - 1
+        });
+        let w = &mut self.mids[i].1;
         // One sample per 100 ms is enough for a range.
         if w.back().is_none_or(|(at, _)| now - *at >= Duration::milliseconds(100)) {
             w.push_back((now, mid));
@@ -174,7 +182,7 @@ impl State {
 
     /// High minus low of the venue's mid over the window, bps of the latest mid.
     pub fn range_bps(&self, venue: Venue) -> Decimal {
-        let Some(w) = self.mids.get(&venue) else { return Decimal::ZERO };
+        let Some((_, w)) = self.mids.iter().find(|(v, _)| *v == venue) else { return Decimal::ZERO };
         let (Some(hi), Some(lo), Some((_, last))) = (w.iter().map(|x| x.1).max(), w.iter().map(|x| x.1).min(), w.back()) else {
             return Decimal::ZERO;
         };
@@ -187,7 +195,11 @@ impl State {
     /// Starts or extends a hold; true when it was not held before.
     pub fn hold(&mut self, venue: Venue, side: Side, hold_ms: i64, now: DateTime<Utc>) -> bool {
         let fresh = !self.held(venue, side, now);
-        self.until.insert((venue, side == Side::Buy), now + Duration::milliseconds(hold_ms));
+        let (key, until) = ((venue, side == Side::Buy), now + Duration::milliseconds(hold_ms));
+        match self.until.iter_mut().find(|(k, _)| *k == key) {
+            Some(slot) => slot.1 = until,
+            None => self.until.push((key, until)),
+        }
         if fresh {
             self.flips += 1;
         }
@@ -195,7 +207,7 @@ impl State {
     }
 
     pub fn held(&self, venue: Venue, side: Side, now: DateTime<Utc>) -> bool {
-        self.until.get(&(venue, side == Side::Buy)).is_some_and(|u| now < *u)
+        self.until.iter().any(|(k, u)| *k == (venue, side == Side::Buy) && now < *u)
     }
 }
 

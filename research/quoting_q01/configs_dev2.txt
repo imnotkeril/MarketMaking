@@ -1,0 +1,10 @@
+# Round 2, fixed 2026-12-21 after round 1 (configs_dev.txt) showed: all skew / widen / asym variants within +-0.1 bps (SE 0.1), and flip_cancel
+# at 0.6-0.9 pulled nearly always (1-2 % of the base notional). Round 2 brackets with stronger settings and a much stricter flip.
+base|
+as5|as_skew: true, as_window_ms: 2000, as_flow_usd: "{40000/100000}", as_flow_bps: "4"
+as6|as_skew: true, as_flow_bps: "0", as_micro_weight: "3"
+ia3|inv_asym: true, ia_bps: "15"
+vw4|vol_widen: true, vw_window_ms: 5000, vw_range_bps: "2", vw_widen_bps: "3", vw_cap: "3"
+fc4|flip_cancel: true, fc_levels: 3, fc_threshold: "0.97", fc_hold_ms: 500
+fc5|flip_cancel: true, fc_levels: 1, fc_threshold: "0.995", fc_hold_ms: 300
+fc6|flip_cancel: true, fc_levels: 5, fc_threshold: "0.95", fc_hold_ms: 1000

@@ -212,10 +212,10 @@ struct Counters {
     /// Quotes that MM-Q01 moved (skew, widening, asymmetry).
     #[serde(default)]
     q01_moved: u64,
-    /// Side pulls started by flip_cancel.
+    /// Side pulls started by `flip_cancel`.
     #[serde(default)]
     flips: u64,
-    /// Engine quotes not sent because flip_cancel held their side.
+    /// Engine quotes not sent because `flip_cancel` held their side.
     #[serde(default)]
     flip_quotes: u64,
 }
@@ -441,7 +441,7 @@ impl MmPro {
         }
     }
 
-    /// Takes `side` off one venue now (flip_cancel); the engine sees its quote rejected.
+    /// Takes `side` off one venue now (`flip_cancel`); the engine sees its quote rejected.
     fn pull_venue(&mut self, venue: Venue, side: Side, ctx: &mut Ctx<'_>) {
         let now = ctx.now();
         let gone: Vec<String> = self.live.iter().filter(|(_, o)| o.venue == venue && o.side == side).map(|(k, _)| k.clone()).collect();
