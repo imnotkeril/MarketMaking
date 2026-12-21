@@ -8,6 +8,8 @@ use serde_json::json;
 
 use crate::platform::runtime::{FieldError, ParamKind, ParamSpec, Params};
 
+use super::q01::{AsSkew, FlipCancel, InvAsym, Q01, VolWiden};
+
 /// Ladder: deeper levels behind the engine's quote on each side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ladder {
@@ -84,12 +86,14 @@ pub struct Pro {
     pub imbalance: Imbalance,
     pub toxic: Toxic,
     pub hedge: Hedge,
+    /// MM-Q01 quoting changes.
+    pub q01: Q01,
 }
 
 impl Pro {
     /// Any part that changes what is sent on the spot venues.
     pub const fn any_overlay(&self) -> bool {
-        self.ladder.levels > 1 || self.keep.enabled || self.imbalance.enabled || self.toxic.enabled
+        self.ladder.levels > 1 || self.keep.enabled || self.imbalance.enabled || self.toxic.enabled || self.q01.any()
     }
 }
 
@@ -117,6 +121,22 @@ const ROWS: &[(&str, Kind, &str, &str)] = &[
     ("tox_flow_usd", Kind::Dec("0", "1000000000"), "100000", "Net aggressor flow over all venues in the window that pulls a side, USD; 0 = off."),
     ("tox_fill_burst", Kind::Int(0, 100), "0", "Own fills on one side in the window that pull that side; 0 = off."),
     ("tox_hold_ms", Kind::Int(0, 60_000), "3000", "How long a pulled side stays out, ms."),
+    ("as_skew", Kind::Bool, "false", "Shift both quotes with the signed print flow of all venues and the touch microprice (MM-Q01)."),
+    ("as_window_ms", Kind::Int(100, 60_000), "1000", "Window of the print flow of as_skew, ms."),
+    ("as_flow_usd", Kind::Dec("0", "1000000000"), "50000", "Net flow in the window at which the flow shift is full, USD."),
+    ("as_flow_bps", Kind::Dec("0", "50"), "1", "Largest flow shift of both quotes, bps."),
+    ("as_micro_weight", Kind::Dec("0", "5"), "0", "Multiple of the touch-microprice offset added to the shift."),
+    ("vol_widen", Kind::Bool, "false", "Move both quotes away from the mid when the mid of the venue moved fast (MM-Q01)."),
+    ("vw_window_ms", Kind::Int(100, 60_000), "5000", "Window of the mid range of vol_widen, ms."),
+    ("vw_range_bps", Kind::Dec("0", "1000"), "5", "Mid range in the window above which the quotes widen, bps."),
+    ("vw_widen_bps", Kind::Dec("0", "100"), "1", "Distance added per side per unit of (range / threshold - 1), bps."),
+    ("vw_cap", Kind::Dec("0", "20"), "3", "Largest multiple of vw_widen_bps."),
+    ("inv_asym", Kind::Bool, "false", "Quote the inventory-adding side further away (MM-Q01)."),
+    ("ia_bps", Kind::Dec("0", "100"), "2", "Distance added to the adding side at a full position, bps."),
+    ("flip_cancel", Kind::Bool, "false", "Take a side off when the book of its venue leans against it (MM-Q01)."),
+    ("fc_levels", Kind::Int(1, 20), "3", "Book levels per side of the flip imbalance."),
+    ("fc_threshold", Kind::Dec("0", "1"), "0.6", "Imbalance beyond which the endangered side is pulled."),
+    ("fc_hold_ms", Kind::Int(0, 60_000), "1000", "How long a side pulled by flip_cancel stays out, ms."),
     ("hedge_enabled", Kind::Bool, "false", "Hedge the residual spot inventory on the perp listed in the instruments."),
     ("hedge_band_usd", Kind::Dec("0", "1000000000"), "1000", "Residual above this is hedged back to zero, USD."),
     ("hedge_mode", Kind::Text(&["taker", "maker"]), "taker", "taker = market order; maker = post-only at the touch until done."),
@@ -168,6 +188,29 @@ impl Pro {
                 band_usd: p.decimal("hedge_band_usd")?,
                 mode: if p.text("hedge_mode")? == "maker" { HedgeMode::Maker } else { HedgeMode::Taker },
                 skew_on_residual: p.bool("hedge_skew_residual")?,
+            },
+            q01: Q01 {
+                as_skew: AsSkew {
+                    enabled: p.bool("as_skew")?,
+                    window_ms: p.int("as_window_ms")?,
+                    flow_usd: p.decimal("as_flow_usd")?,
+                    flow_bps: p.decimal("as_flow_bps")?,
+                    micro_weight: p.decimal("as_micro_weight")?,
+                },
+                vol_widen: VolWiden {
+                    enabled: p.bool("vol_widen")?,
+                    window_ms: p.int("vw_window_ms")?,
+                    range_bps: p.decimal("vw_range_bps")?,
+                    widen_bps: p.decimal("vw_widen_bps")?,
+                    cap: p.decimal("vw_cap")?,
+                },
+                inv_asym: InvAsym { enabled: p.bool("inv_asym")?, bps: p.decimal("ia_bps")? },
+                flip: FlipCancel {
+                    enabled: p.bool("flip_cancel")?,
+                    levels: usize::try_from(p.int("fc_levels")?).unwrap_or(1),
+                    threshold: p.decimal("fc_threshold")?,
+                    hold_ms: p.int("fc_hold_ms")?,
+                },
             },
         })
     }
