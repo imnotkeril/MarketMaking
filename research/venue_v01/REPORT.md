@@ -117,3 +117,10 @@ far coarser than on the Binance `bookTicker` data of LAT-05, a bias towards opti
   worked from this host today. If the socket is refused the service retries with backoff and logs `mexc socket lost`.
 - Migration number 30 on purpose (other branches may take 26-29); gaps are fine for sqlx.
 - Maker 0 is documented, taker 5 bps; `mm_pro` pays taker on every hedge/exit. A replay can still be net negative.
+
+## Result (2026-12-21)
+
+- `cargo test --workspace --offline`: **1500 passed, 0 failed, 72 ignored** (develop before: 1491 / 0 / 72).
+- `cargo clippy --workspace --all-targets --offline -- -D warnings`: clean.
+- Commit on branch `claude/mm-v01-rebate-0f9d24`. Not pushed. `record-mexc` not started; nothing restarted or rebuilt.
+- Leftovers: pool volume `mm-build-3` (created, build cache, kept for the pool); scratch DB container and `mm-scratch-v01` removed.
