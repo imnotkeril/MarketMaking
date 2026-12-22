@@ -920,13 +920,13 @@ mod tests {
         assert!(LegacySpot::new(Venue::Coinbase, sbe.clone()).is_ok());
         let built = LegacySpot::new(Venue::Binance, sbe);
         if !cfg!(feature = "sbe") {
-            let e = built.err().expect("startup error without the feature").to_string();
+            let e = built.map(|_| ()).unwrap_err().to_string();
             assert!(e.contains("--features sbe"), "{e}");
             return;
         }
         // With the decoder compiled in, the missing socket is the error. It comes before any network call.
         let sub = Subscription { instruments: vec![id(Venue::Binance)], streams: vec![Stream::Bbo] };
-        let e = built.unwrap().subscribe(sub).await.err().expect("no SBE socket yet").to_string();
+        let e = built.unwrap().subscribe(sub).await.map(|_| ()).unwrap_err().to_string();
         assert!(e.contains("no socket yet") && e.contains("json"), "{e}");
         // JSON stays the default and builds everywhere.
         assert!(LegacySpot::new(Venue::Binance, ConnectorConfig::default()).is_ok());

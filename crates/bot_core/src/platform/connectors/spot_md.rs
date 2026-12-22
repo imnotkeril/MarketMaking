@@ -334,13 +334,11 @@ mod tests {
         let msg = e.to_string();
         assert!(msg.contains("--features sbe") && msg.contains("json"), "names the feature and the way out: {msg}");
         assert!(SpotMdDecoder::new(SpotMdFormat::Sbe).is_err());
-        assert!(!SBE_COMPILED);
     }
 
     #[cfg(feature = "sbe")]
     #[test]
     fn should_accept_sbe_with_the_feature() {
-        assert!(SBE_COMPILED);
         assert!(SpotMdFormat::Sbe.ensure_available().is_ok());
         assert_eq!(SpotMdDecoder::new(SpotMdFormat::Sbe).unwrap().format(), SpotMdFormat::Sbe);
     }

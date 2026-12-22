@@ -621,7 +621,7 @@ mod tests {
     use rust_decimal_macros::dec;
 
     fn diff(first: u64, last: u64, prev: u64, bids: &[(Decimal, Decimal)], asks: &[(Decimal, Decimal)]) -> DepthDiff {
-        let ts = i64::try_from(last).unwrap();
+        let ts = i64::try_from(last).unwrap_or(i64::MAX);
         DepthDiff { first, last, prev, ts, bids: bids.to_vec(), asks: asks.to_vec() }
     }
 
