@@ -820,7 +820,7 @@ mod tests {
         assert!(env_cfg(&[("MDX_DEPTH", "twenty")], "").unwrap_err().contains("MDX_DEPTH"));
         assert!(env_cfg(&[("MDX_SNAPSHOT_MS", "-1")], "").is_err());
         assert!(env_cfg(&[("MDX_SYMBOLS_FILE", "list.txt")], "# nothing\n").is_err(), "an empty list");
-        let sixteen: String = (0..16).map(|i| format!("A{i}USDT\n")).collect();
+        let sixteen = (0..16).map(|i| format!("A{i}USDT")).collect::<Vec<_>>().join("\n");
         assert!(env_cfg(&[("MDX_SYMBOLS_FILE", "list.txt")], &sixteen).is_err(), "more than one socket's 30 channels");
     }
 
