@@ -156,6 +156,26 @@ def test_h01v2_cache_is_per_day_and_keyed_by_build_constants(tmp_path):
     assert len(sig) == 1 and sig[0].side == -1 and sig[0].entry == "limit"  # ask density: short, limit entry
 
 
+def test_zero_size_prints_are_dropped_from_a_built_and_from_a_cached_tape(tmp_path):
+    synth_session(tmp_path / "d", hours=(0, 1))
+    base = ms_of("2026-12-17", 1)
+    path = tmp_path / "d" / "20261217" / "solusdt-trade-20261217-01-1.jsonl.zst"
+    lines = [rec_trade(base + 1000, 9_000_001, 100.0, 0.0, True), rec_trade(base + 2000, 9_000_002, 100.0, 2.0, False)]
+    write_hour(tmp_path / "d", "SOLUSDT", "trade", "20261217-01", lines, run=2)  # a second run file of the same hour
+    tape, *_ = h01v2.build("SOLUSDT", "2026-12-17 01:00", "2026-12-17 02:00", tmp_path / "d")
+    assert len(tape) and (tape["qty"] > 0).all() and path.exists()
+    a, b = pd.Timestamp("2026-12-17 01:00", tz="UTC"), pd.Timestamp("2026-12-17 02:00", tz="UTC")
+    stale = tape.copy()
+    stale.loc[0, "qty"] = 0.0
+    cache = tmp_path / "c"
+    cache.mkdir()
+    import pickle
+    h01v2.cache_path("SOLUSDT", a, b, cache).write_bytes(pickle.dumps((stale, pd.DataFrame(columns=["ts", "ts_local", "bid_px", "bid_sz", "ask_px", "ask_sz"]), {}, [])))
+    h01v2._MEM.clear()
+    md = h01v2.HYPOTHESIS.load(None, h01v2.VENUE, "SOLUSDT", a, b, cache=cache)
+    assert (md.tape["qty"] > 0).all() and len(md.tape) == len(tape) - 1
+
+
 # -- frozen config ----------------------------------------------------------------------------------------------------------
 
 def test_spec_is_h01_version_2_with_the_v1_grid_and_a_sane_split():

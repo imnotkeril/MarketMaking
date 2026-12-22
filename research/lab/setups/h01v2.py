@@ -82,7 +82,7 @@ def build(symbol, start, end, root=None, on_hour=None):
                     for c in lst:
                         if c.open and c.d.traded - c.traded0 >= EATEN_SHARE * c.size:
                             c.cancel_ms, c.open = t, False
-                if t >= s_ms:
+                if t >= s_ms and qty > 0:  # zero-size prints exist on perps (dust rounding) and break the engine's fills
                     tape.append((tx_us, rns, px, qty, "buy" if buy else "sell"))
                 continue
             if "snap" in rec:
@@ -147,6 +147,7 @@ class H01V2(H01):
             tape, bk, cands, holes = build(symbol, start, end, root)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(pickle.dumps((tape, bk, cands, holes)))
+        tape = tape[tape["qty"] > 0].reset_index(drop=True)  # entries cached before the filter in `build` still hold them
         md = _Data(venue, symbol, tape, bk, cands=cands, holes=tuple(holes))
         _MEM.clear()
         _MEM[key] = md
