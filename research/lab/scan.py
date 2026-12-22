@@ -87,7 +87,7 @@ def store(spec, rows, *, window, digest, meta, conn):
     """Register the spec, write one run per candidate and the summary row of the scan."""
     registry.register(conn, spec)
     config_hash = registry.sha256({"spec": registry.spec_hash(spec), "taker_bps": taker_bps(spec)})
-    registry.record_scan(spec, rows, window=window, config_hash=config_hash, digest=digest, write=run.db_writer(conn))
+    run.record_scan(spec, rows, window=window, config_hash=config_hash, digest=digest, write=run.db_writer(conn))
     return registry.save_result(conn, spec["id"], spec["version"], verdict=VERDICT, metrics=meta)
 
 
