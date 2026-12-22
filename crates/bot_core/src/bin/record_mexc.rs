@@ -11,7 +11,7 @@ use bot_core::persistence::{db, mdx};
 use tracing::{error, info};
 
 async fn run() -> Result<(), String> {
-    let cfg = mdx::Config::from_env(|k| std::env::var(k).ok(), std::fs::read_to_string)?;
+    let cfg = mdx::Config::from_env(|k| std::env::var(k).ok(), |p| std::fs::read_to_string(p))?;
     let url = std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is required".to_owned())?;
     let pool = db::connect(&url).await.map_err(|e| e.to_string())?;
     mdx::ensure_schema(&pool).await.map_err(|e| format!("schema: {e}"))?;
