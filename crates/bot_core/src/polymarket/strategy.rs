@@ -373,8 +373,9 @@ pub fn side_allowed(side: BookSide, st: &InvState, mid: f64, size: f64, cfg: &St
 }
 
 /// Which rule, if any, stops `side` (bid = buy YES) from quoting `size`
-/// shares. The reducing side is never stopped by the cap; the trend guard
-/// stops only a side that adds, and is checked first. Reference:
+/// shares. A side that only reduces is never stopped by the cap (one that flips
+/// the position is judged by what it opens); the trend guard stops only a side
+/// that adds, and is checked first. Reference:
 /// `research/pm_02/policy.py::side_allowed` and `replay.py::side_ok`.
 #[must_use]
 pub fn side_block(side: BookSide, st: &InvState, mid: f64, size: f64, cfg: &StrategyConfig) -> Option<SideBlock> {
@@ -408,7 +409,13 @@ pub fn side_block(side: BookSide, st: &InvState, mid: f64, size: f64, cfg: &Stra
                 BookSide::Bid => mid,
                 BookSide::Ask => 1.0 - mid,
             };
-            after.abs() <= inv.abs() + 1e-9 || st.cost + size * unit <= cfg.max_worst_loss_usd + 1e-9
+            // A side against the position releases the basis first: only the shares past flat are paid for.
+            let closes = match side {
+                BookSide::Bid => inv < 0.0,
+                BookSide::Ask => inv > 0.0,
+            };
+            let cost_after = if closes { (size - inv.abs()).max(0.0) * unit } else { st.cost + size * unit };
+            after.abs() <= inv.abs() + 1e-9 || cost_after <= cfg.max_worst_loss_usd + 1e-9
         }
     };
     (!ok).then_some(SideBlock::CapOrBand)
