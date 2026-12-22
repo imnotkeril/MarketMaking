@@ -5,7 +5,7 @@
 //! except what a restart needs: market rows and positions are carried into the
 //! next flush until they are in. Fills and positions commit together.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
+use super::book::YesBook;
 use super::types::{PmMarket, RewardParams};
 
 /// Same file the sqlx migrator embeds for `mm_bot` (idempotent, see its header).
@@ -131,6 +132,38 @@ fn restored_from_row(r: &PgRow) -> Result<Option<Restored>, sqlx::Error> {
     };
     let position = Position { inv: r.try_get("inv")?, cost: r.try_get("cost")?, cash: r.try_get("cash")? };
     Ok(Some(Restored { market, position, mid: r.try_get("mid")? }))
+}
+
+/// Mid history per condition id since `since`, oldest first: the adjusted mid of
+/// the first recorded book (`pm_book`) of every minute, `(ms, mid)`. Seeds the
+/// trend guard at start.
+///
+/// # Errors
+/// On any SQL error.
+pub async fn load_trend(pool: &PgPool, since: DateTime<Utc>) -> Result<HashMap<String, Vec<(i64, f64)>>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT DISTINCT ON (b.condition_id, date_trunc('minute', b.ts))
+                b.condition_id, b.ts, m.min_size, b.bid_px, b.bid_sz, b.ask_px, b.ask_sz
+           FROM pm_book b JOIN pm_markets m ON m.condition_id = b.condition_id
+          WHERE b.ts >= $1
+          ORDER BY b.condition_id, date_trunc('minute', b.ts), b.ts",
+    )
+    .bind(since)
+    .fetch_all(pool)
+    .await?;
+    let mut out: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
+    for r in &rows {
+        let levels = |px: &str, sz: &str| -> Result<Vec<(Decimal, Decimal)>, sqlx::Error> {
+            Ok(r.try_get::<Vec<Decimal>, _>(px)?.into_iter().zip(r.try_get::<Vec<Decimal>, _>(sz)?).collect())
+        };
+        let ts: DateTime<Utc> = r.try_get("ts")?;
+        let mut book = YesBook::default();
+        book.snapshot(&levels("bid_px", "bid_sz")?, &levels("ask_px", "ask_sz")?, ts.timestamp_millis());
+        if let Some(mid) = book.adj_mid(r.try_get("min_size")?).and_then(|m| m.to_f64()) {
+            out.entry(r.try_get("condition_id")?).or_default().push((ts.timestamp_millis(), mid));
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone)]
@@ -398,6 +431,8 @@ async fn flush(pool: &PgPool, run_id: &str, mut b: Batch) -> Batch {
 
 #[cfg(test)]
 mod tests {
+    use chrono::TimeZone as _;
+
     use super::*;
 
     #[test]
@@ -514,10 +549,13 @@ mod tests {
         let pool = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&url).await.expect("scratch database");
         let m = unique_market("unreadable");
         sqlx::raw_sql("BEGIN").execute(&pool).await.expect("begin");
-        let mut b = Batch::default();
-        b.push(Row::Market(Box::new(m.clone())));
-        b.push(Row::Position { ts: Utc::now(), cond: m.condition_id.clone(), position: Position { inv: Decimal::ONE, ..Position::default() } });
-        flush(&pool, "test", b).await;
+        // Not through `flush`: its own COMMIT would end the transaction opened above.
+        assert!(write_markets(&pool, BTreeMap::from([(m.condition_id.clone(), m.clone())])).await.is_empty());
+        sqlx::query("INSERT INTO pm_positions (condition_id, inv, cost, cash, run_id, updated_at) VALUES ($1, 1, 0, 0, 'test', now())")
+            .bind(&m.condition_id)
+            .execute(&pool)
+            .await
+            .expect("insert");
         let read = prepare(&pool).await.expect("a readable position");
         assert_eq!(restored(read, &m.condition_id).position.inv, Decimal::ONE);
         // `NaN` is a valid NUMERIC that does not fit a `Decimal`.
@@ -609,6 +647,28 @@ mod tests {
         b.push(position_row(&cond, 1));
         assert!(flush(&pool, "test", b).await.is_empty());
         assert_eq!((count(&pool, "pm_fills", &cond).await, count(&pool, "pm_positions", &cond).await), (1, 1));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+    async fn the_trend_history_is_one_adjusted_mid_per_minute() {
+        let pool = scratch_pool().await;
+        let m = unique_market("trend");
+        let cond = m.condition_id.clone();
+        // A whole minute, so that two snapshots 20 s apart share it.
+        let minute = Utc.timestamp_opt(Utc::now().timestamp() / 60 * 60, 0).single().expect("time");
+        let at = |s: i64| minute + chrono::Duration::seconds(s);
+        let mut b = Batch::default();
+        b.push(Row::Market(Box::new(m)));
+        b.push(book_row(at(-3600), &cond, 9, 11));
+        b.push(book_row(at(-600), &cond, 29, 31));
+        b.push(book_row(at(-580), &cond, 59, 61));
+        // The best bid is below `min_size` (100): the adjusted mid skips it, as the live guard does.
+        let lv = |v: &[(i64, i64)]| v.iter().map(|(c, q)| (Decimal::new(*c, 2), Decimal::from(*q))).collect::<Vec<_>>();
+        b.push(Row::Book { ts: at(-60), cond: cond.clone(), bids: lv(&[(45, 10), (39, 300)]), asks: lv(&[(47, 300)]) });
+        flush(&pool, "test", b).await;
+        let got = load_trend(&pool, at(-1800)).await.expect("trend");
+        assert_eq!(got[&cond], vec![(at(-600).timestamp_millis(), 0.30), (at(-60).timestamp_millis(), 0.43)]);
     }
 
     #[test]

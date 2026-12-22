@@ -231,6 +231,17 @@ impl Guard {
         }
     }
 
+    /// Puts back the mid history of an earlier run (oldest first), so a restart
+    /// does not leave the trend guard blind for `trend_h` hours. No effect while
+    /// the guard is off.
+    pub fn seed_trend(&mut self, samples: &[(i64, f64)], cfg: &StrategyConfig) {
+        if cfg.trend_c > 0.0 {
+            for &(t, mid) in samples {
+                self.push_trend(t, mid, cfg);
+            }
+        }
+    }
+
     /// Mid move in cents from the oldest sample within `trend_h` to `mid`;
     /// 0 while the guard is off or there is no history.
     #[must_use]
@@ -295,7 +306,9 @@ impl Guard {
     }
 }
 
-fn trend_horizon(now_ms: i64, cfg: &StrategyConfig) -> i64 {
+/// Oldest time (ms) the trend guard compares against at `now_ms`.
+#[must_use]
+pub fn trend_horizon(now_ms: i64, cfg: &StrategyConfig) -> i64 {
     let window_ms = (cfg.trend_h * 3_600_000.0) as i64;
     now_ms - window_ms
 }
