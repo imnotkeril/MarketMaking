@@ -2,14 +2,16 @@
 # Heartbeat watchdog (S2-O07 / PROPOSALS O-07, OPS-01, OPS-04). Runs in the `watchdog`
 # compose service (timescaledb image: busybox wget + psql; PG* come from its env).
 #
-# Three checks per poll; each outage writes ONE CRITICAL row into `alerts` (kind
+# Four checks per poll; each outage writes ONE CRITICAL row into `alerts` (kind
 # System) and ONE INFO row when it is over:
 #  1. the database answers (WATCHDOG_THRESHOLD_S);
 #  2. every service answers /api/health with HTTP 200 (WATCHDOG_THRESHOLD_S). A
 #     service without its database answers 503;
 #  3. every recording service still stores rows: its table has a row younger
 #     than the limit in WATCHDOG_ROWS. The alert goes out once that has been
-#     seen for WATCHDOG_STALE_DELAY_S, so a restart after a pause is not one.
+#     seen for WATCHDOG_STALE_DELAY_S, so a restart after a pause is not one;
+#  4. every file recorder in WATCHDOG_FILES still writes its data files. Same
+#     delay as 3.
 # The dashboard filters alerts by the symbol of the bot it is talking to, so
 # each alert is written under every bot symbol (a dead bot cannot show its own
 # outage).
@@ -24,6 +26,17 @@
 # WATCHDOG_THRESHOLD_S: after a PC restart the terminal saves its first position
 # only a minute after its start.
 #
+# WATCHDOG_FILES = space-separated "name|dir|max-age-s", default empty (compose
+# sets it together with the read-only mounts). `dir` holds one folder per UTC day
+# (YYYYMMDD) of *.zst files. Only today and yesterday are searched: the older
+# days only grow. meta-*.jsonl does not count, it is written without any data.
+#
+# WATCHDOG_STOPPED = services stopped on purpose (spaces or commas), default
+# empty. They get no check, so no alert. A compose service name covers all its
+# checks: bot (eth, eth-book, eth-pnl), bot-btc (btc, btc-book, btc-pnl),
+# record-mexc (record-mexc-book, record-mexc-trades). Any other check is named
+# like its service.
+#
 # Notifier hook: if WATCHDOG_NOTIFY_CMD is set, it is run as
 #   $WATCHDOG_NOTIFY_CMD <SEVERITY> <name> <message>
 # before the DB write. Default is log-only. A Telegram notifier (F-01) plugs in
@@ -36,7 +49,9 @@ INTERVAL="${WATCHDOG_INTERVAL_S:-15}"
 THRESHOLD="${WATCHDOG_THRESHOLD_S:-180}"
 STALE_DELAY="${WATCHDOG_STALE_DELAY_S:-60}"
 TARGETS="${WATCHDOG_TARGETS:-eth|http://bot:8080|localhost:8080|ETH/USDT btc|http://bot-btc:8080|localhost:8081|BTC/USDT pm-bot|http://pm-bot:8082|localhost:8082|- arb-bot|http://arb-bot:8083|localhost:8083|- screener|http://screener:8084|localhost:8084|- platform|http://platform:8085|localhost:8085|- terminal|http://terminal:8086|localhost:8086|- strategy-host|http://strategy-host:8087|localhost:8087|-}"
-ROWS="${WATCHDOG_ROWS:-eth-book|md_book|ETH/USDT|300 eth-pnl|pnl_snapshots|ETH/USDT|300 btc-book|md_book|BTC/USDT|300 btc-pnl|pnl_snapshots|BTC/USDT|300 pm-bot|pm_pnl|-|300 arb-bot|arb_route_minute|-|300 platform|pf_book|-|300 screener|scr_samples|-|1500 terminal|tm_positions|-|300 strategy-host|st_snapshots|-|300}"
+ROWS="${WATCHDOG_ROWS:-eth-book|md_book|ETH/USDT|300 eth-pnl|pnl_snapshots|ETH/USDT|300 btc-book|md_book|BTC/USDT|300 btc-pnl|pnl_snapshots|BTC/USDT|300 pm-bot|pm_pnl|-|300 arb-bot|arb_route_minute|-|300 platform|pf_book|-|300 screener|scr_samples|-|1500 terminal|tm_positions|-|300 strategy-host|st_snapshots|-|300 record-mexc-book|mdx_book|-|300 record-mexc-trades|mdx_trades|-|300}"
+FILES="${WATCHDOG_FILES:-}"
+STOPPED="$(printf '%s' "${WATCHDOG_STOPPED:-}" | tr ',\r\n' '   ')"
 NOTIFY="${WATCHDOG_NOTIFY_CMD:-}"
 STATE_DIR="${WATCHDOG_STATE_DIR:-/tmp/watchdog}"
 POLLS="${WATCHDOG_POLLS:-0}" # stop after n polls (tests); 0 = run forever
@@ -102,6 +117,28 @@ rows_fresh() { # table symbol max-age
   esac
   and=""; [ "$2" = "-" ] || and=" AND symbol = '$2'"
   [ "$(sql "SELECT EXISTS(SELECT 1 FROM $1 WHERE ts > now() - interval '$3 seconds'$and)")" = "t" ]
+}
+
+# 0 = some data file of today or yesterday was written less than max-age ago.
+files_fresh() { # dir max-age
+  touch -d "@$((now - $2))" "$STATE_DIR/newer-than" || return 1
+  today="$(date -u -d "@$now" +%Y%m%d)"
+  yesterday="$(date -u -d "@$((now - 86400))" +%Y%m%d)"
+  [ -n "$(find "$1/$today" "$1/$yesterday" -type f -name '*.zst' -newer "$STATE_DIR/newer-than" 2>/dev/null | head -n 1)" ]
+}
+
+# 0 = the check, or the service it belongs to, is in WATCHDOG_STOPPED.
+stopped() { # check-name
+  case "$1" in
+    eth | eth-*) svc=bot ;;
+    btc | btc-*) svc=bot-btc ;;
+    record-mexc-*) svc=record-mexc ;;
+    *) svc="$1" ;;
+  esac
+  case " $STOPPED " in
+    *" $1 "* | *" $svc "*) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 # insert_alert <severity> <message> [marker-prefix]
@@ -177,7 +214,7 @@ for t in $TARGETS; do
 done
 [ -n "$ALL_SYMBOLS" ] || log "WARN: no target has a symbol, alerts are only logged"
 
-log "started: threshold=${THRESHOLD}s stale_delay=${STALE_DELAY}s interval=${INTERVAL}s targets=$TARGETS rows=$ROWS"
+log "started: threshold=${THRESHOLD}s stale_delay=${STALE_DELAY}s interval=${INTERVAL}s targets=$TARGETS rows=$ROWS files=$FILES stopped=$STOPPED"
 n=0
 while :; do
   now=$(date +%s)
@@ -194,6 +231,7 @@ while :; do
     base="${rest%%|*}"; rest="${rest#*|}"
     host="${rest%%|*}"; sym="${rest#*|}"
     [ "$sym" = "-" ] || valid_symbol "$sym" || continue
+    stopped "$name" && continue
     if probe "$base" "$host"; then
       passing "$name" "$name" "healthy again"
     else
@@ -207,6 +245,7 @@ while :; do
       name="${t%%|*}"; rest="${t#*|}"
       table="${rest%%|*}"; rest="${rest#*|}"
       sym="${rest%%|*}"; age="${rest#*|}"
+      stopped "$name" && continue
       valid_rows "$table" "$sym" "$age" || { log "WARN: ignoring invalid rows entry: $name"; continue; }
       if rows_fresh "$table" "$sym" "$age"; then
         passing "rows-$name" "$name" "stores rows in $table again"
@@ -217,6 +256,18 @@ while :; do
       fi
     done
   fi
+
+  for t in $FILES; do
+    name="${t%%|*}"; rest="${t#*|}"
+    dir="${rest%%|*}"; age="${rest#*|}"
+    stopped "$name" && continue
+    case "$age" in "" | *[!0-9]*) log "WARN: ignoring invalid files entry: $name"; continue ;; esac
+    if files_fresh "$dir" "$age"; then
+      passing "files-$name" "$name" "writes data files again"
+    else
+      failing "files-$name" "$name" "$STALE_DELAY" "no data file written for more than ${age}s"
+    fi
+  done
 
   n=$((n + 1))
   [ "$POLLS" -gt 0 ] && [ "$n" -ge "$POLLS" ] && exit 0
