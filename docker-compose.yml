@@ -409,8 +409,9 @@ services:
     logging: *default-logging
 
   # Heartbeat watchdog (O-07, OPS-01, OPS-04): polls the database, /api/health of
-  # the bots, recorders, terminal and strategy-host and the age of their newest rows, writes ONE CRITICAL
-  # alerts row per outage. Notifier hook: WATCHDOG_NOTIFY_CMD. See
+  # the bots, recorders, terminal and strategy-host, the age of their newest rows and of the file
+  # recorders' data files (read-only mounts), writes ONE CRITICAL alerts row per outage.
+  # MM_WATCHDOG_STOPPED = services stopped on purpose. Notifier hook: WATCHDOG_NOTIFY_CMD. See
   # docs/RUNBOOK.md section 14.
   watchdog:
     image: timescale/timescaledb:latest-pg16
@@ -423,8 +424,13 @@ services:
       WATCHDOG_THRESHOLD_S: ${MM_WATCHDOG_THRESHOLD_S:-180}
       WATCHDOG_INTERVAL_S: ${MM_WATCHDOG_INTERVAL_S:-15}
       WATCHDOG_NOTIFY_CMD: ${MM_WATCHDOG_NOTIFY_CMD:-}
+      WATCHDOG_STOPPED: ${MM_WATCHDOG_STOPPED:-}
+      WATCHDOG_FILES: ${MM_WATCHDOG_FILES:-mm-record-perps|/records/perps|300 mm-record-recorder-1|/records/spot|300}
     volumes:
       - ./scripts/watchdog.sh:/scripts/watchdog.sh:ro
+      # Data folders of the two file recorders (their own compose projects).
+      - ${MM_RECORD_PERPS_DATA:-D:/mm-record-perps/data}:/records/perps:ro
+      - ${MM_RECORD_SPOT_DATA:-./research/latency/record/data}:/records/spot:ro
     depends_on:
       timescaledb:
         condition: service_healthy
