@@ -31,8 +31,8 @@ use shared_core::types::{BotError, Level};
 use sqlx::{PgPool, QueryBuilder};
 use tracing::{info, warn};
 
-use super::connectors::{binance_usdm, get_json, get_json_paused, http_client, ConnectorConfig, GateSpot, MexcSpot};
-use super::terminal::rest_budget::{usdm_pause, VenuePause};
+use super::connectors::{binance_usdm, get_json, get_json_paid, http_client, ConnectorConfig, GateSpot, MexcSpot};
+use super::terminal::rest_budget::{self, weight, VenueBudget};
 
 const SPREAD_SAMPLE_EVERY: Duration = Duration::from_secs(10);
 const SPREAD_WINDOW: Duration = Duration::from_hours(24);
@@ -369,13 +369,13 @@ pub fn parse_mexc(v: &Value) -> HashMap<String, Ticker> {
     })
 }
 
-/// `usdm` = REST base of Binance USD-M and the pause its answers start (S-04c).
-async fn fetch_tickers(http: &reqwest::Client, venue: &VenueId, usdm: (&str, &VenuePause)) -> Result<HashMap<String, Ticker>, BotError> {
+/// `usdm` = REST base of Binance USD-M and the budget its calls pay from.
+pub(super) async fn fetch_tickers(http: &reqwest::Client, venue: &VenueId, usdm: (&str, &VenueBudget)) -> Result<HashMap<String, Ticker>, BotError> {
     let get = |url: &'static str| get_json::<Value>(http, venue, url);
     Ok(match venue.as_str() {
         "binance_usdm" => parse_binance(
-            &get_json_paused(http, venue, &format!("{}/fapi/v1/ticker/24hr", usdm.0), usdm.1).await?,
-            &get_json_paused(http, venue, &format!("{}/fapi/v1/ticker/bookTicker", usdm.0), usdm.1).await?,
+            &get_json_paid(http, venue, &format!("{}/fapi/v1/ticker/24hr", usdm.0), usdm.1, weight::TICKER_24H_ALL).await?,
+            &get_json_paid(http, venue, &format!("{}/fapi/v1/ticker/bookTicker", usdm.0), usdm.1, weight::BOOK_TICKER_ALL).await?,
         ),
         "bybit_linear" => parse_bybit(&get("https://api.bybit.com/v5/market/tickers?category=linear").await?),
         "okx_swap" => parse_okx(
@@ -561,7 +561,7 @@ impl Catalog {
             let venue = src.venue().clone();
             let res = async {
                 let instruments = src.instruments().await?;
-                let tickers = fetch_tickers(&self.http, &venue, (binance_usdm::REST, &usdm_pause())).await?;
+                let tickers = fetch_tickers(&self.http, &venue, (binance_usdm::REST, &rest_budget::usdm())).await?;
                 Ok::<_, BotError>((instruments, tickers))
             }
             .await;
@@ -878,16 +878,16 @@ mod tests {
     async fn should_obey_and_start_the_common_pause_of_binance() {
         use super::super::terminal::mock_venue::MockVenue;
         let v = MockVenue::start(1, 1).await;
-        let pause = VenuePause::default();
+        let budget = VenueBudget::isolated();
         let http = http_client(&ConnectorConfig::default()).unwrap();
         let venue = VenueId::new("binance_usdm").unwrap();
-        let fetch = || fetch_tickers(&http, &venue, (&v.base, &pause));
+        let fetch = || fetch_tickers(&http, &venue, (&v.base, &budget));
 
         assert!(fetch().await.is_ok());
         assert_eq!(v.requests(), 2);
         v.refuse_after(0, 418, Some("60"));
         assert!(fetch().await.is_err());
-        assert!(pause.check().is_err(), "a refusal of the catalog stops the others");
+        assert!(budget.check().is_err(), "a refusal of the catalog stops the others");
         let n = v.requests();
         v.recover();
         assert!(fetch().await.unwrap_err().to_string().contains("on hold"));
