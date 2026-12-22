@@ -90,7 +90,19 @@ The plan check for F4-18 is `python -m lab board` showing H01 v2 with the family
 Output: `research/f4_18/out/dry_run/` (`REPORT.md` starts with "DRY RUN - NOT A VERDICT"). It proves the pipeline end to end on
 real files (reader, book, tracker, engine, report); the numbers are descriptive only.
 
-DRY_RUN_RESULT_PLACEHOLDER
+Result (6 dev days with data, 12-15 .. 12-21 = 30 instrument-days; 12-19 has no files, 12-18 / 12-21 are 4-5 h each; only 12-16, 12-17,
+12-20 reach the 20-hour usable rule, so the real `ready` would say NOT READY today: 3 usable dev days of 8 needed):
+
+- the pipeline ran end to end on the real files in about 35 min of book rebuild (5 processes) + 30 s of simulation;
+- **signals are rare: 2-5 per set over all 30 instrument-days.** The four offset-10 sets traded 0 (all 5 limits unfilled: rule 1, the
+  outer clip is close to the 15-minute density), the offset-20 sets 1-3 trades each. No set reaches the 10 dev trades the frozen
+  objective needs, so on this data **no set would be chosen and the hold-out would stay unread**;
+- the first dry run found one real data problem, fixed before any hold-out read and re-frozen (commit `fd68237`): zero-size prints
+  (11-259 per instrument-day) made the engine divide 0 / 0; `h01v2.py` now drops them.
+
+What to expect on 12-30: at this signal rate (about 0.1 signal per instrument-day and set, offset-20 sets about 0.05 trades),
+15 days will give on the order of 10 trades for the best set, so a `no evidence, too few trades` outcome is likely. That is the
+pre-registered, honest result; the filters are not loosened to make trades (kill rule). More days or more instruments are a new version.
 
 ## Known limits
 
