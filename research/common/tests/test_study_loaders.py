@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from fakes import CopyConn, PlainConn
+from common.tests.fakes import CopyConn, PlainConn
 
 RESEARCH = Path(__file__).resolve().parents[2]
 

@@ -6,7 +6,7 @@ de89c12). Markdown and text must be identical; json is compared number by number
 """
 import pytest
 
-from study_helpers import golden, json_close, load_script, read, stage
+from common.tests.study_helpers import golden, json_close, load_script, read, stage
 
 
 def test_perps_mm_verdict(tmp_path, capsys):
@@ -108,7 +108,7 @@ def test_script_runs_as_a_cli_without_pythonpath(tmp_path):
     import subprocess
     import sys
 
-    from study_helpers import RESEARCH
+    from common.tests.study_helpers import RESEARCH
     root = stage("mm_pro", tmp_path / "mm_pro")
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     p = subprocess.run([sys.executable, str(RESEARCH / "big_account/mm_pro/agg.py"), "--out", str(root / "out")], cwd=tmp_path, env=env,

@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from common import loaders as L
-from fakes import CopyConn, PlainConn
+from common.tests.fakes import CopyConn, PlainConn
 
 T0, T1 = 1_700_000_000.0, 1_700_000_600.0
 
