@@ -39,9 +39,13 @@
 //!    [`SbeMessage::push_md_events`] does the platform mapping of the last three in one call.
 //! 3. A frame that does not decode or map is skipped and counted, as the JSON parsers skip text they cannot read.
 //!    `UnknownTemplate` or `SchemaId` on every frame means Binance moved the schema: vendor the new file.
-//! 4. Caveat for the book builder: `DepthSync` bridges the REST snapshot with the USD-M rule (first diff has
-//!    `U <= lastUpdateId`). A spot diff that starts exactly at `lastUpdateId + 1` is valid on spot but makes the builder
-//!    ask for a new snapshot: one extra request, never a wrong book.
+//! 4. The book builder: create it with `DepthSync::new(DepthRule::Spot)` (CODE-04). The spot rule drops a diff with
+//!    `u <= lastUpdateId`, bridges the snapshot with the first diff that has `U <= lastUpdateId + 1 <= u` and chains
+//!    later diffs by `U == previous u + 1`; the USD-M rule (the `DepthSync::default()`) would ask for a second snapshot
+//!    when the first diff starts exactly at `lastUpdateId + 1`.
+//! 5. Selection: `connectors::spot_md::SpotMdFormat` (`binance_spot_md: json | sbe` in `config/strategies.yaml`,
+//!    `ConnectorConfig::spot_md`) and `SpotMdDecoder`, which turns a received frame into one `SpotMdMsg` in either
+//!    format (steps 2 and 3 above in one call). `LegacySpot` with `sbe` refuses to subscribe until the socket exists.
 
 pub mod decode;
 pub mod map;
@@ -53,4 +57,4 @@ pub use decode::{
 pub use map::decimal;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

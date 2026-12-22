@@ -62,6 +62,7 @@ use super::restore::{ClosingOnly, Held, Saved};
 use super::stats::{Stats, Totals};
 use super::store::{self, DesiredState, EquityPoint, EventRow, IntentError, Lifecycle, Markout, Snapshot};
 use crate::config::ExecutionMode;
+use crate::platform::connectors::SpotMdFormat;
 use crate::platform::strategies::registry;
 use crate::platform::terminal::{store as tm, RiskDay};
 
@@ -180,6 +181,10 @@ pub struct HostCfg {
     /// waits for its database write.
     #[serde(default)]
     pub journal: Option<JournalCfg>,
+    /// Wire format of Binance spot market data: `json` (default) or `sbe` (CODE-04; needs a build with the cargo
+    /// feature `sbe`, else the host refuses to start).
+    #[serde(default)]
+    pub binance_spot_md: SpotMdFormat,
 }
 
 impl HostCfg {
@@ -204,6 +209,7 @@ impl HostCfg {
             return Err("health.max_clock_offset_ms must be > 0".into());
         }
         cfg.risk.validate()?;
+        cfg.binance_spot_md.ensure_available().map_err(|e| format!("binance_spot_md: {e}"))?;
         if let Some(journal) = &cfg.journal {
             journal.validate()?;
         }

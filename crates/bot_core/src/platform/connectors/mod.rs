@@ -22,6 +22,7 @@ pub mod legacy_spot;
 pub mod mexc;
 pub mod okx;
 pub(crate) mod spot;
+pub mod spot_md;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -47,6 +48,7 @@ pub use gate::GateSpot;
 pub use legacy_spot::LegacySpot;
 pub use mexc::MexcSpot;
 pub use okx::OkxSwap;
+pub use spot_md::{Frame, SpotMdDecoder, SpotMdError, SpotMdFormat, SpotMdMsg};
 
 /// Tunables shared by all connectors.
 #[derive(Debug, Clone)]
@@ -72,6 +74,9 @@ pub struct ConnectorConfig {
     /// `bookTicker`, ordered with the depth book by update id. Off by default,
     /// so a connector built without it publishes what it always did.
     pub fast_bbo: bool,
+    /// Binance spot only (CODE-04): wire format of its market data. `json` unless asked for; `sbe` needs the cargo
+    /// feature of that name ([`SpotMdFormat::ensure_available`]) and, to connect, the owner's key (LAT-09).
+    pub spot_md: SpotMdFormat,
 }
 
 impl Default for ConnectorConfig {
@@ -87,6 +92,7 @@ impl Default for ConnectorConfig {
             topics_per_socket: 100,
             http_timeout: Duration::from_secs(10),
             fast_bbo: false,
+            spot_md: SpotMdFormat::Json,
         }
     }
 }

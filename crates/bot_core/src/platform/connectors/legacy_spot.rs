@@ -41,6 +41,7 @@ use tracing::warn;
 
 use super::gate::spot_symbols;
 use super::spot::step_from_precision;
+use super::spot_md::SpotMdFormat;
 use super::{
     de_dec, de_dec_opt, get_json, http_client, measure_clock, requested, run_ws, spawn_clock_task, venue_err, ClockOffset,
     ConnectorConfig, TimeSource, WsParser, WsSpec,
@@ -91,6 +92,9 @@ impl LegacySpot {
     /// # Errors
     /// HTTP client construction failure.
     pub fn new(venue: Venue, cfg: ConnectorConfig) -> Result<Self, BotError> {
+        if venue == Venue::Binance {
+            cfg.spot_md.ensure_available()?;
+        }
         let inner = Inner {
             spot: venue,
             venue: VenueId::new(venue_name(venue))?,
@@ -156,6 +160,14 @@ impl MarketData for LegacySpot {
 
     async fn subscribe(&self, sub: Subscription) -> Result<mpsc::Receiver<MdEvent>, BotError> {
         let i = &self.inner;
+        if i.spot == Venue::Binance && i.cfg.spot_md == SpotMdFormat::Sbe {
+            // The decoder is there ([`SpotMdDecoder`]), the SBE socket is not: never fall back to JSON unasked.
+            return Err(BotError::ConfigError(format!(
+                "{}: market data format sbe has no socket yet (it needs the owner's Ed25519 API key, plan LAT-09); \
+                 set the format to json",
+                i.venue
+            )));
+        }
         let ids = spot_symbols(&i.venue, &sub)?;
         let streams = requested(&sub, &SUPPORTED);
         let (tx, rx) = mpsc::channel(i.cfg.channel_capacity);
@@ -236,7 +248,7 @@ fn spawn_ticker(
 /// Binance spot `<symbol>@bookTicker`; `u` is the book update id the touch
 /// is valid at, the same counter as the `u` of `depth@100ms`.
 #[derive(Deserialize)]
-struct RawTicker {
+pub(super) struct RawTicker {
     u: u64,
     #[serde(rename = "b", deserialize_with = "de_dec")]
     bid: Decimal,
@@ -248,6 +260,17 @@ struct RawTicker {
     ask_size: Decimal,
 }
 
+impl RawTicker {
+    /// The touch as a one-level book that carries its update id (shared with `spot_md`, the format switch).
+    pub(super) fn top(&self) -> BookSnapshot {
+        BookSnapshot {
+            bids: vec![Level::new(self.bid, self.bid_size)],
+            asks: vec![Level::new(self.ask, self.ask_size)],
+            sequence: Some(self.u),
+        }
+    }
+}
+
 struct TickerParser {
     id: InstrumentId,
 }
@@ -256,11 +279,7 @@ impl WsParser for TickerParser {
     /// A frame that is not a touch (a subscription answer) is skipped.
     fn parse(&mut self, text: &str, local: DateTime<Utc>, clock: &ClockOffset, out: &mut Vec<MdEvent>) -> Result<(), String> {
         let Ok(t) = serde_json::from_str::<RawTicker>(text) else { return Ok(()) };
-        let top = BookSnapshot {
-            bids: vec![Level::new(t.bid, t.bid_size)],
-            asks: vec![Level::new(t.ask, t.ask_size)],
-            sequence: Some(t.u),
-        };
+        let top = t.top();
         let ts_exchange = clock.exchange_time(local);
         out.push(MdEvent { instrument: self.id.clone(), ts_exchange, ts_local: local, payload: MdPayload::Book(top) });
         Ok(())
@@ -891,6 +910,26 @@ mod tests {
         assert!(r.on_tick(tick(&ticker(10, dec!(99)))).is_none());
         assert_eq!(kinds(&r.on_book(depth_top(8, dec!(98)))), ["book"]);
         assert!(!ConnectorConfig::default().fast_bbo, "off unless asked for");
+    }
+
+    #[tokio::test]
+    async fn should_not_fall_back_to_json_when_sbe_is_configured_for_binance_spot() {
+        let sbe = ConnectorConfig { spot_md: SpotMdFormat::Sbe, ..ConnectorConfig::default() };
+        // Only Binance has the format; the other spot venues ignore it.
+        assert!(LegacySpot::new(Venue::Kraken, sbe.clone()).is_ok());
+        assert!(LegacySpot::new(Venue::Coinbase, sbe.clone()).is_ok());
+        let built = LegacySpot::new(Venue::Binance, sbe);
+        if !cfg!(feature = "sbe") {
+            let e = built.map(|_| ()).unwrap_err().to_string();
+            assert!(e.contains("--features sbe"), "{e}");
+            return;
+        }
+        // With the decoder compiled in, the missing socket is the error. It comes before any network call.
+        let sub = Subscription { instruments: vec![id(Venue::Binance)], streams: vec![Stream::Bbo] };
+        let e = built.unwrap().subscribe(sub).await.map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("no socket yet") && e.contains("json"), "{e}");
+        // JSON stays the default and builds everywhere.
+        assert!(LegacySpot::new(Venue::Binance, ConnectorConfig::default()).is_ok());
     }
 
     #[tokio::test]
