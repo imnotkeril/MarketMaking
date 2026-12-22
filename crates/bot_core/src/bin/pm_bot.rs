@@ -15,7 +15,8 @@ use bot_core::persistence::db;
 use bot_core::polymarket::connector::{run_ws, RestClient};
 use bot_core::polymarket::engine::{selection_loop, Engine, EngineConfig};
 use bot_core::polymarket::store;
-use chrono::Utc;
+use bot_core::polymarket::strategy::trend_horizon;
+use chrono::{TimeZone, Utc};
 use config::{Config, File};
 use dashboard_api::polymarket::{serve, PmApiDeps};
 use dashboard_api::serializers::PmStateDto;
@@ -80,7 +81,7 @@ async fn run() -> Result<(), String> {
     info!(%run_id, "pm_bot starting (PAPER ONLY: public data, simulated quotes)");
 
     let url = std::env::var("DATABASE_URL").ok();
-    let db = db::open("pm_bot", url.as_deref(), (&cfg.api.host, cfg.api.port), |p| async move { store::ensure_schema(&p).await })
+    let db = db::open("pm_bot", url.as_deref(), (&cfg.api.host, cfg.api.port), |p| async move { store::prepare(&p).await })
         .await
         .map_err(|e| e.to_string())?;
 
@@ -98,15 +99,22 @@ async fn run() -> Result<(), String> {
     let (state_tx, state_rx) = watch::channel(Arc::new(PmStateDto::default()));
     let mut engine = Engine::new(cfg.engine.clone(), run_id.clone(), store_tx, state_tx, out_tx.clone(), assets_tx);
     // PM-04: markets that held a paper position at the last stop come back with it (before the first selection).
-    if let Some(pool) = &db.pool {
-        match store::load_positions(pool).await {
-            Ok(held) => {
-                info!(markets = held.len(), "pm positions restored from pm_positions");
-                engine.restore(held);
+    // The trend guard looks `trend_h` back: take those mids from the recorded books (before any market exists).
+    let strategy = &cfg.engine.strategy;
+    if let (Some(pool), true) = (&db.pool, strategy.trend_c > 0.0) {
+        let since = Utc.timestamp_millis_opt(trend_horizon(Utc::now().timestamp_millis(), strategy)).single();
+        match store::load_trend(pool, since.unwrap_or_else(Utc::now)).await {
+            Ok(seeds) => {
+                info!(markets = seeds.len(), "trend guard history read from pm_book");
+                engine.seed_trend(seeds);
             }
-            // Starting flat would silently flatten the book at the mark: say so and carry on (paper).
-            Err(e) => warn!(error = %e, "pm positions could not be read; starting flat"),
+            Err(e) => warn!(error = %e, "pm_book history could not be read; the trend guard starts empty"),
         }
+    }
+    // Read by `store::prepare`: the start waits until they could be read.
+    if let Some(held) = db.prepared {
+        info!(markets = held.len(), "pm positions restored from pm_positions");
+        engine.restore(held);
     }
 
     let api_cfg = dashboard_api::ApiConfig {

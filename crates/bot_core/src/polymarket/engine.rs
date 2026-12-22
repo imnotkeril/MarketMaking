@@ -119,9 +119,11 @@ impl MarketState {
         Position { inv: self.inv, cost: self.cost, cash: self.cash }
     }
 
-    /// cash + inventory x mid (0 inventory -> cash).
+    /// cash + inventory x mid (0 inventory -> cash). With no mid at all (a restart before the first
+    /// book, none recorded) the position counts at its cost: long = cost, short = cost + inv.
     pub fn trade_pnl(&self) -> f64 {
-        f(self.cash + self.inv * self.mark().unwrap_or(Decimal::ZERO))
+        let value = self.mark().map_or_else(|| self.cost + self.inv.min(Decimal::ZERO), |m| self.inv * m);
+        f(self.cash + value)
     }
 
     pub fn worst_loss(&self) -> f64 {
@@ -158,6 +160,8 @@ pub struct Engine {
     assets_tx: watch::Sender<Vec<String>>,
     last_book_ms: i64,
     last_pnl_ms: i64,
+    /// Recorded mids per condition id, taken when the market first appears (`seed_trend`).
+    trend_seeds: HashMap<String, Vec<(i64, f64)>>,
 }
 
 impl Engine {
@@ -185,7 +189,23 @@ impl Engine {
             assets_tx,
             last_book_ms: 0,
             last_pnl_ms: 0,
+            trend_seeds: HashMap::new(),
         }
+    }
+
+    /// Recorded mid history for the trend guard of markets still to come. Call
+    /// before [`Engine::restore`] and the first selection.
+    pub fn seed_trend(&mut self, seeds: HashMap<String, Vec<(i64, f64)>>) {
+        self.trend_seeds = seeds;
+    }
+
+    fn new_state(&mut self, m: PmMarket) -> MarketState {
+        let id = m.condition_id.clone();
+        let mut s = MarketState::new(m, seed_of(&id));
+        if let Some(samples) = self.trend_seeds.remove(&id) {
+            s.guard.seed_trend(&samples, &self.cfg.strategy);
+        }
+        s
     }
 
     fn row(&self, r: Row) {
@@ -451,10 +471,11 @@ impl Engine {
             if self.markets.contains_key(&id) || r.position.inv.is_zero() {
                 continue;
             }
-            let mut s = MarketState::new(r.market, seed_of(&id));
+            let mut s = self.new_state(r.market);
             s.inv = r.position.inv;
             s.cost = r.position.cost;
             s.cash = r.position.cash;
+            s.last_mid = r.mid;
             self.markets.insert(id.clone(), s);
             self.event(
                 now,
@@ -491,8 +512,9 @@ impl Engine {
             if let Some(s) = self.markets.get_mut(&id) {
                 s.m = c.market.clone();
             } else {
+                let state = self.new_state(c.market.clone());
                 let est = c.estimate.map_or(String::new(), |e| format!("est share {:.1} %, ${:.1}/day", e.share * 100.0, e.reward_day));
-                self.markets.insert(id.clone(), MarketState::new(c.market.clone(), seed_of(&id)));
+                self.markets.insert(id.clone(), state);
                 self.event(now, &id, "selected", format!("pool ${:.0}/day; {est}", c.market.rewards.rate_per_day));
             }
         }
@@ -541,8 +563,8 @@ impl Engine {
         }
         if now - self.last_pnl_ms >= 60_000 {
             self.last_pnl_ms = now;
-            // Re-sent every minute so a write lost with the database (rows are dropped on a failed
-            // flush) heals itself; markets that never traded and hold nothing are skipped.
+            // Re-sent every minute so a position dropped on a full store channel heals itself (the writer
+            // retries a failed write); markets that never traded and hold nothing are skipped.
             for (id, s) in self.markets.iter().filter(|(_, s)| s.fills > 0 || !s.inv.is_zero()) {
                 self.row(Row::Position { ts: ts(now), cond: id.clone(), position: s.position() });
             }
@@ -896,6 +918,36 @@ mod tests {
         assert_eq!(cancels(&drain(&mut rx)), vec![("ask", "trend".to_string())]);
     }
 
+    /// Which sides are quoted on a 0.49 / 0.51 book when the engine was given `seeds` before the market came.
+    fn sides_after_seeding(trend_c: f64, seeds: &[(i64, f64)], restored: bool) -> (bool, bool) {
+        let strat = StrategyConfig { latency_ms: 0, trend_c, trend_h: 6.0, ..StrategyConfig::default() };
+        let (mut e, _rx, _) = engine_with(strat);
+        let t0 = Utc::now().timestamp_millis();
+        e.seed_trend(HashMap::from([("C".to_string(), seeds.iter().map(|(ago, mid)| (t0 - ago, *mid)).collect())]));
+        if restored {
+            let flat_enough = Position { inv: dec!(-1), cost: dec!(0.5), cash: dec!(0.5) };
+            e.restore(vec![Restored { market: market(), position: flat_enough, mid: None }]);
+        } else {
+            select_market(&mut e);
+        }
+        snapshot(&mut e, t0);
+        let q = &e.markets["C"].quotes;
+        (q.bid.is_some(), q.ask.is_some())
+    }
+
+    #[test]
+    fn seeded_history_keeps_the_trend_guard_up_across_a_restart() {
+        const H: i64 = 3_600_000;
+        // The mid rose 10 c over the last two hours: selling YES would add against it.
+        let rise = [(2 * H, 0.40), (H, 0.45)];
+        assert_eq!(sides_after_seeding(5.0, &rise, false), (true, false));
+        assert_eq!(sides_after_seeding(5.0, &rise, true), (true, false), "a restored market is seeded too");
+        // No history, history older than the window, or the guard off: as without seeds.
+        assert_eq!(sides_after_seeding(5.0, &[], false), (true, true));
+        assert_eq!(sides_after_seeding(5.0, &[(7 * H, 0.40)], false), (true, true));
+        assert_eq!(sides_after_seeding(0.0, &rise, false), (true, true));
+    }
+
     #[test]
     fn an_inventory_cap_still_records_cap_or_band() {
         let strat = StrategyConfig { latency_ms: 0, cap_mode: CapMode::Shares, cap_k: 1.0, ..StrategyConfig::default() };
@@ -936,7 +988,7 @@ mod tests {
         assert_eq!(sent[0], Position { inv: dec!(-100), cost: dec!(49), cash: dec!(51) });
         assert_eq!(sent[1], Position { inv: dec!(-70), cost: dec!(34.3), cash: dec!(36.3) });
         assert_eq!(e.markets["C"].position(), sent[1]);
-        // The minute tick re-sends it (heals a write lost with the database).
+        // The minute tick re-sends it (heals a row dropped on a full store channel).
         e.on_tick(t0 + 60_004);
         let again = drain(&mut rx).into_iter().filter(|r| matches!(r, Row::Position { .. })).count();
         assert_eq!(again, 1);
@@ -965,11 +1017,12 @@ mod tests {
         // Restart: a new engine, no markets, reads the position back before the first selection.
         let (mut b, mut brx, bassets) = engine_with(strat.clone());
         assert!(b.markets.is_empty());
-        b.restore(vec![Restored { market: market(), position: stored }]);
+        b.restore(vec![Restored { market: market(), position: stored, mid: None }]);
         assert_eq!(*bassets.borrow(), vec!["N".to_string(), "Y".to_string()], "the WS follows the restored market");
         assert_eq!(b.markets["C"].position(), a.markets["C"].position());
-        // No book yet, no mark: trade P&L is the carried cash, not a phantom gain from the position alone.
-        assert!((b.markets["C"].trade_pnl() - 36.3).abs() < 1e-9);
+        // No book yet, no mark: the position counts at its cost, so trade P&L is what was realised (30 shares x 2 c),
+        // not the $36.30 of sale proceeds with the 70 shares owed for them left out.
+        assert!((b.markets["C"].trade_pnl() - 0.6).abs() < 1e-9, "{}", b.markets["C"].trade_pnl());
         let ev_kinds: Vec<String> = drain(&mut brx)
             .into_iter()
             .filter_map(|r| match r {
@@ -995,23 +1048,48 @@ mod tests {
 
         // Without the cost basis the restart would quote the ask again: the test would notice.
         let (mut c, _crx, _) = engine_with(strat);
-        c.restore(vec![Restored { market: market(), position: Position { cost: Decimal::ZERO, ..stored } }]);
+        c.restore(vec![Restored { market: market(), position: Position { cost: Decimal::ZERO, ..stored }, mid: None }]);
         select_market(&mut c);
         snapshot(&mut c, t1);
         assert!(c.markets["C"].quotes.ask.is_some());
     }
 
     #[test]
+    fn a_restored_position_is_marked_at_the_last_recorded_mid_until_the_book_arrives() {
+        let (mut e, mut rx, _) = engine_with(StrategyConfig { latency_ms: 0, ..StrategyConfig::default() });
+        let short = Position { inv: dec!(-70), cost: dec!(34.3), cash: dec!(36.3) };
+        e.restore(vec![Restored { market: market(), position: short, mid: Some(dec!(0.40)) }]);
+        drain(&mut rx);
+        e.on_tick(Utc::now().timestamp_millis() + 60_000);
+        let pnl: Vec<(Option<f64>, f64)> = drain(&mut rx)
+            .into_iter()
+            .filter_map(|r| match r {
+                Row::Pnl { mid, trade_pnl, .. } => Some((mid, trade_pnl)),
+                _ => None,
+            })
+            .collect();
+        // 36.3 received - 70 shares owed x 0.40.
+        assert_eq!(pnl.len(), 1);
+        assert_eq!(pnl[0].0, Some(0.40));
+        assert!((pnl[0].1 - 8.3).abs() < 1e-9, "{}", pnl[0].1);
+        // A long position with no mid at all counts at its cost.
+        let (mut l, _lrx, _) = engine_with(StrategyConfig::default());
+        let long = Position { inv: dec!(10), cost: dec!(4), cash: dec!(-4) };
+        l.restore(vec![Restored { market: market(), position: long, mid: None }]);
+        assert!(l.markets["C"].trade_pnl().abs() < 1e-9, "{}", l.markets["C"].trade_pnl());
+    }
+
+    #[test]
     fn restoring_skips_flat_positions_and_markets_already_held() {
         let (mut e, _rx, _) = engine_with(StrategyConfig::default());
         let flat = Position::default();
-        e.restore(vec![Restored { market: market(), position: flat }]);
+        e.restore(vec![Restored { market: market(), position: flat, mid: None }]);
         assert!(e.markets.is_empty(), "a flat position is not a market to hold");
         let held = Position { inv: dec!(10), cost: dec!(4), cash: dec!(-4) };
-        e.restore(vec![Restored { market: market(), position: held }]);
+        e.restore(vec![Restored { market: market(), position: held, mid: None }]);
         // A second restore of the same market leaves the live state alone.
         let newer = Position { inv: dec!(99), cost: dec!(1), cash: dec!(1) };
-        e.restore(vec![Restored { market: market(), position: newer }]);
+        e.restore(vec![Restored { market: market(), position: newer, mid: None }]);
         assert_eq!(e.markets["C"].position(), held);
     }
 

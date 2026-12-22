@@ -231,6 +231,17 @@ impl Guard {
         }
     }
 
+    /// Puts back the mid history of an earlier run (oldest first), so a restart
+    /// does not leave the trend guard blind for `trend_h` hours. No effect while
+    /// the guard is off.
+    pub fn seed_trend(&mut self, samples: &[(i64, f64)], cfg: &StrategyConfig) {
+        if cfg.trend_c > 0.0 {
+            for &(t, mid) in samples {
+                self.push_trend(t, mid, cfg);
+            }
+        }
+    }
+
     /// Mid move in cents from the oldest sample within `trend_h` to `mid`;
     /// 0 while the guard is off or there is no history.
     #[must_use]
@@ -295,7 +306,9 @@ impl Guard {
     }
 }
 
-fn trend_horizon(now_ms: i64, cfg: &StrategyConfig) -> i64 {
+/// Oldest time (ms) the trend guard compares against at `now_ms`.
+#[must_use]
+pub fn trend_horizon(now_ms: i64, cfg: &StrategyConfig) -> i64 {
     let window_ms = (cfg.trend_h * 3_600_000.0) as i64;
     now_ms - window_ms
 }
@@ -373,8 +386,9 @@ pub fn side_allowed(side: BookSide, st: &InvState, mid: f64, size: f64, cfg: &St
 }
 
 /// Which rule, if any, stops `side` (bid = buy YES) from quoting `size`
-/// shares. The reducing side is never stopped by the cap; the trend guard
-/// stops only a side that adds, and is checked first. Reference:
+/// shares. A side that only reduces is never stopped by the cap (one that flips
+/// the position is judged by what it opens); the trend guard stops only a side
+/// that adds, and is checked first. Reference:
 /// `research/pm_02/policy.py::side_allowed` and `replay.py::side_ok`.
 #[must_use]
 pub fn side_block(side: BookSide, st: &InvState, mid: f64, size: f64, cfg: &StrategyConfig) -> Option<SideBlock> {
@@ -408,7 +422,13 @@ pub fn side_block(side: BookSide, st: &InvState, mid: f64, size: f64, cfg: &Stra
                 BookSide::Bid => mid,
                 BookSide::Ask => 1.0 - mid,
             };
-            after.abs() <= inv.abs() + 1e-9 || st.cost + size * unit <= cfg.max_worst_loss_usd + 1e-9
+            // A side against the position releases the basis first: only the shares past flat are paid for.
+            let closes = match side {
+                BookSide::Bid => inv < 0.0,
+                BookSide::Ask => inv > 0.0,
+            };
+            let cost_after = if closes { (size - inv.abs()).max(0.0) * unit } else { st.cost + size * unit };
+            after.abs() <= inv.abs() + 1e-9 || cost_after <= cfg.max_worst_loss_usd + 1e-9
         }
     };
     (!ok).then_some(SideBlock::CapOrBand)
@@ -855,6 +875,29 @@ mod tests {
         // Long YES pays the mid per share: cost 150 + 100 x 0.85 > 200 -> no bid.
         let long = InvState { inv: dec!(150), cost: 150.0, trend_move_c: 0.0 };
         assert!(targets(&m, &b, &long, &cost).bid.is_none());
+    }
+
+    #[test]
+    fn cost_cap_never_stops_the_side_that_closes_the_position() {
+        // Quote 200 at mid 0.47 under a $110 cost cap: flat, both sides fit ($94 / $106).
+        let m = market(dec!(0.01));
+        let b = book(dec!(0.45), dec!(0.49));
+        let cfg = StrategyConfig { cap_mode: CapMode::Cost, size_mult: 2.0, max_worst_loss_usd: 110.0, ..StrategyConfig::default() };
+        let t = targets(&m, &b, &InvState::default(), &cfg);
+        assert!(t.bid.is_some() && t.ask.is_some());
+        // Short 40 after a partial fill (basis $21.20). The bid closes it and opens 160 YES: $75.20, inside the cap.
+        // The basis it releases must not count, or both sides stop and the position is stuck.
+        let st = InvState { inv: dec!(-40), cost: 21.2, trend_move_c: 0.0 };
+        let t = targets(&m, &b, &st, &cfg);
+        assert!(t.ask.is_none(), "21.2 + 200 x 0.53 > 110");
+        assert!(t.bid.is_some(), "the closing side quotes");
+        // The same from a long: 40 YES at $18.80, the ask closes them and buys 160 NO for $84.80.
+        let st = InvState { inv: dec!(40), cost: 18.8, trend_move_c: 0.0 };
+        assert!(targets(&m, &b, &st, &cfg).ask.is_some());
+        // A flip whose new leg alone is over the cap stays blocked: (200 - 1) x 0.47 > 90.
+        let tight = StrategyConfig { max_worst_loss_usd: 90.0, ..cfg };
+        let st = InvState { inv: dec!(-1), cost: 0.53, trend_move_c: 0.0 };
+        assert!(targets(&m, &b, &st, &tight).bid.is_none());
     }
 
     #[test]

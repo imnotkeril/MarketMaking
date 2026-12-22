@@ -501,19 +501,19 @@ impl Session {
         self.expected_in = seq.wrapping_add(1);
         match self.cfg.gap_policy {
             GapPolicy::RequestResend => {
-                if self.resend.is_none() {
-                    let begin = u64::from(gap.expected);
-                    let _ = self.send(
-                        now,
-                        msg_type::RESEND_REQUEST,
-                        false,
-                        |enc| {
-                            enc.uint(tag::BEGIN_SEQ_NO, begin).uint(tag::END_SEQ_NO, 0);
-                        },
-                        out,
-                    );
-                }
-                self.resend = Some(ResendWindow { next: gap.expected, end: seq.wrapping_sub(1) });
+                // Every gap asks for its own range; one still being resent stays part of the window.
+                let begin = u64::from(gap.expected);
+                let _ = self.send(
+                    now,
+                    msg_type::RESEND_REQUEST,
+                    false,
+                    |enc| {
+                        enc.uint(tag::BEGIN_SEQ_NO, begin).uint(tag::END_SEQ_NO, 0);
+                    },
+                    out,
+                );
+                let next = self.resend.map_or(gap.expected, |w| w.next);
+                self.resend = Some(ResendWindow { next, end: seq.wrapping_sub(1) });
             }
             GapPolicy::Reconnect => {
                 if self.state == SessionState::Active {
@@ -863,6 +863,26 @@ mod tests {
         let dup = server("8", 3, "C1", &[(43, "Y")]);
         let r = s.on_message(at(8), &decode(&dup).unwrap(), &mut out);
         assert!(r.app.is_none() && r.notice.is_none());
+    }
+
+    #[test]
+    fn a_second_gap_keeps_the_first_range_and_requests_its_own() {
+        let mut s = active("C1", GapPolicy::RequestResend);
+        let mut out = Vec::new();
+        s.on_message(at(5), &decode(&server("8", 4, "C1", &[])).unwrap(), &mut out); // 2..=3 missing
+        s.on_message(at(6), &decode(&server("8", 7, "C1", &[])).unwrap(), &mut out); // 5..=6 missing too
+        let begins: Vec<_> = frames(&out)
+            .iter()
+            .map(|(mt, raw)| (mt.clone(), decode(raw).unwrap().get_str(7).unwrap().to_string()))
+            .collect();
+        assert_eq!(begins, [("2".to_string(), "2".to_string()), ("2".to_string(), "5".to_string())]);
+        // Every missing message is delivered when it is resent.
+        for seq in [2, 3, 5, 6] {
+            let m = server("8", seq, "C1", &[(43, "Y")]);
+            assert!(s.on_message(at(7), &decode(&m).unwrap(), &mut out).app.is_some(), "seq {seq} dropped");
+        }
+        assert!(s.resend.is_none());
+        assert_eq!(s.expected_in_seq(), 8);
     }
 
     #[test]

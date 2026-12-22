@@ -473,3 +473,182 @@ fn paper_mode_never_constructs_the_client() {
     assert!(FixPermit::check(&paper).is_err());
     assert!(FixPermit::check(&ExecutionConfig::default()).is_err());
 }
+
+// ---- REV-01: races and lost reports -----------------------------------------
+
+/// The fields every `ExecutionReport <8>` of the tests below shares.
+fn er(cl: &str, orig: Option<&str>, exec_type: &str, status: &str, cum: &str, last: &str) -> Vec<(u32, String)> {
+    let mut f = vec![(11u32, cl.to_string()), (14, cum.into()), (32, last.into()), (39, status.into())];
+    if let Some(orig) = orig {
+        f.push((41, orig.into()));
+    }
+    f.extend([(54, "1".into()), (55, "BTCUSDT".into()), (150, exec_type.into())]);
+    f
+}
+
+#[test]
+fn a_fill_that_beats_a_cancel_replace_does_not_leave_a_phantom_order() {
+    let mut c = logged_on(GapPolicy::Reconnect);
+    c.place(limit("o1", Side::Buy, dec!(1), dec!(100), Tif::Gtc), t(10)).unwrap();
+    poll(&mut c, 11);
+    // The venue fills o1 before it sees the XCN: the cancel half fails and o2 is never attempted.
+    c.transport_mut().acceptor.fill("o1", dec!(1), dec!(100), false);
+    c.cancel_replace("o1", limit("o2", Side::Buy, dec!(1), dec!(101), Tif::Gtc), t(20)).unwrap();
+    let ev = poll(&mut c, 21);
+    let k = kinds(&ev);
+    assert!(matches!(&k[..], [ExecKind::Fill(_), ExecKind::Reject { .. }]), "{ev:?}");
+    assert_eq!(c.order("o1").unwrap().status, OrderStatus::Filled);
+    assert_eq!(c.order("o2").unwrap().status, OrderStatus::Rejected);
+    assert!(c.open_orders().is_empty(), "o2 never reached the book");
+    assert_eq!(c.stats().foreign_reports, 0, "the cancel reject is ours");
+}
+
+#[test]
+fn a_cancel_report_carries_fills_whose_reports_were_lost() {
+    let mut c = logged_on(GapPolicy::Reconnect);
+    c.place(limit("m1", Side::Buy, dec!(1), dec!(100), Tif::Gtc), t(10)).unwrap();
+    poll(&mut c, 11);
+    c.transport_mut().acceptor.drop_connection();
+    poll(&mut c, 12);
+    c.connect(t(100)).unwrap();
+    poll(&mut c, 101);
+    // 0.4 traded during the outage (never replayed), then the order was canceled.
+    let mut f = er("web-1", Some("m1"), "4", "4", "0.4", "0");
+    f.push((25017, "40".into()));
+    c.transport_mut().acceptor.push("8", &f);
+    let ev = poll(&mut c, 102);
+    assert!(kinds(&ev).iter().any(|k| matches!(k, ExecKind::Cancelled { .. })));
+    let o = c.order("m1").unwrap();
+    assert_eq!(o.status, OrderStatus::Cancelled);
+    assert_eq!((o.filled_qty, o.cum_quote, o.missed_fill_qty), (dec!(0.4), dec!(40), dec!(0.4)));
+    assert_eq!(c.unknown_orders(), ["m1"], "0.4 BTC the event stream never showed must be reconciled");
+    c.prune_terminal();
+    assert!(c.order("m1").is_some(), "not forgotten before it is reconciled");
+}
+
+#[test]
+fn a_partial_fill_does_not_answer_the_cancel_in_flight() {
+    let mut c = logged_on(GapPolicy::Reconnect);
+    c.place(limit("p1", Side::Buy, dec!(2), dec!(100), Tif::Gtc), t(10)).unwrap();
+    poll(&mut c, 11);
+    c.transport_mut().acceptor.cancels.push_back(CancelScript::Silent);
+    c.cancel("p1", t(20)).unwrap();
+    let seq = c.transport_mut().acceptor.sent_by_client("F")[0].seq;
+    c.transport_mut().acceptor.fill("p1", dec!(1), dec!(100), false);
+    poll(&mut c, 21);
+    // The cancel itself is refused at session level (e.g. outside RecvWindow).
+    let rej = [(45u32, seq.to_string()), (372, "F".into()), (25016, "-1021".into()), (58, "Timestamp outside recvWindow.".into())];
+    c.transport_mut().acceptor.push("3", &rej);
+    let ev = poll(&mut c, 22);
+    assert!(matches!(&ev[..], [FixEvent::SessionReject { client_id: Some(id), .. }] if id == "p1"), "{ev:?}");
+    assert_eq!(c.order("p1").unwrap().pending, None);
+    c.cancel("p1", t(30)).expect("the resting order can still be canceled");
+    assert_eq!(kinds(&poll(&mut c, 31)), [ExecKind::Cancelled { reason: "canceled".into() }]);
+}
+
+#[test]
+fn a_partial_fill_does_not_answer_the_replace_in_flight() {
+    let mut c = logged_on(GapPolicy::Reconnect);
+    c.place(limit("p1", Side::Buy, dec!(2), dec!(100), Tif::Gtc), t(10)).unwrap();
+    poll(&mut c, 11);
+    c.transport_mut().acceptor.cancels.push_back(CancelScript::Silent);
+    c.cancel_replace("p1", limit("p2", Side::Buy, dec!(2), dec!(101), Tif::Gtc), t(20)).unwrap();
+    let seq = c.transport_mut().acceptor.sent_by_client("XCN")[0].seq;
+    c.transport_mut().acceptor.fill("p1", dec!(1), dec!(100), false);
+    poll(&mut c, 21);
+    let rej = [(45u32, seq.to_string()), (372, "XCN".into()), (25016, "-1021".into())];
+    c.transport_mut().acceptor.push("3", &rej);
+    poll(&mut c, 22);
+    assert_eq!(c.order("p2").unwrap().status, OrderStatus::Rejected);
+    assert_eq!(c.order("p1").unwrap().pending, None);
+    assert_eq!(c.open_orders().len(), 1);
+}
+
+#[test]
+fn a_backend_timeout_is_an_unknown_outcome_not_a_reject() {
+    // Binance -1007 / -1006: "execution status unknown", the order may rest on the book.
+    let mut c = logged_on(GapPolicy::Reconnect);
+    let acc = &mut c.transport_mut().acceptor;
+    acc.orders.push_back(OrderScript::Reject { code: -1007, text: "Timeout waiting for response from backend server.".into() });
+    acc.orders.push_back(OrderScript::Silent);
+    c.place(limit("t1", Side::Buy, dec!(1), dec!(100), Tif::Gtc), t(10)).unwrap();
+    c.place(limit("t2", Side::Buy, dec!(1), dec!(99), Tif::Gtc), t(10)).unwrap();
+    let seq = c.transport_mut().acceptor.sent_by_client("D")[1].seq;
+    let rej = [(45u32, seq.to_string()), (372, "D".into()), (25016, "-1006".into())];
+    c.transport_mut().acceptor.push("3", &rej);
+    let ev = poll(&mut c, 11);
+    assert!(kinds(&ev).is_empty(), "no Reject event for an order that may be live: {ev:?}");
+    for id in ["t1", "t2"] {
+        assert!(!c.order(id).unwrap().status.is_terminal(), "{id}");
+    }
+    assert_eq!(c.unknown_orders(), ["t1", "t2"]);
+    // t1 did reach the book: its report settles it.
+    c.transport_mut().acceptor.push("8", &er("t1", None, "0", "0", "0", "0"));
+    assert_eq!(kinds(&poll(&mut c, 12)), [ExecKind::Ack]);
+    assert_eq!(c.unknown_orders(), ["t2"]);
+}
+
+#[test]
+fn a_timed_out_cancel_replace_leaves_both_orders_unknown() {
+    let mut c = logged_on(GapPolicy::Reconnect);
+    c.place(limit("o1", Side::Buy, dec!(1), dec!(100), Tif::Gtc), t(10)).unwrap();
+    poll(&mut c, 11);
+    c.transport_mut().acceptor.cancels.push_back(CancelScript::Reject { code: -1007, text: "Timeout.".into() });
+    c.cancel_replace("o1", limit("o2", Side::Buy, dec!(1), dec!(101), Tif::Gtc), t(20)).unwrap();
+    let ev = poll(&mut c, 21);
+    assert!(kinds(&ev).is_empty(), "{ev:?}");
+    assert_eq!(c.unknown_orders(), ["o1", "o2"]);
+}
+
+#[test]
+fn another_sessions_cancel_with_our_cancel_id_is_not_ours() {
+    // Every session of the account sees every report (ResponseMode EVERYTHING), and a second
+    // client with the same prefix also counts from xc1.
+    let mut c = logged_on(GapPolicy::Reconnect);
+    c.place(limit("a1", Side::Buy, dec!(1), dec!(100), Tif::Gtc), t(10)).unwrap();
+    poll(&mut c, 11);
+    c.transport_mut().acceptor.cancels.push_back(CancelScript::Silent);
+    c.cancel("a1", t(20)).unwrap();
+    c.transport_mut().acceptor.push("8", &er("xc1", Some("their-order"), "4", "4", "0", "0"));
+    assert!(kinds(&poll(&mut c, 21)).is_empty());
+    assert_eq!(c.order("a1").unwrap().status, OrderStatus::Open);
+    assert_eq!(c.stats().foreign_reports, 1);
+}
+
+#[test]
+fn a_resent_fill_is_applied_once() {
+    let mut c = logged_on(GapPolicy::RequestResend);
+    c.place(limit("h1", Side::Buy, dec!(1), dec!(100), Tif::Gtc), t(10)).unwrap();
+    poll(&mut c, 11); // ack = seq 2
+    c.transport_mut().acceptor.skip_seq(1); // the 0.4 fill (seq 3) is lost
+    let mut second = er("h1", None, "F", "2", "1", "0.6");
+    second.extend([(31u32, "100".into()), (25017, "100".into())]);
+    c.transport_mut().acceptor.push("8", &second); // seq 4
+    let k = kinds(&poll(&mut c, 12));
+    assert!(matches!(&k[..], [ExecKind::Fill(f)] if f.qty == dec!(0.6)), "{k:?}");
+    assert_eq!(c.order("h1").unwrap().missed_fill_qty, dec!(0.4));
+    assert_eq!(c.unknown_orders(), ["h1"]);
+    let mut first = vec![(43u32, "Y".to_string())];
+    first.extend(er("h1", None, "F", "1", "0.4", "0.4"));
+    first.extend([(31u32, "100".into()), (25017, "40".into())]);
+    c.transport_mut().acceptor.push_at(3, "8", &first);
+    let k = kinds(&poll(&mut c, 13));
+    assert!(matches!(&k[..], [ExecKind::Fill(f)] if f.qty == dec!(0.4)), "the resent fill reaches the runtime: {k:?}");
+    let o = c.order("h1").unwrap();
+    assert_eq!((o.status, o.filled_qty, o.cum_quote, o.missed_fill_qty), (OrderStatus::Filled, dec!(1), dec!(100), dec!(0)));
+    assert!(c.unknown_orders().is_empty());
+}
+
+#[test]
+fn an_unreadable_execution_report_is_not_silently_lost() {
+    let mut c = logged_on(GapPolicy::Reconnect);
+    c.place(limit("b1", Side::Buy, dec!(1), dec!(100), Tif::Gtc), t(10)).unwrap();
+    poll(&mut c, 11);
+    // A well-formed frame (no sequence gap will show) whose report does not parse.
+    let mut f = er("b1", None, "F", "2", "1", "1");
+    f.push((31, "not-a-price".into()));
+    c.transport_mut().acceptor.push("8", &f);
+    poll(&mut c, 12);
+    assert_eq!(c.stats().garbled, 1);
+    assert_eq!(c.unknown_orders(), ["b1"]);
+}
