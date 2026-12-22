@@ -48,7 +48,7 @@ pub async fn run(bus: Bus, symbol: String, depth: usize, reconnect_cfg: Reconnec
             return;
         }
 
-        match run_once(&bus, &symbol).await {
+        match run_once(&bus, &symbol, WS_BASE, REST_BASE).await {
             Ok(()) => {
                 attempt = 0;
                 info!(venue = %Venue::Binance, "stream ended, reconnecting");
@@ -126,20 +126,20 @@ fn apply_level(side: &mut BTreeMap<Decimal, Decimal>, pair: &[String; 2]) {
 /// Connects, seeds the book via REST snapshot, then maintains it from the
 /// diff-depth stream until the connection closes, errors, or a sequence gap is
 /// detected (which is surfaced as an error so the caller re-snapshots).
-async fn run_once(bus: &Bus, symbol: &str) -> Result<(), String> {
+pub(crate) async fn run_once(bus: &Bus, symbol: &str, ws_base: &str, rest_base: &str) -> Result<(), String> {
     let sym = symbol.to_lowercase();
     // Diff-depth (full book) + trade. NB: connect BEFORE snapshotting so no diff
     // events are lost between the snapshot and the first stream read (the socket
     // buffers events that arrive while the REST call is in flight).
     let stream_names = format!("{sym}@trade/{sym}@depth@100ms");
-    let url = format!("{WS_BASE}?streams={stream_names}");
+    let url = format!("{ws_base}?streams={stream_names}");
 
     let (ws_stream, _) = tokio_tungstenite::connect_async(url.as_str())
         .await
         .map_err(|e| format!("connect: {e}"))?;
     info!(venue = %Venue::Binance, %symbol, "connected");
 
-    let mut book = fetch_snapshot(symbol).await?;
+    let mut book = fetch_snapshot(rest_base, symbol).await?;
     let _ = bus.orderbook_tx.send(book.to_orderbook());
 
     let (_write, mut read) = ws_stream.split();
@@ -229,8 +229,8 @@ async fn run_once(bus: &Bus, symbol: &str) -> Result<(), String> {
 }
 
 /// Fetches the initial REST depth snapshot to seed the local book.
-async fn fetch_snapshot(symbol: &str) -> Result<LocalBook, String> {
-    let url = format!("{REST_BASE}?symbol={}&limit={SNAPSHOT_LIMIT}", symbol.to_uppercase());
+async fn fetch_snapshot(rest_base: &str, symbol: &str) -> Result<LocalBook, String> {
+    let url = format!("{rest_base}?symbol={}&limit={SNAPSHOT_LIMIT}", symbol.to_uppercase());
     let resp = reqwest::get(&url).await.map_err(|e| format!("rest snapshot: {e}"))?;
     let raw: RestSnapshot = resp.json().await.map_err(|e| format!("rest snapshot decode: {e}"))?;
 

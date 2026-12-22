@@ -418,7 +418,7 @@ impl Enc {
 }
 
 /// How a frame of a newer schema version may differ: longer blocks and entries, var data after `symbol`.
-struct Ext {
+pub(crate) struct Ext {
     version: u16,
     root: u16,
     entry: u16,
@@ -426,22 +426,22 @@ struct Ext {
 }
 
 impl Ext {
-    const V0: Self = Self { version: 0, root: 0, entry: 0, tail: &[] };
+    pub(crate) const V0: Self = Self { version: 0, root: 0, entry: 0, tail: &[] };
     const V1: Self = Self { version: 1, root: 5, entry: 3, tail: &[3, b'n', b'e', b'w'] };
 }
 
 #[derive(Debug, Clone)]
-struct TradesSpec {
-    event_us: i64,
-    transact_us: i64,
-    pe: i8,
-    qe: i8,
-    trades: Vec<RawTrade>,
-    symbol: String,
+pub(crate) struct TradesSpec {
+    pub(crate) event_us: i64,
+    pub(crate) transact_us: i64,
+    pub(crate) pe: i8,
+    pub(crate) qe: i8,
+    pub(crate) trades: Vec<RawTrade>,
+    pub(crate) symbol: String,
 }
 
 impl TradesSpec {
-    fn encode(&self, x: &Ext) -> Vec<u8> {
+    pub(crate) fn encode(&self, x: &Ext) -> Vec<u8> {
         let mut e = Enc::default();
         e.header(TRADES_BLOCK + x.root, template::TRADES, x.version);
         e.i64(self.event_us).i64(self.transact_us).i8(self.pe).i8(self.qe).pad(x.root);
@@ -462,7 +462,7 @@ impl TradesSpec {
     }
 
     /// The JSON `@trade` frame of trade `i`, as the spot socket sends it (times in ms).
-    fn json(&self, i: usize) -> String {
+    pub(crate) fn json(&self, i: usize) -> String {
         let t = self.trades[i];
         let ms = self.transact_us.div_euclid(1_000);
         format!(
@@ -477,18 +477,18 @@ impl TradesSpec {
 }
 
 #[derive(Debug, Clone)]
-struct BbaSpec {
-    event_us: i64,
-    update_id: i64,
-    pe: i8,
-    qe: i8,
-    bid: RawLevel,
-    ask: RawLevel,
-    symbol: String,
+pub(crate) struct BbaSpec {
+    pub(crate) event_us: i64,
+    pub(crate) update_id: i64,
+    pub(crate) pe: i8,
+    pub(crate) qe: i8,
+    pub(crate) bid: RawLevel,
+    pub(crate) ask: RawLevel,
+    pub(crate) symbol: String,
 }
 
 impl BbaSpec {
-    fn encode(&self, x: &Ext) -> Vec<u8> {
+    pub(crate) fn encode(&self, x: &Ext) -> Vec<u8> {
         let mut e = Enc::default();
         e.header(BEST_BID_ASK_BLOCK + x.root, template::BEST_BID_ASK, x.version);
         e.i64(self.event_us).i64(self.update_id).i8(self.pe).i8(self.qe);
@@ -509,7 +509,7 @@ impl BbaSpec {
     }
 
     /// The JSON `bookTicker` frame.
-    fn json(&self) -> String {
+    pub(crate) fn json(&self) -> String {
         format!(
             r#"{{"u":{},"s":"BTCUSDT","b":"{}","B":"{}","a":"{}","A":"{}"}}"#,
             self.update_id,
@@ -523,20 +523,20 @@ impl BbaSpec {
 
 /// A diff (`first..=last`) or a snapshot (`first` is its `bookUpdateId`).
 #[derive(Debug, Clone)]
-struct DepthSpec {
-    event_us: i64,
-    first: i64,
-    last: i64,
-    pe: i8,
-    qe: i8,
-    bids: Vec<RawLevel>,
-    asks: Vec<RawLevel>,
-    symbol: String,
+pub(crate) struct DepthSpec {
+    pub(crate) event_us: i64,
+    pub(crate) first: i64,
+    pub(crate) last: i64,
+    pub(crate) pe: i8,
+    pub(crate) qe: i8,
+    pub(crate) bids: Vec<RawLevel>,
+    pub(crate) asks: Vec<RawLevel>,
+    pub(crate) symbol: String,
 }
 
 impl DepthSpec {
     /// One bid and one ask near the fixtures' prices.
-    fn small() -> Self {
+    pub(crate) fn small() -> Self {
         Self {
             event_us: EVENT_US,
             first: 1,
@@ -549,7 +549,7 @@ impl DepthSpec {
         }
     }
 
-    fn encode_diff(&self, x: &Ext) -> Vec<u8> {
+    pub(crate) fn encode_diff(&self, x: &Ext) -> Vec<u8> {
         let mut e = Enc::default();
         e.header(DEPTH_DIFF_BLOCK + x.root, template::DEPTH_DIFF, x.version);
         e.i64(self.event_us).i64(self.first).i64(self.last).i8(self.pe).i8(self.qe).pad(x.root);
@@ -609,7 +609,7 @@ impl DepthSpec {
     }
 
     /// The same diff as the spot `depth@100ms` socket sends it.
-    fn spot_json(&self) -> String {
+    pub(crate) fn spot_json(&self) -> String {
         format!(
             r#"{{"stream":"btcusdt@depth@100ms","data":{{"e":"depthUpdate","E":{},"s":"BTCUSDT","U":{},"u":{},"b":{},"a":{}}}}}"#,
             self.event_us.div_euclid(1_000),
