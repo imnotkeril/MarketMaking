@@ -352,6 +352,8 @@ def main(
         end = bars.utc(a.end) if a.end else None
     except ValueError as e:
         ap.error(f"bad date: {e}")
+    if end is not None and end <= start:
+        ap.error("--to must be after --from")
 
     local = now or datetime.now(timezone.utc)
     if not a.write:

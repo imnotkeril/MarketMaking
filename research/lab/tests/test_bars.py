@@ -345,3 +345,14 @@ def test_write_needs_the_migration(store, capsys) -> None:
 
 
 GOLDEN_HASH = "649c26531af4287e075222fdbed1e15823633d867e5f6100653ec5b57daf8437"
+
+
+@pytest.mark.parametrize("args", [["--from", "2025-03-03", "--to", "2025-03-03"], ["--from", "yesterday"],
+                                  ["--from", "2025-03-03", "--intervals", "1w"]])
+def test_bad_arguments_exit_2_before_any_connection(args: list[str]) -> None:
+    def connect(*a: object, **k: object) -> None:
+        raise AssertionError("connected")
+
+    with pytest.raises(SystemExit) as e:
+        backfill.main(["--symbols", "TESTUSDT", "--write", *args], connect=connect)
+    assert e.value.code == 2
