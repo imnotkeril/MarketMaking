@@ -1,0 +1,6 @@
+Trials N = 24 (dev cells x tiers), SR0 = 4.182 per 6 h window.
+
+| set | venue | pair | deposit | tier | maker bps | gross bps | net bps | $/day | SR/6h | PSR | DSR | 30d volume (BTC+ETH) | reachable |
+
+Best cell of all: capacity binance btc $10,000 vip9: net +6.77 bps, DSR 0.000.
+Cells with net > 0: 9 of 48.
