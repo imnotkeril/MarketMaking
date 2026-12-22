@@ -27,6 +27,10 @@ integration = []
 # Binance spot SBE market-data decoder (CODE-01, `platform::connectors::binance_sbe`). Decode and mapping only, no
 # socket: a connected feed needs an Ed25519 API key (owner).
 sbe = []
+# CODE-02: Binance spot FIX 4.4 order-entry layer (codec, session, order
+# client, in-memory mock acceptor). Off by default and never wired into
+# execution; the client needs a permit that paper mode cannot get.
+fix = []
 
 [dependencies]
 shared_core = { path = "../shared_core" }
