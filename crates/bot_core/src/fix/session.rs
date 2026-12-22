@@ -501,19 +501,19 @@ impl Session {
         self.expected_in = seq.wrapping_add(1);
         match self.cfg.gap_policy {
             GapPolicy::RequestResend => {
-                if self.resend.is_none() {
-                    let begin = u64::from(gap.expected);
-                    let _ = self.send(
-                        now,
-                        msg_type::RESEND_REQUEST,
-                        false,
-                        |enc| {
-                            enc.uint(tag::BEGIN_SEQ_NO, begin).uint(tag::END_SEQ_NO, 0);
-                        },
-                        out,
-                    );
-                }
-                self.resend = Some(ResendWindow { next: gap.expected, end: seq.wrapping_sub(1) });
+                // Every gap asks for its own range; one still being resent stays part of the window.
+                let begin = u64::from(gap.expected);
+                let _ = self.send(
+                    now,
+                    msg_type::RESEND_REQUEST,
+                    false,
+                    |enc| {
+                        enc.uint(tag::BEGIN_SEQ_NO, begin).uint(tag::END_SEQ_NO, 0);
+                    },
+                    out,
+                );
+                let next = self.resend.map_or(gap.expected, |w| w.next);
+                self.resend = Some(ResendWindow { next, end: seq.wrapping_sub(1) });
             }
             GapPolicy::Reconnect => {
                 if self.state == SessionState::Active {
