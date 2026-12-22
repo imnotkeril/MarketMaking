@@ -46,8 +46,8 @@ Scans (kind `scan`) are not evaluated: the result holds the family size and the 
 
 Verdict (fixed rule, plan F4): `evidence` = retail CI above 0, DSR >= 0.95, PBO <= 0.2 (if a grid was tried), q <= 0.10,
 >= 30 OOS trades, engine parity passed (event kind; the record of THIS id@version in `research/lab/parity/result.json`,
-written by F4-13, else `pending`; its digest goes to `verdict_inputs.parity_digest`), taker repricing applied (plugin kind) and the gate recorded and passed by
-every run of one and the same code, with PBO computed if a grid was tried (bars kind); `negative` = CI entirely below 0; otherwise `no evidence`.
+written by F4-13, else `pending`; its digest goes to `verdict_inputs.parity_digest`), taker repricing applied (plugin kind) and the gate recorded and passed
+by every run, all of one code, with PBO computed if a grid was tried (bars kind); `negative` = CI entirely below 0; otherwise `no evidence`.
 
 Determinism: bootstrap seeds come from the hypothesis id and version; the same runs give the same numbers.
 """
@@ -660,7 +660,7 @@ def bars_extra(rds, trades, hours):
         "profit_factor": float(trades[trades > 0].sum()) / lost if lost > 0 else None,
         "win_rate": float((trades > 0).mean()) if len(trades) else None,
         "by_hour": _bucket(t.hour.to_numpy(), x) if len(x) else {},
-        "by_weekday": _bucket(t.weekday.to_numpy(), x) if len(x) else {},  # 0 = Monday
+        "by_weekday": _bucket(t.day_of_week.to_numpy(), x) if len(x) else {},  # 0 = Monday
         "random_entry_net_bps": rand,
         "edge_over_random_bps": float(x.mean()) - rand if rand is not None else None,
         **{k: sum(int(m.get(k) or 0) for m in ms) for k in (
@@ -896,7 +896,8 @@ def family_sharpes(conn, family, skip=None, step=H):
     with conn.cursor() as cur:
         cur.execute(
             "SELECT r.hypothesis_id, r.hypothesis_version, r.params_hash, r.id, r.window_start, r.window_end, r.status,"
-            " r.metrics, h.spec FROM lab_runs r JOIN lab_hypotheses h ON h.id = r.hypothesis_id AND h.version = r.hypothesis_version"
+            " r.metrics, h.spec FROM lab_runs r"
+            " JOIN lab_hypotheses h ON h.id = r.hypothesis_id AND h.version = r.hypothesis_version"
             " WHERE h.family = %s ORDER BY r.id", (family,))
         rows = cur.fetchall()
     per, cuts = {}, {}

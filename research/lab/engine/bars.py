@@ -612,7 +612,8 @@ def causality(hyp, data, params, state, base, start, end, seed, n_cuts=GATE_CUTS
     cuts |= {lo + int(m) * step for m in rng.integers(0, (hi - lo) // step, size=max(1, n_cuts // 4))}
     for m, cut in enumerate(sorted(cuts)):
         want, known = _flat(base, cut), cut + step
-        for name, future in (("perturbed", _perturb(data, known, rng, 0.7 if m % 2 else -0.7)), ("removed", data.between(end=known))):
+        for name, future in (("perturbed", _perturb(data, known, rng, 0.7 if m % 2 else -0.7)),
+                             ("removed", data.between(end=known))):
             if not _same(want, _flat(_call(hyp, future, params, state), cut)):
                 return {"causality": "failed", "cuts": len(cuts),
                         "violation": f"signals up to {cut.isoformat()} changed when later data was {name}"}
