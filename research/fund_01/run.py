@@ -121,6 +121,8 @@ def evaluate(ps, rule, w0, w1, maker=False, **pkw):
         if r is None:
             continue
         d, cnt = r
+        # calendar days from the pair's first to last day: a missing bar day counts as a day with zero PnL
+        d = d.reindex(pd.date_range(d.index.min(), d.index.max(), freq="D", tz="UTC"), fill_value=0.0)
         key = f"{v}:{c}"
         carry[key], excess[key] = d["carry"], d["with_yield"] - y / 365
         sa, se = T.summarise(d["carry"]), T.summarise(excess[key])

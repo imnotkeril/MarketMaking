@@ -153,8 +153,17 @@ def _kl_bybit(market, coin, start_ms, interval):
     out, t, end = [], start_ms, _ms(DATA_END)
     while t <= end:
         e = t + 999 * step
-        d = get(f"https://api.bybit.com/v5/market/kline?category={cat}&symbol={coin}USDT&interval={iv}&start={t}&end={e}&limit=1000")
-        lst = d.get("result", {}).get("list", [])
+        url = f"https://api.bybit.com/v5/market/kline?category={cat}&symbol={coin}USDT&interval={iv}&start={t}&end={e}&limit=1000"
+        lst = []
+        # an empty chunk after the listing start is a transient API miss (seen as exact 1000-bar holes): retry
+        for k in range(4 if out else 1):
+            d = get(url)
+            lst = d.get("result", {}).get("list", []) if d.get("retCode") == 0 else []
+            if lst:
+                break
+            time.sleep(2 ** k)
+        if out and not lst:
+            raise RuntimeError(f"bybit {cat} {coin}: empty chunk inside history at {t}")
         out += [(int(x[0]), x[1], x[2], x[3], x[4], x[6]) for x in lst]
         t = e + step
     return out

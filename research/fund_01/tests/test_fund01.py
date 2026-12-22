@@ -220,3 +220,19 @@ def test_evaluate_pools_pairs_and_excess_is_yield_adjusted():
     assert btc["funding_ann"] == pytest.approx(0.0003 * 3 * 365 * 0.75, rel=0.05)
     assert eth["in_pos"] == 0 and eth["excess_ann"] == pytest.approx(0.0, abs=2e-3)   # flat all along earns y
     assert s["excess"]["ann"] == pytest.approx((btc["excess_ann"] + eth["excess_ann"]) / 2, rel=1e-6, abs=1e-6)
+
+
+def test_evaluate_counts_calendar_days_across_missing_bars():
+    from fund_01 import run as R
+    n = 24 * 20
+    keep = np.ones(n, bool)
+    keep[24 * 8:24 * 12] = False          # four days of missing bars, position held across the hole
+    idx = pd.date_range(T0, periods=n, freq="h", tz="UTC")[keep]
+    k = candles(np.full(keep.sum(), 100.0))
+    k.index = idx
+    p = S.build_pair(k, k.copy(), fund_every_8h(n + 24, 0.0003))
+    assert p.fund.sum() == pytest.approx(0.0003 * 60, rel=0.05)   # prints in the hole land on the next bar
+    rows, _, _ = R.evaluate({("binance", "BTC"): p}, ("V0",), T0, T0 + pd.Timedelta(days=30))
+    r = rows.iloc[0]
+    assert r["days"] == 20
+    assert r["funding_ann"] == pytest.approx(0.0003 * 3 * 365 * 0.75, rel=0.08)
