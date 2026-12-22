@@ -2,7 +2,7 @@
 
     md_table(["a", "b"], [["1", "2"]], "lr")  ->  ['| a | b |', '|---|---:|', '| 1 | 2 |']
 
-An empty cell prints as `| |` (a single space), as the hand-built rows of the studies did.
+A `None` cell prints as `| |` (one space between the pipes) and an empty string as `|  |`, as the f-string rows of the studies did.
 """
 from __future__ import annotations
 
@@ -13,11 +13,10 @@ from typing import Any
 
 
 def md_row(cells: Iterable[object]) -> str:
-    """One table row; every cell is `str()`-ed, an empty cell keeps a single space between its pipes."""
+    """One table row; every cell is `str()`-ed; `None` is a collapsed empty cell (`| |`), '' keeps both padding spaces (`|  |`)."""
     out = "|"
     for c in cells:
-        s = str(c)
-        out += (f" {s} |" if s else " |")
+        out += " |" if c is None else f" {c} |"
     return out
 
 

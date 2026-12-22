@@ -11,6 +11,7 @@ SOL, XRP). `what_if: true` marks tiers a paper account cannot reach (market-make
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -72,12 +73,16 @@ def parse_schedule(doc: dict[str, Any]) -> Schedule:
                     groups={k: list(v) for k, v in (doc.get("groups") or {}).items()})
 
 
-def load_schedule(venue: str, fees_dir: Path | None = None) -> Schedule:
-    """Read `<fees_dir>/<venue>.yaml` (default `config/fees`)."""
+@lru_cache(maxsize=None)
+def _read(path: str) -> Schedule:
     import yaml  # noqa: PLC0415 - only needed when a schedule is read
 
-    path = Path(fees_dir or FEES_DIR) / f"{venue}.yaml"
-    return parse_schedule(yaml.safe_load(path.read_text(encoding="utf-8")))
+    return parse_schedule(yaml.safe_load(Path(path).read_text(encoding="utf-8")))
+
+
+def load_schedule(venue: str, fees_dir: Path | None = None) -> Schedule:
+    """Read `<fees_dir>/<venue>.yaml` (default `config/fees`); a file is parsed once per process."""
+    return _read(str(Path(fees_dir or FEES_DIR) / f"{venue}.yaml"))
 
 
 def load_all(fees_dir: Path | None = None) -> dict[str, Schedule]:

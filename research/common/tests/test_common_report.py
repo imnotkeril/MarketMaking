@@ -10,8 +10,9 @@ def test_row_head_sep():
     assert R.md_head(["x", "y"]) == ["| x | y |", "|---|---|"]
 
 
-def test_empty_cell_keeps_one_space():
-    assert R.md_row(["a", "", "", "b"]) == "| a | | | b |"
+def test_empty_cells():
+    assert R.md_row(["a", None, None, "b"]) == "| a | | | b |"
+    assert R.md_row(["a", ""]) == "| a |  |"  # what an f-string row with an empty field printed
 
 
 def test_table_lines():
