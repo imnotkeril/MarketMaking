@@ -1,0 +1,16 @@
+# Symbols of `record_mexc` (MEXC spot, public websocket only), read through MDX_SYMBOLS_FILE.
+# One socket takes at most 15 symbols (2 channels each, 30 per connection). Spellings BTCUSDT / BTC/USDT both work.
+# Majors (MM-V01, MM-X01): keep them so the BTC/ETH series stays continuous.
+BTCUSDT
+ETHUSDT
+# LT-02 long-tail picks (research/lt_02/REPORT.md, rule research/lt_02/SELECTION_RULE.md + amendment A1), rank order.
+DEPUSDT
+SKRUSDT
+WFIUSDT
+KASUSDT
+TRADOORUSDT
+MIRAUSDT
+BSVUSDT
+XDCUSDT
+ACTUSDT
+TLMUSDT
