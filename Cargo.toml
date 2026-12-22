@@ -97,3 +97,10 @@ hmac = { version = "0.12" }
 sha2 = { version = "0.10" }
 hex = { version = "0.4" }
 base64 = { version = "0.22" }
+
+# LAT-09a: opt-in build for latency work (`cargo build --profile fast`). Not the default: p50 is 8-15 % lower on the
+# hot-path bench, p99 is not proven (see research/latency/lat09a/REPORT.md), and the build takes about twice as long.
+[profile.fast]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
