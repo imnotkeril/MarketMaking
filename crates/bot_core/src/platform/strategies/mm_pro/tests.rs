@@ -556,3 +556,138 @@ fn should_take_a_side_off_when_its_book_leans_against_it_and_quote_it_after_the_
     }
     assert!(back, "the bid is quoted again after the hold, once the book is level");
 }
+
+// ---- LEAD-01: quoting off a leading market ----
+
+const MEXC: &str = "mexc_spot:ETHUSDT:spot";
+const LEAD: &str = "binance_usdm:ETHUSDT:perp";
+const LEAD_ON: &str = "lead_enabled: true, lead_move_bps: \"2\", lead_hold_ms: 1000";
+
+fn lead_print(ms: i64, price: Decimal) -> Input {
+    print(ms, LEAD, price, Side::Buy)
+}
+
+#[test]
+fn should_pull_the_ask_when_the_leader_moves_up_before_the_follower() {
+    let run = |ids: &[&str], params: &str| {
+        let mut c = start(&cfg("mm_pro", ids, params));
+        cycle(&mut c, 500, &[MEXC], dec!(2000.05));
+        drive(&mut c, lead_print(600, dec!(2000.05)));
+        drive(&mut c, lead_print(700, dec!(2002)));
+        let sides: Vec<Side> = book_of(&c).iter().map(|o| o.1).collect();
+        // The follower has not moved: a buyer lifts the ask that is still there.
+        drive(&mut c, print(800, MEXC, dec!(2002), Side::Buy));
+        (sides, c.snapshot().unwrap())
+    };
+    let (sides, shown) = run(&[MEXC, LEAD], LEAD_ON);
+    assert_eq!(sides, [Side::Buy], "the ask is pulled at the leader's move");
+    assert_eq!(shown["net"], json!("0"), "not lifted");
+    assert_eq!(shown["counters"]["lead_pulls"], json!([0, 1]));
+    let (sides, shown) = run(&[MEXC], "");
+    assert_eq!(sides, [Side::Buy, Side::Sell], "without the leader both quotes stay");
+    assert_eq!(shown["net"], json!("-0.2499"), "the ask is lifted");
+}
+
+#[test]
+fn should_name_the_leader_last_and_subscribe_to_its_stream() {
+    let err = |c: &InstanceCfg| registry::build(c).err().expect("refused").field;
+    assert_eq!(err(&cfg("mm_pro", &[MEXC], LEAD_ON)), "instruments", "no leader");
+    assert_eq!(err(&cfg("mm_pro", &[MEXC, LEAD], "")), "instruments", "a lone extra perp is not the leader without the flag");
+    let subs = |params: &str| registry::build(&cfg("mm_pro", &[MEXC, LEAD], params)).unwrap().subscriptions();
+    let lead = subs(LEAD_ON);
+    assert_eq!(lead.len(), 2);
+    assert_eq!((lead[0].instruments.clone(), lead[1].instruments.clone()), (vec![id(MEXC)], vec![id(LEAD)]));
+    assert_eq!(lead[1].streams, [Stream::Trades]);
+    assert_eq!(subs(&format!("{LEAD_ON}, lead_stream: bbo"))[1].streams, [Stream::Bbo]);
+}
+
+#[test]
+fn should_skew_both_quotes_toward_the_leader() {
+    let quotes = |params: &str| {
+        let mut c = start(&cfg("mm_pro", &[MEXC, LEAD], params));
+        drive(&mut c, book_sized(100, MEXC, dec!(2000.05), dec!(5.1234), dec!(5.1234)));
+        drive(&mut c, lead_print(200, dec!(2000.05)));
+        drive(&mut c, lead_print(300, dec!(2000.25)));
+        cycle(&mut c, 500, &[MEXC], dec!(2000.05));
+        book_of(&c).into_iter().map(|o| (o.1, o.2)).collect::<Vec<_>>()
+    };
+    // 1 bps gap: under the pull threshold, half of it shifts both quotes up.
+    let plain = quotes("lead_enabled: true, lead_move_bps: \"5\"");
+    let skewed = quotes("lead_enabled: true, lead_move_bps: \"5\", lead_skew: \"0.5\"");
+    assert_eq!(plain, [(Side::Buy, dec!(1999.04)), (Side::Sell, dec!(2001.06))]);
+    assert!(skewed.iter().zip(&plain).all(|(s, p)| s.1 > p.1), "{plain:?} -> {skewed:?}");
+}
+
+/// End to end through the replay host: 60 s of a slow follower (MEXC book every 500 ms) and a leader that moves
+/// 400 ms earlier, twice (up at 20 s, down at 40 s), with a print through the stale quote in between each time.
+mod lead_replay {
+    use super::*;
+    use crate::platform::runtime::replay::{HistoryHost, Summary, Window};
+    use crate::platform::runtime::source_md::{Item, MdRow};
+
+    fn row(ms: i64, on: &str, payload: MdPayload) -> MdRow {
+        MdRow { at: t(ms), item: Item::Market(MdEvent { instrument: id(on), ts_exchange: t(ms), ts_local: t(ms), payload }) }
+    }
+
+    fn follower_mid(ms: i64) -> Decimal {
+        if (20_500..40_500).contains(&ms) { dec!(2004.05) } else { dec!(2000.05) }
+    }
+
+    fn leader(ms: i64) -> Decimal {
+        if (20_000..40_000).contains(&ms) { dec!(2004.05) } else { dec!(2000.05) }
+    }
+
+    /// Follower rows only, or with the leader's prints merged in (by arrival).
+    fn rows(with_leader: bool) -> Vec<MdRow> {
+        let mut out = Vec::new();
+        for ms in (0..60_000).step_by(100) {
+            if ms % 500 == 0 {
+                let mid = follower_mid(ms);
+                let side = |sign: Decimal| vec![Level::new(mid + sign * dec!(0.04), dec!(5.1234)), Level::new(mid + sign * dec!(1), dec!(5.1234))];
+                out.push(row(ms, MEXC, MdPayload::Book(BookSnapshot { bids: side(dec!(-1)), asks: side(dec!(1)), sequence: None })));
+            }
+            if ms == 20_200 {
+                out.push(row(ms, MEXC, MdPayload::Trade(TradePrint { price: dec!(2003), qty: dec!(1), aggressor: Side::Buy, trade_id: "up".into() })));
+            }
+            if ms == 40_200 {
+                out.push(row(ms, MEXC, MdPayload::Trade(TradePrint { price: dec!(2001), qty: dec!(1), aggressor: Side::Sell, trade_id: "down".into() })));
+            }
+            if with_leader && ms >= 1_000 {
+                out.push(row(ms + 50, LEAD, MdPayload::Trade(TradePrint { price: leader(ms + 50), qty: dec!(1), aggressor: Side::Buy, trade_id: ms.to_string() })));
+            }
+        }
+        out.sort_by_key(|r| r.at);
+        out
+    }
+
+    fn replay(ids: &[&str], params: &str, with_leader: bool) -> (Summary, String) {
+        let cfg = cfg("mm_pro", ids, params);
+        let catalog: Vec<_> = cfg.instruments.iter().map(|i| meta(&i.to_string())).collect();
+        let window = Window { from: t(0), to: t(60_000), warmup: Duration::zero() };
+        let out = std::env::temp_dir().join(format!("mm-lead01-{}-{}-{with_leader}", std::process::id(), params.len()));
+        let mut host = HistoryHost::new(&cfg, &catalog, schedules(), &window, &out).unwrap();
+        host.feed_rows(rows(with_leader)).unwrap();
+        let summary = host.finish().unwrap();
+        let log = std::fs::read_to_string(out.join("decisions.log")).unwrap();
+        std::fs::remove_dir_all(out).unwrap();
+        (summary, log)
+    }
+
+    #[test]
+    fn should_reproduce_the_run_with_the_flag_off_and_avoid_both_stale_fills_with_it_on() {
+        let (base, _) = replay(&[MEXC], "", false);
+        assert_eq!(base.fills, 2, "the ask is lifted at 20.2 s and the bid hit at 40.2 s: {base:?}");
+        // Flag off: the same run, to the digest.
+        let (off, _) = replay(&[MEXC], "lead_enabled: false", false);
+        assert_eq!(off, base);
+        // Flag off with the leader's rows in the feed: they reach no strategy, nothing traded changes.
+        let (fed, _) = replay(&[MEXC], "lead_enabled: false", true);
+        assert_eq!((fed.orders, fed.fills, fed.notional, fed.equity, &fed.refused), (base.orders, base.fills, base.notional, base.equity, &base.refused));
+        // Flag on: both sides are pulled 400 ms before the follower moves; neither stale quote is filled.
+        let (on, log) = replay(&[MEXC, LEAD], LEAD_ON, true);
+        assert_eq!(on.fills, 0, "{on:?}");
+        assert!(on.equity > base.equity, "{} vs {}", on.equity, base.equity);
+        let counters: String = log.lines().filter(|l| l.contains("mm_pro counters")).collect();
+        assert!(counters.contains(r#"lead_pulls\":[1,1]"#), "{counters}");
+    }
+}

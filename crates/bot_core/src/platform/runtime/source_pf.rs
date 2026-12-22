@@ -337,6 +337,13 @@ impl PfSource {
         self.bad
     }
 
+    /// Every row before this time has been handed out (LEAD-01: merging with
+    /// another source); the end of time once nothing is left.
+    #[must_use]
+    pub fn frontier(&self) -> DateTime<Utc> {
+        if self.next >= self.to && self.held.is_empty() { DateTime::<Utc>::MAX_UTC } else { self.released }
+    }
+
     /// Next rows in total order (may be empty); `None` after the last ones.
     ///
     /// # Errors
