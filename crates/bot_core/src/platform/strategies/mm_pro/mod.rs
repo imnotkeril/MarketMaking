@@ -116,6 +116,10 @@ fn markets(ids: &[InstrumentId], hedge: bool) -> Result<Markets, FieldError> {
         if id.kind == Kind::Perp && !hedge {
             return Ok((vec![(PERP_SLOT, id.clone())], None));
         }
+        // MM-X01: the one MEXC spot book takes the same slot; its own instrument, fees and latency stay MEXC's.
+        if id.kind != Kind::Perp && id.venue.to_string() == "mexc_spot" {
+            return Ok((vec![(PERP_SLOT, id.clone())], None));
+        }
     }
     for id in ids {
         if id.kind == Kind::Perp {
