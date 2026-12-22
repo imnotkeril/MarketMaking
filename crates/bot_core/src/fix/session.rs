@@ -866,6 +866,26 @@ mod tests {
     }
 
     #[test]
+    fn a_second_gap_keeps_the_first_range_and_requests_its_own() {
+        let mut s = active("C1", GapPolicy::RequestResend);
+        let mut out = Vec::new();
+        s.on_message(at(5), &decode(&server("8", 4, "C1", &[])).unwrap(), &mut out); // 2..=3 missing
+        s.on_message(at(6), &decode(&server("8", 7, "C1", &[])).unwrap(), &mut out); // 5..=6 missing too
+        let begins: Vec<_> = frames(&out)
+            .iter()
+            .map(|(mt, raw)| (mt.clone(), decode(raw).unwrap().get_str(7).unwrap().to_string()))
+            .collect();
+        assert_eq!(begins, [("2".to_string(), "2".to_string()), ("2".to_string(), "5".to_string())]);
+        // Every missing message is delivered when it is resent.
+        for seq in [2, 3, 5, 6] {
+            let m = server("8", seq, "C1", &[(43, "Y")]);
+            assert!(s.on_message(at(7), &decode(&m).unwrap(), &mut out).app.is_some(), "seq {seq} dropped");
+        }
+        assert!(s.resend.is_none());
+        assert_eq!(s.expected_in_seq(), 8);
+    }
+
+    #[test]
     fn too_low_without_poss_dup_ends_the_session() {
         let mut s = active("C1", GapPolicy::Reconnect);
         let mut out = Vec::new();

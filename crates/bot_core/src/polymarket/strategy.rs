@@ -858,6 +858,29 @@ mod tests {
     }
 
     #[test]
+    fn cost_cap_never_stops_the_side_that_closes_the_position() {
+        // Quote 200 at mid 0.47 under a $110 cost cap: flat, both sides fit ($94 / $106).
+        let m = market(dec!(0.01));
+        let b = book(dec!(0.45), dec!(0.49));
+        let cfg = StrategyConfig { cap_mode: CapMode::Cost, size_mult: 2.0, max_worst_loss_usd: 110.0, ..StrategyConfig::default() };
+        let t = targets(&m, &b, &InvState::default(), &cfg);
+        assert!(t.bid.is_some() && t.ask.is_some());
+        // Short 40 after a partial fill (basis $21.20). The bid closes it and opens 160 YES: $75.20, inside the cap.
+        // The basis it releases must not count, or both sides stop and the position is stuck.
+        let st = InvState { inv: dec!(-40), cost: 21.2, trend_move_c: 0.0 };
+        let t = targets(&m, &b, &st, &cfg);
+        assert!(t.ask.is_none(), "21.2 + 200 x 0.53 > 110");
+        assert!(t.bid.is_some(), "the closing side quotes");
+        // The same from a long: 40 YES at $18.80, the ask closes them and buys 160 NO for $84.80.
+        let st = InvState { inv: dec!(40), cost: 18.8, trend_move_c: 0.0 };
+        assert!(targets(&m, &b, &st, &cfg).ask.is_some());
+        // A flip whose new leg alone is over the cap stays blocked: (200 - 1) x 0.47 > 90.
+        let tight = StrategyConfig { max_worst_loss_usd: 90.0, ..cfg };
+        let st = InvState { inv: dec!(-1), cost: 0.53, trend_move_c: 0.0 };
+        assert!(targets(&m, &b, &st, &tight).bid.is_none());
+    }
+
+    #[test]
     fn cost_basis_follows_fills() {
         let bid = BookSide::Bid;
         let ask = BookSide::Ask;

@@ -968,8 +968,9 @@ mod tests {
         b.restore(vec![Restored { market: market(), position: stored }]);
         assert_eq!(*bassets.borrow(), vec!["N".to_string(), "Y".to_string()], "the WS follows the restored market");
         assert_eq!(b.markets["C"].position(), a.markets["C"].position());
-        // No book yet, no mark: trade P&L is the carried cash, not a phantom gain from the position alone.
-        assert!((b.markets["C"].trade_pnl() - 36.3).abs() < 1e-9);
+        // No book yet, no mark: the position counts at its cost, so trade P&L is what was realised (30 shares x 2 c),
+        // not the $36.30 of sale proceeds with the 70 shares owed for them left out.
+        assert!((b.markets["C"].trade_pnl() - 0.6).abs() < 1e-9, "{}", b.markets["C"].trade_pnl());
         let ev_kinds: Vec<String> = drain(&mut brx)
             .into_iter()
             .filter_map(|r| match r {
