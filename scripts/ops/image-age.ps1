@@ -210,7 +210,7 @@ function Get-DockerfileSources {
       if (-not $out.Contains($p)) { [void]$out.Add($p) }
     }
   }
-  return , @($out)
+  return @($out)
 }
 
 function Get-ComposeServices {
@@ -221,7 +221,7 @@ function Get-ComposeServices {
   $project = ($project.ToLowerInvariant() -replace '[^a-z0-9_-]', '')
   $fileRel = ConvertTo-RepoRelative $RepoRoot $Path
   $result = New-Object System.Collections.ArrayList
-  if (-not $doc.Contains('services') -or $doc['services'] -isnot [System.Collections.IDictionary]) { return , @() }
+  if (-not $doc.Contains('services') -or $doc['services'] -isnot [System.Collections.IDictionary]) { return @() }
   foreach ($name in $doc['services'].Keys) {
     $s = $doc['services'][$name]
     if ($s -isnot [System.Collections.IDictionary]) { continue }
@@ -269,7 +269,7 @@ function Get-ComposeServices {
         Context = $ctxRel; Dockerfile = $dockerfile; Sources = $sources; Mounts = $mounts; DockerfileFound = $dockerfileFound
       })
   }
-  return , @($result)
+  return @($result)
 }
 
 # ---------------------------------------------------------------- docker (read only) and git
@@ -421,11 +421,11 @@ function New-ImageAgeReport {
       [void]$r.Flags.Add(@{ Code = 'RUNNING_BEHIND_IMAGE'; Problem = $true; Message = "container runs an image $(Format-Span (($r.Created - $r.RunCreated).TotalHours)) older than the current tag (rebuilt, not recreated)" })
     }
   }
-  $services = New-Object System.Collections.ArrayList
+  $svcOut = New-Object System.Collections.ArrayList
   foreach ($r in $rows) {
     $s = $r.Svc
     $flags = @($r.Flags | ForEach-Object { [ordered]@{ code = $_.Code; problem = $_.Problem; message = $_.Message } })
-    [void]$services.Add([ordered]@{
+    [void]$svcOut.Add([ordered]@{
         service = $s.Service; project = $s.Project; file = $s.File; kind = $r.Kind; image = $s.Image
         producer = $(if ($r.Kind -eq 'shared') { $r.Producer.Service } else { $null })
         buildContext = $s.Context; dockerfile = $s.Dockerfile; sources = @($(if ($r.Producer) { $r.Producer.Sources } else { @() }))
@@ -439,12 +439,12 @@ function New-ImageAgeReport {
         ok = (@($r.Flags | Where-Object { $_.Problem }).Count -eq 0)
       })
   }
-  $compared = @($services | Where-Object { $_.kind -ne 'pulled' })
+  $compared = @($svcOut | Where-Object { $_.kind -ne 'pulled' })
   $flagged = @($compared | Where-Object { -not $_.ok })
   return [ordered]@{
     generatedAt = (Format-Utc $Now); repoRoot = $RepoRoot; rev = $Rev; thresholdHours = $ThresholdHours; engine = [bool]$DockerState.Engine
-    summary = [ordered]@{ services = $services.Count; compared = $compared.Count; flagged = $flagged.Count; flaggedServices = @($flagged | ForEach-Object { $_.service }) }
-    services = @($services)
+    summary = [ordered]@{ services = $svcOut.Count; compared = $compared.Count; flagged = $flagged.Count; flaggedServices = @($flagged | ForEach-Object { $_.service }) }
+    services = @($svcOut)
   }
 }
 
@@ -455,13 +455,13 @@ function Format-ImageAgeText {
   $flagged = @($compared | Where-Object { -not $_.ok })
   if (-not $Report.engine) { [void]$out.Add('docker engine not reachable: image times unavailable (sources only)') }
   if ($Brief) {
-    if ($flagged.Count -eq 0) { [void]$out.Add(("{0} images compared, none stale (threshold {1} h)" -f $compared.Count, $Report.thresholdHours)); return , @($out) }
+    if ($flagged.Count -eq 0) { [void]$out.Add(("{0} images compared, none stale (threshold {1} h)" -f $compared.Count, $Report.thresholdHours)); return @($out) }
     [void]$out.Add(("{0} of {1} images flagged (threshold {2} h):" -f $flagged.Count, $compared.Count, $Report.thresholdHours))
     foreach ($s in $flagged) {
       [void]$out.Add(("  {0} [{1}] image {2}" -f $s.service, $s.project, $(if ($s.imageCreated) { $s.imageCreated } else { 'missing' })))
       foreach ($f in @($s.flags | Where-Object { $_.problem })) { [void]$out.Add(("    {0}: {1}" -f $f.code, $f.message)) }
     }
-    return , @($out)
+    return @($out)
   }
   [void]$out.Add(("image-age  rev {0}  threshold {1} h  engine {2}  at {3}" -f $Report.rev, $Report.thresholdHours, $(if ($Report.engine) { 'up' } else { 'DOWN' }), $Report.generatedAt))
   $fmt = '{0,-26} {1,-16} {2,-9} {3,-16} {4,-24} {5}'
@@ -479,7 +479,7 @@ function Format-ImageAgeText {
   $pulled = @($Report.services | Where-Object { $_.kind -eq 'pulled' } | ForEach-Object { $_.service })
   if ($pulled.Count -gt 0) { [void]$out.Add(('pulled images, not compared: ' + ($pulled -join ', '))) }
   [void]$out.Add(("summary: {0} compared, {1} flagged{2}" -f $compared.Count, $flagged.Count, $(if ($flagged.Count -gt 0) { ' (' + (($flagged | ForEach-Object { $_.service }) -join ', ') + ')' } else { '' })))
-  return , @($out)
+  return @($out)
 }
 
 # Dot-sourcing (tests) loads the functions only.

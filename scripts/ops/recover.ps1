@@ -7,7 +7,8 @@
     2. start the stopped recorders (mm-record-perps, mm-record-recorder-1) with `docker start`;
     3. start the stopped containers of the main stack with `docker compose start`
        (never up/create/recreate/build, so platform, bot, bot-btc are never rebuilt or recreated);
-    4. print table freshness (read-only max(ts) per recorded table) and container state.
+    4. print table freshness (read-only max(ts) per recorded table) and container state;
+    5. print image age: images older than their sources or siblings (OPS-09, scripts\ops\image-age.ps1, read-only).
   Never prints environment values. Never deletes anything. Supports -WhatIf (acts on nothing, only reads).
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ops\recover.ps1 -WhatIf
@@ -18,7 +19,8 @@ param(
   [string]$DockerDesktopExe = 'C:\Program Files\Docker\Docker\Docker Desktop.exe',
   [string]$ComposeProject = 'marketmaking',
   [string[]]$Recorders = @('mm-record-perps', 'mm-record-recorder-1'),
-  [int]$EngineTimeoutSec = 300
+  [int]$EngineTimeoutSec = 300,
+  [switch]$SkipImageAge
 )
 $ErrorActionPreference = 'Continue'
 if (-not $RepoRoot) {
@@ -96,5 +98,13 @@ if ($engineUp) {
   Log 'containers:'
   & docker ps -a --filter "label=com.docker.compose.project=$ComposeProject" --format 'table {{.Names}}\t{{.Status}}' | Write-Host
   & docker ps -a --filter 'name=^mm-record' --format 'table {{.Names}}\t{{.Status}}' | Write-Host
+
+  # ---- 5. image age (OPS-09, read-only): images older than their sources or siblings; `compose start` keeps old images ----
+  if (-not $SkipImageAge) {
+    try {
+      Log 'image age (scripts\ops\image-age.ps1; -Json for details):'
+      & (Join-Path $PSScriptRoot 'image-age.ps1') -RepoRoot $RepoRoot -Brief 2>&1 | ForEach-Object { Write-Host "  $_" }
+    } catch { Log "image age: check failed: $($_.Exception.Message)" }
+  }
 }
 exit 0
