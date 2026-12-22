@@ -3,18 +3,23 @@
 //! every [`FLUSH_EVERY`] in one multi-row INSERT per table. A failed flush is
 //! logged and dropped (paper data; the engine never blocks on the database).
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
-use sqlx::{PgPool, Postgres, QueryBuilder};
+use sqlx::postgres::PgRow;
+use sqlx::{PgPool, Postgres, QueryBuilder, Row as _};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use super::types::PmMarket;
+use super::types::{PmMarket, RewardParams};
 
 /// Same file the sqlx migrator embeds for `mm_bot` (idempotent, see its header).
 const SCHEMA: &str = include_str!("../../../../migrations/20260101000018_polymarket.up.sql");
+/// PM-04: the carried position per market (idempotent, same rule).
+const SCHEMA_POSITIONS: &str = include_str!("../../../../migrations/20260101000031_pm_positions.up.sql");
 const FLUSH_EVERY: Duration = Duration::from_secs(2);
 /// Rows per INSERT (Postgres caps bind parameters at 65535).
 const CHUNK: usize = 1000;
@@ -24,7 +29,83 @@ const CHUNK: usize = 1000;
 /// # Errors
 /// On any SQL error.
 pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
-    sqlx::raw_sql(SCHEMA).execute(pool).await.map(|_| ())
+    sqlx::raw_sql(SCHEMA).execute(pool).await?;
+    sqlx::raw_sql(SCHEMA_POSITIONS).execute(pool).await.map(|_| ())
+}
+
+/// One market's paper position (PM-04): what a restart must not lose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Position {
+    /// YES shares (> 0 long YES, < 0 long NO).
+    pub inv: Decimal,
+    /// USD paid for the open position.
+    pub cost: Decimal,
+    /// USD received minus USD paid (trade P&L = cash + inv x mark).
+    pub cash: Decimal,
+}
+
+/// A market with a carried position, as read back at start.
+#[derive(Debug, Clone)]
+pub struct Restored {
+    pub market: PmMarket,
+    pub position: Position,
+}
+
+/// Reads every market that still holds a position, with the data needed to
+/// quote it again (from `pm_markets`). A position without a `pm_markets` row
+/// cannot be restored (no tokens to subscribe): it is logged and skipped.
+///
+/// # Errors
+/// On any SQL error.
+pub async fn load_positions(pool: &PgPool) -> Result<Vec<Restored>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT p.condition_id, p.inv, p.cost, p.cash,
+                m.condition_id AS m_cond, m.question, m.slug, m.yes_token, m.no_token, m.outcome_yes, m.outcome_no,
+                m.tick, m.min_order_size, m.rate_per_day, m.min_size, m.max_spread_c, m.end_date
+           FROM pm_positions p LEFT JOIN pm_markets m ON m.condition_id = p.condition_id
+          WHERE p.inv <> 0
+          ORDER BY p.condition_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in &rows {
+        if let Some(x) = restored_from_row(r)? {
+            out.push(x);
+        } else {
+            warn!(condition_id = %r.try_get::<String, _>("condition_id")?, "pm position has no pm_markets row; not restored");
+        }
+    }
+    Ok(out)
+}
+
+fn restored_from_row(r: &PgRow) -> Result<Option<Restored>, sqlx::Error> {
+    if r.try_get::<Option<String>, _>("m_cond")?.is_none() {
+        return Ok(None);
+    }
+    let market = PmMarket {
+        condition_id: r.try_get("condition_id")?,
+        question: r.try_get("question")?,
+        slug: r.try_get("slug")?,
+        yes_token: r.try_get("yes_token")?,
+        no_token: r.try_get("no_token")?,
+        outcomes: [r.try_get("outcome_yes")?, r.try_get("outcome_no")?],
+        tick: r.try_get("tick")?,
+        min_order_size: r.try_get("min_order_size")?,
+        rewards: RewardParams {
+            rate_per_day: r.try_get::<Decimal, _>("rate_per_day")?.to_f64().unwrap_or(0.0),
+            min_size: r.try_get("min_size")?,
+            max_spread_c: r.try_get("max_spread_c")?,
+        },
+        end_date: r.try_get("end_date")?,
+        // The listing's price / volume fields only feed the selector; the next scan refreshes them.
+        price: 0.5,
+        volume_24h: 0.0,
+        competitiveness: 0.0,
+        one_day_change: 0.0,
+    };
+    let position = Position { inv: r.try_get("inv")?, cost: r.try_get("cost")?, cash: r.try_get("cash")? };
+    Ok(Some(Restored { market, position }))
 }
 
 #[derive(Debug, Clone)]
@@ -37,6 +118,8 @@ pub enum Row {
     Reward { ts: DateTime<Utc>, cond: String, adj_mid: f64, our_q: f64, crowd_q: f64, share: f64, usd: f64 },
     Event { ts: DateTime<Utc>, cond: String, kind: String, detail: String },
     Pnl { ts: DateTime<Utc>, cond: String, mid: Option<f64>, inventory: f64, cash: f64, trade_pnl: f64, rewards_usd: f64, worst_loss: f64 },
+    /// Latest paper position of a market (upserted into `pm_positions`; the last row per market in a flush wins).
+    Position { ts: DateTime<Utc>, cond: String, position: Position },
 }
 
 #[derive(Default)]
@@ -49,6 +132,7 @@ struct Batch {
     rewards: Vec<Row>,
     events: Vec<Row>,
     pnl: Vec<Row>,
+    positions: BTreeMap<String, (DateTime<Utc>, Position)>,
 }
 
 impl Batch {
@@ -62,6 +146,9 @@ impl Batch {
             Row::Reward { .. } => self.rewards.push(r),
             Row::Event { .. } => self.events.push(r),
             Row::Pnl { .. } => self.pnl.push(r),
+            Row::Position { ts, cond, position } => {
+                self.positions.insert(cond, (ts, position));
+            }
         }
     }
 
@@ -74,6 +161,7 @@ impl Batch {
             && self.rewards.is_empty()
             && self.events.is_empty()
             && self.pnl.is_empty()
+            && self.positions.is_empty()
     }
 }
 
@@ -212,6 +300,23 @@ async fn flush(pool: &PgPool, run_id: &str, b: Batch) {
         });
         exec(pool, "pm_pnl", qb).await;
     }
+    // Few rows (one per market that traded in this flush): one upsert each.
+    for (cond, (ts, p)) in &b.positions {
+        let q = sqlx::query(
+            "INSERT INTO pm_positions (condition_id, inv, cost, cash, run_id, updated_at) VALUES ($1,$2,$3,$4,$5,$6)
+             ON CONFLICT (condition_id) DO UPDATE SET inv = EXCLUDED.inv, cost = EXCLUDED.cost, cash = EXCLUDED.cash,
+               run_id = EXCLUDED.run_id, updated_at = EXCLUDED.updated_at",
+        )
+        .bind(cond)
+        .bind(p.inv)
+        .bind(p.cost)
+        .bind(p.cash)
+        .bind(run_id)
+        .bind(*ts);
+        if let Err(err) = q.execute(pool).await {
+            warn!(error = %err, "pm_positions upsert failed");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -230,6 +335,31 @@ mod tests {
                 assert!(line.contains("if_not_exists => TRUE"), "{line}");
             }
         }
+    }
+
+    #[test]
+    fn positions_schema_is_the_migration_file_and_idempotent() {
+        assert!(SCHEMA_POSITIONS.contains("CREATE TABLE IF NOT EXISTS pm_positions"));
+        assert!(SCHEMA_POSITIONS.contains("condition_id TEXT             PRIMARY KEY"), "one row per market (the upsert key)");
+        for line in SCHEMA_POSITIONS.lines().map(str::trim) {
+            if line.starts_with("CREATE") {
+                assert!(line.contains("IF NOT EXISTS"), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_flush_keeps_the_last_position_per_market() {
+        let mut b = Batch::default();
+        let p = |inv: i64| Position { inv: Decimal::from(inv), cost: Decimal::from(inv.abs()), cash: Decimal::ZERO };
+        for (cond, inv) in [("a", 1), ("b", 5), ("a", 2), ("a", -3)] {
+            b.push(Row::Position { ts: Utc::now(), cond: cond.into(), position: p(inv) });
+        }
+        assert!(!b.is_empty());
+        // One upsert per market: a second row for the same key in one statement would be an error anyway.
+        assert_eq!(b.positions.len(), 2);
+        assert_eq!(b.positions["a"].1, p(-3));
+        assert_eq!(b.positions["b"].1, p(5));
     }
 
     #[test]
