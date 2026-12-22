@@ -58,7 +58,7 @@ class Venue:
             error = self.fail.pop(0)
             if error is not None:
                 raise error
-        if url.startswith(backfill.TIME_URL):
+        if url in backfill.TIME_URLS.values():
             return {"serverTime": ms(NOW)}
         q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
         lo, hi, limit = int(q["startTime"]), int(q["endTime"]), int(q["limit"])
@@ -83,7 +83,7 @@ def test_429_backs_off_honouring_retry_after() -> None:
     venue, slept = Venue(), []
     venue.fail = [http_error(429, "7"), http_error(418, "30"), http_error(429)]
     call = backfill.polite(venue, slept.append)
-    assert call(backfill.TIME_URL) == {"serverTime": ms(NOW)}
+    assert call(backfill.TIME_URLS["usdm"]) == {"serverTime": ms(NOW)}
     assert slept == [backfill.KLINE_PAUSE, 7.0, 30.0, 180.0]
 
 
@@ -91,12 +91,12 @@ def test_backoff_gives_up_and_long_ban_stops_at_once() -> None:
     venue, slept = Venue(), []
     venue.fail = [TimeoutError()] * backfill.TRIES
     with pytest.raises(backfill.Unavailable):
-        backfill.polite(venue, slept.append)(backfill.TIME_URL)
+        backfill.polite(venue, slept.append)(backfill.TIME_URLS["usdm"])
     assert len(venue.urls) == backfill.TRIES
     slept.clear()
     venue.fail = [http_error(418, "7200")]
     with pytest.raises(backfill.Unavailable):
-        backfill.polite(venue, slept.append)(backfill.TIME_URL)
+        backfill.polite(venue, slept.append)(backfill.TIME_URLS["usdm"])
     assert slept == [backfill.KLINE_PAUSE]
 
 
@@ -104,7 +104,7 @@ def test_client_error_is_not_retried() -> None:
     venue = Venue()
     venue.fail = [http_error(400)]
     with pytest.raises(urllib.error.HTTPError):
-        backfill.polite(venue, lambda _: None)(backfill.TIME_URL)
+        backfill.polite(venue, lambda _: None)(backfill.TIME_URLS["usdm"])
     assert len(venue.urls) == 1
 
 
@@ -254,7 +254,7 @@ def test_forming_bar_is_not_stored(store) -> None:
 def test_venue_clock_decides_what_is_closed(store) -> None:
     venue = Venue({("TESTUSDT", "1h"): series(800)})  # NOW is 29 days = 696 bars after T0
     assert run(venue, *window(T0 + 800 * H), "--no-funding", "--write", now=None) == 0
-    assert venue.urls[0] == backfill.TIME_URL
+    assert venue.urls[0] == backfill.TIME_URLS["usdm"]
     assert count(store) == 695  # the last one closed at NOW, inside the settle margin
 
 
@@ -325,6 +325,30 @@ def test_funding_is_paged_and_a_hole_is_reported(store, capsys, monkeypatch) -> 
     assert "1 funding holes: after 2025-03-04 08:00 until 2025-03-05 08:00" in capsys.readouterr().out
 
 
+def test_spot_market_has_its_own_venue_page_limit_and_clock(store, tmp_path) -> None:
+    day = timedelta(days=1)
+    first, end = T0 - 1200 * day, T0
+    venue = Venue({("TESTUSDT", "1d"): series(1200, start=first, step=day)}, {"TESTUSDT": [(first, 0.0001)]})
+    base = ["--symbols", "TESTUSDT", "--intervals", "1d", "--from", first.isoformat(), "--write", "--to"]
+    args = [*base, end.isoformat(), "--market", "spot"]
+    later = end + 5 * day
+    assert run(venue, *args, now=later) == 0
+    assert len(venue.urls) == 2  # 1000 bars a page on spot
+    assert all(u.startswith(klines.URLS["spot"]) for u in venue.urls)
+    assert count(store, "funding_hist") == 0
+    frame, missing = bars.load("binance_spot", "TESTUSDT", "1d", first, end, conn=store)
+    expected = klines.klines("TESTUSDT", "1d", first, end, market="spot", fetch=venue, cache=tmp_path, now=later)
+    assert missing == [] and len(frame) == 1200 and bars.frame_hash(frame) == bars.frame_hash(expected[bars.COLUMNS])
+    # the futures venue stays separate: nothing there, and filling it does not touch the spot rows
+    assert bars.load(bars.VENUE, "TESTUSDT", "1d", first, end, conn=store)[0].empty
+    assert run(venue, *base, (first + 3 * day).isoformat(), "--no-funding", now=later) == 0
+    assert count(store) == 1203
+    venue.urls.clear()
+    assert run(venue, *args, now=later) == 0 and venue.urls == []
+    assert run(venue, *base, (first + 3 * day).isoformat(), "--market", "spot", now=None) == 0
+    assert venue.urls == [backfill.TIME_URLS["spot"]]
+
+
 def test_reader_range_is_half_open_and_empty_frames_keep_types(store) -> None:
     venue = Venue({("TESTUSDT", "1h"): series(10)})
     assert run(venue, *window(T0 + 10 * H), "--no-funding", "--write") == 0
@@ -348,7 +372,8 @@ GOLDEN_HASH = "649c26531af4287e075222fdbed1e15823633d867e5f6100653ec5b57daf8437"
 
 
 @pytest.mark.parametrize("args", [["--from", "2025-03-03", "--to", "2025-03-03"], ["--from", "yesterday"],
-                                  ["--from", "2025-03-03", "--intervals", "1w"]])
+                                  ["--from", "2025-03-03", "--intervals", "1w"],
+                                  ["--from", "2025-03-03", "--market", "spot", "--funding"]])
 def test_bad_arguments_exit_2_before_any_connection(args: list[str]) -> None:
     def connect(*a: object, **k: object) -> None:
         raise AssertionError("connected")

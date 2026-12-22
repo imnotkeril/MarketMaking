@@ -1,7 +1,10 @@
-"""`python -m lab backfill`: closed bars and settled funding from Binance USD-M public REST (no keys) into the store.
+"""`python -m lab backfill`: closed bars and settled funding from Binance public REST (no keys) into the store.
 
     python -m lab backfill --symbols BTCUSDT ETHUSDT --from 2024-01-01            # plan only, writes nothing
     python -m lab backfill --symbols BTCUSDT ETHUSDT --from 2024-01-01 --write
+    python -m lab backfill --market spot --symbols BTCUSDT --intervals 1d --from 2017-08-01 --write
+
+`--market usdm` (default) is the USD-M futures venue `binance_usdm`; `--market spot` is `binance_spot`, which has no funding.
 
 Without `--write` it prints what would be fetched (no requests, read-only session). With `--write` it fetches only what
 the tables do not hold, so an interrupted run resumes and a second run inserts nothing. Bars are committed one request
@@ -32,12 +35,12 @@ from psycopg2.extras import execute_values
 
 from .data import bars, db, klines
 
-MARKET = "usdm"
+VENUES = {"usdm": bars.VENUE, "spot": "binance_spot"}
 FUNDING_URL = "https://fapi.binance.com/fapi/v1/fundingRate"
-TIME_URL = "https://fapi.binance.com/fapi/v1/time"
+TIME_URLS = {"usdm": "https://fapi.binance.com/fapi/v1/time", "spot": "https://api.binance.com/api/v3/time"}
 FUNDING_LIMIT = 1000
-# Venue limits: klines at limit 1500 weigh 10 of 2400 per minute and IP (0.5 s = half of it, the rest is left to the
-# other processes on this IP); funding history above limit 200 allows 100 requests per 5 minutes.
+# Venue limits: USD-M klines at limit 1500 weigh 10 of 2400 per minute and IP (0.5 s = half of it, the rest is left to
+# the other processes on this IP), spot klines weigh far less of a separate limit; funding history above limit 200 allows 100 requests per 5 minutes.
 KLINE_PAUSE = 0.5
 FUNDING_PAUSE = 3.2
 TRIES = 6
@@ -143,12 +146,12 @@ def stored_times(
 
 
 def stored_bar_times(
-    conn: psycopg2.extensions.connection, symbol: str, interval: str, start: datetime, end: datetime,
+    conn: psycopg2.extensions.connection, venue: str, symbol: str, interval: str, start: datetime, end: datetime,
 ) -> list[pd.Timestamp]:
     return stored_times(
         conn,
         "SELECT ts FROM bars WHERE venue = %s AND symbol = %s AND interval = %s AND ts >= %s AND ts < %s ORDER BY ts",
-        (bars.VENUE, symbol, interval, start, end),
+        (venue, symbol, interval, start, end),
     )
 
 
@@ -165,16 +168,17 @@ def stored_funding_times(
 
 def backfill_bars(
     write: psycopg2.extensions.connection, read: psycopg2.extensions.connection,
-    symbol: str, interval: str, start: datetime, end: datetime, now: datetime, fetch: Fetch,
+    symbol: str, interval: str, start: datetime, end: datetime, now: datetime, fetch: Fetch, market: str = "usdm",
 ) -> Result:
+    venue = VENUES[market]
     step = bars.step_seconds(interval)
     expected = bars.expected_times(interval, start, end, now)
-    have = set(stored_bar_times(read, symbol, interval, start, end))
+    have = set(stored_bar_times(read, venue, symbol, interval, start, end))
     todo = [t for t in expected if t not in have]
     res = Result(present=len(expected) - len(todo))
     bad: dict[pd.Timestamp, str] = {}
-    for lo, hi in chunks(todo, step, klines.LIMIT[MARKET]):
-        frame = klines._frame(klines._fetch_range(MARKET, symbol, interval, lo, hi, fetch))
+    for lo, hi in chunks(todo, step, klines.LIMIT[market]):
+        frame = klines._frame(klines._fetch_range(market, symbol, interval, lo, hi, fetch))
         good = []
         for r in frame.itertuples(index=False):
             t = r.open_time.as_unit("ns")
@@ -186,7 +190,7 @@ def backfill_bars(
                 bad[t] = f"{t:%Y-%m-%d %H:%M} {reason} (o={r.open} h={r.high} l={r.low} c={r.close} v={r.volume})"
                 continue
             good.append((
-                bars.VENUE, symbol, interval, t.to_pydatetime(), *map(float, values),
+                venue, symbol, interval, t.to_pydatetime(), *map(float, values),
                 float(r.quote_volume), int(r.trades), float(r.taker_buy_volume),
             ))
             have.add(t)
@@ -291,9 +295,10 @@ def backfill_funding(
 
 def plan(
     read: psycopg2.extensions.connection | None, symbols: list[str], intervals: list[str],
-    start: datetime, end: datetime, now: datetime, funding: bool,
+    start: datetime, end: datetime, now: datetime, funding: bool, market: str = "usdm",
 ) -> None:
     """Prints what a `--write` run would ask for. No requests, no writes."""
+    venue = VENUES[market]
     has_bars = read is not None and _has_table(read, "bars")
     has_funding = read is not None and _has_table(read, "funding_hist")
     if not (has_bars and has_funding):
@@ -302,9 +307,9 @@ def plan(
     for symbol in symbols:
         for interval in intervals:
             expected = bars.expected_times(interval, start, end, now)
-            have = set(stored_bar_times(read, symbol, interval, start, end)) if has_bars else set()
+            have = set(stored_bar_times(read, venue, symbol, interval, start, end)) if has_bars else set()
             todo = [t for t in expected if t not in have]
-            n = len(chunks(todo, bars.step_seconds(interval), klines.LIMIT[MARKET]))
+            n = len(chunks(todo, bars.step_seconds(interval), klines.LIMIT[market]))
             klines_total += n
             print(f"{symbol} {interval}: {len(expected)} closed bars, {len(expected) - len(todo)} stored, "
                   f"{len(todo)} to fetch in {n} requests")
@@ -326,7 +331,8 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument("--intervals", nargs="+", default=["1h", "1d"])
     ap.add_argument("--from", dest="start", required=True, help="UTC date or datetime, inclusive")
     ap.add_argument("--to", dest="end", help="UTC date or datetime, exclusive (default: now)")
-    ap.add_argument("--funding", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--market", choices=sorted(VENUES), default="usdm", help="usdm (default) or spot")
+    ap.add_argument("--funding", action=argparse.BooleanOptionalAction, help="default: on for usdm; spot has none")
     ap.add_argument("--write", action="store_true", help="fetch and insert; without it only the plan is printed")
     return ap
 
@@ -347,6 +353,9 @@ def main(
         ap.error("bad --symbols")
     if not intervals or any(i not in klines.STEP for i in intervals):
         ap.error(f"--intervals must be among {', '.join(klines.STEP)}")
+    if a.market == "spot" and a.funding:
+        ap.error("--funding: the spot market has no funding")
+    funding = a.market == "usdm" if a.funding is None else a.funding
     try:
         start = bars.utc(a.start)
         end = bars.utc(a.end) if a.end else None
@@ -363,7 +372,7 @@ def main(
             print(f"no database ({type(e).__name__})")
             read = None
         try:
-            plan(read, symbols, intervals, start, end or local, local - SETTLE, a.funding)
+            plan(read, symbols, intervals, start, end or local, local - SETTLE, funding, a.market)
         finally:
             if read is not None:
                 read.close()
@@ -380,16 +389,16 @@ def main(
             return 1
         write = connect(readonly=False)
         target = write.get_dsn_parameters()
-        print(f"writing to {target.get('host')}:{target.get('port')}/{target.get('dbname')}")
+        print(f"writing {VENUES[a.market]} to {target.get('host')}:{target.get('port')}/{target.get('dbname')}")
         if now is None:  # the venue clock decides what has closed; a fast local clock must not
-            server = datetime.fromtimestamp(call(TIME_URL)["serverTime"] / 1000, timezone.utc)
+            server = datetime.fromtimestamp(call(TIME_URLS[a.market])["serverTime"] / 1000, timezone.utc)
             local = min(server, datetime.now(timezone.utc))
         cutoff = local - SETTLE
         stop = end or cutoff
         for symbol in symbols:
-            jobs = [(i, lambda i=i: backfill_bars(write, read, symbol, i, start, stop, cutoff, call))
+            jobs = [(i, lambda i=i: backfill_bars(write, read, symbol, i, start, stop, cutoff, call, a.market))
                     for i in intervals]
-            if a.funding:
+            if funding:
                 jobs.append(("funding", lambda: backfill_funding(write, read, symbol, start, stop, cutoff, call)))
             for name, job in jobs:
                 label = f"{symbol} {name}"
