@@ -1,0 +1,48 @@
+# S01 v1 (INT-P03): pair scan. Kind `scan`, see README.md "Scans". Frozen by its first run; a change is version 2.
+id: S01
+version: 1
+family: SA-3-pair-scan
+kind: scan
+statement: |
+  pair scan: Engle-Granger over every pair of 49 perps, 1h and 1d
+  Nominates candidate pairs, claims nothing about trading; the verdict is always no evidence. For each of the
+  49 x 48 / 2 = 1176 pairs and each interval: cointegration p-value on log closes, Benjamini-Hochberg q over all 1176,
+  hedge beta, half-life, Hurst and the net edge of one round trip after costs. Null per pair: not cointegrated.
+
+data_spec:
+  source: tables bars and funding_hist (python -m lab backfill), lab.data.bars
+  venue: binance_usdm
+  interval: [1h, 1d]
+  instruments: [BTCUSDT, ETHUSDT, SOLUSDT, BNBUSDT, XRPUSDT, ADAUSDT, DOGEUSDT, LINKUSDT, AVAXUSDT, DOTUSDT, LTCUSDT, BCHUSDT, ATOMUSDT, NEARUSDT, APTUSDT, ARBUSDT, OPUSDT, INJUSDT, SUIUSDT, TIAUSDT, FILUSDT, AAVEUSDT, UNIUSDT, ETCUSDT, HBARUSDT, ICPUSDT, TRXUSDT, XLMUSDT, ENAUSDT, 1000PEPEUSDT, 1000SHIBUSDT, WLDUSDT, SEIUSDT, JUPUSDT, FETUSDT, ONDOUSDT, STXUSDT, TAOUSDT, ZECUSDT, HYPEUSDT, MKRUSDT, CRVUSDT, LDOUSDT, RUNEUSDT, ALGOUSDT, VETUSDT, GRTUSDT, SANDUSDT, MANAUSDT]
+  from: "2024-01-01"
+  to: the --to of the run, default the last full UTC day (stored in lab_runs.window_end)
+  cut: "a bar with volume 0 is no bar, so a coin ends at its last traded bar (MKRUSDT 2025-09-08)"
+  universe_src: "hourly scan list of the owner's pairs screener (50 entries, 49 unique); MKRUSDT stays in (less survivorship bias)"
+
+engine:
+  entry_z: {value: 2, src: "config/strategies/pairs-eth-btc.yaml"}
+  exit_z: {value: 0.5, src: "config/strategies/pairs-eth-btc.yaml"}
+  slippage_bps: {value: 1, src: "SPEC-INTEGRATION M3-3; the plugin's default"}
+  fees: {verdict_tier: retail}
+  adf_max_lag: {value: 24, assumed: true, why: "one day of hourly bars; the statsmodels default (49 at 26,000 bars) triples the run time"}
+  min_bars: {1h: 1000, 1d: 90}
+
+grid:
+  sets: 2352
+  axes:
+    pair: {pairs_of: [BTCUSDT, ETHUSDT, SOLUSDT, BNBUSDT, XRPUSDT, ADAUSDT, DOGEUSDT, LINKUSDT, AVAXUSDT, DOTUSDT, LTCUSDT, BCHUSDT, ATOMUSDT, NEARUSDT, APTUSDT, ARBUSDT, OPUSDT, INJUSDT, SUIUSDT, TIAUSDT, FILUSDT, AAVEUSDT, UNIUSDT, ETCUSDT, HBARUSDT, ICPUSDT, TRXUSDT, XLMUSDT, ENAUSDT, 1000PEPEUSDT, 1000SHIBUSDT, WLDUSDT, SEIUSDT, JUPUSDT, FETUSDT, ONDOUSDT, STXUSDT, TAOUSDT, ZECUSDT, HYPEUSDT, MKRUSDT, CRVUSDT, LDOUSDT, RUNEUSDT, ALGOUSDT, VETUSDT, GRTUSDT, SANDUSDT, MANAUSDT], src: "data_spec.instruments"}
+    interval: {values: [1h, 1d], src: "plan INT-P03"}
+
+objective: "none: a scan picks no parameter set; candidates are ordered by q"
+horizon: {note: "no positions; trading a pair needs a kind bars hypothesis that selects inside the train slice"}
+
+exposure:
+  rule1_queue: {exposed: false, effect: "no orders"}
+  rule2_taker_price: {exposed: false, effect: "no fills; the edge assumes taker fee and 1 bps slippage"}
+  rule3_far_density: {exposed: false, effect: "closed bars only"}
+  rule4_subsecond: {exposed: false, effect: "closed bars only"}
+  rule5_quoting_latency: {exposed: false, effect: "no quoting"}
+
+kill:
+  - "no pair with q <= 0.05 and positive net edge on either interval: no pairs hypothesis is built from this universe"
+prior_look: "the whole window was on screen in the pairs screener; q is in-sample and cannot be used as evidence"
