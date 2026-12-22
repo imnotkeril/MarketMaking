@@ -49,6 +49,8 @@ pub struct Position {
 pub struct Restored {
     pub market: PmMarket,
     pub position: Position,
+    /// Mid of the last recorded two-sided book (`pm_book`): the mark until the live book arrives.
+    pub mid: Option<Decimal>,
 }
 
 /// Reads every market that still holds a position, with the data needed to
@@ -61,8 +63,13 @@ pub async fn load_positions(pool: &PgPool) -> Result<Vec<Restored>, sqlx::Error>
     let rows = sqlx::query(
         "SELECT p.condition_id, p.inv, p.cost, p.cash,
                 m.condition_id AS m_cond, m.question, m.slug, m.yes_token, m.no_token, m.outcome_yes, m.outcome_no,
-                m.tick, m.min_order_size, m.rate_per_day, m.min_size, m.max_spread_c, m.end_date
+                m.tick, m.min_order_size, m.rate_per_day, m.min_size, m.max_spread_c, m.end_date, b.mid
            FROM pm_positions p LEFT JOIN pm_markets m ON m.condition_id = p.condition_id
+           LEFT JOIN LATERAL (
+                SELECT (bid_px[1] + ask_px[1]) / 2 AS mid FROM pm_book
+                 WHERE condition_id = p.condition_id AND cardinality(bid_px) > 0 AND cardinality(ask_px) > 0
+                 ORDER BY ts DESC LIMIT 1
+           ) b ON TRUE
           WHERE p.inv <> 0
           ORDER BY p.condition_id",
     )
@@ -105,7 +112,7 @@ fn restored_from_row(r: &PgRow) -> Result<Option<Restored>, sqlx::Error> {
         one_day_change: 0.0,
     };
     let position = Position { inv: r.try_get("inv")?, cost: r.try_get("cost")?, cash: r.try_get("cash")? };
-    Ok(Some(Restored { market, position }))
+    Ok(Some(Restored { market, position, mid: r.try_get("mid")? }))
 }
 
 #[derive(Debug, Clone)]
@@ -360,6 +367,71 @@ mod tests {
         assert_eq!(b.positions.len(), 2);
         assert_eq!(b.positions["a"].1, p(-3));
         assert_eq!(b.positions["b"].1, p(5));
+    }
+
+    /// Scratch database only: `ST_TEST_DATABASE_URL=postgres://...` (`TimescaleDB`).
+    async fn scratch_pool() -> PgPool {
+        static SCHEMA_APPLIED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        let url = std::env::var("ST_TEST_DATABASE_URL").expect("ST_TEST_DATABASE_URL");
+        let pool = PgPool::connect(&url).await.expect("scratch database");
+        SCHEMA_APPLIED
+            .get_or_init(|| async { ensure_schema(&pool).await.expect("schema") })
+            .await;
+        pool
+    }
+
+    /// A market id of its own per test run: the scratch database may be reused.
+    fn unique_market(tag: &str) -> PmMarket {
+        let cond = format!("{tag}-{}", Utc::now().timestamp_nanos_opt().unwrap_or_default());
+        PmMarket {
+            yes_token: format!("{cond}-y"),
+            no_token: format!("{cond}-n"),
+            condition_id: cond,
+            question: "Will it?".into(),
+            slug: "will-it".into(),
+            outcomes: ["Yes".into(), "No".into()],
+            tick: Decimal::new(1, 2),
+            min_order_size: Decimal::from(5),
+            rewards: RewardParams { rate_per_day: 100.0, min_size: Decimal::from(100), max_spread_c: Decimal::from(3) },
+            end_date: None,
+            price: 0.5,
+            volume_24h: 0.0,
+            competitiveness: 0.0,
+            one_day_change: 0.0,
+        }
+    }
+
+    fn book_row(ts: DateTime<Utc>, cond: &str, bid_cents: i64, ask_cents: i64) -> Row {
+        let lv = |c: i64| vec![(Decimal::new(c, 2), Decimal::from(300))];
+        Row::Book { ts, cond: cond.into(), bids: lv(bid_cents), asks: lv(ask_cents) }
+    }
+
+    fn restored(all: Vec<Restored>, cond: &str) -> Restored {
+        all.into_iter().find(|r| r.market.condition_id == cond).expect("restored market")
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+    async fn a_restored_market_carries_the_last_recorded_mid() {
+        let pool = scratch_pool().await;
+        let marked = unique_market("mid");
+        let unmarked = unique_market("nomid");
+        let now = Utc::now();
+        let position = Position { inv: Decimal::from(-70), cost: Decimal::new(343, 1), cash: Decimal::new(363, 1) };
+        let mut b = Batch::default();
+        for m in [&marked, &unmarked] {
+            b.push(Row::Market(Box::new(m.clone())));
+            b.push(Row::Position { ts: now, cond: m.condition_id.clone(), position });
+        }
+        b.push(book_row(now - chrono::Duration::minutes(2), &marked.condition_id, 29, 31));
+        b.push(book_row(now - chrono::Duration::minutes(1), &marked.condition_id, 39, 41));
+        // A later one-sided book has no mid: the last two-sided one stands.
+        b.push(Row::Book { ts: now, cond: marked.condition_id.clone(), bids: Vec::new(), asks: Vec::new() });
+        flush(&pool, "test", b).await;
+        let all = load_positions(&pool).await.expect("positions");
+        let got = restored(all.clone(), &marked.condition_id);
+        assert_eq!((got.position, got.mid), (position, Some(Decimal::new(40, 2))));
+        assert_eq!(restored(all, &unmarked.condition_id).mid, None);
     }
 
     #[test]
