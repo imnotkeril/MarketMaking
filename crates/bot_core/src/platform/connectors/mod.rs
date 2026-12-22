@@ -12,6 +12,8 @@
 //! Public endpoints only: no keys, no order entry.
 
 pub mod binance_depth;
+#[cfg(feature = "sbe")]
+pub mod binance_sbe;
 pub mod binance_usdm;
 pub mod bybit;
 pub mod clock;

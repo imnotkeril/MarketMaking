@@ -24,6 +24,9 @@ ml = ["pyo3"]
 live = ["shared_core/live"]
 # Enables integration tests requiring a live TimescaleDB/Redis (ADR-007).
 integration = []
+# Binance spot SBE market-data decoder (CODE-01, `platform::connectors::binance_sbe`). Decode and mapping only, no
+# socket: a connected feed needs an Ed25519 API key (owner).
+sbe = []
 
 [dependencies]
 shared_core = { path = "../shared_core" }
