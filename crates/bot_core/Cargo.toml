@@ -24,6 +24,10 @@ ml = ["pyo3"]
 live = ["shared_core/live"]
 # Enables integration tests requiring a live TimescaleDB/Redis (ADR-007).
 integration = []
+# CODE-02: Binance spot FIX 4.4 order-entry layer (codec, session, order
+# client, in-memory mock acceptor). Off by default and never wired into
+# execution; the client needs a permit that paper mode cannot get.
+fix = []
 
 [dependencies]
 shared_core = { path = "../shared_core" }
