@@ -39,8 +39,11 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::warn;
 
+#[cfg(feature = "sbe")]
+use super::binance_sbe::feed::{ApiKey, Feed, SbeSource};
 use super::gate::spot_symbols;
 use super::spot::step_from_precision;
+#[cfg(any(test, feature = "sbe"))]
 use super::spot_md::SpotMdFormat;
 use super::{
     de_dec, de_dec_opt, get_json, http_client, measure_clock, requested, run_ws, spawn_clock_task, venue_err, ClockOffset,
@@ -86,11 +89,28 @@ struct Inner {
     http: reqwest::Client,
     clock: Arc<ClockOffset>,
     cfg: ConnectorConfig,
+    /// REST base of Binance (time, catalog, the SBE feed's snapshot).
+    binance_rest: String,
+    /// The SBE feed, when that is Binance's format.
+    #[cfg(feature = "sbe")]
+    sbe: Option<SbeSource>,
+}
+
+/// The source of the SBE feed, when `venue` and `cfg` ask for one; the key comes from `env`.
+///
+/// # Errors
+/// [`BotError::ConfigError`] without a usable key: there is no falling back to JSON.
+#[cfg(feature = "sbe")]
+fn sbe_source(venue: Venue, cfg: &ConnectorConfig, env: impl Fn(&str) -> Option<String>) -> Result<Option<SbeSource>, BotError> {
+    if venue != Venue::Binance || cfg.spot_md != SpotMdFormat::Sbe {
+        return Ok(None);
+    }
+    Ok(Some(SbeSource::live(ApiKey::read(env)?)))
 }
 
 impl LegacySpot {
     /// # Errors
-    /// HTTP client construction failure.
+    /// HTTP client construction failure; for Binance with `sbe`, a build without the feature or a missing API key.
     pub fn new(venue: Venue, cfg: ConnectorConfig) -> Result<Self, BotError> {
         if venue == Venue::Binance {
             cfg.spot_md.ensure_available()?;
@@ -100,9 +120,21 @@ impl LegacySpot {
             venue: VenueId::new(venue_name(venue))?,
             http: http_client(&cfg)?,
             clock: Arc::new(ClockOffset::new()),
+            binance_rest: BINANCE_REST.to_string(),
+            #[cfg(feature = "sbe")]
+            sbe: sbe_source(venue, &cfg, |name| std::env::var(name).ok())?,
             cfg,
         };
         Ok(Self { inner: Arc::new(inner) })
+    }
+
+    /// Binance with its SBE feed and REST pointed at a mock.
+    #[cfg(all(test, feature = "sbe"))]
+    pub(crate) fn sbe_at(cfg: &ConnectorConfig, source: SbeSource, rest: String) -> Self {
+        let mut inner = Self::new(Venue::Binance, ConnectorConfig { spot_md: SpotMdFormat::Json, ..cfg.clone() }).expect("connector");
+        let i = Arc::get_mut(&mut inner.inner).expect("sole owner");
+        (i.sbe, i.binance_rest, i.cfg.spot_md) = (Some(source), rest, SpotMdFormat::Sbe);
+        inner
     }
 }
 
@@ -110,7 +142,7 @@ impl LegacySpot {
 impl TimeSource for Inner {
     async fn fetch_server_time(&self) -> Result<DateTime<Utc>, BotError> {
         let url = match self.spot {
-            Venue::Binance => format!("{BINANCE_REST}/time"),
+            Venue::Binance => format!("{}/time", self.binance_rest),
             Venue::Coinbase => format!("{COINBASE_REST}/time"),
             Venue::Kraken => {
                 let time = tokio::time::timeout(self.cfg.http_timeout, kraken_time()).await;
@@ -142,7 +174,7 @@ impl MarketData for LegacySpot {
         let i = &self.inner;
         let url = match i.spot {
             // The permission sets are most of its 18 MB and nobody reads them.
-            Venue::Binance => format!("{BINANCE_REST}/exchangeInfo?showPermissionSets=false"),
+            Venue::Binance => format!("{}/exchangeInfo?showPermissionSets=false", i.binance_rest),
             Venue::Coinbase => format!("{COINBASE_REST}/market/products?product_type=SPOT"),
             Venue::Kraken => format!("{KRAKEN_REST}/AssetPairs"),
         };
@@ -160,14 +192,6 @@ impl MarketData for LegacySpot {
 
     async fn subscribe(&self, sub: Subscription) -> Result<mpsc::Receiver<MdEvent>, BotError> {
         let i = &self.inner;
-        if i.spot == Venue::Binance && i.cfg.spot_md == SpotMdFormat::Sbe {
-            // The decoder is there ([`SpotMdDecoder`]), the SBE socket is not: never fall back to JSON unasked.
-            return Err(BotError::ConfigError(format!(
-                "{}: market data format sbe has no socket yet (it needs the owner's Ed25519 API key, plan LAT-09); \
-                 set the format to json",
-                i.venue
-            )));
-        }
         let ids = spot_symbols(&i.venue, &sub)?;
         let streams = requested(&sub, &SUPPORTED);
         let (tx, rx) = mpsc::channel(i.cfg.channel_capacity);
@@ -184,25 +208,48 @@ impl MarketData for LegacySpot {
             // A print carries no symbol: one bus per instrument.
             let (bus, _, _) = Bus::new();
             let feeds = (bus.subscribe_orderbook(), bus.subscribe_trades());
-            let feed = spawn_feed(i.spot, bus.clone(), id.symbol.clone(), &i.cfg);
-            let (ticks, ticker) = if fast {
-                let (rx, task) = spawn_ticker(&id, &i.clock, &i.cfg);
-                (Some(rx), Some(task))
-            } else {
-                (None, None)
-            };
+            let (ticks, tasks) = i.spawn_sources(&id, &bus, fast);
             let relay = Relay::new(id, streams.clone(), Arc::clone(&i.clock));
             let tx = tx.clone();
             tokio::spawn(async move {
                 relay.pump(feeds, ticks, silence, tx).await;
                 bus.shutdown.store(true, Ordering::Relaxed);
-                feed.abort();
-                if let Some(t) = ticker {
-                    t.abort();
+                for task in tasks {
+                    task.abort();
                 }
             });
         }
         Ok(rx)
+    }
+}
+
+impl Inner {
+    /// Starts what feeds one instrument: the tasks, and the side channel of touches (and, from the SBE feed, of lost
+    /// sessions).
+    fn spawn_sources(&self, id: &InstrumentId, bus: &Bus, fast: bool) -> (Option<mpsc::Receiver<MdEvent>>, Vec<JoinHandle<()>>) {
+        #[cfg(feature = "sbe")]
+        if let Some(source) = &self.sbe {
+            let (side, rx) = mpsc::channel(TICKS);
+            let feed = Feed {
+                source: source.clone(),
+                id: id.clone(),
+                rest: self.binance_rest.clone(),
+                http: self.http.clone(),
+                clock: Arc::clone(&self.clock),
+                cfg: self.cfg.clone(),
+                touch: fast,
+                bus: bus.clone(),
+                side,
+            };
+            return (Some(rx), vec![tokio::spawn(feed.run())]);
+        }
+        let mut tasks = vec![spawn_feed(self.spot, bus.clone(), id.symbol.clone(), &self.cfg)];
+        let ticks = fast.then(|| {
+            let (rx, task) = spawn_ticker(id, &self.clock, &self.cfg);
+            tasks.push(task);
+            rx
+        });
+        (ticks, tasks)
     }
 }
 
@@ -374,6 +421,26 @@ impl Relay {
         })
     }
 
+    /// The feed lost its session and says so: what it published before goes out first, then one gap per stream. The
+    /// next book starts over.
+    fn on_lost(
+        &mut self,
+        reason: &str,
+        books: &mut broadcast::Receiver<Orderbook>,
+        trades: &mut broadcast::Receiver<Trade>,
+    ) -> Vec<MdEvent> {
+        let mut out = Vec::new();
+        while let Ok(book) = books.try_recv() {
+            out.extend(self.on_book(book));
+        }
+        while let Ok(trade) = trades.try_recv() {
+            out.extend(self.on_trade(trade, Utc::now()));
+        }
+        out.extend(self.gaps(reason, Utc::now()));
+        (self.sequence, self.touch) = (None, None);
+        out
+    }
+
     /// Forwards until the consumer is gone.
     async fn pump(
         mut self,
@@ -406,13 +473,19 @@ impl Relay {
                     Err(RecvError::Lagged(n)) => self.gaps(&format!("{n} trades dropped"), Utc::now()),
                     Err(RecvError::Closed) => return,
                 },
-                tick = next_tick(ticks.as_mut()) => {
-                    if tick.is_none() {
+                tick = next_tick(ticks.as_mut()) => match tick {
+                    Some(MdEvent { payload: MdPayload::Gap(gap), .. }) => {
+                        // Reported: the silence after it is the same outage.
+                        deadline = None;
+                        self.on_lost(&gap.reason, &mut books, &mut trades)
+                    }
+                    Some(t) => self.on_tick(t).into_iter().collect(),
+                    None => {
                         // The ticker task is gone; the depth top goes on alone.
                         ticks = None;
+                        Vec::new()
                     }
-                    tick.and_then(|t| self.on_tick(t)).into_iter().collect()
-                }
+                },
                 () = quiet => {
                     deadline = None;
                     self.gaps("no books", Utc::now())
@@ -912,24 +985,35 @@ mod tests {
         assert!(!ConnectorConfig::default().fast_bbo, "off unless asked for");
     }
 
-    #[tokio::test]
-    async fn should_not_fall_back_to_json_when_sbe_is_configured_for_binance_spot() {
+    #[test]
+    fn should_not_fall_back_to_json_when_sbe_is_configured_for_binance_spot() {
         let sbe = ConnectorConfig { spot_md: SpotMdFormat::Sbe, ..ConnectorConfig::default() };
         // Only Binance has the format; the other spot venues ignore it.
         assert!(LegacySpot::new(Venue::Kraken, sbe.clone()).is_ok());
         assert!(LegacySpot::new(Venue::Coinbase, sbe.clone()).is_ok());
-        let built = LegacySpot::new(Venue::Binance, sbe);
-        if !cfg!(feature = "sbe") {
-            let e = built.map(|_| ()).unwrap_err().to_string();
-            assert!(e.contains("--features sbe"), "{e}");
-            return;
-        }
-        // With the decoder compiled in, the missing socket is the error. It comes before any network call.
-        let sub = Subscription { instruments: vec![id(Venue::Binance)], streams: vec![Stream::Bbo] };
-        let e = built.unwrap().subscribe(sub).await.map(|_| ()).unwrap_err().to_string();
-        assert!(e.contains("no socket yet") && e.contains("json"), "{e}");
-        // JSON stays the default and builds everywhere.
+        // JSON stays the default, builds everywhere and needs no key.
         assert!(LegacySpot::new(Venue::Binance, ConnectorConfig::default()).is_ok());
+        #[cfg(not(feature = "sbe"))]
+        {
+            let e = LegacySpot::new(Venue::Binance, sbe).map(|_| ()).unwrap_err().to_string();
+            assert!(e.contains("--features sbe"), "{e}");
+        }
+        #[cfg(feature = "sbe")]
+        {
+            for missing in [None, Some(String::new()), Some("  ".into())] {
+                let e = sbe_source(Venue::Binance, &sbe, |_| missing.clone()).unwrap_err().to_string();
+                assert!(e.contains("BINANCE_SBE_API_KEY") && e.contains("json"), "{e}");
+            }
+            // The same at startup, on a machine without the key.
+            if std::env::var_os("BINANCE_SBE_API_KEY").is_none() {
+                assert!(LegacySpot::new(Venue::Binance, sbe.clone()).is_err());
+            }
+            let e = sbe_source(Venue::Binance, &sbe, |_| Some("secret\nvalue".into())).unwrap_err().to_string();
+            assert!(e.contains("BINANCE_SBE_API_KEY") && !e.contains("secret"), "{e}");
+            let source = sbe_source(Venue::Binance, &sbe, |_| Some("secretvalue".into())).unwrap().expect("sbe source");
+            assert!(!format!("{source:?}").contains("secretvalue"));
+            assert!(sbe_source(Venue::Binance, &ConnectorConfig::default(), |_| None).unwrap().is_none());
+        }
     }
 
     #[tokio::test]

@@ -75,7 +75,7 @@ pub struct ConnectorConfig {
     /// so a connector built without it publishes what it always did.
     pub fast_bbo: bool,
     /// Binance spot only (CODE-04): wire format of its market data. `json` unless asked for; `sbe` needs the cargo
-    /// feature of that name ([`SpotMdFormat::ensure_available`]) and, to connect, the owner's key (LAT-09).
+    /// feature of that name ([`SpotMdFormat::ensure_available`]) and the key in `BINANCE_SBE_API_KEY`.
     pub spot_md: SpotMdFormat,
 }
 

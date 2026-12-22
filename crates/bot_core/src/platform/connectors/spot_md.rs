@@ -13,9 +13,9 @@
 //!   same Binance spot payloads as the existing feeds (`depthUpdate`, `bookTicker`, partial depth, `trade`; raw or in
 //!   the combined-stream envelope), so both formats of the same data decode to equal messages (tests).
 //!
-//! What is not here: the SBE socket (needs the owner's Ed25519 API key, see [`super::binance_sbe`] "Plugging in a
-//! connected feed"). [`super::LegacySpot`] with `sbe` therefore refuses to subscribe with an explicit error instead of
-//! falling back to JSON.
+//! What is not here: the sockets. The SBE one is `binance_sbe::feed` (cargo feature `sbe`), which
+//! [`super::LegacySpot`] runs in place of the JSON feeds; it needs an Ed25519 API key from the environment variable
+//! `BINANCE_SBE_API_KEY`, and without it the connector is not built: no falling back to JSON.
 
 use std::fmt;
 use std::str::FromStr;

@@ -24,8 +24,8 @@ ml = ["pyo3"]
 live = ["shared_core/live"]
 # Enables integration tests requiring a live TimescaleDB/Redis (ADR-007).
 integration = []
-# Binance spot SBE market-data decoder (CODE-01, `platform::connectors::binance_sbe`). Decode and mapping only, no
-# socket: a connected feed needs an Ed25519 API key (owner).
+# Binance spot SBE market data (CODE-01 decoder, CODE-05 socket; `platform::connectors::binance_sbe`). Connecting
+# needs an Ed25519 API key in BINANCE_SBE_API_KEY (owner).
 sbe = []
 # CODE-02: Binance spot FIX 4.4 order-entry layer (codec, session, order
 # client, in-memory mock acceptor). Off by default and never wired into
