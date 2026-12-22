@@ -3,6 +3,7 @@
 # (tables mdx_book / mdx_trades, `replay --source md --md-tables mdx`). Paper / recorded data only, read-only DB access.
 #   run.sh build            build `replay` of this checkout as target/release/replay_x01 (pool volume $BT_TARGET_VOL)
 #   run.sh run [P]          every missing run, P parallel (default 3)
+# touch: true is switched off (the md source has no bbo stream, only book + trades: replay check_streams).
 # Cells: pair (btc eth) x deposit (10000 50000). 10k = the venue_v01 yaml as is; 50k = deposit, max_position_usd and
 # max_order_usd x5 (quote_notional_pct stays 0.1), loss limits out of reach. WINDOWS (default windows.txt), WARM (10 min).
 # Outputs: research/mexc_mm/out/<pair>_<deposit>/<label>/ (git-ignored). No impact model exists for MEXC: gross is optimistic.
@@ -13,7 +14,7 @@ repo="${MM_REPO:-$(dirname "$(git rev-parse --path-format=absolute --git-common-
 vol="${BT_TARGET_VOL:-mm-build-2}"
 bin=replay_x01
 image=f332-rust:1.96
-rel=research/mexc_mm/out
+rel="${REL:-research/mexc_mm/out}"   # REL + TOX_FLOW: sensitivity runs, see REPORT.md
 windows="${WINDOWS:-$root/research/mexc_mm/windows.txt}"
 warm="${WARM:-10}"
 DEPOSITS="${DEPOSITS:-10000 50000}"
@@ -42,7 +43,7 @@ instance() { # <pair> <deposit>: instance file = venue_v01 yaml with scaled depo
   mkdir -p "$root/$(dirname "$f")"
   sed -E -e "s/^deposit: .*/deposit: \"$dep\"/" \
     -e "s/^( *max_position_usd): .*/\1: $((5000 * k))/" -e "s/^( *max_order_usd): .*/\1: $((1000 * k))/" \
-    -e 's/^( *(daily_loss_pct|max_drawdown_pct)): .*/\1: "0.99"/' -e "s/^id: .*/id: x01-$p-$dep/" \
+    -e 's/^( *(daily_loss_pct|max_drawdown_pct)): .*/\1: "0.99"/' -e "s/^id: .*/id: x01-$p-$dep/" ${TOX_FLOW:+-e "s/^( *tox_flow_usd): .*/\1: \"$TOX_FLOW\"/"} -e "s/^( *touch): true/\1: false/" \
     "$root/research/venue_v01/mmpro-mexc-$p.yaml" >"$root/$f"
 }
 
