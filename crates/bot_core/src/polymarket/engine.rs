@@ -544,8 +544,8 @@ impl Engine {
         }
         if now - self.last_pnl_ms >= 60_000 {
             self.last_pnl_ms = now;
-            // Re-sent every minute so a write lost with the database (rows are dropped on a failed
-            // flush) heals itself; markets that never traded and hold nothing are skipped.
+            // Re-sent every minute so a position dropped on a full store channel heals itself (the writer
+            // retries a failed write); markets that never traded and hold nothing are skipped.
             for (id, s) in self.markets.iter().filter(|(_, s)| s.fills > 0 || !s.inv.is_zero()) {
                 self.row(Row::Position { ts: ts(now), cond: id.clone(), position: s.position() });
             }
@@ -939,7 +939,7 @@ mod tests {
         assert_eq!(sent[0], Position { inv: dec!(-100), cost: dec!(49), cash: dec!(51) });
         assert_eq!(sent[1], Position { inv: dec!(-70), cost: dec!(34.3), cash: dec!(36.3) });
         assert_eq!(e.markets["C"].position(), sent[1]);
-        // The minute tick re-sends it (heals a write lost with the database).
+        // The minute tick re-sends it (heals a row dropped on a full store channel).
         e.on_tick(t0 + 60_004);
         let again = drain(&mut rx).into_iter().filter(|r| matches!(r, Row::Position { .. })).count();
         assert_eq!(again, 1);

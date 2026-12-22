@@ -1,7 +1,9 @@
 //! `TimescaleDB` storage for `pm_bot` (S5-D01): schema bootstrap and a batched
 //! writer. The engine sends [`Row`]s on an mpsc channel; the writer flushes
-//! every [`FLUSH_EVERY`] in one multi-row INSERT per table. A failed flush is
-//! logged and dropped (paper data; the engine never blocks on the database).
+//! every [`FLUSH_EVERY`] in one multi-row INSERT per table. A failed write is
+//! logged and dropped (paper data; the engine never blocks on the database),
+//! except what a restart needs: market rows and positions are carried into the
+//! next flush until they are in. Fills and positions commit together.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -12,6 +14,7 @@ use rust_decimal::Decimal;
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, QueryBuilder, Row as _};
 use tokio::sync::mpsc;
+use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 
 use super::types::{PmMarket, RewardParams};
@@ -21,6 +24,9 @@ const SCHEMA: &str = include_str!("../../../../migrations/20260101000018_polymar
 /// PM-04: the carried position per market (idempotent, same rule).
 const SCHEMA_POSITIONS: &str = include_str!("../../../../migrations/20260101000031_pm_positions.up.sql");
 const FLUSH_EVERY: Duration = Duration::from_secs(2);
+/// Flushes at shutdown while markets or positions are still unwritten, and the pause between two.
+const FINAL_TRIES: u32 = 3;
+const FINAL_PAUSE: Duration = Duration::from_millis(500);
 /// Rows per INSERT (Postgres caps bind parameters at 65535).
 const CHUNK: usize = 1000;
 
@@ -143,7 +149,8 @@ pub enum Row {
 
 #[derive(Default)]
 struct Batch {
-    markets: Vec<PmMarket>,
+    /// Latest listing data per condition id.
+    markets: BTreeMap<String, PmMarket>,
     books: Vec<Row>,
     prints: Vec<Row>,
     quotes: Vec<Row>,
@@ -157,7 +164,9 @@ struct Batch {
 impl Batch {
     fn push(&mut self, r: Row) {
         match r {
-            Row::Market(m) => self.markets.push(*m),
+            Row::Market(m) => {
+                self.markets.insert(m.condition_id.clone(), *m);
+            }
             Row::Book { .. } => self.books.push(r),
             Row::Print { .. } => self.prints.push(r),
             Row::Quote { .. } => self.quotes.push(r),
@@ -188,24 +197,33 @@ impl Batch {
 pub async fn run_writer(pool: PgPool, run_id: String, mut rx: mpsc::Receiver<Row>) {
     let mut batch = Batch::default();
     let mut tick = tokio::time::interval(FLUSH_EVERY);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             r = rx.recv() => {
-                if let Some(r) = r {
-                    batch.push(r);
-                } else {
-                    flush(&pool, &run_id, std::mem::take(&mut batch)).await;
-                    info!("pm store writer stopped");
-                    return;
-                }
+                let Some(r) = r else { break };
+                batch.push(r);
             }
             _ = tick.tick() => {
                 if !batch.is_empty() {
-                    flush(&pool, &run_id, std::mem::take(&mut batch)).await;
+                    batch = flush(&pool, &run_id, std::mem::take(&mut batch)).await;
+                    // A slow flush (database away) must not leave a tick due at once: drain the channel first.
+                    tick.reset();
                 }
             }
         }
     }
+    for attempt in 1..=FINAL_TRIES {
+        batch = flush(&pool, &run_id, std::mem::take(&mut batch)).await;
+        if batch.is_empty() || attempt == FINAL_TRIES {
+            break;
+        }
+        tokio::time::sleep(FINAL_PAUSE).await;
+    }
+    if !batch.is_empty() {
+        warn!(markets = batch.markets.len(), positions = batch.positions.len(), "pm store writer stops with unwritten rows");
+    }
+    info!("pm store writer stopped");
 }
 
 async fn exec(pool: &PgPool, what: &str, mut qb: QueryBuilder<'_, Postgres>) {
@@ -218,9 +236,21 @@ fn split<T>(v: &[T]) -> impl Iterator<Item = &[T]> {
     v.chunks(CHUNK)
 }
 
-#[allow(clippy::too_many_lines)]
-async fn flush(pool: &PgPool, run_id: &str, b: Batch) {
-    for m in &b.markets {
+/// Upserts the listing data on one connection (a database that is away costs one acquire timeout,
+/// not one per market) and returns the rows that did not get in.
+async fn write_markets(pool: &PgPool, markets: BTreeMap<String, PmMarket>) -> BTreeMap<String, PmMarket> {
+    if markets.is_empty() {
+        return markets;
+    }
+    let mut conn = match pool.acquire().await {
+        Ok(c) => c,
+        Err(err) => {
+            warn!(error = %err, markets = markets.len(), "pm_markets upsert failed; retried at the next flush");
+            return markets;
+        }
+    };
+    let mut failed = BTreeMap::new();
+    for (cond, m) in markets {
         let q = sqlx::query(
             "INSERT INTO pm_markets (condition_id, question, slug, yes_token, no_token, outcome_yes, outcome_no, tick,
                min_order_size, rate_per_day, min_size, max_spread_c, end_date, updated_at)
@@ -243,9 +273,62 @@ async fn flush(pool: &PgPool, run_id: &str, b: Batch) {
         .bind(m.rewards.min_size)
         .bind(m.rewards.max_spread_c)
         .bind(m.end_date);
-        if let Err(err) = q.execute(pool).await {
-            warn!(error = %err, "pm_markets upsert failed");
+        if let Err(err) = q.execute(&mut *conn).await {
+            warn!(error = %err, "pm_markets upsert failed; retried at the next flush");
+            failed.insert(cond, m);
         }
+    }
+    failed
+}
+
+/// Fills and the positions they led to, in one transaction: a restart never
+/// reads a position older than the fills on record.
+async fn write_fills_and_positions(
+    pool: &PgPool,
+    run_id: &str,
+    fills: &[Row],
+    positions: &BTreeMap<String, (DateTime<Utc>, Position)>,
+) -> Result<(), sqlx::Error> {
+    if fills.is_empty() && positions.is_empty() {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
+    for chunk in split(fills) {
+        let mut qb = QueryBuilder::new("INSERT INTO pm_fills (ts, run_id, condition_id, side, price, size, through, mid) ");
+        qb.push_values(chunk, |mut s, r| {
+            if let Row::Fill { ts, cond, side, price, size, through, mid } = r {
+                s.push_bind(*ts).push_bind(run_id.to_string()).push_bind(cond.clone()).push_bind(*side).push_bind(*price).push_bind(*size).push_bind(*through).push_bind(*mid);
+            }
+        });
+        qb.build().execute(&mut *tx).await?;
+    }
+    // Few rows (one per market that traded in this flush): one upsert each.
+    for (cond, (ts, p)) in positions {
+        sqlx::query(
+            "INSERT INTO pm_positions (condition_id, inv, cost, cash, run_id, updated_at) VALUES ($1,$2,$3,$4,$5,$6)
+             ON CONFLICT (condition_id) DO UPDATE SET inv = EXCLUDED.inv, cost = EXCLUDED.cost, cash = EXCLUDED.cash,
+               run_id = EXCLUDED.run_id, updated_at = EXCLUDED.updated_at",
+        )
+        .bind(cond)
+        .bind(p.inv)
+        .bind(p.cost)
+        .bind(p.cash)
+        .bind(run_id)
+        .bind(*ts)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await
+}
+
+/// Writes one batch. Returns what a restart needs and could not be written
+/// (market rows, positions) as the start of the next batch.
+#[allow(clippy::too_many_lines)]
+async fn flush(pool: &PgPool, run_id: &str, mut b: Batch) -> Batch {
+    let mut keep = Batch { markets: write_markets(pool, std::mem::take(&mut b.markets)).await, ..Batch::default() };
+    if let Err(err) = write_fills_and_positions(pool, run_id, &b.fills, &b.positions).await {
+        warn!(error = %err, fills = b.fills.len(), positions = b.positions.len(), "pm fills not written (dropped), positions retried");
+        keep.positions = std::mem::take(&mut b.positions);
     }
     for chunk in split(&b.books) {
         let mut qb = QueryBuilder::new("INSERT INTO pm_book (ts, condition_id, bid_px, bid_sz, ask_px, ask_sz) ");
@@ -274,15 +357,6 @@ async fn flush(pool: &PgPool, run_id: &str, b: Batch) {
             }
         });
         exec(pool, "pm_quotes", qb).await;
-    }
-    for chunk in split(&b.fills) {
-        let mut qb = QueryBuilder::new("INSERT INTO pm_fills (ts, run_id, condition_id, side, price, size, through, mid) ");
-        qb.push_values(chunk, |mut s, r| {
-            if let Row::Fill { ts, cond, side, price, size, through, mid } = r {
-                s.push_bind(*ts).push_bind(run_id.to_string()).push_bind(cond.clone()).push_bind(*side).push_bind(*price).push_bind(*size).push_bind(*through).push_bind(*mid);
-            }
-        });
-        exec(pool, "pm_fills", qb).await;
     }
     for chunk in split(&b.rewards) {
         let mut qb = QueryBuilder::new("INSERT INTO pm_rewards (ts, run_id, condition_id, adj_mid, our_q, crowd_q, share, usd) ");
@@ -319,23 +393,7 @@ async fn flush(pool: &PgPool, run_id: &str, b: Batch) {
         });
         exec(pool, "pm_pnl", qb).await;
     }
-    // Few rows (one per market that traded in this flush): one upsert each.
-    for (cond, (ts, p)) in &b.positions {
-        let q = sqlx::query(
-            "INSERT INTO pm_positions (condition_id, inv, cost, cash, run_id, updated_at) VALUES ($1,$2,$3,$4,$5,$6)
-             ON CONFLICT (condition_id) DO UPDATE SET inv = EXCLUDED.inv, cost = EXCLUDED.cost, cash = EXCLUDED.cash,
-               run_id = EXCLUDED.run_id, updated_at = EXCLUDED.updated_at",
-        )
-        .bind(cond)
-        .bind(p.inv)
-        .bind(p.cost)
-        .bind(p.cash)
-        .bind(run_id)
-        .bind(*ts);
-        if let Err(err) = q.execute(pool).await {
-            warn!(error = %err, "pm_positions upsert failed");
-        }
-    }
+    keep
 }
 
 #[cfg(test)]
@@ -467,6 +525,90 @@ mod tests {
         let unreadable = prepare(&pool).await;
         sqlx::raw_sql("ROLLBACK").execute(&pool).await.expect("rollback");
         assert!(unreadable.is_err(), "{unreadable:?}");
+    }
+
+    /// A database that is not there: every acquire fails quickly.
+    fn no_database() -> PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("postgres://u:p@127.0.0.1:1/x")
+            .expect("url")
+    }
+
+    fn fill_row(cond: &str) -> Row {
+        Row::Fill { ts: Utc::now(), cond: cond.into(), side: "bid", price: Decimal::new(4, 1), size: Decimal::ONE, through: false, mid: None }
+    }
+
+    fn position_row(cond: &str, inv: i64) -> Row {
+        Row::Position { ts: Utc::now(), cond: cond.into(), position: Position { inv: Decimal::from(inv), ..Position::default() } }
+    }
+
+    #[tokio::test]
+    async fn a_failed_flush_keeps_the_markets_and_positions_and_drops_the_rest() {
+        let m = unique_market("kept");
+        let cond = m.condition_id.clone();
+        let mut b = Batch::default();
+        b.push(Row::Market(Box::new(m)));
+        b.push(position_row(&cond, 7));
+        b.push(fill_row(&cond));
+        b.push(Row::Event { ts: Utc::now(), cond: cond.clone(), kind: "jump".into(), detail: String::new() });
+        let mut kept = flush(&no_database(), "test", b).await;
+        assert!(kept.markets.contains_key(&cond));
+        assert_eq!(kept.positions[&cond].1.inv, Decimal::from(7));
+        assert!(kept.fills.is_empty() && kept.events.is_empty());
+        // The position closed meanwhile: the newer row wins, the old one must not come back.
+        kept.push(position_row(&cond, 0));
+        assert_eq!((kept.positions.len(), kept.positions[&cond].1.inv), (1, Decimal::ZERO));
+    }
+
+    #[tokio::test]
+    async fn the_writer_gives_up_after_a_few_tries_when_it_stops_without_a_database() {
+        let (tx, rx) = mpsc::channel(8);
+        tx.send(position_row("c", 1)).await.expect("send");
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(8), run_writer(no_database(), "test".into(), rx)).await.expect("writer stops");
+    }
+
+    async fn count(pool: &PgPool, table: &str, cond: &str) -> i64 {
+        sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE condition_id = $1"))
+            .bind(cond)
+            .fetch_one(pool)
+            .await
+            .expect("count")
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+    async fn a_position_that_could_not_be_written_is_written_by_the_next_flush() {
+        let pool = scratch_pool().await;
+        let m = unique_market("retried");
+        let cond = m.condition_id.clone();
+        let mut b = Batch::default();
+        b.push(Row::Market(Box::new(m)));
+        b.push(position_row(&cond, 7));
+        let kept = flush(&no_database(), "test", b).await;
+        let left = flush(&pool, "test", kept).await;
+        assert!(left.is_empty());
+        assert_eq!(restored(load_positions(&pool).await.expect("positions"), &cond).position.inv, Decimal::from(7));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+    async fn fills_and_positions_are_written_together_or_not_at_all() {
+        let pool = scratch_pool().await;
+        let cond = unique_market("atomic").condition_id;
+        let mut b = Batch::default();
+        b.push(fill_row(&cond));
+        // Postgres refuses a NUL byte in TEXT: the position upsert fails after the fills went in.
+        b.push(position_row("bad\0", 1));
+        let kept = flush(&pool, "test", b).await;
+        assert_eq!(count(&pool, "pm_fills", &cond).await, 0);
+        assert!(kept.positions.contains_key("bad\0"));
+        let mut b = Batch::default();
+        b.push(fill_row(&cond));
+        b.push(position_row(&cond, 1));
+        assert!(flush(&pool, "test", b).await.is_empty());
+        assert_eq!((count(&pool, "pm_fills", &cond).await, count(&pool, "pm_positions", &cond).await), (1, 1));
     }
 
     #[test]
