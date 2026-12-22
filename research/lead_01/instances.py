@@ -59,7 +59,7 @@ def main():
                 if params:
                     s = with_lead(s, pair, params)
                 cell = f"{venue}_{pair}_{name}"
-                s = re.sub(r"(?m)^id: .*", f"id: lead01-{cell}", s)
+                s = re.sub(r"(?m)^id: .*", f"id: lead01-{cell.replace('_', '-')}", s)
                 (OUT / cell).mkdir(parents=True, exist_ok=True)
                 (OUT / cell / "instance.yaml").write_text(s)
                 cells.append(cell)

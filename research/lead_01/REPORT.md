@@ -1,6 +1,12 @@
 # LEAD-01 - quoting off a leading venue (2026-12-22)
 
-STEP3_VERDICT
+**Verdict (preliminary - step 3 dev only, hold-out NOT read yet).** Binance perps do not lead Binance spot by more
+than the bot's latency (~10-20 ms), but Binance leads MEXC spot by ~0.25-0.5 s. On the MEXC dev windows the `lead_*`
+part (k = 2 bps, hold 500 ms, skew 0.5) improves gross by **+0.18 bps (SE 0.05) on BTC, 8/8 windows better, and
++0.13 bps (SE 0.06) on ETH, 6/8**, while volume drops ~30 %. That is real but small: gross stays at -1.1..-1.25 bps, so
+the leader alone does not make MEXC MM profitable. On the Binance spot follower (one dev window, d07b) the change is not
+distinguishable from zero (+0.83 (0.80) BTC, +0.18 (0.34) ETH by hour), as step 1 predicts. Final verdict waits for
+the MEXC hold-out (h1-h3), which has not been read - see Step 3.
 
 Paper / recorded data only: no key, no live call, read-only database session.
 
@@ -117,4 +123,69 @@ SEs of the copy shares are 0.01-0.05, of the delays 10-50 ms, of the moves 0.05-
   lead-off instance change nothing traded; flag on avoids both stale fills.
 
 
-STEP3
+## Step 3 - replay (status: dev done, hold-out pending)
+
+**Status on 2026-12-22 ~05:50Z.** Dev replays finished (MEXC 48 runs, Binance d07b 6 runs). Then the run was stopped
+by the owner's order (machine overloaded). MEXC hold-out windows h1, h2 were already replayed for base and lead2s,
+but **their results were not read**; h3 (12-22 05:00-06:00Z) was **not run**. Binance hold-out (h14a/b) is not
+due: the dev gain there is not > 2 SE. Nothing in this section uses hold-out numbers.
+
+Setup: `windows.txt`, `variants.txt` (both fixed before any replay), cells from `instances.py`:
+- MEXC: the MM-V01 mm_pro set, $10k, touch off, 125 ms placeholder latency, `--md-tables mdx`, 10 min warm-up.
+- Binance: BIG-05 `mm-<pair>.yaml` toxkeep cell on the 3 golden spot venues, follower = Binance spot,
+  `--md-schema golden`, 15 min warm-up.
+- Lead variants add `binance_usdm:<PAIR>USDT:perp` as the last instrument (latency 0, retail fee tier, never
+  quoted) and run with `--lead-source pf`.
+- Variants: `base`; `lead2` (pull only); `lead2s` (pull + skew 0.5, cap 3 bps).
+
+Gross = equity - deposit + fees (open position marked), in bps of fill notional. Delta = variant - base on the same
+window, mean (SE = sd / sqrt(windows)). Table from `agg3.py` (dev rows; `out/step3.md`):
+
+| venue | pair | variant | windows | fills | notional $ | gross bps pooled | gross bps mean (SE) | delta bps vs base (SE) | gross $ delta (SE) | windows better |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| mexc | btc | base | 8 | 9699 | 1,900,870 | -1.30 | -1.31 (0.04) | - | - | - |
+| mexc | btc | lead2 | 8 | 8229 | 1,489,742 | -1.21 | -1.20 (0.05) | +0.10 (0.05) | +8.40 (1.44) | 6/8 |
+| mexc | btc | lead2s | 8 | 7686 | 1,367,626 | -1.13 | -1.13 (0.06) | **+0.18 (0.05)** | +11.52 (1.49) | 8/8 |
+| mexc | eth | base | 8 | 11631 | 1,903,141 | -1.37 | -1.38 (0.03) | - | - | - |
+| mexc | eth | lead2 | 8 | 9855 | 1,396,722 | -1.31 | -1.31 (0.03) | +0.07 (0.03) | +9.81 (0.97) | 5/8 |
+| mexc | eth | lead2s | 8 | 8914 | 1,271,531 | -1.25 | -1.24 (0.06) | **+0.13 (0.06)** | +12.73 (1.05) | 6/8 |
+| bin | btc | base | 1 | 9179 | 306,523 | -1.20 | - | - | - | - |
+| bin | btc | lead2 | 1 | 4288 | 147,171 | -0.99 | - | +0.22 | +22.41 | - |
+| bin | btc | lead2s | 1 | 4695 | 157,560 | -0.48 | - | +0.73 | +29.40 | - |
+| bin | eth | base | 1 | 6599 | 326,082 | -1.04 | - | - | - | - |
+| bin | eth | lead2 | 1 | 3945 | 193,818 | -1.33 | - | -0.29 | +8.27 | - |
+| bin | eth | lead2s | 1 | 4610 | 208,707 | -0.79 | - | +0.25 | +17.52 | - |
+
+Binance d07b split by hour (`hours.py bin d07b 2026-12-07T08:00:00Z 2026-12-07T14:00:00Z`; hours share inventory,
+so the SE is rough): BTC lead2 +0.67 (1.16) 2/6 hours, lead2s +0.83 (0.80) 4/6; ETH lead2 -0.17 (0.21) 2/6,
+lead2s +0.18 (0.34) 3/6. Not > 0 by 2 SE, so no Binance hold-out.
+
+- MEXC base agrees with MM-X01 at $10k (dev BTC -1.41, ETH -1.39 bps), so the harness is sane.
+- Lead pulls: ~240 (BTC) and ~260 (ETH) per hour on MEXC, ~550 / ~390 per hour on Binance d07b. Each variant
+  drops 20-35 % of MEXC fill notional and ~50 % on Binance.
+- The gross $ deltas are positive everywhere, but much of that comes from simply trading less at a negative edge.
+  Only the bps delta is the quality gain.
+- Skew helps on top of the pull in all four cells.
+- **Dev choice for the hold-out (fixed 05:40Z before any hold-out run; git-ignored `work/choice.txt`): `lead2s`.**
+- Bias: the replay delivers the leader ~0.1 s late relative to MEXC prints (Step 2), so the MEXC gain is
+  understated rather than overstated. MEXC books replay at venue sendTime and prints at host receive time. Check this
+  for the baseline's adverse selection with SIM-01.
+
+**To finish step 3** (read the hold-out once; outputs land in `out/`, git-ignored, h1/h2 already there):
+
+```
+cd research/lead_01
+PATH="/e/Main/Dev/venvs/mm-lab/Scripts:$PATH" bash run.sh run 2 'mexc_(btc|eth)_(base|lead2s) h3 '
+PATH="/e/Main/Dev/venvs/mm-lab/Scripts:$PATH" python agg3.py   # hold-out rows = set "hold-out"; read once
+```
+
+If out/ is lost, the full step 3 is:
+- `bash run.sh run 2 'mexc.* (a1|d[1-7]) '` (48 runs, 10-30 s each)
+- `bash run.sh run 2 'bin.* d07b '`
+- `bash run.sh run 2 'mexc_(btc|eth)_(base|lead2s) h[1-3] '`
+
+Binary: `target/release/replay_lead01` in volume `mm-build-1`, built from d4772f9. To rebuild:
+`cargo build --release -p bot_core --bin replay` and copy it to `replay_lead01`.
+
+Tests (d4772f9 + this commit, no Rust change since): `cargo test --workspace` 29 suites, 1525 passed, 0 failed,
+72 ignored. `cargo clippy --workspace --all-targets -- -D warnings`: clean.

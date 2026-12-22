@@ -2,7 +2,7 @@
 
 gross = equity - deposit + fees (open position marked to the last price), bps over the fill notional.
 Per window: gross bps of base and of each lead variant; delta = variant - base on the same window (paired).
-Mean delta and SE = sd / sqrt(windows); pooled = sum of gross $ / sum of notional over the windows of a set.
+Also the gross $ delta per window (volume effect included). Mean delta and SE = sd / sqrt(windows); pooled = sum of gross $ / sum of notional over the windows of a set.
 Sets: dev = labels without a leading h, hold-out = h*.
 """
 import json
@@ -46,8 +46,8 @@ def main():
         venue, pair, variant = cell.split("_")
         groups[(venue, pair, "hold-out" if label.startswith("h") else "dev")].add(label)
     lines = ["| venue | pair | set | variant | windows | fills | notional $ | gross bps pooled | gross bps mean (SE) | "
-             "delta vs base mean (SE) | windows better | lead pulls (buy, sell) |",
-             "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|"]
+             "delta vs base mean (SE) | gross $ delta mean (SE) | windows better | lead pulls (buy, sell) |",
+             "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|"]
     out = []
     for (venue, pair, sset), labels in sorted(groups.items()):
         variants = sorted({c.split("_")[2] for c, _ in r if c.startswith(f"{venue}_{pair}_")}, key=lambda v: (v != "base", v))
@@ -60,13 +60,15 @@ def main():
             base = [r[(f"{venue}_{pair}_base", lb)] for lb in ok]
             pooled = sum(x["gross"] for x in rows) / sum(x["notional"] for x in rows) * 1e4
             delta = [a["bps"] - b["bps"] for a, b in zip(rows, base)]
+            dusd = [a["gross"] - b["gross"] for a, b in zip(rows, base)]
             better = sum(d > 0 for d in delta)
             pulls = "; ".join(x["lead"] for x in rows if x["lead"])[:60]
             lines.append(f"| {venue} | {pair} | {sset} | {v} | {len(ok)} | {sum(x['fills'] for x in rows)} | "
                          f"{sum(x['notional'] for x in rows):,.0f} | {pooled:+.2f} | {mse([x['bps'] for x in rows])} | "
-                         f"{'-' if v == 'base' else mse(delta)} | {'-' if v == 'base' else f'{better}/{len(ok)}'} | {pulls} |")
+                         f"{'-' if v == 'base' else mse(delta)} | {'-' if v == 'base' else mse(dusd)} | "
+                         f"{'-' if v == 'base' else f'{better}/{len(ok)}'} | {pulls} |")
             out.append({"venue": venue, "pair": pair, "set": sset, "variant": v, "windows": ok, "pooled_bps": pooled,
-                        "bps": [x["bps"] for x in rows], "delta": delta, "fills": [x["fills"] for x in rows],
+                        "bps": [x["bps"] for x in rows], "delta": delta, "delta_usd": dusd, "fills": [x["fills"] for x in rows],
                         "notional": [x["notional"] for x in rows]})
     (OUT / "step3.md").write_text("\n".join(lines) + "\n")
     (OUT / "step3.json").write_text(json.dumps(out, indent=1))
