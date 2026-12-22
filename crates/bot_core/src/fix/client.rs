@@ -8,7 +8,10 @@
 //!   nothing is ever re-sent on its own.
 //! - G4: when the connection or the session drops, every non-terminal order
 //!   becomes *unknown* (fills during the outage are not replayed by the
-//!   exchange); the next report for the order makes it known again.
+//!   exchange); the next report for the order makes it known again, unless its
+//!   `CumQty` shows fills this client never saw.
+//! - The same holds for an answer that leaves the outcome open (`-1006`,
+//!   `-1007`: "execution status unknown") and for a report that cannot be read.
 //! - Construction needs a [`FixPermit`], which paper mode never gets.
 
 use std::collections::HashMap;
@@ -20,7 +23,7 @@ use shared_core::fees::Role;
 use shared_core::market::{ExecEvent, ExecKind, FillInfo, InstrumentId, OrderKind, OrderRequest, OrderStatus, OrderView, Tif};
 use shared_core::types::Side;
 
-use super::codec::{decode, frame_len, msg_type, DecodeError};
+use super::codec::{decode, frame_len, msg_type, tag, DecodeError, FixMessage};
 use super::gate::FixPermit;
 use super::messages::{
     CancelPart, CancelReject, CancelRequest, ExecReport, ExecType, MiscFees, NewOrder, OrdStatus, OrdType,
@@ -73,6 +76,9 @@ pub enum FixEvent {
     Maintenance(String),
     /// An inbound sequence gap: reports may be lost.
     Gap { expected: u32, received: u32 },
+    /// The state of this order is unknown while the session lives on:
+    /// reconcile it (see [`FixOrderClient::unknown_orders`]).
+    Unknown { client_id: String, reason: String },
     /// The session is over; `unknown` lists the orders whose state is now
     /// unknown (sorted).
     Disconnected { cause: DisconnectCause, unknown: Vec<String> },
@@ -141,10 +147,15 @@ pub struct FixOrder {
     pub other_fees: Vec<(String, Decimal)>,
     /// Quantity whose fill reports never arrived (`CumQty` jumped).
     pub missed_fill_qty: Decimal,
+    /// The `(from, to]` ranges of `CumQty` behind `missed_fill_qty`.
+    missed: Vec<(Decimal, Decimal)>,
     pub pending: Option<Pending>,
     /// G4: the outcome of something about this order is unknown.
     pub unknown: bool,
-    sent_seq: Option<u32>,
+    /// `MsgSeqNum` of the unanswered request that creates the order.
+    new_seq: Option<u32>,
+    /// `MsgSeqNum` of the unanswered cancel or replace of the order.
+    cancel_seq: Option<u32>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -162,6 +173,24 @@ impl FixOrder {
             created_at: self.created_at,
             updated_at: self.updated_at,
         }
+    }
+
+    /// Takes over a report's `CumQty` that is ahead of ours: the fills between
+    /// `from` and `to` were never reported to us.
+    fn miss(&mut self, from: Decimal, to: Decimal) {
+        if to > from {
+            self.missed.push((from, to));
+            self.missed_fill_qty += to - from;
+        }
+    }
+
+    /// `true` when `(from, to]` was missing and is now accounted for.
+    fn recover(&mut self, from: Decimal, to: Decimal) -> bool {
+        let Some(i) = self.missed.iter().position(|&(a, b)| a <= from && to <= b) else { return false };
+        let (a, b) = self.missed.swap_remove(i);
+        self.missed.extend([(a, from), (to, b)].into_iter().filter(|(x, y)| y > x));
+        self.missed_fill_qty -= to - from;
+        true
     }
 }
 
@@ -181,8 +210,17 @@ pub struct ClientStats {
 #[derive(Debug, Clone)]
 enum SentRef {
     New(String),
-    Cancel(String),
-    Replace { old: String, new: String },
+    Cancel { target: String, cancel_id: String },
+    Replace { old: String, new: String, cancel_id: String },
+}
+
+/// What a cancel request in flight is about. It outlives the target's own end:
+/// a fill can beat the cancel, and the refusal still has to settle `new`.
+#[derive(Debug, Clone)]
+struct CancelRef {
+    target: String,
+    /// The new half of a cancel-replace.
+    new: Option<String>,
 }
 
 /// FIX order-entry client. Sans-IO above the transport: every call takes
@@ -196,8 +234,8 @@ pub struct FixOrderClient<T: FixTransport> {
     signer: Box<dyn LogonSigner>,
     connected: bool,
     orders: HashMap<String, FixOrder>,
-    /// `ClOrdID` of a cancel or replace request -> the order it targets.
-    cancel_ids: HashMap<String, String>,
+    /// `ClOrdID` of an unanswered cancel or replace request -> its orders.
+    cancel_ids: HashMap<String, CancelRef>,
     /// `MsgSeqNum` of an unanswered request -> the orders it concerns.
     sent: HashMap<u32, SentRef>,
     cancel_counter: u64,
@@ -424,9 +462,11 @@ impl<T: FixTransport> FixOrderClient<T> {
             fees_quote: Decimal::ZERO,
             other_fees: Vec::new(),
             missed_fill_qty: Decimal::ZERO,
+            missed: Vec::new(),
             pending: Some(Pending::New),
             unknown: false,
-            sent_seq: Some(seq),
+            new_seq: Some(seq),
+            cancel_seq: None,
             created_at: now,
             updated_at: now,
         };
@@ -476,11 +516,12 @@ impl<T: FixTransport> FixOrderClient<T> {
             symbol: &inst.symbol,
         };
         let seq = self.session.send_app(now, msg_type::ORDER_CANCEL_REQUEST, |enc| req.write(enc), &mut self.outbuf)?;
-        self.cancel_ids.insert(cancel_id.clone(), client_id.to_string());
-        self.sent.insert(seq, SentRef::Cancel(client_id.to_string()));
+        let target = client_id.to_string();
+        self.cancel_ids.insert(cancel_id.clone(), CancelRef { target: target.clone(), new: None });
+        self.sent.insert(seq, SentRef::Cancel { target, cancel_id: cancel_id.clone() });
         if let Some(o) = self.orders.get_mut(client_id) {
             o.pending = Some(Pending::Cancel { cancel_id });
-            o.sent_seq = Some(seq);
+            o.cancel_seq = Some(seq);
         }
         self.send_now(now);
         Ok(())
@@ -512,11 +553,12 @@ impl<T: FixTransport> FixOrderClient<T> {
             &mut self.outbuf,
         )?;
         let new_id = new.client_id.clone();
-        self.cancel_ids.insert(cancel_id.clone(), client_id.to_string());
-        self.sent.insert(seq, SentRef::Replace { old: client_id.to_string(), new: new_id.clone() });
+        let old = client_id.to_string();
+        self.cancel_ids.insert(cancel_id.clone(), CancelRef { target: old.clone(), new: Some(new_id.clone()) });
+        self.sent.insert(seq, SentRef::Replace { old, new: new_id.clone(), cancel_id: cancel_id.clone() });
         if let Some(o) = self.orders.get_mut(client_id) {
             o.pending = Some(Pending::Replace { cancel_id, new_id });
-            o.sent_seq = Some(seq);
+            o.cancel_seq = Some(seq);
         }
         self.insert_new(new, seq, now);
         self.send_now(now);
@@ -603,7 +645,7 @@ impl<T: FixTransport> FixOrderClient<T> {
             match app.msg_type() {
                 msg_type::EXECUTION_REPORT => match ExecReport::parse(&app) {
                     Ok(er) => self.on_exec_report(now, &er, events),
-                    Err(_) => self.stats.garbled += 1,
+                    Err(e) => self.on_unreadable_report(now, &app, e, events),
                 },
                 msg_type::ORDER_CANCEL_REJECT => match CancelReject::parse(&app) {
                     Ok(r) => self.on_cancel_reject(now, &r, events),
@@ -638,11 +680,14 @@ impl<T: FixTransport> FixOrderClient<T> {
         self.cancel_ids.clear();
         let mut unknown = Vec::new();
         for o in self.orders.values_mut() {
-            o.sent_seq = None;
+            o.new_seq = None;
+            o.cancel_seq = None;
             o.pending = None;
             if !o.status.is_terminal() {
                 o.unknown = true;
                 o.updated_at = now;
+            }
+            if o.unknown {
                 unknown.push(o.req.client_id.clone());
             }
         }
@@ -650,18 +695,47 @@ impl<T: FixTransport> FixOrderClient<T> {
         events.push(FixEvent::Disconnected { cause, unknown });
     }
 
-    /// Finds the order a report is about: its own `ClOrdID`, then the
-    /// original order of a cancel, then a cancel request's id.
+    /// Finds the order a report is about: its own `ClOrdID`, then the original
+    /// order of a cancel. A cancel request's id counts only in a report that
+    /// names no original order: other sessions of the account use the same ids.
     fn route(&self, cl: Option<&str>, orig: Option<&str>) -> Option<String> {
         cl.filter(|c| self.orders.contains_key(*c))
             .or_else(|| orig.filter(|o| self.orders.contains_key(*o)))
             .map(str::to_string)
-            .or_else(|| cl.and_then(|c| self.cancel_ids.get(c)).cloned())
+            .or_else(|| cl.filter(|_| orig.is_none()).and_then(|c| self.cancel_ids.get(c)).map(|r| r.target.clone()))
     }
 
-    fn answered(&mut self, client_id: &str) {
-        if let Some(seq) = self.orders.get_mut(client_id).and_then(|o| o.sent_seq.take()) {
+    /// The request that created the order was answered.
+    fn answered_new(&mut self, client_id: &str) {
+        if let Some(seq) = self.orders.get_mut(client_id).and_then(|o| o.new_seq.take()) {
+            // A cancel-replace is one message for two orders: the old one's answer is tracked by `cancel_seq`.
+            if matches!(self.sent.get(&seq), Some(SentRef::New(_))) {
+                self.sent.remove(&seq);
+            }
+        }
+    }
+
+    /// The cancel or replace of the order was answered.
+    fn answered_cancel(&mut self, client_id: &str) {
+        if let Some(seq) = self.orders.get_mut(client_id).and_then(|o| o.cancel_seq.take()) {
             self.sent.remove(&seq);
+        }
+    }
+
+    /// Flags an order whose state must be reconciled; the session goes on.
+    fn mark_unknown(&mut self, id: &str, now: DateTime<Utc>, why: &str, events: &mut Vec<FixEvent>) {
+        let Some(o) = self.orders.get_mut(id) else { return };
+        o.unknown = true;
+        o.updated_at = now;
+        events.push(FixEvent::Unknown { client_id: id.to_string(), reason: why.to_string() });
+    }
+
+    /// An `ExecutionReport` that does not parse: no sequence gap will show, so
+    /// the order it names is flagged here.
+    fn on_unreadable_report(&mut self, now: DateTime<Utc>, msg: &FixMessage<'_>, e: DecodeError, events: &mut Vec<FixEvent>) {
+        self.stats.garbled += 1;
+        if let Some(id) = self.route(msg.get_str(tag::CL_ORD_ID), msg.get_str(tag::ORIG_CL_ORD_ID)) {
+            self.mark_unknown(&id, now, &format!("unreadable execution report: {e}"), events);
         }
     }
 
@@ -670,16 +744,30 @@ impl<T: FixTransport> FixOrderClient<T> {
             self.stats.foreign_reports += 1;
             return;
         };
-        self.answered(&id);
+        self.answered_new(&id);
+        if er.exec_type == ExecType::Rejected && outcome_unknown(er.error_code) {
+            if let Some(o) = self.orders.get_mut(&id) {
+                o.pending = None;
+            }
+            self.mark_unknown(&id, now, &reason(er.error_code, er.text.unwrap_or_default(), "outcome unknown"), events);
+            return;
+        }
+        if er.exec_type == ExecType::Canceled {
+            // Our own cancel's answer; any other cancel leaves ours in flight.
+            if er.cl_ord_id.is_some_and(|c| self.cancel_ids.remove(c).is_some()) {
+                self.answered_cancel(&id);
+            }
+        }
         let Some(order) = self.orders.get_mut(&id) else { return };
         let ts = er.transact_time.unwrap_or(now);
         if order.venue_order_id.is_none() {
             order.venue_order_id = er.order_id;
         }
-        order.unknown = false;
         order.updated_at = now;
+        let missed_before = order.missed_fill_qty;
         let kind = match er.exec_type {
             ExecType::New | ExecType::Replaced => {
+                order.unknown = !order.missed.is_empty();
                 if order.status != OrderStatus::Pending {
                     self.stats.duplicates += 1;
                     return;
@@ -691,17 +779,29 @@ impl<T: FixTransport> FixOrderClient<T> {
                 ExecKind::Ack
             }
             ExecType::Trade => {
-                if er.cum_qty <= order.filled_qty {
-                    self.stats.duplicates += 1;
-                    return;
-                }
                 let Ok(inst) = find(&self.instruments, &order.req.instrument) else { return };
-                match apply_fill(order, er, inst) {
+                let fill = if er.cum_qty > order.filled_qty {
+                    apply_fill(order, er, inst)
+                } else if order.recover(er.cum_qty - er.last_qty, er.cum_qty) {
+                    recovered_fill(order, er, inst)
+                } else {
+                    self.stats.duplicates += 1;
+                    None
+                };
+                order.unknown = !order.missed.is_empty();
+                match fill {
                     Some(fill) => ExecKind::Fill(fill),
                     None => return,
                 }
             }
             ExecType::Canceled | ExecType::Expired | ExecType::Rejected => {
+                // The final `CumQty` tells of fills whose own reports never came.
+                order.miss(order.filled_qty, er.cum_qty);
+                if er.cum_qty > order.filled_qty {
+                    order.filled_qty = er.cum_qty;
+                    order.cum_quote = er.cum_quote_qty.unwrap_or(order.cum_quote);
+                }
+                order.unknown = !order.missed.is_empty();
                 if order.status.is_terminal() {
                     self.stats.duplicates += 1;
                     return;
@@ -722,30 +822,51 @@ impl<T: FixTransport> FixOrderClient<T> {
                 return;
             }
         };
-        if order.status.is_terminal() {
-            self.cancel_ids.retain(|_, target| target != &id);
-        }
-        let event = ExecEvent { ts, client_id: id, instrument: order.req.instrument.clone(), side: order.req.side, kind };
+        let missed = order.missed_fill_qty - missed_before;
+        let event =
+            ExecEvent { ts, client_id: id.clone(), instrument: order.req.instrument.clone(), side: order.req.side, kind };
         events.push(FixEvent::Exec(event));
+        if missed > Decimal::ZERO {
+            events.push(FixEvent::Unknown { client_id: id, reason: format!("fills of {missed} were never reported") });
+        }
     }
 
     fn on_cancel_reject(&mut self, now: DateTime<Utc>, r: &CancelReject<'_>, events: &mut Vec<FixEvent>) {
-        let Some(id) = self.route(Some(r.cl_ord_id), r.orig_cl_ord_id) else {
+        let Some(CancelRef { target: id, new }) = self.cancel_ids.remove(r.cl_ord_id) else {
             self.stats.foreign_reports += 1;
             return;
         };
-        self.answered(&id);
-        self.cancel_ids.remove(r.cl_ord_id);
+        self.answered_cancel(&id);
         let text = reason(r.error_code, r.text.unwrap_or_default(), "cancel rejected");
-        let pending = self.orders.get_mut(&id).and_then(|o| {
+        if let Some(o) = self.orders.get_mut(&id) {
             o.updated_at = now;
-            o.pending.take()
-        });
-        if let Some(Pending::Replace { new_id, .. }) = pending {
-            // STOP_ON_FAILURE: the new order was not attempted.
-            self.reject_pending(&new_id, now, format!("not attempted: {text}"), events);
+            o.pending = None;
         }
+        self.cancel_failed(&id, new.as_deref(), r.error_code, now, &format!("not attempted: {text}"), events);
         events.push(FixEvent::CancelRejected { client_id: id, code: r.error_code, reason: text });
+    }
+
+    /// Settles both sides of a refused cancel or cancel-replace.
+    /// `STOP_ON_FAILURE`: the new order was not attempted, unless the venue
+    /// says it does not know what happened.
+    fn cancel_failed(
+        &mut self,
+        target: &str,
+        new: Option<&str>,
+        code: Option<i64>,
+        now: DateTime<Utc>,
+        why: &str,
+        events: &mut Vec<FixEvent>,
+    ) {
+        if outcome_unknown(code) {
+            for id in [Some(target), new].into_iter().flatten() {
+                if self.orders.get(id).is_some_and(|o| !o.status.is_terminal()) {
+                    self.mark_unknown(id, now, why, events);
+                }
+            }
+        } else if let Some(new) = new {
+            self.reject_pending(new, now, why.to_string(), events);
+        }
     }
 
     fn on_session_reject(&mut self, now: DateTime<Utc>, r: &SessionReject<'_>, events: &mut Vec<FixEvent>) {
@@ -753,27 +874,35 @@ impl<T: FixTransport> FixOrderClient<T> {
         let target = r.ref_seq_num.and_then(|s| u32::try_from(s).ok()).and_then(|s| self.sent.remove(&s));
         let client_id = match target {
             Some(SentRef::New(id)) => {
-                self.reject_pending(&id, now, text.clone(), events);
-                Some(id)
-            }
-            Some(SentRef::Cancel(id)) => {
-                if let Some(o) = self.orders.get_mut(&id) {
-                    o.pending = None;
-                    o.sent_seq = None;
+                if outcome_unknown(r.error_code) {
+                    self.mark_unknown(&id, now, &text, events);
+                } else {
+                    self.reject_pending(&id, now, text.clone(), events);
                 }
                 Some(id)
             }
-            Some(SentRef::Replace { old, new }) => {
-                if let Some(o) = self.orders.get_mut(&old) {
-                    o.pending = None;
-                    o.sent_seq = None;
-                }
-                self.reject_pending(&new, now, text.clone(), events);
+            Some(SentRef::Cancel { target, cancel_id }) => {
+                self.request_refused(&target, &cancel_id);
+                self.cancel_failed(&target, None, r.error_code, now, &text, events);
+                Some(target)
+            }
+            Some(SentRef::Replace { old, new, cancel_id }) => {
+                self.request_refused(&old, &cancel_id);
+                self.cancel_failed(&old, Some(&new), r.error_code, now, &text, events);
                 Some(old)
             }
             None => None,
         };
         events.push(FixEvent::SessionReject { client_id, code: r.error_code, reason: text });
+    }
+
+    /// The cancel or replace `cancel_id` of an order was refused as a message.
+    fn request_refused(&mut self, target: &str, cancel_id: &str) {
+        self.cancel_ids.remove(cancel_id);
+        if let Some(o) = self.orders.get_mut(target) {
+            o.pending = None;
+            o.cancel_seq = None;
+        }
     }
 
     /// Rejects an order that never reached the matching engine.
@@ -784,7 +913,7 @@ impl<T: FixTransport> FixOrderClient<T> {
         }
         o.status = OrderStatus::Rejected;
         o.pending = None;
-        o.sent_seq = None;
+        o.new_seq = None;
         o.updated_at = now;
         let event = ExecEvent {
             ts: now,
@@ -795,6 +924,12 @@ impl<T: FixTransport> FixOrderClient<T> {
         };
         events.push(FixEvent::Exec(event));
     }
+}
+
+/// `-1006 UNEXPECTED_RESP` and `-1007 TIMEOUT`: "execution status unknown", the
+/// request may well have been executed.
+const fn outcome_unknown(code: Option<i64>) -> bool {
+    matches!(code, Some(-1006 | -1007))
 }
 
 fn reason(code: Option<i64>, text: &str, fallback: &str) -> String {
@@ -809,7 +944,6 @@ fn reason(code: Option<i64>, text: &str, fallback: &str) -> String {
 /// Applies a `TRADE` report; `None` when it carries no usable price.
 fn apply_fill(order: &mut FixOrder, er: &ExecReport<'_>, inst: &FixInstrument) -> Option<FillInfo> {
     let qty = er.last_qty;
-    let delta = er.cum_qty - order.filled_qty;
     let price = if let Some(px) = er.last_px {
         px
     } else {
@@ -819,9 +953,7 @@ fn apply_fill(order: &mut FixOrder, er: &ExecReport<'_>, inst: &FixInstrument) -
         }
         quote / qty
     };
-    if delta != qty {
-        order.missed_fill_qty += (delta - qty).max(Decimal::ZERO);
-    }
+    order.miss(order.filled_qty, er.cum_qty - qty);
     let fee = fee_in_quote(&er.fees, inst, price, &mut order.other_fees);
     order.cum_quote = er.cum_quote_qty.unwrap_or(order.cum_quote + qty * price);
     order.filled_qty = er.cum_qty;
@@ -830,11 +962,24 @@ fn apply_fill(order: &mut FixOrder, er: &ExecReport<'_>, inst: &FixInstrument) -
     if order.status == OrderStatus::Filled {
         order.pending = None;
     }
-    let role = match er.aggressor {
+    let remaining = er.leaves_qty.unwrap_or(order.req.qty - er.cum_qty).max(Decimal::ZERO);
+    Some(FillInfo { price, qty, role: role(order, er), fee, remaining })
+}
+
+/// A resent `TRADE` report of a fill `CumQty` already told us about: quantity,
+/// quote and status are in the order, only the fee is new.
+fn recovered_fill(order: &mut FixOrder, er: &ExecReport<'_>, inst: &FixInstrument) -> Option<FillInfo> {
+    let price = er.last_px?;
+    let fee = fee_in_quote(&er.fees, inst, price, &mut order.other_fees);
+    order.fees_quote += fee;
+    let remaining = (order.req.qty - order.filled_qty).max(Decimal::ZERO);
+    Some(FillInfo { price, qty: er.last_qty, role: role(order, er), fee, remaining })
+}
+
+fn role(order: &FixOrder, er: &ExecReport<'_>) -> Role {
+    match er.aggressor {
         Some(true) => Role::Taker,
         None if matches!(order.req.kind, OrderKind::Market | OrderKind::StopMarket { .. }) => Role::Taker,
         Some(false) | None => Role::Maker,
-    };
-    let remaining = er.leaves_qty.unwrap_or(order.req.qty - er.cum_qty).max(Decimal::ZERO);
-    Some(FillInfo { price, qty, role, fee, remaining })
+    }
 }
