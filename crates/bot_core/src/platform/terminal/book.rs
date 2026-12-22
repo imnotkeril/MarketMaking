@@ -1,9 +1,13 @@
 //! Deep local order book for the terminal ladder (F2-06).
 //!
 //! [`DepthSync`] keeps a [`LocalBook`] continuous with Binance's rules: buffer
-//! diffs until the REST snapshot arrives, drop diffs with `u < lastUpdateId`,
-//! the first applied diff must cover `lastUpdateId` (`U <= id <= u`), and every
-//! later diff must chain (`pu == previous u`); a break is a gap -> resync.
+//! diffs until the REST snapshot arrives, drop the diffs the snapshot already
+//! contains, bridge the snapshot with the first diff that covers it, and chain
+//! every later diff to the one before; a break is a gap -> resync. The rules
+//! differ by venue ([`DepthRule`]): USD-M drops `u < lastUpdateId`, bridges with
+//! `U <= lastUpdateId <= u` and chains by `pu == previous u`; spot drops
+//! `u <= lastUpdateId`, bridges with `U <= lastUpdateId + 1 <= u` and chains by
+//! `U == previous u + 1` (spot diffs have no `pu`).
 //! Each level remembers since when it has been resting (`since`, ms).
 //!
 //! [`run`] is the per-symbol task: it feeds the sync from
@@ -153,6 +157,16 @@ impl LocalBook {
     }
 }
 
+/// Which venue's continuity rules [`DepthSync`] applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DepthRule {
+    /// Binance USD-M futures (`/fapi`, `depth@100ms` with `pu`). The default: what the terminal feed uses.
+    #[default]
+    UsdM,
+    /// Binance spot (`/api/v3/depth` snapshot, `depth` diffs with `U`/`u` only; also the SBE `DepthDiffStreamEvent`).
+    Spot,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     /// Buffering diffs, no snapshot yet.
@@ -178,6 +192,7 @@ pub enum Outcome {
 /// Snapshot + diff continuity keeper.
 #[derive(Debug)]
 pub struct DepthSync {
+    rule: DepthRule,
     book: LocalBook,
     state: State,
     buffer: VecDeque<DepthDiff>,
@@ -185,11 +200,22 @@ pub struct DepthSync {
 
 impl Default for DepthSync {
     fn default() -> Self {
-        Self { book: LocalBook::default(), state: State::Unsynced, buffer: VecDeque::new() }
+        Self::new(DepthRule::default())
     }
 }
 
 impl DepthSync {
+    /// A sync for `rule`; [`DepthSync::default`] is the USD-M one.
+    #[must_use]
+    pub fn new(rule: DepthRule) -> Self {
+        Self { rule, book: LocalBook::default(), state: State::Unsynced, buffer: VecDeque::new() }
+    }
+
+    #[must_use]
+    pub const fn rule(&self) -> DepthRule {
+        self.rule
+    }
+
     #[must_use]
     pub const fn book(&self) -> &LocalBook {
         &self.book
@@ -223,28 +249,47 @@ impl DepthSync {
                 self.buffer.push_back(d);
                 Outcome::Buffered
             }
-            State::AwaitFirst(id) => {
-                if d.last < id {
-                    Outcome::Buffered
-                } else if d.first <= id {
-                    self.book.apply(&d);
-                    self.state = State::Live;
-                    Outcome::Synced
-                } else {
-                    let r = format!("snapshot {id} older than stream (U={})", d.first);
-                    self.unsync(d, r)
-                }
-            }
-            State::Live => {
-                if d.prev == self.book.last {
-                    self.book.apply(&d);
-                    Outcome::Applied
-                } else {
-                    let r = format!("pu {} != last u {}", d.prev, self.book.last);
-                    self.unsync(d, r)
-                }
-            }
+            State::AwaitFirst(id) => self.bridge(id, d),
+            State::Live => self.chain(d),
         }
+    }
+
+    /// The snapshot `id` is loaded and `d` is the next diff of the stream.
+    fn bridge(&mut self, id: u64, d: DepthDiff) -> Outcome {
+        // The first diff to apply must cover the id right after the snapshot's own state: USD-M counts the
+        // snapshot's `lastUpdateId` itself (`U <= id <= u`), spot the next one (`U <= id + 1 <= u`).
+        let (stale, covers) = match self.rule {
+            DepthRule::UsdM => (d.last < id, d.first <= id),
+            DepthRule::Spot => (d.last <= id, d.first <= id.saturating_add(1)),
+        };
+        if stale {
+            Outcome::Buffered
+        } else if covers {
+            self.book.apply(&d);
+            self.state = State::Live;
+            Outcome::Synced
+        } else {
+            let r = format!("snapshot {id} older than stream (U={})", d.first);
+            self.unsync(d, r)
+        }
+    }
+
+    /// The book is live and `d` must continue it.
+    fn chain(&mut self, d: DepthDiff) -> Outcome {
+        let last = self.book.last;
+        let continues = match self.rule {
+            DepthRule::UsdM => d.prev == last,
+            DepthRule::Spot => last.checked_add(1) == Some(d.first),
+        };
+        if continues {
+            self.book.apply(&d);
+            return Outcome::Applied;
+        }
+        let reason = match self.rule {
+            DepthRule::UsdM => format!("pu {} != last u {last}", d.prev),
+            DepthRule::Spot => format!("U {} != last u {last} + 1", d.first),
+        };
+        self.unsync(d, reason)
     }
 
     /// Loads a snapshot and replays the buffer. `Synced` when live,
@@ -322,11 +367,13 @@ pub struct BookCfg {
     pub min_interval: Duration,
     /// Full frame at least this often (late joiners).
     pub full_every: Duration,
+    /// Continuity rules of the diff feed: USD-M (the terminal's feed) unless the book is fed from spot.
+    pub rule: DepthRule,
 }
 
 impl Default for BookCfg {
     fn default() -> Self {
-        Self { rows: 500, min_interval: Duration::from_millis(50), full_every: Duration::from_secs(2) }
+        Self { rows: 500, min_interval: Duration::from_millis(50), full_every: Duration::from_secs(2), rule: DepthRule::default() }
     }
 }
 
@@ -450,7 +497,7 @@ pub async fn run(symbol: String, tick: Decimal, shared: BookShared, io: BookIo, 
     let step = shared.step;
     let mut flow = FlowState::default();
     let mut ticks: u64 = 0;
-    let mut sync = DepthSync::default();
+    let mut sync = DepthSync::new(cfg.rule);
     let mut enc = DeltaEncoder::default();
     let mut timer = tokio::time::interval(cfg.min_interval);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -685,6 +732,151 @@ mod tests {
         let rebuilt: Vec<Row> = client.iter().rev().map(|(p, (q, s))| Row { price: *p, size: *q, since: *s }).collect();
         assert_eq!(rebuilt, f2);
         assert!(enc.encode(&f2, &[], false).0.is_empty(), "no change -> empty delta");
+    }
+
+    // ---- venue rules (CODE-04) ------------------------------------------------------------------------------------
+
+    fn spot() -> DepthSync {
+        DepthSync::new(DepthRule::Spot)
+    }
+
+    /// A spot diff: `U`, `u`, no `pu` (the field is `U - 1`, as the SBE mapping sets it, or anything else).
+    fn sdiff(first: u64, last: u64, price: Decimal, size: Decimal) -> DepthDiff {
+        diff(first, last, 0, &[(price, size)], &[])
+    }
+
+    #[test]
+    fn should_default_to_the_usdm_rule() {
+        assert_eq!(DepthSync::default().rule(), DepthRule::UsdM);
+        assert_eq!(BookCfg::default().rule, DepthRule::UsdM);
+        assert_eq!(spot().rule(), DepthRule::Spot);
+    }
+
+    #[test]
+    fn should_not_bridge_usdm_with_a_diff_that_starts_after_the_snapshot_id() {
+        // USD-M needs U <= id <= u: a first diff at id + 1 leaves id uncovered, so it asks for a new snapshot.
+        let mut s = DepthSync::default();
+        assert_eq!(s.on_snapshot(&snap(100)), Outcome::Buffered);
+        assert!(matches!(s.on_diff(diff(101, 105, 100, &[], &[])), Outcome::Gap(_)));
+        assert!(!s.is_live());
+    }
+
+    #[test]
+    fn should_bridge_usdm_at_the_snapshot_id_on_both_edges() {
+        for (first, last) in [(100, 100), (100, 104), (95, 100), (96, 105)] {
+            let mut s = DepthSync::default();
+            s.on_snapshot(&snap(100));
+            assert_eq!(s.on_diff(diff(first, last, first - 1, &[], &[])), Outcome::Synced, "U={first} u={last}");
+            assert_eq!(s.book().last_update_id(), last);
+        }
+        // u < id is already in the snapshot.
+        let mut s = DepthSync::default();
+        s.on_snapshot(&snap(100));
+        assert_eq!(s.on_diff(diff(95, 99, 94, &[], &[])), Outcome::Buffered);
+    }
+
+    #[test]
+    fn should_bridge_spot_with_a_diff_that_starts_right_after_the_snapshot() {
+        // The case the USD-M rule turns into a needless second snapshot.
+        let mut s = spot();
+        assert_eq!(s.on_snapshot(&snap(100)), Outcome::Buffered);
+        assert_eq!(s.on_diff(sdiff(101, 105, dec!(99.9), dec!(0))), Outcome::Synced);
+        assert!(s.is_live());
+        assert_eq!(s.book().last_update_id(), 105);
+        assert_eq!(s.book().top(5).0, vec![(dec!(100.0), dec!(1)), (dec!(99.5), dec!(3))], "bridging diff applied");
+        assert_eq!(s.on_diff(sdiff(106, 106, dec!(100.0), dec!(4))), Outcome::Applied);
+        assert_eq!(s.book().top(1).0, vec![(dec!(100.0), dec!(4))]);
+    }
+
+    #[test]
+    fn should_bridge_spot_with_an_overlapping_diff() {
+        // U <= id < u: the part the snapshot has is applied again, which is harmless (absolute sizes).
+        for (first, last) in [(96, 105), (100, 101), (101, 101), (50, 101)] {
+            let mut s = spot();
+            s.on_snapshot(&snap(100));
+            assert_eq!(s.on_diff(sdiff(first, last, dec!(100.0), dec!(7))), Outcome::Synced, "U={first} u={last}");
+            assert_eq!(s.book().last_update_id(), last);
+            assert_eq!(s.book().top(1).0, vec![(dec!(100.0), dec!(7))]);
+        }
+    }
+
+    #[test]
+    fn should_drop_spot_diffs_that_end_at_or_before_the_snapshot_id() {
+        // u == id is inside the snapshot already (USD-M would still bridge with it).
+        let mut s = spot();
+        s.on_snapshot(&snap(100));
+        assert_eq!(s.on_diff(sdiff(98, 99, dec!(100.0), dec!(9))), Outcome::Buffered);
+        assert_eq!(s.on_diff(sdiff(100, 100, dec!(100.0), dec!(9))), Outcome::Buffered);
+        assert!(!s.is_live());
+        assert_eq!(s.book().top(1).0, vec![(dec!(100.0), dec!(1))], "snapshot untouched");
+        assert_eq!(s.on_diff(sdiff(101, 102, dec!(100.0), dec!(2))), Outcome::Synced);
+        assert_eq!(s.book().top(1).0, vec![(dec!(100.0), dec!(2))]);
+    }
+
+    #[test]
+    fn should_report_a_spot_gap_when_the_stream_starts_beyond_id_plus_one() {
+        let mut s = spot();
+        s.on_snapshot(&snap(100));
+        assert!(matches!(s.on_diff(sdiff(102, 105, dec!(100.0), dec!(9))), Outcome::Gap(_)), "id + 2 leaves update 101 missing");
+        assert!(!s.is_live());
+        // The diff is kept for the next snapshot, which it bridges (U = 102 = 101 + 1).
+        assert_eq!(s.on_snapshot(&snap(101)), Outcome::Synced);
+        assert_eq!(s.book().last_update_id(), 105);
+    }
+
+    #[test]
+    fn should_bridge_spot_from_the_buffer_without_a_second_snapshot() {
+        let mut s = spot();
+        assert_eq!(s.on_diff(sdiff(90, 95, dec!(100.0), dec!(7))), Outcome::Buffered);
+        assert_eq!(s.on_diff(sdiff(96, 100, dec!(99.9), dec!(7))), Outcome::Buffered); // u == id: in the snapshot
+        assert_eq!(s.on_diff(sdiff(101, 108, dec!(99.9), dec!(0))), Outcome::Buffered); // starts right after it
+        assert_eq!(s.on_snapshot(&snap(100)), Outcome::Synced);
+        assert_eq!(s.book().top(5).0, vec![(dec!(100.0), dec!(1)), (dec!(99.5), dec!(3))]);
+        assert_eq!(s.book().last_update_id(), 108);
+    }
+
+    #[test]
+    fn should_chain_spot_diffs_by_first_id_and_ignore_pu() {
+        let mut s = spot();
+        s.on_snapshot(&snap(100));
+        s.on_diff(sdiff(101, 105, dec!(100.0), dec!(2)));
+        // U = last + 1 chains whatever `pu` says (JSON spot has none, SBE maps U - 1, a stale value changes nothing).
+        assert_eq!(s.on_diff(diff(106, 106, 12_345, &[(dec!(100.0), dec!(3))], &[])), Outcome::Applied);
+        assert_eq!(s.on_diff(diff(107, 110, 106, &[(dec!(100.0), dec!(4))], &[])), Outcome::Applied);
+        assert_eq!(s.book().last_update_id(), 110);
+        assert_eq!(s.book().top(1).0, vec![(dec!(100.0), dec!(4))]);
+    }
+
+    #[test]
+    fn should_report_a_spot_gap_on_a_skipped_or_repeated_diff_and_recover() {
+        for (first, last) in [(112, 114), (110, 112), (108, 111), (1, 3)] {
+            let mut s = spot();
+            s.on_snapshot(&snap(100));
+            s.on_diff(sdiff(101, 110, dec!(100.0), dec!(2)));
+            // pu says "chained" (= last u) on purpose: the spot rule does not read it.
+            assert!(matches!(s.on_diff(diff(first, last, 110, &[(dec!(100.0), dec!(9))], &[])), Outcome::Gap(_)), "U={first} u={last}");
+            assert!(!s.is_live());
+            assert_eq!(s.book().top(1).0, vec![(dec!(100.0), dec!(2))], "the broken diff is not applied");
+        }
+        // After the gap the diff waits for a new snapshot that it bridges.
+        let mut s = spot();
+        s.on_snapshot(&snap(100));
+        s.on_diff(sdiff(101, 110, dec!(100.0), dec!(2)));
+        assert!(matches!(s.on_diff(sdiff(115, 118, dec!(100.0), dec!(9))), Outcome::Gap(_)));
+        assert_eq!(s.on_snapshot(&snap(114)), Outcome::Synced);
+        assert_eq!(s.book().last_update_id(), 118);
+        assert_eq!(s.on_diff(sdiff(119, 120, dec!(100.0), dec!(5))), Outcome::Applied);
+    }
+
+    #[test]
+    fn should_not_overflow_at_the_top_of_the_id_range() {
+        let mut s = spot();
+        s.on_snapshot(&snap(u64::MAX));
+        assert_eq!(s.on_diff(sdiff(u64::MAX, u64::MAX, dec!(100.0), dec!(2))), Outcome::Buffered);
+        let mut s = spot();
+        s.on_snapshot(&snap(100));
+        s.on_diff(sdiff(101, u64::MAX, dec!(100.0), dec!(2)));
+        assert!(matches!(s.on_diff(sdiff(u64::MAX, u64::MAX, dec!(100.0), dec!(3))), Outcome::Gap(_)));
     }
 
     /// Live: local book after sync equals a later REST snapshot (top 200 per

@@ -31,7 +31,7 @@ use crate::platform::terminal::book::{DepthSync, Outcome};
 
 /// `TradesStreamEvent`: two trades of BTCUSDT.
 #[rustfmt::skip]
-const TRADES_FRAME: [u8; 90] = [
+pub(crate) const TRADES_FRAME: [u8; 90] = [
     // messageHeader
     0x12, 0x00, // blockLength 18
     0x10, 0x27, // templateId 10000
@@ -59,7 +59,7 @@ const TRADES_FRAME: [u8; 90] = [
 
 /// `BestBidAskStreamEvent` of BTCUSDT.
 #[rustfmt::skip]
-const BBA_FRAME: [u8; 66] = [
+pub(crate) const BBA_FRAME: [u8; 66] = [
     0x32, 0x00, // blockLength 50
     0x11, 0x27, // templateId 10001
     0x01, 0x00, // schemaId 1
@@ -77,7 +77,7 @@ const BBA_FRAME: [u8; 66] = [
 
 /// `DepthSnapshotStreamEvent` of BTCUSDT: two bids, one ask.
 #[rustfmt::skip]
-const SNAPSHOT_FRAME: [u8; 90] = [
+pub(crate) const SNAPSHOT_FRAME: [u8; 90] = [
     0x12, 0x00, // blockLength 18
     0x12, 0x27, // templateId 10002
     0x01, 0x00, // schemaId 1
@@ -103,7 +103,7 @@ const SNAPSHOT_FRAME: [u8; 90] = [
 
 /// `DepthDiffStreamEvent` of BTCUSDT, update ids `64_000_000_001..=006`: one bid removed, two asks set.
 #[rustfmt::skip]
-const DIFF_FRAME: [u8; 98] = [
+pub(crate) const DIFF_FRAME: [u8; 98] = [
     0x1a, 0x00, // blockLength 26
     0x13, 0x27, // templateId 10003
     0x01, 0x00, // schemaId 1
