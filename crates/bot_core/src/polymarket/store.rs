@@ -33,6 +33,18 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(SCHEMA_POSITIONS).execute(pool).await.map(|_| ())
 }
 
+/// What `pm_bot` needs from the database before it may start: the schema and the
+/// positions carried from the previous run. Both belong to the wait of
+/// `persistence::db::open` (OPS-02): a bot that started flat because one query
+/// failed would overwrite the stored position at its first fill.
+///
+/// # Errors
+/// On any SQL error.
+pub async fn prepare(pool: &PgPool) -> Result<Vec<Restored>, sqlx::Error> {
+    ensure_schema(pool).await?;
+    load_positions(pool).await
+}
+
 /// One market's paper position (PM-04): what a restart must not lose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Position {
@@ -432,6 +444,29 @@ mod tests {
         let got = restored(all.clone(), &marked.condition_id);
         assert_eq!((got.position, got.mid), (position, Some(Decimal::new(40, 2))));
         assert_eq!(restored(all, &unmarked.condition_id).mid, None);
+    }
+
+    /// OPS-02: a position that cannot be read must stop the start, not give an empty list.
+    #[tokio::test]
+    #[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+    async fn prepare_fails_when_the_carried_positions_cannot_be_read() {
+        scratch_pool().await;
+        let url = std::env::var("ST_TEST_DATABASE_URL").expect("ST_TEST_DATABASE_URL");
+        // One connection and an open transaction: the unreadable row is rolled back, other tests never see it.
+        let pool = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&url).await.expect("scratch database");
+        let m = unique_market("unreadable");
+        sqlx::raw_sql("BEGIN").execute(&pool).await.expect("begin");
+        let mut b = Batch::default();
+        b.push(Row::Market(Box::new(m.clone())));
+        b.push(Row::Position { ts: Utc::now(), cond: m.condition_id.clone(), position: Position { inv: Decimal::ONE, ..Position::default() } });
+        flush(&pool, "test", b).await;
+        let read = prepare(&pool).await.expect("a readable position");
+        assert_eq!(restored(read, &m.condition_id).position.inv, Decimal::ONE);
+        // `NaN` is a valid NUMERIC that does not fit a `Decimal`.
+        sqlx::query("UPDATE pm_markets SET tick = 'NaN' WHERE condition_id = $1").bind(&m.condition_id).execute(&pool).await.expect("update");
+        let unreadable = prepare(&pool).await;
+        sqlx::raw_sql("ROLLBACK").execute(&pool).await.expect("rollback");
+        assert!(unreadable.is_err(), "{unreadable:?}");
     }
 
     #[test]

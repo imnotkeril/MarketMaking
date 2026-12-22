@@ -80,7 +80,7 @@ async fn run() -> Result<(), String> {
     info!(%run_id, "pm_bot starting (PAPER ONLY: public data, simulated quotes)");
 
     let url = std::env::var("DATABASE_URL").ok();
-    let db = db::open("pm_bot", url.as_deref(), (&cfg.api.host, cfg.api.port), |p| async move { store::ensure_schema(&p).await })
+    let db = db::open("pm_bot", url.as_deref(), (&cfg.api.host, cfg.api.port), |p| async move { store::prepare(&p).await })
         .await
         .map_err(|e| e.to_string())?;
 
@@ -98,15 +98,10 @@ async fn run() -> Result<(), String> {
     let (state_tx, state_rx) = watch::channel(Arc::new(PmStateDto::default()));
     let mut engine = Engine::new(cfg.engine.clone(), run_id.clone(), store_tx, state_tx, out_tx.clone(), assets_tx);
     // PM-04: markets that held a paper position at the last stop come back with it (before the first selection).
-    if let Some(pool) = &db.pool {
-        match store::load_positions(pool).await {
-            Ok(held) => {
-                info!(markets = held.len(), "pm positions restored from pm_positions");
-                engine.restore(held);
-            }
-            // Starting flat would silently flatten the book at the mark: say so and carry on (paper).
-            Err(e) => warn!(error = %e, "pm positions could not be read; starting flat"),
-        }
+    // Read by `store::prepare`: the start waits until they could be read.
+    if let Some(held) = db.prepared {
+        info!(markets = held.len(), "pm positions restored from pm_positions");
+        engine.restore(held);
     }
 
     let api_cfg = dashboard_api::ApiConfig {
