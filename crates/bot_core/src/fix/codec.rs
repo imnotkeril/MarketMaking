@@ -294,9 +294,9 @@ impl<'a> FieldIter<'a> {
         self.pos
     }
 
-    fn fail(&mut self) -> Option<Result<Field<'a>, DecodeError>> {
+    fn fail(&mut self) -> DecodeError {
         self.failed = true;
-        Some(Err(DecodeError::MalformedField { offset: self.pos }))
+        DecodeError::MalformedField { offset: self.pos }
     }
 }
 
@@ -309,10 +309,10 @@ impl<'a> Iterator for FieldIter<'a> {
         }
         let rest = &self.buf[self.pos..];
         let Some(eq) = rest.iter().position(|&b| b == b'=') else {
-            return self.fail();
+            return Some(Err(self.fail()));
         };
         let Some(tag) = parse_tag(&rest[..eq]) else {
-            return self.fail();
+            return Some(Err(self.fail()));
         };
         let value_start = eq + 1;
         let pending = self.pending_data.take();
@@ -320,23 +320,23 @@ impl<'a> Iterator for FieldIter<'a> {
             Some((data_tag, len)) if data_tag == tag => {
                 let end = value_start.saturating_add(len);
                 if end >= rest.len() || rest[end] != SOH {
-                    return self.fail();
+                    return Some(Err(self.fail()));
                 }
                 end
             }
             _ => match rest[value_start..].iter().position(|&b| b == SOH) {
                 Some(p) => value_start + p,
-                None => return self.fail(),
+                None => return Some(Err(self.fail())),
             },
         };
         let value = &rest[value_start..value_end];
         if value.is_empty() {
-            return self.fail();
+            return Some(Err(self.fail()));
         }
         if let Some(&(_, data_tag)) = DATA_PAIRS.iter().find(|(len_tag, _)| *len_tag == tag) {
             match parse_u64(value).and_then(|n| usize::try_from(n).ok()) {
                 Some(n) => self.pending_data = Some((data_tag, n)),
-                None => return self.fail(),
+                None => return Some(Err(self.fail())),
             }
         }
         self.pos += value_end + 1;
@@ -657,7 +657,7 @@ pub fn wire(doc: &str) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use chrono::TimeZone;
     use rust_decimal_macros::dec;

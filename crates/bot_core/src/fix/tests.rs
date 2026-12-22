@@ -234,6 +234,12 @@ fn cancel_by_order_id_and_cancel_reject() {
     let o = c.order("c2").unwrap();
     assert_eq!((o.status, o.pending.clone()), (OrderStatus::Open, None), "a rejected cancel leaves the order as it was");
     assert_eq!(c.open_orders().len(), 1);
+    // A silent peer: the cancel stays pending and a second one is refused.
+    c.transport_mut().acceptor.cancels.push_back(CancelScript::Silent);
+    c.cancel("c2", t(40)).unwrap();
+    assert!(poll(&mut c, 41).is_empty());
+    assert!(c.order("c2").unwrap().pending.is_some());
+    assert_eq!(c.cancel("c2", t(42)), Err(ClientError::RequestPending));
     no_violations(&mut c);
 }
 
@@ -446,7 +452,7 @@ fn garbage_and_garbled_frames_never_panic() {
                 seed ^= seed << 13;
                 seed ^= seed >> 7;
                 seed ^= seed << 17;
-                if seed % 5 == 0 { 1 } else { seed as u8 }
+                if seed.is_multiple_of(5) { 1 } else { seed as u8 }
             })
             .collect();
         let mut prefixed = b"8=FIX.4.4\x019=".to_vec();

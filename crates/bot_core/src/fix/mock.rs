@@ -3,7 +3,7 @@
 //! It speaks the Binance side of the protocol well enough to script logon,
 //! acks, fills, rejects, cancel rejects, sequence gaps, maintenance news and
 //! disconnects, and it checks what the client sends (sequence numbers,
-//! CompIDs, the logon signature) into `violations`.
+//! `CompIDs`, the logon signature) into `violations`.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -75,6 +75,7 @@ struct MockOrder {
 
 /// The acceptor.
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // scripting switches of a test double
 pub struct MockAcceptor {
     pub connected: bool,
     pub refuse_connect: bool,

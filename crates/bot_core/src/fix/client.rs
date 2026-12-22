@@ -810,15 +810,14 @@ fn reason(code: Option<i64>, text: &str, fallback: &str) -> String {
 fn apply_fill(order: &mut FixOrder, er: &ExecReport<'_>, inst: &FixInstrument) -> Option<FillInfo> {
     let qty = er.last_qty;
     let delta = er.cum_qty - order.filled_qty;
-    let price = match er.last_px {
-        Some(px) => px,
-        None => {
-            let quote = er.cum_quote_qty? - order.cum_quote;
-            if qty.is_zero() {
-                return None;
-            }
-            quote / qty
+    let price = if let Some(px) = er.last_px {
+        px
+    } else {
+        let quote = er.cum_quote_qty? - order.cum_quote;
+        if qty.is_zero() {
+            return None;
         }
+        quote / qty
     };
     if delta != qty {
         order.missed_fill_qty += (delta - qty).max(Decimal::ZERO);
@@ -833,9 +832,8 @@ fn apply_fill(order: &mut FixOrder, er: &ExecReport<'_>, inst: &FixInstrument) -
     }
     let role = match er.aggressor {
         Some(true) => Role::Taker,
-        Some(false) => Role::Maker,
         None if matches!(order.req.kind, OrderKind::Market | OrderKind::StopMarket { .. }) => Role::Taker,
-        None => Role::Maker,
+        Some(false) | None => Role::Maker,
     };
     let remaining = er.leaves_qty.unwrap_or(order.req.qty - er.cum_qty).max(Decimal::ZERO);
     Some(FillInfo { price, qty, role, fee, remaining })
