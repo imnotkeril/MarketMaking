@@ -23,6 +23,10 @@
 //! most `cap_k` quote sizes); `trend_c > 0` stops the side that adds to the
 //! position against a mid move of more than `trend_c` cents over `trend_h`
 //! hours (no selling YES into a rise, no buying YES into a fall).
+//!
+//! PM-04: [`targets_why`] also says why a side is empty; the engine records a
+//! quote cancelled by the trend guard with the reason `trend` (the cap and the
+//! reward band stay `cap_or_band`).
 
 use std::collections::VecDeque;
 
@@ -340,11 +344,40 @@ impl InvState {
     }
 }
 
+/// Why one side of a market is not quoted while the market itself is (a
+/// [`PullReason`] pulls both sides). Recorded as the cancel reason of the
+/// quote (`pm_quotes.reason`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SideBlock {
+    /// The trend guard: adding against a mid move of more than `trend_c`.
+    Trend,
+    /// The inventory cap, or no price inside the reward band / the touch.
+    CapOrBand,
+}
+
+impl SideBlock {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Trend => "trend",
+            Self::CapOrBand => "cap_or_band",
+        }
+    }
+}
+
 /// Would the inventory rules quote `side` (bid = buy YES) with a quote of
-/// `size` shares? The reducing side always quotes. Reference:
-/// `research/pm_02/policy.py::side_allowed` and `replay.py::side_ok`.
+/// `size` shares? The reducing side always quotes. See [`side_block`].
 #[must_use]
 pub fn side_allowed(side: BookSide, st: &InvState, mid: f64, size: f64, cfg: &StrategyConfig) -> bool {
+    side_block(side, st, mid, size, cfg).is_none()
+}
+
+/// Which rule, if any, stops `side` (bid = buy YES) from quoting `size`
+/// shares. The reducing side is never stopped by the cap; the trend guard
+/// stops only a side that adds, and is checked first. Reference:
+/// `research/pm_02/policy.py::side_allowed` and `replay.py::side_ok`.
+#[must_use]
+pub fn side_block(side: BookSide, st: &InvState, mid: f64, size: f64, cfg: &StrategyConfig) -> Option<SideBlock> {
     let inv = st.inv.to_f64().unwrap_or(0.0);
     let after = match side {
         BookSide::Bid => inv + size,
@@ -361,10 +394,10 @@ pub fn side_allowed(side: BookSide, st: &InvState, mid: f64, size: f64, cfg: &St
             BookSide::Ask => st.trend_move_c > cfg.trend_c,
         };
         if adds && against {
-            return false;
+            return Some(SideBlock::Trend);
         }
     }
-    match cfg.cap_mode {
+    let ok = match cfg.cap_mode {
         CapMode::Mark => {
             let grows = worst_loss(after, mid) > worst_loss(inv, mid);
             !(grows && worst_loss(after, mid) > cfg.max_worst_loss_usd)
@@ -377,7 +410,8 @@ pub fn side_allowed(side: BookSide, st: &InvState, mid: f64, size: f64, cfg: &St
             };
             after.abs() <= inv.abs() + 1e-9 || st.cost + size * unit <= cfg.max_worst_loss_usd + 1e-9
         }
-    }
+    };
+    (!ok).then_some(SideBlock::CapOrBand)
 }
 
 /// Cost basis after a fill of `q` shares at `price` (bid = buy YES at `price`,
@@ -413,15 +447,29 @@ pub fn quote_size(m: &PmMarket, cfg: &StrategyConfig) -> Decimal {
     (base * mult).round_dp_with_strategy(0, RoundingStrategy::AwayFromZero)
 }
 
+/// Why each side of [`Targets`] is empty (`None` = quoted, or no usable book).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Blocks {
+    pub bid: Option<SideBlock>,
+    pub ask: Option<SideBlock>,
+}
+
 /// Targets for one market given its book and our YES inventory (shares).
 /// The caller has already checked the guard.
 #[must_use]
 pub fn targets(m: &PmMarket, book: &YesBook, st: &InvState, cfg: &StrategyConfig) -> Targets {
+    targets_why(m, book, st, cfg).0
+}
+
+/// [`targets`] plus the reason of every side that is not quoted although the
+/// market has a usable book.
+#[must_use]
+pub fn targets_why(m: &PmMarket, book: &YesBook, st: &InvState, cfg: &StrategyConfig) -> (Targets, Blocks) {
     let (Some(mid), Some(bb), Some(ba)) = (book.adj_mid(m.rewards.min_size), book.best_bid(), book.best_ask()) else {
-        return Targets::default();
+        return (Targets::default(), Blocks::default());
     };
     if bb >= ba || m.tick <= Decimal::ZERO {
-        return Targets::default();
+        return (Targets::default(), Blocks::default());
     }
     let offset = Decimal::from_f64(cfg.offset_c / 100.0).unwrap_or_default();
     let tick = m.tick;
@@ -429,7 +477,7 @@ pub fn targets(m: &PmMarket, book: &YesBook, st: &InvState, cfg: &StrategyConfig
     let size = quote_size(m, cfg);
     let mid_f = mid.to_f64().unwrap_or(0.5);
     let size_f = size.to_f64().unwrap_or(0.0);
-    let one_side = |side: BookSide| -> Option<Target> {
+    let one_side = |side: BookSide| -> Result<Target, SideBlock> {
         let price = match side {
             BookSide::Bid => {
                 let p = ((mid - offset) / tick).floor() * tick;
@@ -445,14 +493,15 @@ pub fn targets(m: &PmMarket, book: &YesBook, st: &InvState, cfg: &StrategyConfig
             BookSide::Ask => price - mid,
         };
         if price <= Decimal::ZERO || price >= Decimal::ONE || dist < Decimal::ZERO || dist >= v {
-            return None;
+            return Err(SideBlock::CapOrBand);
         }
-        if !side_allowed(side, st, mid_f, size_f, cfg) {
-            return None;
+        if let Some(why) = side_block(side, st, mid_f, size_f, cfg) {
+            return Err(why);
         }
-        Some(Target { price: price.normalize(), size })
+        Ok(Target { price: price.normalize(), size })
     };
-    Targets { bid: one_side(BookSide::Bid), ask: one_side(BookSide::Ask) }
+    let (bid, ask) = (one_side(BookSide::Bid), one_side(BookSide::Ask));
+    (Targets { bid: bid.ok(), ask: ask.ok() }, Blocks { bid: bid.err(), ask: ask.err() })
 }
 
 #[cfg(test)]
@@ -687,6 +736,61 @@ mod tests {
         // Off: the same 30 c rise changes nothing.
         let t = targets(&m, &b, &rise(Decimal::ZERO), &StrategyConfig::default());
         assert!(t.bid.is_some() && t.ask.is_some());
+    }
+
+    #[test]
+    fn a_blocked_side_says_why_trend_or_cap_or_band() {
+        let m = market(dec!(0.01));
+        let b = book(dec!(0.45), dec!(0.49));
+        let rise = |inv, cost| InvState { inv, cost, trend_move_c: 30.0 };
+        // Trend: flat in a 30 c rise, the adding ask is blocked by the trend guard, the bid is not.
+        let cfg = StrategyConfig { trend_c: 5.0, ..StrategyConfig::default() };
+        let (t, why) = targets_why(&m, &b, &rise(Decimal::ZERO, 0.0), &cfg);
+        assert!(t.bid.is_some() && t.ask.is_none());
+        assert_eq!((why.bid, why.ask), (None, Some(SideBlock::Trend)));
+        assert_eq!(SideBlock::Trend.as_str(), "trend");
+        // Cap: short 200 at a 40 USD cost cap -> the adding ask is blocked by the cap, the reducing bid is not.
+        let cap = StrategyConfig { cap_mode: CapMode::Cost, max_worst_loss_usd: 40.0, ..StrategyConfig::default() };
+        let st = InvState { inv: dec!(-200), cost: 100.0, trend_move_c: 0.0 };
+        let (t, why) = targets_why(&m, &b, &st, &cap);
+        assert!(t.bid.is_some() && t.ask.is_none());
+        assert_eq!((why.bid, why.ask), (None, Some(SideBlock::CapOrBand)));
+        assert_eq!(SideBlock::CapOrBand.as_str(), "cap_or_band");
+        // Both rules apply (short in a rise, over the cap): the trend guard is named first.
+        let both = StrategyConfig { trend_c: 5.0, ..cap.clone() };
+        let (_, why) = targets_why(&m, &b, &InvState { inv: dec!(-200), cost: 100.0, trend_move_c: 30.0 }, &both);
+        assert_eq!(why.ask, Some(SideBlock::Trend));
+        // Outside the reward band no price is quoted: not a trend, not a cap.
+        let band = StrategyConfig { offset_c: 3.0, ..StrategyConfig::default() };
+        let (t, why) = targets_why(&m, &book(dec!(0.45), dec!(0.55)), &InvState::default(), &band);
+        assert_eq!(t, Targets::default());
+        assert_eq!((why.bid, why.ask), (Some(SideBlock::CapOrBand), Some(SideBlock::CapOrBand)));
+        // No usable book: nothing to explain.
+        let (t, why) = targets_why(&m, &YesBook::default(), &InvState::default(), &cfg);
+        assert_eq!((t, why), (Targets::default(), Blocks::default()));
+    }
+
+    #[test]
+    fn targets_is_targets_why_without_the_reasons() {
+        let m = market(dec!(0.01));
+        let b = book(dec!(0.45), dec!(0.49));
+        for cfg in [
+            StrategyConfig::default(),
+            StrategyConfig { trend_c: 5.0, ..StrategyConfig::default() },
+            StrategyConfig { cap_mode: CapMode::Shares, cap_k: 1.0, ..StrategyConfig::default() },
+            StrategyConfig { cap_mode: CapMode::Cost, max_worst_loss_usd: 30.0, ..StrategyConfig::default() },
+        ] {
+            for inv in [dec!(-300), dec!(-100), Decimal::ZERO, dec!(100), dec!(300)] {
+                for trend_move_c in [-20.0, 0.0, 20.0] {
+                    let st = InvState { inv, cost: inv.abs().to_f64().unwrap_or(0.0) * 0.5, trend_move_c };
+                    let (t, why) = targets_why(&m, &b, &st, &cfg);
+                    assert_eq!(targets(&m, &b, &st, &cfg), t);
+                    // A side has either a quote or a reason (the book here is usable), never both.
+                    assert_eq!(t.bid.is_some(), why.bid.is_none());
+                    assert_eq!(t.ask.is_some(), why.ask.is_none());
+                }
+            }
+        }
     }
 
     #[test]
