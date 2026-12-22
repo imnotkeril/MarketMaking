@@ -1,0 +1,120 @@
+# LEAD-01 - quoting off a leading venue (2026-12-22)
+
+STEP3_VERDICT
+
+Paper / recorded data only: no key, no live call, read-only database session.
+
+## Step 1 - measured lead-lag
+
+`python leadlag.py` (out/leadlag.json), `python agg.py` (out/leadlag.md, full tables). Windows fixed before any number
+was read; the BIG-04 hold-out (12-14 04-16Z) and the MM-X01 hold-out (12-21 05:15-06:35Z) were left out.
+
+- **A, perps -> Binance spot**: 18 h per coin (12-12 22-04Z, 12-13 08-14Z, 12-15 00-06Z). Binance spot BTC is not
+  recorded after 12-16 09:34Z (only ETH since), so all A windows are before that.
+- **B, Binance -> MEXC spot**: 12-21 00:35-00:58, 03:35-05:15, 12-22 02:45-05:00 (4.1 h per coin; MEXC recording starts 12-21).
+
+Streams and their clocks (read from the recorders' code and checked on the data):
+
+| stream | table | venue clock | host clock | resolution |
+|---|---|---|---|---|
+| perps prints | `pf_trades` (aggTrade) | `ts` = T | `ts_local` = arrival | every print, ms |
+| perps BBO | `pf_bbo` (bookTicker) | `ts` = T | `ts_local` | on change, at most every 200 ms |
+| Binance spot prints | `md_trades` | `ts` = trade time | `recv_ts` = arrival | every print, ms |
+| Binance spot book | `md_book` | **none**: `ts` = host time the 100 ms diff was applied | `recv_ts` = 250 ms sampler drain | 100 ms diffs, sampled 250 ms |
+| MEXC prints | `mdx_trades` (100 ms aggregates) | `ts` = deal time | `recv_ts` | 100 ms batches |
+| MEXC book | `mdx_book` (partial depth) | `ts` = sendTime | `recv_ts` | ~2 pushes / s |
+
+Clock quality: `pf_clock` (venue - host, once a minute) has the same offset for all five venues (median 70-86 ms since
+12-12, p1 -220, p99 +1,740 ms; 12-22 03-05Z it drifts +115 -> +168 ms, ~0.5 ms/min): the **host clock** drifts, the
+venues agree. Host-clock pairs are internally consistent within a window (both streams on one clock; drift over a 2 s
+lag < 0.02 ms), but carry the network paths (Binance fstream vs stream vs MEXC). Venue-clock pairs carry the venues'
+own clock error (unknown, NTP-grade, usually < 10 ms) and the venue's publishing delay. **Every estimate below was run
+on both clocks**; where they agree within ~50 ms the lead is not a clock artefact. Prints of BTC/ETH on Binance are
+within one tick of the mid (0.001-0.03 bps), so print prices are a full-resolution mid proxy.
+
+### Estimators (per hour; SE = sd over hours / sqrt(hours))
+
+1. **HY**: Hayashi-Yoshida correlation of log-price increments with the leader's clock shifted by +lag (async ticks,
+   no interpolation; peak lag > 0 = leader leads). Normalised by the realised variances; with the sparse 100 ms MEXC
+   aggregates it can exceed 1, read the **peak position**, not the level.
+2. **CCF**: correlation of 10 ms last-tick returns, leader at t vs follower at t + lag, lags -2..+2 s; LLR = sum of
+   squared correlations at positive lags / negative lags.
+3. **Copy test**: leader moves of >= k bps within 100 ms (first tick of a cluster, 1 s cool-down); share the follower had
+   already made (>= k/2 the same way in the 100 ms before = **pre**), share it copies within N ms, median delay, the share
+   **still open** after a reaction time L (not copied by L, copied by 2 s) and the follower move left after L. Placebo =
+   the same follower statistic at random times (~0.01-0.05 everywhere).
+
+### Results (k = 2 bps; k = 1 and 3 in out/leadlag.md)
+
+| leader -> follower | coin | clock | HY peak lag | CCF peak / LLR | events / h | pre | copied <= 100 / 250 / 500 / 2000 ms | median delay | open after 100 / 250 ms | move left after 100 / 250 ms (bps) |
+|---|---|---|---:|---:|---:|---:|---|---:|---:|---:|
+| perp prints -> spot prints | BTC | venue | +20 ms | 0 ms / 2.0 | 90 | 0.54 | 0.43 / 0.49 / 0.53 / 0.57 | 38 ms | 0.08 / 0.06 | 0.38 / 0.27 |
+| perp prints -> spot prints | BTC | host | +10 ms | 0 ms / 2.4 | 96 | 0.49 | 0.41 / 0.46 / 0.48 / 0.53 | 85 ms | 0.07 / 0.06 | 0.37 / 0.27 |
+| perp prints -> spot prints | ETH | venue | +15 ms | 0 ms / 1.3 | 65 | 0.64 | 0.29 / 0.36 / 0.42 / 0.46 | 104 ms | 0.07 / 0.06 | 0.29 / 0.15 |
+| perp prints -> spot prints | ETH | host | +10 ms | 0 ms / 1.4 | 69 | 0.53 | 0.30 / 0.37 / 0.40 / 0.45 | 70 ms | 0.08 / 0.07 | 0.22 / 0.09 |
+| perp BBO -> spot book | BTC | host | +15 ms | 44 ms / 2.1 | 79 | 0.29 | 0.31 / 0.59 / 0.65 / 0.67 | 123 ms | 0.27 / 0.05 | 1.25 / 0.40 |
+| perp BBO -> spot book | ETH | host | +15 ms | 4 ms / 3.5 | 58 | 0.29 | 0.31 / 0.56 / 0.63 / 0.63 | 124 ms | 0.25 / 0.07 | 1.09 / 0.37 |
+| perp prints -> MEXC prints | BTC | venue | +52 ms | 242 ms / 11 | 83 | 0.01 | 0.12 / 0.20 / 0.38 / 0.76 | 489 ms | 0.64 / 0.56 | 2.12 / 1.86 |
+| perp prints -> MEXC prints | BTC | host | +150 ms | 237 ms / 10 | 79 | 0.00 | 0.08 / 0.17 / 0.34 / 0.75 | 525 ms | 0.67 / 0.59 | 2.28 / 1.93 |
+| perp prints -> MEXC prints | ETH | venue | +50 ms | 410 ms / 10 | 82 | 0.01 | 0.10 / 0.20 / 0.43 / 0.76 | 465 ms | 0.67 / 0.57 | 2.11 / 1.80 |
+| perp prints -> MEXC prints | ETH | host | +100 ms | 362 ms / 10 | 77 | 0.00 | 0.07 / 0.15 / 0.39 / 0.76 | 517 ms | 0.69 / 0.62 | 2.22 / 1.94 |
+| perp BBO -> MEXC book | BTC | venue | +50 ms | 108 ms / 6.6 | 61 | 0.10 | 0.14 / 0.40 / 0.72 / 0.81 | 265 ms | 0.64 / 0.40 | 2.17 / 1.45 |
+| perp BBO -> MEXC book | BTC | host | +62 ms | 120 ms / 5.8 | 61 | 0.11 | 0.15 / 0.38 / 0.73 / 0.82 | 264 ms | 0.63 / 0.41 | 2.14 / 1.44 |
+| perp BBO -> MEXC book | ETH | venue | +40 ms | 493 ms / 5.5 | 59 | 0.09 | 0.20 / 0.45 / 0.77 / 0.79 | 234 ms | 0.57 / 0.35 | 2.09 / 1.42 |
+| perp BBO -> MEXC book | ETH | host | +50 ms | 278 ms / 6.1 | 59 | 0.09 | 0.21 / 0.46 / 0.78 / 0.80 | 233 ms | 0.57 / 0.34 | 2.07 / 1.39 |
+| spot prints -> MEXC prints | ETH | venue | +30 ms | 438 ms / 18 | 53 | 0.01 | 0.14 / 0.28 / 0.50 / 0.82 | 419 ms | 0.71 / 0.56 | 2.44 / 2.01 |
+| spot prints -> perp prints | ETH | venue | -10 ms | 0 ms / 1.1 | 53 | 0.77 | 0.41 / 0.40 / 0.39 / 0.41 | 16 ms | 0.03 / 0.03 | -0.21 / -0.23 |
+
+SEs of the copy shares are 0.01-0.05, of the delays 10-50 ms, of the moves 0.05-0.2 bps (out/leadlag.md).
+
+### What it says, and how far to trust it
+
+- **Binance perps -> Binance spot: no usable lead.** The two move together: HY peaks at +10..+20 ms on both clocks, the
+  10 ms CCF peaks at 0 with only a mild tilt to the perp (LLR 1.3-2.4), and on 2 bps perp moves the spot has already
+  moved in 49-64 % of the events (pre) and copies most of the rest within ~40-100 ms. What is left after a 100 ms
+  reaction is ~7 % of the events and 0.2-0.4 bps per event; the replay latency on Binance spot is 80 ms market data +
+  80 ms order. The spot-book row looks better (0.27 open after 100 ms, 1.1-1.25 bps left) only because `md_book` is a
+  100 ms-diff book sampled every 250 ms on host time: by 250 ms it is 0.05-0.07 open, as the prints say. Reliability:
+  high (18 h per coin, both clocks agree, every print).
+- **Binance (perps and spot) -> MEXC spot: a real lead of ~0.25-0.5 s.** MEXC almost never moves first (pre 0-11 %),
+  copies only 7-21 % of a 2 bps Binance move within 100 ms, 15-46 % within 250 ms, ~75-82 % within 2 s; median delay
+  ~250 ms for the book, ~500 ms for prints (a move needs a trade to print). After a 250 ms reaction 34-62 % of the
+  events are still open with 1.4-1.9 bps of the move to come. CCF asymmetry is strong (LLR 6-18) and the HY curve peaks
+  at +40..+150 ms and stays above the zero-lag value out to +200..+300 ms. Venue and host clocks agree within ~50 ms,
+  so the MEXC/Binance clock error and the network paths do not explain it. Reliability: medium - only 4.1 h per coin
+  (two days, quiet Asia/EU night hours), and MEXC data is coarse (2 Hz book, 100 ms aggregated prints): the true MEXC
+  reaction may be faster than the 2 Hz book can show, so the delays are upper bounds for the book and the
+  "move left" values are the most uncertain part.
+- The perp does not lead the Binance spot in a way that a bot behind 80+80 ms can use, but either Binance market leads
+  MEXC by more than MEXC's 125 ms replay latency. Step 2 was built for that case; step 3 tests it on both followers.
+
+## Step 2 - the leader input (code, default off)
+
+- **`mm_pro` part `lead_*`** (`crates/bot_core/src/platform/strategies/mm_pro/lead.rs`, wired in `mod.rs`, params in
+  `pro.rs`): `lead_enabled: true` makes the **last instrument** the leader; it is subscribed (`lead_stream`: `trades` =
+  its prints, or `bbo`) and never quoted. The part keeps a basis = time-weighted average of ln(follower mid) -
+  ln(leader price) (`lead_basis_ms`, 30 s); the gap = ln(leader) + basis - ln(follower mid) is the move the follower
+  has not made yet. On every leader row and every follower book: |gap| >= `lead_move_bps` pulls the side the follower
+  is about to run into (gap up: asks, down: bids) for `lead_hold_ms` (extended while the gap stays); the engine sees
+  the pulled quote rejected (its backoff), as with the toxic pull. `lead_skew` (default 0) shifts both quotes by that
+  share of the gap (cap `lead_skew_cap_bps`), post-only safe (`q01::place`). A leader older than 2 s or reported stale
+  is not used. Follower = the first quoted venue. Counters `lead_pulls`, `lead_quotes` in the stop log.
+  (The engine's own `quoting::lead` does the same between the three quoted spot venues only; a perp or another
+  exchange cannot be fed into it, hence a separate part.)
+- **`replay --source md ... --lead-source pf`** (`bin/replay.rs`): the instruments the md recording does not have
+  (the leader perp) are read from `pf_*` by a `PfSource` and merged by arrival with the md rows
+  (`source_md::merge_until`; both sources expose a `frontier`, rows are released only below both). md rows keep their
+  md times (MEXC books at the venue's sendTime, prints at host receive time), pf rows the pf runtime clock
+  (host receive + measured venue offset). Catalog of the leader from the database, no REST call. Refused with
+  `--scenarios` and without `--source md`.
+- **Clock bias of the replay (conservative for the leader):** MEXC prints - the fills - arrive at host receive time,
+  the leader at host receive + offset (~+115..170 ms on 12-22). The leader therefore reaches the strategy ~0.1 s
+  later relative to the fills than it did on the host; the replay understates what the leader can avoid.
+- Tests: `lead.rs` (basis, pull sides, hold, stale, skew), `mm_pro/tests.rs` (ask pulled before the follower moves vs.
+  lifted without the leader; leader must be last; subscription; skew), `source_md` (merge order, ties, carry),
+  `bin/replay.rs` (options, md/pf split), and the end-to-end `runtime/replay.rs::lead01` through `HistoryHost`:
+  flag off = the same `Summary` (digest included) and decision log as without the parameter; leader rows fed to a
+  lead-off instance change nothing traded; flag on avoids both stale fills.
+
+
+STEP3
