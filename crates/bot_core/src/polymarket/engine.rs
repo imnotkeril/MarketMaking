@@ -24,7 +24,9 @@ use super::paper::{PaperFill, PaperOrder, PaperQuotes};
 use super::rewards::{accrual, qmin, score_side, share, Sampler};
 use super::selector::{estimate, reject_reason, select, Candidate, SelectorConfig};
 use super::store::Row;
-use super::strategy::{targets, worst_loss, Guard, GuardTrigger, PullReason, StrategyConfig, Target, Targets};
+use super::strategy::{
+    cost_after_fill, targets, worst_loss, Guard, GuardTrigger, InvState, PullReason, StrategyConfig, Target, Targets,
+};
 use super::types::{to_yes, BookSide, PmMarket, YesTrade};
 
 /// Engine settings (`config/polymarket.yaml` sections `strategy`, `selector`).
@@ -70,6 +72,8 @@ pub struct MarketState {
     /// YES shares (> 0 long YES, < 0 long NO).
     pub inv: Decimal,
     pub cash: Decimal,
+    /// USD paid for the open position (PM-03 `cap_mode: cost`).
+    pub cost: Decimal,
     pub rewards_usd: f64,
     last_share: f64,
     share_sum: f64,
@@ -91,6 +95,7 @@ impl MarketState {
             sampler: Sampler::new(seed),
             inv: Decimal::ZERO,
             cash: Decimal::ZERO,
+            cost: Decimal::ZERO,
             rewards_usd: 0.0,
             last_share: 0.0,
             share_sum: 0.0,
@@ -319,6 +324,7 @@ impl Engine {
         };
         let (question, inv) = {
             let Some(s) = self.markets.get_mut(cond) else { return };
+            s.cost = cost_after_fill(s.inv, s.cost, fill.side, fill.price, fill.size);
             s.inv += dinv;
             s.cash += dcash;
             s.fills += 1;
@@ -358,7 +364,16 @@ impl Engine {
         let pull = s.guard.pull_reason(now, &s.book, mid, s.m.end_date, &cfg);
         let changed = pull != s.pull;
         let prev = std::mem::replace(&mut s.pull, pull.clone());
-        let t = if pull.is_some() { Targets::default() } else { targets(&s.m, &s.book, s.inv, &cfg) };
+        let t = if pull.is_some() {
+            Targets::default()
+        } else {
+            let st = InvState {
+                inv: s.inv,
+                cost: f(s.cost),
+                trend_move_c: mid.map_or(0.0, |m| s.guard.trend_move_c(now, m, &cfg)),
+            };
+            targets(&s.m, &s.book, &st, &cfg)
+        };
         let mut rows = Vec::new();
         for side in [BookSide::Bid, BookSide::Ask] {
             let want: Option<Target> = match side {
@@ -723,9 +738,13 @@ mod tests {
     }
 
     fn engine() -> (Engine, mpsc::Receiver<Row>, watch::Receiver<Vec<String>>) {
+        engine_with(StrategyConfig { latency_ms: 0, ..StrategyConfig::default() })
+    }
+
+    fn engine_with(strategy: StrategyConfig) -> (Engine, mpsc::Receiver<Row>, watch::Receiver<Vec<String>>) {
         let (store_tx, store_rx) = mpsc::channel(10_000);
         let (assets_tx, assets_rx) = watch::channel(Vec::new());
-        let cfg = EngineConfig { strategy: StrategyConfig { latency_ms: 0, ..StrategyConfig::default() }, ..EngineConfig::default() };
+        let cfg = EngineConfig { strategy, ..EngineConfig::default() };
         let state_tx = watch::channel(Arc::new(empty_state())).0;
         let mut e = Engine::new(cfg, "t".into(), Some(store_tx), state_tx, broadcast::channel(64).0, assets_tx);
         e.apply_selection(vec![Candidate { market: market(), estimate: None, reject: None, selected: false }]);
@@ -752,7 +771,11 @@ mod tests {
     }
 
     fn engine_with_market() -> (Engine, mpsc::Receiver<Row>, watch::Receiver<Vec<String>>) {
-        let (mut e, rx, assets) = engine();
+        engine_with_market_cfg(StrategyConfig { latency_ms: 0, ..StrategyConfig::default() })
+    }
+
+    fn engine_with_market_cfg(strategy: StrategyConfig) -> (Engine, mpsc::Receiver<Row>, watch::Receiver<Vec<String>>) {
+        let (mut e, rx, assets) = engine_with(strategy);
         let m = market();
         let mut book = YesBook::default();
         book.snapshot(&[(dec!(0.49), dec!(300))], &[(dec!(0.51), dec!(300))], 0);
@@ -777,7 +800,28 @@ mod tests {
         let s = &e.markets["C"];
         assert_eq!(s.inv, dec!(-40));
         assert_eq!(s.cash, dec!(20.40));
+        // Selling 40 YES from flat = buying 40 NO at 0.49.
+        assert_eq!(s.cost, dec!(19.60));
         assert_eq!(s.fills, 1);
+    }
+
+    #[test]
+    fn the_trend_guard_pulls_the_adding_side_through_the_engine() {
+        let strat = StrategyConfig { latency_ms: 0, trend_c: 5.0, trend_h: 6.0, ..StrategyConfig::default() };
+        let (mut e, _rx, _) = engine_with_market_cfg(strat);
+        let t0 = Utc::now().timestamp_millis();
+        snapshot(&mut e, t0);
+        let s = &e.markets["C"];
+        assert!(s.quotes.bid.is_some() && s.quotes.ask.is_some());
+        // Two hours later the mid is 0.60: a 10 c rise. Flat, selling YES adds against it.
+        e.on_ws(ev(
+            WsEvent::Book { asset_id: "Y".into(), bids: vec![(dec!(0.59), dec!(300))], asks: vec![(dec!(0.61), dec!(300))] },
+            t0 + 2 * 3_600_000,
+        ));
+        let s = &e.markets["C"];
+        assert_eq!(s.pull, None);
+        assert_eq!(s.quotes.bid.as_ref().map(|o| o.price), Some(dec!(0.59)));
+        assert!(s.quotes.ask.is_none());
     }
 
     #[test]
