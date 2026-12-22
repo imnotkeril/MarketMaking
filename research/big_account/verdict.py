@@ -12,59 +12,59 @@ Statistics per cell x tier over windows (6 h each): Sharpe of window net $, PSR(
 (Bailey & Lopez de Prado 2014) with N = all cells x tiers tried here, SR0 from the variance of their Sharpes.
 """
 
-import json
 import math
 import statistics as st
+import sys
 from pathlib import Path
 
-from scipy.stats import kurtosis, norm, skew
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # research/: `common`
+
+from common import fees, report, runs  # noqa: E402
+from common import metrics as M  # noqa: E402
 
 OUT = Path(__file__).resolve().parent / "out"
-# venue: [(tier, maker bps, 30d volume needed in USD or None, other condition)]
-TIERS = {
-    "binance": [("retail_bnb", 7.5, None, "fees paid in BNB"), ("vip9", 1.1, 4e9, "5,500 BNB held"),
-                ("lp (rate not read)", None, None, "Spot LP: weekly maker share >= 0.05 %")],
-    "coinbase": [("retail", 25.0, None, ""), ("retail_intl", 9.0, None, "account outside US/EU")],
-    "kraken": [("retail", 40.0, None, ""), ("t3", 22.0, 1e4, "")],
+# venue (name of the cell dirs) -> (fee file of config/fees, [(tier label, tier id in that file or None = rate not read,
+# 30d volume needed in USD or None, other condition)])
+_SPEC = {
+    "binance": ("binance_spot", [("retail_bnb", "retail_bnb", None, "fees paid in BNB"), ("vip9", "vip9", 4e9, "5,500 BNB held"),
+                                 ("lp (rate not read)", None, None, "Spot LP: weekly maker share >= 0.05 %")]),
+    "coinbase": ("coinbase_spot", [("retail", "retail", None, ""), ("retail_intl", "retail_intl", None, "account outside US/EU")]),
+    "kraken": ("kraken_spot", [("retail", "retail", None, ""), ("t3", "t3", 1e4, "")]),
 }
+# venue: [(tier, maker bps or None, 30d volume needed in USD or None, other condition)], the bps read from config/fees
+TIERS = {v: [(label, None if tid is None else fees.maker_bps(f, tid), need, cond) for label, tid, need, cond in rows]
+         for v, (f, rows) in _SPEC.items()}
 DEPOSITS = [10_000, 50_000, 250_000, 1_000_000]
 
 
 def windows(d: Path) -> list[dict]:
     rows = []
-    for w in sorted(p for p in d.iterdir() if p.is_dir() and (p / "done").exists()):
-        s = json.loads((w / "summary.json").read_text())
-        net = float(s["equity"]) - float(s["deposit"])
-        rows.append({"gross": net + float(s["fees"]), "notional": float(s["notional"])})
+    for w in runs.done_windows(d):
+        s = runs.read_summary(w)
+        rows.append({"gross": s.gross, "notional": s.notional})
     return rows
 
 
-def cell(set_: str, v: str, p: str, dep: int) -> list[dict] | None:
+def cell(set_: str, v: str, p: str, dep: int, out: Path | None = None) -> list[dict] | None:
     for imp in ("full", "on"):
-        d = OUT / set_ / f"{v}_{p}_{dep}_{imp}"
+        d = (out or OUT) / set_ / f"{v}_{p}_{dep}_{imp}"
         if d.exists():
             return windows(d)
     return None
 
 
-def stats(nets: list[float]) -> tuple[float, float, float]:
-    sr = st.mean(nets) / st.stdev(nets) if len(nets) > 1 and st.stdev(nets) > 0 else float("nan")
-    g3, g4 = float(skew(nets)), float(kurtosis(nets, fisher=False))
-    den = math.sqrt(max(1e-12, 1 - g3 * sr + (g4 - 1) / 4 * sr * sr))
-    return sr, g3, g4 if den else float("nan")
+stats = M.sharpe_moments
+psr = M.psr
 
 
-def psr(sr: float, sr0: float, n: int, g3: float, g4: float) -> float:
-    den = math.sqrt(max(1e-12, 1 - g3 * sr + (g4 - 1) / 4 * sr * sr))
-    return float(norm.cdf((sr - sr0) * math.sqrt(n - 1) / den))
-
-
-def main() -> int:
+def main(out: Path | None = None) -> int:
+    """Verdict table from `out` (default `big_account/out`): reads capacity/ and capacity_holdout/, writes verdict.{md,json}."""
+    out = out or OUT
     rows = []
     for set_ in ("capacity", "capacity_holdout"):
         for v, tiers in TIERS.items():
             for dep in DEPOSITS:
-                cells = {p: cell(set_, v, p, dep) for p in ("btc", "eth")}
+                cells = {p: cell(set_, v, p, dep, out) for p in ("btc", "eth")}
                 if not all(cells.values()):
                     continue
                 n_win = {p: len(c) for p, c in cells.items()}
@@ -89,30 +89,29 @@ def main() -> int:
     dev = [r for r in rows if r["set"] == "capacity" and r.get("fee") is not None and math.isfinite(r["sr"])]
     n_trials = len(dev)
     var_sr = st.pvariance([r["sr"] for r in dev])
-    gamma = 0.5772156649
-    sr0 = math.sqrt(var_sr) * ((1 - gamma) * norm.ppf(1 - 1 / n_trials) + gamma * norm.ppf(1 - 1 / (n_trials * math.e)))
+    sr0 = M.expected_max_sr(var_sr, n_trials)
     for r in rows:
         if r.get("fee") is not None and math.isfinite(r["sr"]):
             r["psr"] = psr(r["sr"], 0.0, r["windows"], r["g3"], r["g4"])
             r["dsr"] = psr(r["sr"], sr0, r["windows"], r["g3"], r["g4"])
     md = [f"Trials N = {n_trials} (dev cells x tiers), SR0 = {sr0:.3f} per 6 h window.", "",
-          "| set | venue | pair | deposit | tier | maker bps | gross bps | net bps | $/day | SR/6h | PSR | DSR | 30d volume (BTC+ETH) | reachable |",
-          "|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|"]
+          *report.md_head(["set", "venue", "pair", "deposit", "tier", "maker bps", "gross bps", "net bps", "$/day", "SR/6h", "PSR", "DSR",
+                           "30d volume (BTC+ETH)", "reachable"], "lllrlrrrrrrrrl")]
     for r in rows:
         if r["fee"] is None:
-            md.append(f"| {r['set']} | {r['venue']} | {r['pair']} | {r['deposit']:,} | {r['tier']} | - | {r['gross_bps']:+.2f} | "
-                      f"net > 0 needs a maker rebate > {r['need_rebate_bps']:.2f} bps | | | | | | {r['cond']} |")
+            md.append(report.md_row([r["set"], r["venue"], r["pair"], f"{r['deposit']:,}", r["tier"], "-", f"{r['gross_bps']:+.2f}",
+                                     f"net > 0 needs a maker rebate > {r['need_rebate_bps']:.2f} bps", None, None, None, None, None, r["cond"]]))
         else:
-            md.append(f"| {r['set']} | {r['venue']} | {r['pair']} | {r['deposit']:,} | {r['tier']} | {r['fee']:g} | {r['gross_bps']:+.2f} | "
-                      f"{r['net_bps']:+.2f} | {r['usd_day']:+,.0f} | {r['sr']:+.2f} | {r.get('psr', float('nan')):.3f} | "
-                      f"{r.get('dsr', float('nan')):.3f} | ${r['vol30'] / 1e6:,.0f}M | {r['reach']} |")
+            md.append(report.md_row([r["set"], r["venue"], r["pair"], f"{r['deposit']:,}", r["tier"], f"{r['fee']:g}", f"{r['gross_bps']:+.2f}",
+                                     f"{r['net_bps']:+.2f}", f"{r['usd_day']:+,.0f}", f"{r['sr']:+.2f}", f"{r.get('psr', float('nan')):.3f}",
+                                     f"{r.get('dsr', float('nan')):.3f}", f"${r['vol30'] / 1e6:,.0f}M", r["reach"]]))
     best = max((r for r in rows if r.get("fee") is not None), key=lambda r: r["net_bps"])
     md += ["", f"Best cell of all: {best['set']} {best['venue']} {best['pair']} ${best['deposit']:,} {best['tier']}: "
            f"net {best['net_bps']:+.2f} bps, DSR {best.get('dsr', float('nan')):.3f}.",
            f"Cells with net > 0: {sum(1 for r in rows if r.get('fee') is not None and r['net_bps'] > 0)} of "
            f"{sum(1 for r in rows if r.get('fee') is not None)}."]
-    (OUT / "verdict.md").write_text("\n".join(md) + "\n")
-    (OUT / "verdict.json").write_text(json.dumps(rows, indent=1, default=float))
+    report.write_lines(out / "verdict.md", md)
+    report.write_json(out / "verdict.json", rows, default=float)
     print("\n".join(md[:3] + md[-3:]))
     return 0
 

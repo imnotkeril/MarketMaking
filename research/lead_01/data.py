@@ -7,13 +7,12 @@ of trades or level-1 book mids. Every array carries two clocks:
 """
 from __future__ import annotations
 
-import os
-import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
-import psycopg2
+
+from common import loaders
 
 HERE = Path(__file__).resolve().parent
 WORK = HERE / "work"
@@ -33,27 +32,11 @@ STREAMS = {
 }
 
 
-def _env_file() -> Path:
-    here = HERE.parents[1] / ".env"
-    if here.exists():
-        return here
-    common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=HERE,
-                            capture_output=True, text=True, check=True).stdout.strip()
-    return Path(common).parent / ".env"
-
-
 def connect():
-    e = {}
-    for line in _env_file().read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            k, v = line.split("=", 1)
-            e[k.strip()] = v.strip().strip('"').strip("'")
-    e.update({k: v for k, v in os.environ.items() if k.startswith(("POSTGRES_", "MM_TSDB"))})
-    return psycopg2.connect(host=e.get("MM_TSDB_HOST", "127.0.0.1"), port=int(e.get("MM_TSDB_PORT", "5434")),
-                            user=e.get("POSTGRES_USER", "mm_bot"), password=e["POSTGRES_PASSWORD"],
-                            dbname=e.get("POSTGRES_DB", "mm_bot"),
-                            options="-c default_transaction_read_only=on -c statement_timeout=900000")
+    """Read-only session on the stack database (credentials of the repo `.env`, never printed): `lab.data.db.connect`."""
+    from lab.data.db import connect as lab_connect  # noqa: PLC0415 - needs research/ on the path, like the other studies
+
+    return lab_connect()
 
 
 def _ms(col: str) -> str:
@@ -67,23 +50,9 @@ def load(stream: str, sym: str, t0: str, t1: str) -> dict:
     if f.exists():
         z = np.load(f)
         return {k: z[k] for k in z.files}
-    table, venue, symbol, kind, ex, loc, _ = STREAMS[stream]
-    symbol = symbol.format(S=sym)
-    if kind == "trade":
-        px = "px" if table == "pf_trades" else "price::float8"
-    elif kind == "bbo":
-        px = "(bid+ask)/2"
-    else:
-        px = "((bid_px[1]+ask_px[1])/2)::float8"
-    sql = (f"select {_ms(ex)}, {_ms(loc)}, {px} from {table} where venue=%s and symbol=%s and ts >= %s and ts < %s "
-           f"order by {ex}")
-    with connect() as c, c.cursor() as cur:
-        cur.execute(sql, (venue, symbol, t0, t1))
-        rows = np.array(cur.fetchall(), dtype=np.float64).reshape(-1, 3)
-    out = {"t_ex": rows[:, 0], "t_loc": rows[:, 1], "px": rows[:, 2]}
-    out = {k: v for k, v in out.items()}
-    ok = np.isfinite(out["px"]) & (out["px"] > 0)
-    out = {k: v[ok] for k, v in out.items()}
+    table, venue, symbol, _kind, ex, loc, _ = STREAMS[stream]
+    with connect() as c:
+        out = loaders.fetch_prices(c, table, symbol.format(S=sym), t0, t1, venue=venue, ex_col=ex, loc_col=loc).as_dict()
     np.savez(f, **out)
     return out
 

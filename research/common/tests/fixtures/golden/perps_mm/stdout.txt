@@ -1,0 +1,2 @@
+Trials N = 21 (dev cells x tiers), SR0 = 1.727 per 6 h window.
+Cells x tiers with net > 0: 27 of 42 (dev 13 of 21, hold-out 14 of 21); among reachable, non-what-if tiers: 3 of 10.

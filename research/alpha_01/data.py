@@ -9,14 +9,13 @@ Market data: Binance books + prints of both pairs and Coinbase books (cross-venu
 and `public` for the hold-out. Read-only session (lab.data.db), cached as .npz under alpha_01/out/cache (git-ignored).
 Times are venue `ts` in float seconds since the epoch.
 """
-import io
-import json
 import os
-from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+from common import loaders, runs
 
 HERE = Path(__file__).resolve().parent
 OUT = HERE / "out"
@@ -55,7 +54,8 @@ def load_fills(label, pair):
     rounded to the tick away from the impact, which is known before the fill; the fill price itself is not)."""
     d = run_dir(label, pair)
     f = pd.read_csv(d / "fills.csv")
-    summ = json.loads((d / "summary.json").read_text())
+    rs = runs.read_summary(d)
+    summ = rs.raw
     out = pd.DataFrame({
         "t": _epoch(f["ts"]),
         "side": np.where(f["side"].str.lower() == "buy", 1, -1),
@@ -69,39 +69,17 @@ def load_fills(label, pair):
     out["label"], out["pair"] = label, pair
     out = out.sort_values("t", kind="stable").reset_index(drop=True)
     meta = {"from": _epoch(pd.Series([summ["from"]]))[0], "to": _epoch(pd.Series([summ["to"]]))[0],
-            "gross_usd": float(summ["equity"]) - float(summ["deposit"]) + float(summ["fees"]),
-            "notional": float(summ["notional"]), "fills": int(summ["fills"]),
-            "markout5_bps": float(summ["stats"]["markouts"]["5"]["bps"])}
+            "gross_usd": rs.gross, "notional": rs.notional, "fills": rs.fills,
+            "markout5_bps": rs.markout_bps("5")}
     return out, meta
 
 
-def _copy(conn, sql):
-    buf = io.StringIO()
-    with conn.cursor() as cur:
-        cur.copy_expert(f"COPY ({sql}) TO STDOUT WITH CSV", buf)
-    buf.seek(0)
-    return pd.read_csv(buf, header=None)
-
-
-def _iso(t):
-    return datetime.utcfromtimestamp(t).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
 def fetch(conn, schema, venue, pair, t0, t1, kind):
+    """Binance / Coinbase `md_book` (top LEVELS) or `md_trades` of one pair in [t0, t1) (epoch s), as arrays (common.loaders)."""
     sym = SYMBOL[pair]
-    where = f"symbol = '{sym}' AND venue = '{venue}' AND ts >= '{_iso(t0)}' AND ts < '{_iso(t1)}'"
     if kind == "book":
-        cols = ", ".join([f"bid_px[{i}]::float8, bid_sz[{i}]::float8, ask_px[{i}]::float8, ask_sz[{i}]::float8"
-                          for i in range(1, LEVELS + 1)])
-        df = _copy(conn, f"SELECT extract(epoch FROM ts)::float8, {cols} FROM {schema}.md_book WHERE {where} ORDER BY ts")
-        a = df.to_numpy(dtype=float)
-        n = len(a)
-        lv = a[:, 1:].reshape(n, LEVELS, 4)
-        return {"t": a[:, 0], "bp": lv[:, :, 0], "bs": lv[:, :, 1], "ap": lv[:, :, 2], "as": lv[:, :, 3]}
-    df = _copy(conn, f"SELECT extract(epoch FROM ts)::float8, price::float8, size::float8, (side = 'BUY')::int "
-                     f"FROM {schema}.md_trades WHERE {where} ORDER BY ts")
-    a = df.to_numpy(dtype=float)
-    return {"t": a[:, 0], "px": a[:, 1], "sz": a[:, 2], "buy": a[:, 3]}
+        return loaders.fetch_book(conn, "md_book", sym, t0, t1, venue=venue, levels=LEVELS, schema=schema).as_dict()
+    return loaders.fetch_trades(conn, "md_trades", sym, t0, t1, venue=venue, schema=schema).as_dict()
 
 
 def market(label, t0, t1, conn=None):
