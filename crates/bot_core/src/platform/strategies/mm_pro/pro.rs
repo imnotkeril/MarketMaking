@@ -8,6 +8,7 @@ use serde_json::json;
 
 use crate::platform::runtime::{FieldError, ParamKind, ParamSpec, Params};
 
+use super::lead::LeadCfg;
 use super::q01::{AsSkew, FlipCancel, InvAsym, Q01, VolWiden};
 
 /// Ladder: deeper levels behind the engine's quote on each side.
@@ -88,12 +89,14 @@ pub struct Pro {
     pub hedge: Hedge,
     /// MM-Q01 quoting changes.
     pub q01: Q01,
+    /// LEAD-01: pull / skew on a leading market (the last instrument).
+    pub lead: LeadCfg,
 }
 
 impl Pro {
     /// Any part that changes what is sent on the spot venues.
     pub const fn any_overlay(&self) -> bool {
-        self.ladder.levels > 1 || self.keep.enabled || self.imbalance.enabled || self.toxic.enabled || self.q01.any()
+        self.ladder.levels > 1 || self.keep.enabled || self.imbalance.enabled || self.toxic.enabled || self.q01.any() || self.lead.enabled
     }
 }
 
@@ -141,6 +144,13 @@ const ROWS: &[(&str, Kind, &str, &str)] = &[
     ("hedge_band_usd", Kind::Dec("0", "1000000000"), "1000", "Residual above this is hedged back to zero, USD."),
     ("hedge_mode", Kind::Text(&["taker", "maker"]), "taker", "taker = market order; maker = post-only at the touch until done."),
     ("hedge_skew_residual", Kind::Bool, "false", "The engine skews on spot + perp instead of the spot net."),
+    ("lead_enabled", Kind::Bool, "false", "Quote off a leading market: the last instrument is the leader, not quoted (LEAD-01)."),
+    ("lead_stream", Kind::Text(&["trades", "bbo"]), "trades", "Leader price from its prints or its best bid / ask."),
+    ("lead_move_bps", Kind::Dec("0.1", "100"), "2", "Leader move the follower has not made yet that pulls the side it runs into, bps."),
+    ("lead_basis_ms", Kind::Int(1_000, 3_600_000), "30000", "Time constant of the leader / follower basis, ms."),
+    ("lead_hold_ms", Kind::Int(0, 60_000), "500", "How long a side pulled by the leader stays out, ms."),
+    ("lead_skew", Kind::Dec("0", "1"), "0", "Share of the leader gap added to both quotes; 0 = pull only."),
+    ("lead_skew_cap_bps", Kind::Dec("0", "50"), "3", "Largest leader skew, bps."),
 ];
 
 /// Parameter descriptions of the parts.
@@ -211,6 +221,15 @@ impl Pro {
                     threshold: p.decimal("fc_threshold")?,
                     hold_ms: p.int("fc_hold_ms")?,
                 },
+            },
+            lead: LeadCfg {
+                enabled: p.bool("lead_enabled")?,
+                trades: p.text("lead_stream")? == "trades",
+                move_bps: p.decimal("lead_move_bps")?,
+                basis_ms: p.int("lead_basis_ms")?,
+                hold_ms: p.int("lead_hold_ms")?,
+                skew: p.decimal("lead_skew")?,
+                skew_cap_bps: p.decimal("lead_skew_cap_bps")?,
             },
         })
     }

@@ -15,6 +15,9 @@
 //!   runs into is cancelled and kept out for a while (`tox_*`);
 //! - **hedge**: the residual spot inventory is hedged on one perp listed in the
 //!   instruments, taker or maker (`hedge_*`).
+//! - **lead** (LEAD-01): the last instrument is a leading market that is not
+//!   quoted; a leader move the follower has not made yet pulls the side it runs
+//!   into and may skew both quotes (`lead_*`, see `lead.rs`).
 //!
 //! The fast path of `mm` (F3-31) works the same way here (BIG-04b): `touch`
 //! requotes a venue on the BBO stream laid over the depth, `cancel_replace`
@@ -26,6 +29,7 @@
 //! that its quote was hit. A pulled side is reported to the engine as a reject,
 //! which is its own way of keeping a side out (exponential backoff).
 
+mod lead;
 mod overlay;
 mod pro;
 mod q01;
@@ -74,6 +78,7 @@ const PULL_REASON: &str = "toxic pull";
 /// Engine slot of a perp that is quoted on its own (MM-P01).
 const PERP_SLOT: Venue = Venue::Binance;
 const FLIP_REASON: &str = "book flip";
+const LEAD_REASON: &str = "lead pull";
 
 /// Static description.
 #[must_use]
@@ -231,6 +236,12 @@ struct Counters {
     /// Engine quotes not sent because `flip_cancel` held their side.
     #[serde(default)]
     flip_quotes: u64,
+    /// Pulls started by the leader: buy side, sell side.
+    #[serde(default)]
+    lead_pulls: [u64; 2],
+    /// Engine quotes not sent because the leader held their side.
+    #[serde(default)]
+    lead_quotes: u64,
 }
 
 /// What the dashboard sees.
@@ -295,6 +306,9 @@ struct MmPro {
     out: Vec<QuoteAction>,
     pulls: Pulls,
     q01: q01::State,
+    /// LEAD-01: the leading market (not quoted) and its state.
+    lead_id: Option<InstrumentId>,
+    lead: lead::Lead,
     hedge_order: Option<String>,
     shown: Shown,
 }
@@ -313,7 +327,12 @@ impl MmPro {
     fn new(cfg: &InstanceCfg, params: &Params) -> Result<Self, FieldError> {
         let s = Settings::new(cfg, params)?;
         let pro = Pro::new(params)?;
-        let (markets, hedge_id) = markets(&cfg.instruments, pro.hedge.enabled)?;
+        let (quoted, lead_id) = match cfg.instruments.split_last() {
+            Some((last, rest)) if pro.lead.enabled && !rest.is_empty() => (rest, Some(last.clone())),
+            _ if pro.lead.enabled => return Err(FieldError::new("instruments", "lead_enabled needs the leader as the last instrument, after the quoted ones")),
+            _ => (&cfg.instruments[..], None),
+        };
+        let (markets, hedge_id) = markets(quoted, pro.hedge.enabled)?;
         let mut id = 0_u128;
         let next_id = move || {
             id += 1;
@@ -341,6 +360,8 @@ impl MmPro {
             out: Vec::new(),
             pulls: Pulls::new(pro.toxic),
             q01: q01::State::default(),
+            lead_id,
+            lead: lead::Lead::new(pro.lead),
             hedge_order: None,
             shown: Shown::default(),
         })
@@ -386,7 +407,44 @@ impl MmPro {
         self.set_regime(state, ctx);
     }
 
+    /// Mid of the first quoted venue: the follower of the lead part.
+    fn follower_mid(&self, ctx: &Ctx<'_>) -> Option<Decimal> {
+        self.markets.first().and_then(|(_, id)| ctx.book(id)).and_then(BookSnapshot::mid)
+    }
+
+    /// A row of the leading market: its price, then a pull when the follower is behind.
+    fn on_lead(&mut self, ev: &MdEvent, ctx: &mut Ctx<'_>) {
+        let price = match &ev.payload {
+            MdPayload::Trade(t) if self.lead.cfg.trades => Some(t.price),
+            MdPayload::Bbo(b) if !self.lead.cfg.trades => Some((b.bid + b.ask) / Decimal::TWO),
+            _ => None,
+        };
+        let Some(price) = price.filter(|p| *p > Decimal::ZERO) else { return };
+        let follower = self.follower_mid(ctx);
+        if let Some(side) = self.lead.on_leader(price, follower, ctx.now()) {
+            self.lead_pull(side, ctx);
+        }
+    }
+
+    fn lead_pull(&mut self, side: Side, ctx: &mut Ctx<'_>) {
+        self.shown.counters.lead_pulls = self.lead.count;
+        let now = ctx.now();
+        let gone: Vec<String> = self.live.iter().filter(|(_, o)| o.side == side).map(|(k, _)| k.clone()).collect();
+        for client_id in gone {
+            ctx.cancel(client_id.clone());
+            if let Some(o) = self.live.remove(&client_id) {
+                if o.level == 0 {
+                    self.reject(o.place, o.venue, o.side, LEAD_REASON, now);
+                }
+            }
+        }
+    }
+
     fn on_market(&mut self, ev: &MdEvent, ctx: &mut Ctx<'_>) {
+        if self.lead_id.as_ref() == Some(&ev.instrument) {
+            self.on_lead(ev, ctx);
+            return;
+        }
         let Some(venue) = self.venue(&ev.instrument) else { return };
         let now = ctx.now();
         match &ev.payload {
@@ -401,6 +459,11 @@ impl MmPro {
                     _ => book,
                 };
                 self.q01_book(venue, b, ctx);
+                if self.lead.cfg.enabled && self.markets.first().is_some_and(|(v, _)| *v == venue) {
+                    if let Some(side) = self.lead.check(b.mid(), now) {
+                        self.lead_pull(side, ctx);
+                    }
+                }
                 self.on_book(venue, book, ctx);
             }
             // The signals keep to the depth stream; the engine quotes on the
@@ -579,6 +642,12 @@ impl MmPro {
                 if self.pro.q01.any() {
                     cmd.price = self.q01_price(p.venue, p.side, cmd.price, ctx);
                 }
+                if self.lead.cfg.enabled {
+                    let skew = self.lead.skew_bps(self.follower_mid(ctx), ctx.now());
+                    if let (false, Some(book)) = (skew.is_zero(), self.instrument(p.venue).and_then(|id| ctx.book(&id))) {
+                        cmd.price = q01::place(book, p.side, cmd.price, skew, Decimal::ZERO);
+                    }
+                }
                 let size = cmd.size * self.pro.ladder.size_mult;
                 let ladder = overlay::ladder_prices(&self.pro.ladder, p.side, cmd.price).into_iter().zip(1..).map(|(price, level)| (level, price, size)).collect();
                 Some(Want { cmd, ladder })
@@ -665,6 +734,11 @@ impl MmPro {
         if self.pro.toxic.enabled && self.pulls.pulled(p.side, ctx.now()) {
             self.shown.counters.pulled_quotes += 1;
             self.reject(p.client_order_id, p.venue, p.side, PULL_REASON, ctx.now());
+            return;
+        }
+        if self.lead.cfg.enabled && self.lead.pulled(p.side, ctx.now()) {
+            self.shown.counters.lead_quotes += 1;
+            self.reject(p.client_order_id, p.venue, p.side, LEAD_REASON, ctx.now());
             return;
         }
         if self.pro.q01.flip.enabled && self.q01.held(p.venue, p.side, ctx.now()) {
@@ -900,6 +974,10 @@ impl Strategy for MmPro {
         if let Some(id) = &self.hedge_id {
             subs.push(Subscription { instruments: vec![id.clone()], streams: vec![Stream::Book] });
         }
+        if let Some(id) = &self.lead_id {
+            let stream = if self.lead.cfg.trades { Stream::Trades } else { Stream::Bbo };
+            subs.push(Subscription { instruments: vec![id.clone()], streams: vec![stream] });
+        }
         subs
     }
 
@@ -938,6 +1016,7 @@ impl Strategy for MmPro {
                 self.act(ctx);
                 self.hedge(ctx);
             }
+            Event::Stale(id) if self.lead_id.as_ref() == Some(id) => self.lead.reset(),
             Event::Stale(id) => {
                 if let Some(venue) = self.venue(id) {
                     self.core.on_orderbook(Orderbook { venue, bids: Vec::new(), asks: Vec::new(), timestamp: now, sequence: 0 });
