@@ -49,5 +49,36 @@ def dev():
     pd.concat(pulls).to_csv(D.OUT / "dev_pull.csv", index=False)
 
 
-if __name__ == "__main__":
-    {"dev": dev}[sys.argv[1]]()
+
+
+def holdout():
+    """Read once: the frozen configuration (FROZEN.json) trained on all dev fills, applied to h14a / h14b."""
+    fz = json.loads((D.HERE / "FROZEN.json").read_text())
+    dev_df, _ = DS.build(D.DEV)
+    ho, runs = DS.build(D.HOLDOUT)
+    cols = DS.xcols(dev_df)
+    m = W.fit(fz["model"], dev_df, cols, fz["target"])
+    tr = m.predict(dev_df[cols].to_numpy())
+    ho["pred"] = m.predict(ho[cols].to_numpy())
+    rules = {}
+    for name in fz["rules"]:
+        thr = np.quantile(tr, float(name[1:]))
+        rules[name] = (lambda g, thr=thr: g["pred"].to_numpy() < thr)
+    print(runs[["label", "pair", "fills", "notional", "gross_bps"]].to_string(index=False))
+    out = []
+    for ev in fz["eval"]:
+        t = W.pull_table(ho, ev, rules)
+        t.insert(0, "eval", ev)
+        out.append(t)
+    res = pd.concat(out)
+    print(res.round(3).to_string(index=False))
+    res.to_csv(D.OUT / "holdout_pull.csv", index=False)
+    ho.to_pickle(D.OUT / "holdout_oos.pkl")
+
+
+if __name__ == "__main__" and sys.argv[1] == "holdout":
+    holdout()
+
+
+if __name__ == "__main__" and sys.argv[1] == "dev":
+    dev()
