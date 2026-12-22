@@ -283,8 +283,8 @@ services:
     logging: *default-logging
 
   record-mexc:
-    # MM-V01 public market-data recorder for MEXC spot (maker fee 0): top-20 book + trades of BTCUSDT / ETHUSDT into
-    # mdx_book / mdx_trades. PUBLIC WEBSOCKET ONLY: no keys, no order endpoints. Profile `mexc`: a plain `docker compose up`
+    # MM-V01 public market-data recorder for MEXC spot (maker fee 0): top-20 book + trades of the symbols in
+    # config/mdx_symbols.txt (BTC, ETH + the LT-02 long-tail picks) into mdx_book / mdx_trades. PUBLIC WEBSOCKET ONLY: no keys, no order endpoints. Profile `mexc`: a plain `docker compose up`
     # does not start it, `docker compose up -d record-mexc` does.
     profiles: ["mexc"]
     build:
@@ -294,7 +294,9 @@ services:
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@timescaledb:5432/${POSTGRES_DB:-mm_bot}
       RUST_LOG: ${RUST_LOG:-info}
-      MDX_SYMBOLS: ${MDX_SYMBOLS:-BTCUSDT,ETHUSDT}
+      # Symbol list: config/mdx_symbols.txt (baked into the image) unless MDX_SYMBOLS is set in .env (it then wins).
+      MDX_SYMBOLS: ${MDX_SYMBOLS:-}
+      MDX_SYMBOLS_FILE: ${MDX_SYMBOLS_FILE:-config/mdx_symbols.txt}
       MDX_DEPTH: ${MDX_DEPTH:-20}
       MDX_SNAPSHOT_MS: ${MDX_SNAPSHOT_MS:-250}
     depends_on:
