@@ -12,7 +12,7 @@ Event and bars hypotheses need a Python implementation: module `lab.setups.<id l
 Kind `bars`: --from / --to is cut into whole test blocks of `walk_forward.test_days`, one run per (block, set), fold = block
 number on the grid that starts at `data_spec.from`.
 
-Kind `scan` has no runner here: `python -m lab scan` computes all candidates at once and stores them with `record_scan`, one
+Kind `scan` has no runner here: `python -m lab scan` (a later task) computes all candidates at once and stores them with `record_scan`, one
 run per candidate, so each one counts as a trial. `lab.eval` never gives a scan the verdict `evidence`.
 """
 import argparse
