@@ -9,8 +9,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import test_bars_engine as tb
 from lab import board, registry
 from lab import eval as ev
+from lab import run as lab_run
 from lab.run import param_sets
 from conftest import TEST_ENGINE
 
@@ -251,6 +253,226 @@ def test_board_renders_sorted_rows():
     assert "1.50 [0.20, 2.90]" in out[2] and "not evaluated" in out[5]
 
 
+# -- kind `bars` -------------------------------------------------------------------------------------------------------------
+
+BARS_T0 = pd.Timestamp("2026-01-01", tz="UTC")
+
+
+def _bars_study(sp, hyp, *, drift, seed=0, days=60, write=None):
+    """Every (block, set) of `days` synthetic days through the runner: lab_runs-shaped rows."""
+    df, fund = tb.market(days=days, seed=seed, drift=drift)
+    store, rows = tb.Store({tb.A: df}, {tb.A: fund}), []
+
+    def keep(s, params, out, *, window, fold):
+        rows.append({"id": len(rows) + 1, "params_hash": registry.params_hash(params), "params": params, "fold": fold,
+                     "window_start": window[0], "window_end": window[1], "status": out["status"], "engine": TEST_ENGINE,
+                     "metrics": out["metrics"], "output_path": None, "created_at": window[0]})
+        return len(rows)
+
+    for fold, window in lab_run.run_windows(sp, BARS_T0, BARS_T0 + pd.Timedelta(days=days)):
+        for p in param_sets(sp):
+            out = lab_run.execute(sp, p, window=window, fold=fold, write=write or keep, options={"hypothesis": hyp, "loader": store})
+            assert out["status"] == "ok", out["metrics"]
+    return rows
+
+
+class _NoGateAnswer(tb.Spike):
+    def known_answer(self):
+        return None
+
+
+def test_bars_60_days_from_a_spec_to_a_verdict():
+    """A planted drift of 1 % after a volume spike, six blocks of ten days: found, on the right side, with the gate."""
+    sp = tb.spec()
+    m = ev.evaluate(sp, _bars_study(sp, tb.Spike(), drift=0.01), family_trials=2)
+    assert m["verdict"] == "evidence", m["verdict_reasons"]
+    assert m["gate"] == m["verdict_inputs"]["gate"] == "passed" and m["engine_parity"] is None
+    assert len(m["folds"]) == 5 and {f["chosen"] for f in m["folds"]} == {0} and m["ignored_runs"] == []
+    f = m["folds"][0]
+    assert pd.Timestamp(f["test_from"]) - pd.Timestamp(f["train_to"]) == pd.Timedelta(hours=6)  # purge = the longest hold
+    assert pd.Timestamp(f["test_to"]) - pd.Timestamp(f["test_from"]) == pd.Timedelta(days=10)
+    assert (m["sharpe_period"], m["oos_days"]) == ("hour", 50) and 1200 <= m["oos_hours"] <= 1206
+    assert m["sharpe_annual"] == pytest.approx(m["sharpe"] * 8760 ** 0.5)
+    assert m["net_bps_chosen"] > m["net_bps_retail"]  # vip3 pays less, same trades
+    b = m["bars"]
+    assert b["profit_factor"] > 1 and 0.5 < b["win_rate"] <= 1 and b["max_drawdown_bps"] > 0
+    assert sum(x["trades"] for x in b["by_hour"].values()) == sum(x["trades"] for x in b["by_weekday"].values()) == m["oos_trades"]
+    assert b["edge_over_random_bps"] > 20
+    assert m["sample_trades"] and m["sample_trades"][0]["exit_reason"] == "time"
+    registry.canonical_json(m)
+
+
+@pytest.mark.parametrize("hyp", [_NoGateAnswer, tb.NextClose])
+def test_bars_without_a_passed_gate_never_yield_evidence(hyp):
+    sp = tb.spec()
+    m = ev.evaluate(sp, _bars_study(sp, hyp(), drift=0.01), family_trials=2)
+    v = m["verdict_inputs"]
+    assert v["ci_lo"] > 0 and v["dsr"] >= 0.95 and v["q"] <= 0.1 and m["oos_trades"] >= 30  # everything else is there
+    assert m["verdict"] == "no evidence" and any("bars gate" in w for w in m["verdict_reasons"])
+
+
+def test_bars_gate_must_be_recorded_by_every_run_for_one_code():
+    sp = tb.spec()
+    rows = _bars_study(sp, tb.Spike(), drift=0.01)
+    assert ev.bars_gate(rows) == "passed" and ev.bars_gate([]) == "missing"
+
+    def swap(gate):
+        return [{**r, "metrics": {**r["metrics"], "gate": gate}} if r["id"] == 3 else r for r in rows]
+
+    good = rows[2]["metrics"]["gate"]
+    for gate, why in ((None, "missing"), ({**good, "code": None}, "missing"), ({**good, "code": "x"}, "different code"),
+                      ({**good, "causality": "failed"}, "causality failed"), ({**good, "causality": "untested"}, "untested"),
+                      ({**good, "known_answer": "missing"}, "known answer missing")):
+        m = ev.evaluate(sp, swap(gate), family_trials=2)
+        assert why in m["gate"] and m["verdict"] == "no evidence", why
+    base = {"ci_lo": 1.0, "ci_hi": 2.0, "dsr": 0.99, "pbo": 0.0, "q": 0.01, "oos_trades": 99, "kind": "bars", "grid_sets": 2}
+    assert ev.verdict({**base, "gate": "passed"})[0] == "evidence"
+    assert ev.verdict(base) == ("no evidence", ["bars gate missing"])
+    assert ev.verdict({**base, "gate": "passed", "pbo": None})[0] == "no evidence"  # a grid without a PBO
+    assert ev.verdict({**base, "gate": "passed", "pbo": None, "grid_sets": 1})[0] == "evidence"
+
+
+def test_bars_noise_gets_no_evidence():
+    sp = tb.spec()
+    out = []
+    for seed in range(8):
+        m = ev.evaluate(sp, _bars_study(sp, tb.Spike(), drift=0.0, seed=100 + seed), family_trials=2)
+        out.append(m["verdict"])
+        assert m["gate"] == "passed" and m["oos_trades"] >= 30
+    assert "evidence" not in out  # noise minus 14 bps of costs: no evidence or negative
+
+
+def _bars_runs(sp, blocks, *, period="hour", tail=0, value=lambda b, i: 0.0, mean=0.0, sd=10.0, seed=0, per_block=30):
+    """Bars-shaped rows without the engine. `value(block, i)` = series value of period i (counted from the block start)."""
+    rng, rows = np.random.default_rng(seed), []
+    size = {"hour": 24, "day": 1}[period] * sp["walk_forward"]["test_days"]
+    for b in range(blocks):
+        s = BARS_T0 + b * pd.Timedelta(days=sp["walk_forward"]["test_days"])
+        for p in param_sets(sp):
+            t = np.sort(rng.integers(0, size * (3600 if period == "hour" else 86400) - 86400, per_block)) + int(s.timestamp())
+            x = rng.normal(mean, sd, per_block)
+            rows.append({"id": len(rows) + 1, "params_hash": registry.params_hash(p), "params": p, "fold": b, "status": "ok",
+                         "window_start": s, "window_end": s + pd.Timedelta(days=sp["walk_forward"]["test_days"]),
+                         "engine": TEST_ENGINE, "output_path": None, "created_at": s, "metrics": {
+                             "trades": per_block, "series_period": period, "per_trade_net_bps": x.tolist(),
+                             "per_trade_net_bps_vip3": (x + 3.6).tolist(), "per_trade_entry": t.tolist(),
+                             "per_trade_exit": (t + 3600).tolist(), "per_period_net_bps": [value(b, i) for i in range(size + tail)],
+                             "gate": {"code": "c", "known_answer": "passed", "causality": "passed"}}})
+    return rows
+
+
+def test_bars_a_series_after_its_block_is_added_not_cut():
+    sp = tb.spec(axes={"side": {"values": [1]}})
+    rows = _bars_runs(sp, 4, tail=5, value=lambda b, i: 100.0 if i >= 240 else 1.0)  # 5 h after each block: 100 bps each
+    m = ev.evaluate(sp, rows, family_trials=1)
+    eq = {e["ts"]: e["net_bps"] for e in m["oos_equity"]}
+    assert len(eq) == 3 * 240 + 5 and m["oos_equity"][-1]["net_bps"] == pytest.approx(3 * 240 + 3 * 5 * 100)
+    first_overlap = (BARS_T0 + pd.Timedelta(days=20)).isoformat()
+    assert eq[first_overlap] == pytest.approx(240 + 101)  # the tail of block 1 on top of the first hour of block 2
+    assert m["oos_equity"][-1]["fold"] is None
+
+
+def test_bars_longer_than_an_hour_use_a_daily_series():
+    sp = tb.spec(interval="1d", hold_min=3 * 1440, window_min=1440, test_days=20,
+                 objective=None) | {"objective": "the set with the largest Sharpe of daily net P&L"}
+    rng = np.random.default_rng(3)
+    noise = rng.normal(0.5, 1.0, (6, 20))
+    rows = _bars_runs(sp, 6, period="day", value=lambda b, i: float(noise[b, i]))
+    m = ev.evaluate(sp, rows, family_trials=2)
+    assert m["objective_rule"] == ["sharpe_daily", 0] and m["sharpe_period"] == "day"
+    x = noise[1:].ravel()
+    assert m["sharpe"] == pytest.approx(x.mean() / x.std(ddof=1)) and m["sharpe_annual"] == pytest.approx(m["sharpe"] * 365 ** 0.5)
+    assert (m["oos_periods"], m["oos_hours"], m["oos_days"]) == (100, 2400, 100)
+    f = m["folds"][0]
+    assert pd.Timestamp(f["test_from"]) - pd.Timestamp(f["train_to"]) == pd.Timedelta(days=3)
+    with pytest.raises(ValueError, match="objective not understood"):  # the text must name the series that is used
+        ev.objective({**sp, "objective": "the set with the largest Sharpe of hourly net P&L"})
+
+
+def test_bars_blocks_off_the_grid_are_ignored_and_a_delayed_exit_is_not_train_data():
+    sp = tb.spec()
+    rows = _bars_runs(sp, 3)
+    shift = pd.Timedelta(days=1)
+    odd = {**rows[0], "id": 90, "window_start": rows[0]["window_start"] + shift, "window_end": rows[0]["window_end"] + shift}
+    short = {**rows[0], "id": 91, "window_end": rows[0]["window_end"] - shift}
+    assert ev.evaluate(sp, [*rows, odd, short], family_trials=2)["ignored_runs"] == [90, 91]
+    late = rows[0]["metrics"]["per_trade_exit"]
+    late[0] = int((BARS_T0 + pd.Timedelta(days=11)).timestamp())  # closes inside the next block
+    seen = []
+
+    def spy(rule, train):
+        seen.append([len(trs) for _, _, trs in train])
+        return ev.choose(rule, train)
+
+    ev.evaluate(sp, rows, family_trials=2, chooser=spy)
+    assert seen[0] == [29, 30] and seen[1][0] == 60  # known only from the second fold on
+
+
+def test_bars_purge_is_the_same_in_the_engine_and_in_the_evaluation():
+    from lab.engine import bars  # noqa: PLC0415
+
+    for kw in ({}, {"hold_min": 90, "window_min": 700}, {"interval": "1d", "hold_min": 5000, "window_min": 10080},
+               {"interval": "4h", "hold_min": 480, "window_min": 0}):
+        sp = tb.spec(**kw)
+        step = ev.folds_of(sp).step
+        assert bars.plan(sp).purge == np.ceil(ev.purge_hours(sp) * ev.H / step) * step
+
+
+def test_family_sharpes_put_hourly_and_daily_trials_on_one_scale():
+    hourly, daily = tb.spec(), tb.spec(interval="1d", hold_min=1440)
+    scan = tb.scan_spec()
+    a = _bars_runs(hourly, 1, value=lambda b, i: float(i % 2))[0]
+    d = _bars_runs(daily, 1, period="day", value=lambda b, i: float(i % 2))[0]
+    old = make_runs(spec(sets=1), [1.0], days=1)[0]
+    rows = [(h, 1, r["params_hash"], n, r["window_start"], r["window_end"], "ok", r["metrics"], sp)
+            for n, (h, r, sp) in enumerate((("BH", a, hourly), ("BD", d, daily), ("EV", old, spec()), ("SC", a, scan)))]
+
+    class Conn:
+        def cursor(self):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *x):
+            return False
+
+        def execute(self, *x):
+            pass
+
+        def fetchall(self):
+            return rows
+
+    per_h = {k[0]: v for k, v in ev.family_sharpes(Conn(), "F").items()}
+    per_d = {k[0]: v for k, v in ev.family_sharpes(Conn(), "F", step=ev.DAY).items()}
+    assert set(per_h) == {"BH", "BD", "EV"}  # a scan has no returns
+    hrs = np.asarray(old["metrics"]["per_hour_net_bps"])
+    assert per_h["EV"] == ev._sharpe(hrs) and per_d["BH"] == pytest.approx(per_h["BH"] * 24 ** 0.5)
+    assert per_h["BD"] == pytest.approx(per_d["BD"] / 24 ** 0.5)
+
+
+def test_a_scan_never_gets_evidence():
+    great = {"ci_lo": 5.0, "ci_hi": 9.0, "dsr": 1.0, "pbo": 0.0, "q": 0.0, "oos_trades": 999, "gate": "passed",
+             "parity": "passed", "repriced": True, "code_issue": None}
+    assert ev.verdict({**great, "kind": "scan"}) == ("no evidence", ["a scan only nominates candidates"])
+    assert ev.verdict({**great, "kind": "scan", "ci_lo": -9, "ci_hi": -5})[0] == "no evidence"
+    sp = tb.scan_spec()
+    rows = [{"id": n, "params_hash": registry.params_hash(p), "params": p, "status": "ok", "metrics": m,
+             "window_start": BARS_T0, "window_end": BARS_T0 + pd.Timedelta(days=700)} for n, (p, m) in enumerate(tb.scan_rows(sp))]
+    m = ev.evaluate(sp, rows)
+    assert (m["verdict"], m["family_size"], m["candidates_ok"], m["nominated"]) == ("no evidence", 12, 12, 12)
+    assert m["data_from"].startswith("2026-01-01") and m["p_value"] is None
+
+
+def test_the_extra_bar_numbers_never_change_the_verdict(monkeypatch):
+    sp = tb.spec()
+    rows = _bars_runs(sp, 6, mean=8.0, value=lambda b, i: 0.1 + (i % 5) / 10)
+    a = ev.evaluate(sp, rows, family_trials=2)
+    monkeypatch.setattr(ev, "bars_extra", lambda *x: {"win_rate": -1, "profit_factor": -1})
+    b = ev.evaluate(sp, rows, family_trials=2)
+    assert {k: v for k, v in a.items() if k != "bars"} == {k: v for k, v in b.items() if k != "bars"}
+
+
 # -- database (scratch TimescaleDB) -----------------------------------------------------------------------------------------
 
 def _store(db, sp, runs):
@@ -285,3 +507,41 @@ def test_eval_writes_lab_results_and_rewrites_board_q(db):
     table = board.render(board.fetch(db))
     assert "TEVA@v1" in table and "TEVB@v1" in table
     db.rollback()
+
+
+def test_bars_go_from_registration_to_a_stored_verdict(db):
+    sp = {**tb.spec(), "id": "TBDB", "family": "TEST-TBDB"}
+    assert registry.register(db, sp) == "inserted"
+
+    def write(s, params, out, *, window, fold):  # as db_writer, with the test engine name the fixture expects
+        return registry.record_run(db, s["id"], s["version"], params, engine=TEST_ENGINE, status=out["status"], fold=fold,
+                                   window=window, build_commit="abc", config_hash=out["config_hash"], digest=out["digest"],
+                                   metrics=out["metrics"])
+
+    _bars_study(sp, tb.Spike(), drift=0.01, write=write)
+    _, m = ev.run_eval(db, "TBDB")
+    assert m["verdict"] == "evidence", m["verdict_reasons"]
+    assert m["trials_family"] == 2 and m["runs_used"] == 12
+    ev.write(db, sp, m)
+    assert {r["key"]: r["verdict"] for r in ev.board_rows(db)}["TBDB@v1"] in ("evidence", "no evidence")  # q of the whole board
+    registry.record_run(db, "TBDB", 1, {"side": 1}, engine=TEST_ENGINE, status="ok", window=(BARS_T0, BARS_T0 + pd.Timedelta(
+        days=10)), build_commit="abc-dirty", metrics=ev.load_runs(db, "TBDB", 1)[0]["metrics"])
+    m = ev.run_eval(db, "TBDB")[1]
+    assert m["verdict"] == "no evidence" and "dirty" in m["code_issue"]
+
+
+def test_a_scan_is_counted_per_candidate_and_stays_without_evidence_on_the_board(db):
+    sp = {**tb.scan_spec(), "id": "TSDB", "family": "TEST-TSDB"}
+    registry.register(db, sp)
+
+    def write(s, params, out, *, window, fold):
+        return registry.record_run(db, s["id"], s["version"], params, engine=TEST_ENGINE, status=out["status"], fold=fold,
+                                   window=window, metrics=out["metrics"])
+
+    lab_run.record_scan(sp, tb.scan_rows(sp), window=(BARS_T0, BARS_T0 + pd.Timedelta(days=700)), write=write)
+    assert registry.trial_count(db, family="TEST-TSDB") == 12
+    s, m = ev.run_eval(db, "TSDB")
+    assert m["verdict"] == "no evidence" and m["family_size"] == m["trials_family"] == 12
+    ev.write(db, s, m)
+    assert {r["key"]: r["verdict"] for r in ev.board_rows(db)}["TSDB@v1"] == "no evidence"
+    assert "TSDB@v1" in board.render(board.fetch(db))
