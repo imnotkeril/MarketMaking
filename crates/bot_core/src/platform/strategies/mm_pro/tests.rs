@@ -279,6 +279,21 @@ fn should_quote_a_lone_perp_like_a_spot_market() {
 }
 
 #[test]
+fn should_quote_a_lone_mexc_spot_book_and_refuse_it_next_to_others() {
+    const MEXC: &str = "mexc_spot:ETHUSDT:spot";
+    let mut c = start(&cfg("mm_pro", &[MEXC], ""));
+    let out = cycle(&mut c, 500, &[MEXC], dec!(2000.05));
+    assert!(out.refused.is_empty(), "{:?}", out.refused);
+    assert_eq!(
+        book_of(&c),
+        [(MEXC.to_owned(), Side::Buy, dec!(1999.04), dec!(0.2499)), (MEXC.to_owned(), Side::Sell, dec!(2001.06), dec!(0.2499))]
+    );
+    let err = |c: &InstanceCfg| registry::build(c).err().expect("refused").field;
+    assert_eq!(err(&cfg("mm_pro", &[MEXC, BINANCE], "")), "instruments");
+    assert_eq!(err(&cfg("mm_pro", &["okx_spot:ETHUSDT:spot"], "")), "instruments");
+}
+
+#[test]
 fn should_not_quote_a_perp_whose_contract_is_not_one_unit() {
     let ids = [PERP];
     let cfg = cfg("mm_pro", &ids, "");
