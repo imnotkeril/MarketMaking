@@ -2,8 +2,9 @@
 //! trade tape. The limits are only ever tested here, never on the real venue.
 
 use std::fmt::Write;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -18,9 +19,31 @@ struct Inner {
     refuse: Mutex<Option<(usize, u16, Option<String>)>>,
     /// Value of the used-weight header.
     used: AtomicU64,
+    /// Weight of every request by the venue's own table, refusals included.
+    weight: AtomicU32,
+    /// How long a depth snapshot takes to answer, ms.
+    depth_ms: AtomicU64,
+    /// Endpoints in the order the requests came; `<name> done` when a snapshot was answered.
+    log: Mutex<Vec<String>>,
 }
 
-/// Serves `/fapi/v1/aggTrades`, `klines`, `depth` and `openInterest` until the runtime ends.
+/// The venue's weight table (Binance docs, USD-M market data, read 2026-12-22), kept apart from the
+/// one the code pays by.
+fn table(name: &str, limit: u64, one_symbol: bool) -> u32 {
+    match (name, limit) {
+        ("depth", 1000) | ("aggTrades", _) => 20,
+        ("klines", 0..=99) | ("exchangeInfo" | "time" | "openInterest", _) => 1,
+        ("klines", 100..=499) => 2,
+        ("klines", 500..=1000) => 5,
+        ("klines", _) => 10,
+        ("fundingInfo", _) => 0,
+        ("24hr", _) => if one_symbol { 1 } else { 40 },
+        ("bookTicker", _) => if one_symbol { 2 } else { 5 },
+        other => panic!("no weight for {other:?}"),
+    }
+}
+
+/// Serves `/fapi/v1/aggTrades`, `klines`, `depth`, `openInterest` and `time` until the runtime ends.
 #[derive(Debug)]
 pub struct MockVenue {
     pub base: String,
@@ -45,6 +68,21 @@ impl MockVenue {
     /// Requests answered so far, refusals included.
     pub fn requests(&self) -> usize {
         self.inner.requests.load(Ordering::SeqCst)
+    }
+
+    /// Request weight received so far.
+    pub fn weight(&self) -> u32 {
+        self.inner.weight.load(Ordering::SeqCst)
+    }
+
+    /// What was asked, in order (see [`Inner::log`]).
+    pub fn log(&self) -> Vec<String> {
+        self.inner.log.lock().expect("log").clone()
+    }
+
+    /// Makes every depth snapshot take `ms`.
+    pub fn slow_depth(&self, ms: u64) {
+        self.inner.depth_ms.store(ms, Ordering::SeqCst);
     }
 
     /// Moves the newest trade.
@@ -87,6 +125,13 @@ async fn answer(mut s: TcpStream, v: Arc<Inner>) {
     let param = |k: &str| query.split('&').find_map(|kv| kv.split_once('=').filter(|(n, _)| *n == k).map(|(_, v)| v.to_string()));
     let from_id: Option<u64> = param("fromId").and_then(|x| x.parse().ok());
     let n = v.requests.fetch_add(1, Ordering::SeqCst) + 1;
+    let name = path.rsplit('/').next().unwrap_or_default();
+    let limit = param("limit").and_then(|x| x.parse().ok()).unwrap_or(500);
+    v.weight.fetch_add(table(name, limit, param("symbol").is_some()), Ordering::SeqCst);
+    v.log.lock().expect("log").push(name.to_string());
+    if name == "depth" {
+        tokio::time::sleep(Duration::from_millis(v.depth_ms.load(Ordering::SeqCst))).await;
+    }
     let refuse = v.refuse.lock().expect("refuse").clone().filter(|r| n > r.0);
     let mut headers = format!("X-MBX-USED-WEIGHT-1M: {}\r\n", v.used.load(Ordering::SeqCst));
     let (status, body) = if let Some((_, status, retry)) = refuse {
@@ -100,10 +145,15 @@ async fn answer(mut s: TcpStream, v: Arc<Inner>) {
         (200, r#"{"lastUpdateId":102,"T":1,"bids":[["100","1"]],"asks":[["101","1"]]}"#.to_string())
     } else if path.ends_with("/openInterest") {
         (200, r#"{"openInterest":"5","symbol":"BTCUSDT","time":1}"#.to_string())
+    } else if path.ends_with("/time") {
+        (200, r#"{"serverTime":1}"#.to_string())
     } else {
-        (200, trades(&v, from_id, param("limit").and_then(|x| x.parse().ok()).unwrap_or(500)))
+        (200, trades(&v, from_id, limit))
     };
     let msg = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n{headers}\r\n{body}", body.len());
+    if name == "depth" {
+        v.log.lock().expect("log").push("depth done".to_string());
+    }
     let _ = s.write_all(msg.as_bytes()).await;
     let _ = s.shutdown().await;
 }

@@ -6,7 +6,8 @@
 //! module only parses and transports: continuity and the book itself live in
 //! `platform::terminal::book`, which asks for a fresh snapshot through
 //! [`DepthCtl::resync`] whenever continuity breaks. While the venue has the
-//! process on hold (429 / 418 / 403) the socket stays and the snapshot waits.
+//! process on hold (429 / 418 / 403) or its weight budget is spent the socket
+//! stays and the snapshot waits.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,11 +19,11 @@ use tokio::sync::{mpsc, Notify};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
-use crate::platform::terminal::rest_budget::{usdm_pause, VenuePause};
+use crate::platform::terminal::rest_budget::{self, weight, Hold, LivePass, VenueBudget};
 
 const WS_PUBLIC: &str = "wss://fstream.binance.com/public/stream?streams=";
 const REST: &str = "https://fapi.binance.com";
-/// Levels per side in the REST snapshot (weight 20).
+/// Levels per side in the REST snapshot ([`weight::DEPTH_1000`]).
 pub const SNAPSHOT_LIMIT: u32 = 1000;
 /// No diff for this long ends the session (BTC sends ~10 frames/s).
 const STALE: Duration = Duration::from_secs(10);
@@ -113,33 +114,43 @@ pub fn parse_snapshot(text: &str) -> Result<DepthSnapshot, String> {
     Ok(DepthSnapshot { last_update_id: r.last_update_id, ts: r.ts, bids: r.bids, asks: r.asks })
 }
 
-/// Where the feed connects to and the pause it obeys.
-struct Host {
-    ws: String,
-    rest: String,
-    pause: Arc<VenuePause>,
+/// Where the feed connects to and the budget its snapshots pay from.
+pub(crate) struct Host {
+    pub ws: String,
+    pub rest: String,
+    pub budget: Arc<VenueBudget>,
 }
 
 impl Host {
     fn live() -> Self {
-        Self { ws: WS_PUBLIC.to_string(), rest: REST.to_string(), pause: usdm_pause() }
+        Self { ws: WS_PUBLIC.to_string(), rest: REST.to_string(), budget: rest_budget::usdm() }
     }
 }
 
 /// Fetches the REST snapshot.
 ///
 /// # Errors
-/// The venue has us on hold, transport, HTTP status or decode failure.
+/// No room in the weight budget, the venue has us on hold, transport, HTTP status or decode failure.
 pub async fn fetch_snapshot(http: &reqwest::Client, symbol: &str) -> Result<DepthSnapshot, String> {
     snapshot(&Host::live(), http, symbol).await
 }
 
-async fn snapshot(host: &Host, http: &reqwest::Client, symbol: &str) -> Result<DepthSnapshot, String> {
-    host.pause.check().map_err(|e| format!("depth snapshot: {e}"))?;
+pub(crate) async fn snapshot(host: &Host, http: &reqwest::Client, symbol: &str) -> Result<DepthSnapshot, String> {
+    let pass = pay(host).map_err(|e| format!("depth snapshot: {e}"))?;
+    fetch(host, http, symbol, pass).await
+}
+
+/// Pays for one snapshot, ahead of history and the periodic calls.
+fn pay(host: &Host) -> Result<LivePass<'_>, Hold> {
+    host.budget.live(weight::DEPTH_1000)
+}
+
+/// Asks for the snapshot `_pass` paid for; history waits until the answer is read.
+async fn fetch(host: &Host, http: &reqwest::Client, symbol: &str, _pass: LivePass<'_>) -> Result<DepthSnapshot, String> {
     let url = format!("{}/fapi/v1/depth?symbol={symbol}&limit={SNAPSHOT_LIMIT}", host.rest);
     let resp = http.get(&url).send().await.map_err(|e| format!("GET {url}: {e}"))?;
     let status = resp.status();
-    host.pause.observe(status.as_u16(), resp.headers());
+    host.budget.observe(status.as_u16(), resp.headers());
     if !status.is_success() {
         return Err(format!("GET {url}: HTTP {status}"));
     }
@@ -202,6 +213,7 @@ async fn session(
     }
     let mut had_data = false;
     let mut want_snapshot = true;
+    let mut held = false;
     loop {
         let msg = tokio::select! {
             () = ctl.resync.notified() => { want_snapshot = true; continue; }
@@ -222,17 +234,28 @@ async fn session(
         }
         // Snapshot after a buffered diff, so the book can bridge the two.
         // On hold the diffs go on (the book keeps the newest ones) until it may be asked.
-        if want_snapshot && host.pause.check().is_ok() {
-            match snapshot(host, http, symbol).await {
-                Ok(s) => {
-                    want_snapshot = false;
-                    if tx.send(DepthMsg::Snapshot(s)).await.is_err() {
-                        return Ok(());
-                    }
+        if !want_snapshot {
+            continue;
+        }
+        let pass = match pay(host) {
+            Ok(pass) => pass,
+            Err(hold) => {
+                if !std::mem::replace(&mut held, true) {
+                    warn!(symbol, %hold, "depth snapshot waits");
                 }
-                Err(e) if host.pause.check().is_err() => warn!(symbol, error = %e, "depth snapshot waits for the venue"),
-                Err(e) => return Err((format!("snapshot: {e}"), had_data)),
+                continue;
             }
+        };
+        held = false;
+        match fetch(host, http, symbol, pass).await {
+            Ok(s) => {
+                want_snapshot = false;
+                if tx.send(DepthMsg::Snapshot(s)).await.is_err() {
+                    return Ok(());
+                }
+            }
+            Err(e) if host.budget.check().is_err() => warn!(symbol, error = %e, "the venue refused a depth snapshot"),
+            Err(e) => return Err((format!("snapshot: {e}"), had_data)),
         }
     }
 }
@@ -285,7 +308,7 @@ mod tests {
         for status in [429, 418] {
             let v = MockVenue::start(1, 1).await;
             let (ws, sessions) = diff_server().await;
-            let host = Host { ws, rest: v.base.clone(), pause: Arc::default() };
+            let host = Host { ws, rest: v.base.clone(), budget: VenueBudget::isolated() };
             let ctl = Arc::new(DepthCtl::default());
             let (tx, mut rx) = mpsc::channel(4096);
             v.refuse_after(0, status, Some("1"));
@@ -312,6 +335,25 @@ mod tests {
             assert_eq!((v.requests(), sessions.load(Ordering::SeqCst)), (2, 1), "one more request, the same socket");
             feed.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn should_keep_the_socket_while_the_budget_is_spent() {
+        let v = MockVenue::start(1, 1).await;
+        let (ws, sessions) = diff_server().await;
+        let budget = VenueBudget::isolated();
+        while budget.live(weight::DEPTH_1000).is_ok() {}
+        let host = Host { ws, rest: v.base.clone(), budget };
+        let (tx, mut rx) = mpsc::channel(4096);
+        let feed = tokio::spawn(async move { run_at(&host, "BTCUSDT".into(), reqwest::Client::new(), Arc::default(), tx).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!((v.requests(), sessions.load(Ordering::SeqCst)), (0, 1));
+        let mut diffs = 0;
+        while let Ok(m) = rx.try_recv() {
+            diffs += usize::from(matches!(m, DepthMsg::Diff(_)));
+        }
+        assert!(diffs > 5, "the stream goes on: {diffs}");
+        feed.abort();
     }
 
     #[test]
