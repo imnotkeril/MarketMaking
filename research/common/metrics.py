@@ -98,10 +98,15 @@ def sharpe_moments(xs: Sequence[float]) -> tuple[float, float, float]:
     return sr, skew(xs), kurtosis(xs)
 
 
+def norm_cdf(x: float) -> float:
+    """Standard normal cdf through `erfc`, so the lower tail keeps its digits (`NormalDist.cdf` returns 0.0 below about -8)."""
+    return 0.5 * math.erfc(-x / math.sqrt(2.0))
+
+
 def psr(sr: float, sr0: float, n: int, g3: float, g4: float) -> float:
     """Probabilistic Sharpe ratio: P(true SR > sr0) given the observed `sr` over `n` observations with skew g3 / kurtosis g4."""
     den = math.sqrt(max(1e-12, 1 - g3 * sr + (g4 - 1) / 4 * sr * sr))
-    return float(_NORM.cdf((sr - sr0) * math.sqrt(n - 1) / den))
+    return norm_cdf((sr - sr0) * math.sqrt(n - 1) / den)
 
 
 def expected_max_sr(var_sr: float, n_trials: int, gamma: float = EULER_GAMMA) -> float:

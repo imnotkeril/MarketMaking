@@ -79,3 +79,8 @@ def test_expected_max_sr_equals_scipy_version(var, n):
     # MM-X01 used the rounded constant: it must stay selectable
     assert M.expected_max_sr(var, n, gamma=0.5772) == pytest.approx(old_sr0(var, n, gamma=0.5772), abs=1e-12)
     assert M.expected_max_sr(var, n, gamma=0.5772) != M.expected_max_sr(var, n)
+
+
+@pytest.mark.parametrize("x", [-12.0, -8.5, -3.0, -0.3, 0.0, 1.7, 6.0])
+def test_norm_cdf_matches_scipy_including_the_tail(x):
+    assert M.norm_cdf(x) == pytest.approx(float(scipy_stats.norm.cdf(x)), rel=1e-12, abs=0.0)
