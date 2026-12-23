@@ -16,7 +16,7 @@ use super::*;
 use crate::platform::connectors::binance_sbe::tests::{BbaSpec, DepthSpec, Ext, TradesSpec, BBA_FRAME, DIFF_FRAME, TRADES_FRAME};
 use crate::platform::connectors::binance_sbe::RawLevel;
 use crate::platform::connectors::LegacySpot;
-use crate::platform::terminal::rest_budget::VenueBudget;
+use crate::platform::terminal::rest_budget::{self, weight, VenueBudget};
 
 const KEY: &str = "test-key-not-real";
 /// The update id before the first of [`DIFF_FRAME`].
@@ -91,7 +91,7 @@ impl Mock {
         SbeSource {
             key: ApiKey::read(|_| Some(KEY.into())).unwrap(),
             ws: self.ws.clone(),
-            pause: Arc::default(),
+            budget: VenueBudget::isolated(),
             snapshot_every: Duration::from_millis(50),
         }
     }
@@ -517,12 +517,12 @@ async fn should_send_nothing_to_a_venue_that_refused_the_upgrade() {
     for status in [429, 418] {
         let mock = Mock::start(vec![Conn::Refuse(status), Conn::Serve(Vec::new())], vec![snap(100)]).await;
         let source = mock.source();
-        let pause = source.pause.clone();
+        let budget = source.budget.clone();
         let started = Instant::now();
         let mut run = run_feed(&mock, source, cfg(), false);
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert_eq!(mock.connections(), 1, "{status}: the backoff alone would have retried");
-        assert!(pause.check().is_err(), "{status}");
+        assert!(budget.poll(weight::TIME).is_err(), "{status}: the refusal counts for every caller");
         assert_eq!(book(&mut run).await.sequence, 100);
         assert!(started.elapsed() >= Duration::from_secs(1), "{status}: Retry-After");
         assert_eq!(mock.connections(), 2);
@@ -540,15 +540,46 @@ async fn should_keep_the_socket_and_ask_no_snapshot_while_the_venue_holds() {
         }
         let mock = Mock::start(vec![Conn::Serve(steps)], vec![(status, String::new()), snap(100)]).await;
         let started = Instant::now();
-        let mut run = run_feed(&mock, mock.source(), cfg(), false);
+        let source = mock.source();
+        let budget = source.budget.clone();
+        let mut run = run_feed(&mock, source, cfg(), false);
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert_eq!(mock.snapshots(), 1, "{status}");
+        assert!(budget.poll(weight::TIME).is_err(), "{status}: the refusal counts for every caller");
         let first = book(&mut run).await.sequence;
         assert!(started.elapsed() >= Duration::from_secs(1), "{status}: Retry-After");
         assert!(first > 120, "the diffs buffered during the hold were replayed on the snapshot: {first}");
         assert_eq!(book(&mut run).await.sequence, first + 1);
         assert_eq!((mock.connections(), mock.snapshots()), (1, 2), "{status}");
     }
+}
+
+#[tokio::test]
+async fn should_ask_no_snapshot_while_the_budget_is_spent() {
+    let mock = Mock::start(vec![Conn::Serve(vec![Step::Bin(TRADES_FRAME.to_vec()), diff(101, 102)])], vec![snap(100)]).await;
+    let source = mock.source();
+    while source.budget.live(weight::SPOT_DEPTH_1000).is_ok() {}
+    let mut run = run_feed(&mock, source, cfg(), false);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!((mock.connections(), mock.snapshots()), (1, 0));
+    assert!(run.books.try_recv().is_err() && run.trades.try_recv().is_ok(), "the socket goes on");
+}
+
+#[tokio::test]
+async fn should_pay_for_every_snapshot() {
+    // The first one is older than the stream, so a second is asked for.
+    let mock = Mock::start(vec![Conn::Serve(vec![diff(150, 152)])], vec![snap(100), snap(151)]).await;
+    let source = mock.source();
+    let budget = source.budget.clone();
+    let mut run = run_feed(&mock, source, cfg(), false);
+    while book(&mut run).await.sequence != 152 {}
+    assert_eq!((mock.snapshots(), budget.spent()), (2, 100));
+}
+
+#[test]
+fn should_use_the_spot_budget_of_the_process() {
+    let source = SbeSource::live(ApiKey::read(|_| Some(KEY.into())).unwrap());
+    assert!(Arc::ptr_eq(&source.budget, &rest_budget::spot()));
 }
 
 // ---------- the key ----------
