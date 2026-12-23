@@ -187,6 +187,90 @@ def test_every_set_has_a_row_on_the_same_oos_blocks_and_none_is_chosen_by_it():
     assert "not used to choose" in text and '{"k": 3}' in text
 
 
+# -- by market regime (AL-06) -----------------------------------------------------------------------------------------
+
+def _regime_by_hour(times):
+    """Known labels: calm before 12:00, wild after, unknown on the last day; the trend is up on even days."""
+    t = pd.DatetimeIndex(times)
+    vol = np.where(t >= DAY0 + pd.Timedelta(days=9), "unknown", np.where(t.hour < 12, "calm", "wild"))
+    return pd.DataFrame({"volatility": vol, "trend": np.where(t.day % 2 == 0, "up", "down")}, index=t)
+
+
+def _timed_study(kind="event", regime=_regime_by_hour, times=True):
+    """One set, 10 days, 40 trades a day at known times: +2 bps before 12:00 and -1 after, plus noise."""
+    sp = spec(sets=1)
+
+    def run_data(r):
+        start = ev._ts(r["window_start"])
+        at = np.sort(np.random.default_rng(start.day).integers(0, 86400, 40))
+        x = np.where(at < 43200, 2.0, -1.0) + np.random.default_rng(start.day + 1).normal(0, 0.5, 40)
+        hours = pd.Series(0.0, index=pd.date_range(start, periods=24, freq="h"))
+        return ev.RunData(start, ev._ts(r["window_end"]), hours, x, x, trade_ts=start.value + at * 10**9 if times else None)
+
+    return ev.evaluate({**sp, "kind": kind}, make_runs(sp, [0.0]), run_data=run_data, parity="passed", regime=regime)
+
+
+def test_the_parts_of_a_regime_table_add_up_to_the_total():
+    m = _timed_study()
+    g = m["by_regime"]
+    for name, labels in (("volatility", ["calm", "normal", "wild", "unknown"]), ("trend", ["up", "down", "flat", "unknown"])):
+        rows = g[name]
+        assert [r["label"] for r in rows] == labels
+        assert sum(r["trades"] for r in rows) == m["oos_trades"] > 0
+        assert sum(r["sum_bps"] for r in rows) == pytest.approx(m["oos_trades"] * m["net_bps_retail"])
+        assert sum(r["oos_hours_share"] for r in rows) == pytest.approx(1.0)
+    calm, normal, wild, unknown = g["volatility"]
+    assert calm["net_bps"] == pytest.approx(2.0, abs=0.15) and wild["net_bps"] == pytest.approx(-1.0, abs=0.15)
+    assert calm["net_bps_ci"][0] < calm["net_bps"] < calm["net_bps_ci"][1]
+    assert unknown["trades"] == 40 and unknown["oos_hours_share"] == pytest.approx(1 / m["oos_days"])
+    assert normal == {"label": "normal", "trades": 0, "net_bps": None, "sum_bps": 0.0, "net_bps_ci": None, "oos_hours_share": 0.0}
+    assert (g["market"]["symbol"], g["label_time"]) == ("BTCUSDT", "entry") and "no verdict input" in g["note"]
+    text = ev.info_lines(m)
+    assert sum(line.startswith(("  volatility ", "  trend ")) for line in text) == 8
+
+
+def test_regime_labels_change_nothing_else_and_are_optional():
+    with_, without = _timed_study(), _timed_study(regime=None)
+    assert without["by_regime"] is None and with_.pop("by_regime") and not without.pop("by_regime")
+    assert json.dumps(with_, sort_keys=True) == json.dumps(without, sort_keys=True)
+    assert not any("regime" in line for line in ev.info_lines(without))
+
+
+def test_a_part_with_few_trades_has_no_interval_and_a_plugin_says_exit():
+    def regime(times):  # one hour of the day is wild
+        t = pd.DatetimeIndex(times)
+        return pd.DataFrame({"volatility": np.where(t.hour == 3, "wild", "calm"), "trend": "flat"}, index=t)
+
+    g = _timed_study("plugin", regime)["by_regime"]
+    wild = g["volatility"][2]
+    assert 0 < wild["trades"] < ev.MIN_TRADES and wild["net_bps"] is not None and wild["net_bps_ci"] is None
+    assert wild["oos_hours_share"] == pytest.approx(1 / 24)
+    assert g["label_time"] == "exit" and "exit" in g["label_time_note"]
+
+
+def test_trades_without_a_time_are_unknown():
+    g = _timed_study(times=False)["by_regime"]
+    for name in ("volatility", "trend"):
+        assert [r["trades"] for r in g[name]][:3] == [0, 0, 0] and g[name][3]["trades"] > 0
+
+
+def test_regime_loader_reads_the_whole_look_back_and_nothing_later(monkeypatch):
+    asked = []
+
+    def load(venue, symbol, interval, start, end, *, conn=None):
+        asked.append((venue, symbol, interval, start, end))
+        t = pd.date_range(start, end, freq="h", inclusive="left")
+        t = t[t < DAY0]  # the store ends at DAY0
+        return pd.DataFrame({"open_time": t, "close": 100 * np.exp(0.001 * np.arange(len(t)))}), []
+
+    monkeypatch.setattr("lab.data.bars.load", load)
+    times = pd.DatetimeIndex([DAY0 + pd.Timedelta(minutes=30), DAY0 - pd.Timedelta(hours=5), DAY0 + pd.Timedelta(hours=2)])
+    got = ev.regime_loader("connection")(times)
+    assert list(got["trend"]) == ["up", "up", "unknown"] and got["volatility"].iloc[1] != "unknown"
+    assert asked == [("binance_usdm", "BTCUSDT", "1h", DAY0 - pd.Timedelta(hours=5 + 2208), times.max())]
+    assert ev.regime_loader(None) is None
+
+
 def test_excursions_are_summed_up_when_the_runs_have_them_and_none_for_old_runs():
     sp = spec(sets=1)
     runs = make_runs(sp, [1.0], days=4, per_day=12)

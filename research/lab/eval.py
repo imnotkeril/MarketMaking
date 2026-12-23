@@ -44,6 +44,9 @@ before the test block. Extra numbers (`metrics.bars`: drawdown, profit factor, w
 baseline) inform only.
 Scans (kind `scan`) are not evaluated: the result holds the family size and the window, the verdict is always `no evidence`.
 
+By market regime (`by_regime`, AL-06; information only): the OOS trades and hours split by the volatility and the trend label
+of BTCUSDT 1h at the entry time (`lab.features.regime_label`, known at that time), for every hypothesis the same market.
+
 Verdict (fixed rule, plan F4): `evidence` = retail CI above 0, DSR >= 0.95, PBO <= 0.2 (if a grid was tried), q <= 0.10,
 >= 30 OOS trades, engine parity passed (event kind; the record of THIS id@version in `research/lab/parity/result.json`,
 written by F4-13, else `pending`; its digest goes to `verdict_inputs.parity_digest`), taker repricing applied (plugin kind) and the gate recorded and passed
@@ -65,6 +68,7 @@ import numpy as np
 import pandas as pd
 
 from lab import registry
+from lab.features import regime_label
 from lab.run import param_sets
 from lab.validation import (
     bh_fdr,
@@ -99,6 +103,10 @@ EXCURSION_NOTE = ("information only: worst (MAE) and best (MFE) open P&L of the 
                   " exit, bps, before fees and funding")
 BY_SET_NOTE = ("information only, not used to choose a set and no verdict input: every parameter set on the same"
                " out-of-sample blocks; picking a row from this table would be choosing on test data")
+
+REGIME_MARKET = {"venue": "binance_usdm", "symbol": "BTCUSDT", "interval": regime_label.INTERVAL}
+REGIME_NOTE = ("information only, no verdict input: out-of-sample trades by the market label at their time; trading only in one"
+               " regime is a new hypothesis with its own trials")
 
 
 # -- inputs -----------------------------------------------------------------------------------------------------------
@@ -449,11 +457,15 @@ def _train_trades(rd, tr_end, test_start=None):
     return rd.trades if rd.end <= tr_end else np.zeros(0)
 
 
+def _times(rd):
+    """Time of each trade of a run, int64 ns UTC; None when the run does not know them."""
+    return rd.trade_ts if rd.trade_ts is not None and len(rd.trade_ts) == len(rd.trades) else None
+
+
 def pool(rds):
     """Per-trade series of the OOS runs by entry time (R-17): moving blocks must not run instrument by instrument. A run without
     times counts at its window start; ties keep run order."""
-    ts = [rd.trade_ts if rd.trade_ts is not None and len(rd.trade_ts) == len(rd.trades)
-          else np.full(len(rd.trades), rd.start.value, dtype=np.int64) for rd in rds]
+    ts = [t if (t := _times(rd)) is not None else np.full(len(rd.trades), rd.start.value, dtype=np.int64) for rd in rds]
     if not rds or not sum(len(t) for t in ts):
         return np.zeros(0), np.zeros(0)
     order = np.argsort(np.concatenate(ts), kind="mergesort")
@@ -744,6 +756,36 @@ def bars_extra(rds, trades, hours):
     }
 
 
+def by_regime(rds, hours, step, regime, seed, kind):
+    """OOS trades and hours per volatility label and per trend label (two tables, each adds up to all trades); None without
+    labels or OOS runs. `regime(times)`: frame of the labels at those times. A run without trade times is `unknown`."""
+    if regime is None or not rds:
+        return None
+    # one order for all trades, by time, as in `pool`: the bootstrap blocks run along time
+    ts = np.concatenate([t if (t := _times(rd)) is not None else np.full(len(rd.trades), rd.start.value) for rd in rds])
+    timed = np.concatenate([np.full(len(rd.trades), _times(rd) is not None) for rd in rds])
+    order = np.argsort(ts, kind="mergesort")
+    x, ts, timed = np.concatenate([rd.trades for rd in rds])[order], ts[order].astype(np.int64), timed[order]
+    grid = [t + i * H for t in hours.index for i in range(int(step / H))]  # a daily series: every hour of the day
+    labels = regime(pd.DatetimeIndex(pd.to_datetime(ts, unit="ns", utc=True)).append(
+        pd.DatetimeIndex(pd.to_datetime(grid, utc=True)).as_unit("ns")))
+    out = {"market": REGIME_MARKET | regime_label.PARAMS, "label_time": "exit" if kind == "plugin" else "entry"}
+    for name, values in regime_label.LABELS.items():
+        got = labels[name].to_numpy()
+        of_trade, of_hour = np.where(timed, got[: len(x)], regime_label.UNKNOWN), got[len(x):]
+        rows = []
+        for label in values:
+            part, seed = x[of_trade == label], seed + 1
+            lo, hi = mean_ci(part, seed)[1:3] if len(part) >= MIN_TRADES else (None, None)
+            rows.append({"label": label, "trades": int(len(part)), "net_bps": _mean(part), "sum_bps": float(part.sum()),
+                         "net_bps_ci": [lo, hi] if lo is not None else None,
+                         "oos_hours_share": float((of_hour == label).mean()) if len(of_hour) else None})
+        out[name] = rows
+    if kind == "plugin":
+        out["label_time_note"] = "plugin trips only know their exit time: the label is the one at the exit, not at the entry"
+    return out | {"note": REGIME_NOTE}
+
+
 def scan_result(spec, runs):
     """`lab_results.metrics` of a scan: size of the tested family and its window, never a claim."""
     rows = [r for r in runs if not (r.get("metrics") or {}).get("aux")]
@@ -761,11 +803,12 @@ def scan_result(spec, runs):
 
 
 def evaluate(spec, runs, *, created_at=None, family_trials=None, trial_sharpes=None, board_p=None, run_data=None,
-             printed_usd=None, parity=None, chooser=None):
+             printed_usd=None, parity=None, chooser=None, regime=None):
     """Pure evaluation of one hypothesis version (no database). `runs`: lab_runs rows as dicts (id, params_hash, params, fold,
     window_start, window_end, status, metrics, output_path). `run_data(run) -> RunData` (default: from metrics only, no
     repricing). `board_p`: {key: p} of the other evaluated hypotheses (BH across the board). `printed_usd(windows)`: printed
-    notional of the instruments in those windows (capacity). Returns the `lab_results.metrics` dict, `verdict` inside."""
+    notional of the instruments in those windows (capacity). `regime(times)`: market labels at those times
+    (`by_regime`). Returns the `lab_results.metrics` dict, `verdict` inside."""
     kind = spec.get("kind", "event")
     if kind == SCAN:
         return scan_result(spec, runs)
@@ -846,7 +889,7 @@ def evaluate(spec, runs, *, created_at=None, family_trials=None, trial_sharpes=N
         "kind": kind, "trade_unit": "bps of deposit" if kind == "plugin" else "bps of trade notional",
         "objective_rule": list(rule), "folds": log, "walk_forward": grid_info, "is_oos": in_out(log),
         "oos_by_set": oos_by_set(sets, grid, data, log, seed), "oos_by_set_note": BY_SET_NOTE,
-        "mae_mfe": mae_mfe(oos_runs),
+        "mae_mfe": mae_mfe(oos_runs), "by_regime": by_regime(oos_runs, hours, cut.step, regime, seed + 10, kind),
         "data_from": min(s for s, _ in all_windows).isoformat() if all_windows else None,
         "data_to": max(e for _, e in all_windows).isoformat() if all_windows else None,
         "oos_trades": int(len(trades)), "oos_hours": int(len(hours)), "oos_days": len(oos),
@@ -1040,6 +1083,21 @@ def data_loaders(spec, data_conn):
     return prints_loader, printed_usd
 
 
+def regime_loader(data_conn):
+    """`regime(times)` over the bar store: the labels of REGIME_MARKET at those times; None without a data connection."""
+    if data_conn is None:
+        return None
+    from lab.data import bars as store  # noqa: PLC0415
+
+    def regime(times):
+        first = times.min().floor("h") - regime_label.LOOKBACK_BARS * H
+        frame, _ = store.load(REGIME_MARKET["venue"], REGIME_MARKET["symbol"], REGIME_MARKET["interval"], first, times.max(),
+                              conn=data_conn)
+        return regime_label.labels_at(regime_label.label_bars(frame), times)
+
+    return regime
+
+
 def run_eval(conn, hid, version=None, *, data_conn=None, parity=None, chooser=None):
     """Evaluate from the registry. Returns (spec, metrics); writes nothing."""
     spec, created_at, family = load_hypothesis(conn, hid, version)
@@ -1074,6 +1132,7 @@ def run_eval(conn, hid, version=None, *, data_conn=None, parity=None, chooser=No
     key = f"{hid}@v{ver}"
     m = evaluate(spec, runs, created_at=created_at, run_data=cached, printed_usd=printed_usd, parity=parity,
                  family_trials=registry.trial_count(conn, family=family), trial_sharpes=sharpes, chooser=chooser,
+                 regime=regime_loader(data_conn),
                  board_p={r["key"]: r["metrics"].get("p_value") for r in board_rows(conn) if r["key"] != key})
     m["trials_global"] = registry.trial_count(conn)
     return spec, m
@@ -1095,6 +1154,15 @@ def info_lines(m):
         ci = r["net_bps_ci"] or [None, None]
         out.append(f"  {json.dumps(r['params'], sort_keys=True)}: {n(r['net_bps'])} [{n(ci[0])}, {n(ci[1])}] bps,"
                    f" {r['trades']} trades, chosen in {r['folds_chosen']} folds")
+    g = m.get("by_regime")
+    if g:
+        out.append(f"by {g['market']['symbol']} {g['market']['interval']} regime at the {g['label_time']} ({g['note']}):")
+        for name in regime_label.LABELS:
+            for r in g[name]:
+                ci = r["net_bps_ci"] or [None, None]
+                share = "-" if r["oos_hours_share"] is None else f"{r['oos_hours_share']:.0%}"
+                out.append(f"  {name} {r['label']}: {n(r['net_bps'])} [{n(ci[0])}, {n(ci[1])}] bps, sum {n(r['sum_bps'])},"
+                           f" {r['trades']} trades, {share} of the hours")
     return out
 
 

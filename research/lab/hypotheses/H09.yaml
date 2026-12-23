@@ -1,0 +1,60 @@
+# H09 v1 (INT-P13, SPEC-INTEGRATION M8-1). Frozen by its first run; a change is version 2. Format: README.md in this folder.
+id: H09
+version: 1
+family: CAL-1-week-open
+kind: bars
+statement: |
+  week-open return: fade a move away from the Monday 00:00 UTC open, back to that open
+  After the first hourly close of a week that is at least d % away from the open of Monday 00:00 UTC, a trade back towards
+  that open is entered at the next open: target = the week open, stop = a multiple of the distance on the other side, time
+  exit at the end of the week. One trade per week and coin. Claim: the net result per trade at the retail tier is positive.
+  Null: net bps <= 0. A high share of returns to the open proves nothing: near targets are hit often in a random walk too.
+rationale: "the week open is a level many traders watch; if it attracts price, a stretched move returns to it more often than a random walk"
+sources:
+  - "docs/plan.md INT-P13; SPEC-INTEGRATION M8-1; idea only from the owner's AlphaLab condition week_open_return (its statistics are biased and not used)"
+
+data_spec:
+  source: tables bars and funding_hist (python -m lab backfill), lab.data.bars
+  venue: binance_usdm
+  interval: 1h
+  instruments: [BTCUSDT, ETHUSDT]
+  from: "2024-01-01"
+  to: "blocks 0 to 35 of the 30-day grid: --from 2024-01-01 --to 2026-12-16 (the exits of the last block use later bars)"
+  cut: "a week whose Monday 00:00 bar is missing or not loaded is left out"
+  universe_src: "the two largest coins, named by the task; both pooled, none picked by result; chosen with today's knowledge"
+
+engine:
+  slippage_bps: {value: 2, assumed: true, why: "per fill, as H08; ETH and BTC books are tight, a stop in a fast hour is worse"}
+  funding: settled
+  fees: {verdict_tier: retail, beside: [vip3]}
+  notional_usd: 1000
+  deposit_usd: 16000
+
+horizon: {feature_window_min: 10080, max_hold_min: 10020, note: "look-back = the running week; the longest trade is entered Monday 01:00 and leaves at the next Monday 00:00 = 167 h"}
+walk_forward: {test_days: 30}
+
+grid:
+  sets: 6
+  axes:
+    min_distance_pct: {values: [1, 2, 4], assumed: true, why: "doubling steps from about one quiet day to most of a usual week; 14 bps of costs are 14 % to 3.5 % of the target"}
+    stop_mult: {values: [1, 2], assumed: true, why: "stop as far as the target, or twice as far"}
+
+objective: "t-statistic of per-trade net bps on train, among sets with >= 30 train trades"
+
+trials: {count: 6, of_them: "6 parameter sets, 2 coins pooled in each"}
+
+exposure:
+  rule1_queue: {exposed: false, effect: "market orders only"}
+  rule2_taker_price: {exposed: true, effect: "fills at the next hourly open plus 2 bps; no book is known"}
+  rule3_far_density: {exposed: false, effect: "closed bars only"}
+  rule4_subsecond: {exposed: false, effect: "closed bars only"}
+  rule5_quoting_latency: {exposed: false, effect: "no quoting"}
+  bars_only: "bar fills are optimistic: no queue, no path inside the bar (stop before target is assumed). A verdict `evidence` leads to a check on ticks, not to paper trading"
+
+kill:
+  - "verdict negative (CI entirely below 0): the week open as a target is retired for these coins"
+  - "OOS gross (before fees and funding) <= 0: no attraction to the level"
+  - "fewer than 30 OOS trades: parked as too few trades; no new sets"
+
+prior_look: "the period was on screen in the pairs screener, scan S01 and H08, and its large moves are general knowledge; no run or chart of this rule was made before registration"
+data_gaps: "at most one trade per week and coin, two coins that move together: about 150 independent weeks. A small effect cannot be proven with this"

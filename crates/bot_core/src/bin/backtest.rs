@@ -769,17 +769,7 @@ impl VenueClient for Tee {
 
 /// The live signal + regime task (`main.rs`), on the simulated clock.
 fn spawn_signal_and_regime(cfg: &AppConfig, bus: &Bus, clock: &SharedClock) {
-    let s = &cfg.signals;
-    let mut engine = SignalEngine::new(
-        s.cum_delta_window_secs,
-        s.ofi_levels,
-        s.momentum_window_trades,
-        s.vol_window_size,
-        s.vol_sample_interval_secs,
-        s.large_print_threshold_eth,
-        s.large_print_tail_window_secs,
-        s.large_print_tail_threshold,
-    );
+    let mut engine = SignalEngine::from_config(&cfg.signals);
     let classifier = build_classifier(&cfg.regime, cfg.regime.model_path.as_deref().map(Path::new));
     let mut debouncer = RegimeDebouncer::new(cfg.regime.confirm_ticks);
     let (bus, clock) = (bus.clone(), Arc::clone(clock));
@@ -1397,6 +1387,7 @@ fn main() -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use bot_core::clock::Clock;
+    use bot_core::signals::vol_acceleration::VolSampling;
     use rust_decimal_macros::dec;
 
     fn fill(side: Side, price: Decimal, mid_q: Decimal, pnl: Decimal, fee: Decimal) -> Fill {
@@ -1586,6 +1577,29 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// `signals.vol_sampling: time` reaches the replay: a price gap between two venues is then no move.
+    #[test]
+    fn should_sample_volatility_as_the_config_says() {
+        let mut cfg = shipped_config();
+        cfg.signals.vol_sampling = VolSampling::Time;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+        rt.block_on(async {
+            let (bus, _, _) = Bus::new();
+            let t0 = DateTime::parse_from_rfc3339("2026-11-26T10:00:00.5Z").unwrap().with_timezone(&Utc);
+            let clock: SharedClock = Arc::new(TokioClock::starting_at(t0));
+            let mut signals = bus.signal_tx.subscribe();
+            spawn_signal_and_regime(&cfg, &bus, &clock);
+            tokio::task::yield_now().await; // the task subscribes
+            for (venue, mid) in [(Venue::Binance, dec!(3000)), (Venue::Kraken, dec!(3001)), (Venue::Binance, dec!(3000))] {
+                let level = |price: Decimal| vec![Level::new(price, dec!(1))];
+                let book = Orderbook { venue, bids: level(mid - dec!(0.05)), asks: level(mid + dec!(0.05)), timestamp: t0, sequence: 0 };
+                bus.orderbook_tx.send(book).unwrap();
+                let signal = signals.recv().await.unwrap();
+                assert_eq!(signal.vol_accel.to_bits(), 0, "{venue}");
+            }
+        });
     }
 
     #[test]

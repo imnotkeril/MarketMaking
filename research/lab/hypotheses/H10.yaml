@@ -1,0 +1,69 @@
+# H10 v1 (INT-P13, SPEC-INTEGRATION M8-2). Frozen by its first run; a change is version 2. Format: README.md in this folder.
+id: H10
+version: 1
+family: TA-1-fibonacci
+kind: bars
+statement: |
+  Fibonacci retracement: enter an impulse at ONE retracement level, target the old extreme
+  Impulse up: within 24 hourly bars the price makes a new high at least x % above an earlier low (down: mirrored). The
+  extreme moves on while new ones are made. The first later bar that trades back to the level (0.382, 0.5 or 0.618 of the
+  swing, one level per parameter set) gives an entry in the direction of the impulse at the next open; target = the extreme,
+  stop = the start of the swing. A bar that trades through the start of the swing ends the setup without a trade.
+  Claim: the net result per trade at the retail tier is positive. Null: net bps <= 0.
+rationale: "if traders place orders at these ratios, the impulse resumes from them more often than the distances to target and stop imply"
+sources:
+  - "docs/plan.md INT-P13; SPEC-INTEGRATION M8-2; idea only from the owner's AlphaLab condition fibonacci_test (it counts a success at any of 3 levels and has no invalidation; its statistics are not used)"
+
+data_spec:
+  source: tables bars and funding_hist (python -m lab backfill), lab.data.bars
+  venue: binance_usdm
+  interval: 1h
+  instruments: [BTCUSDT, ETHUSDT]
+  from: "2024-01-01"
+  to: "blocks 0 to 35 of the 30-day grid: --from 2024-01-01 --to 2026-12-16 (the exits of the last block use later bars)"
+  universe_src: "the two largest coins, named by the task; both pooled, none picked by result; chosen with today's knowledge"
+
+engine:
+  slippage_bps: {value: 2, assumed: true, why: "per fill, as H08"}
+  funding: settled
+  fees: {verdict_tier: retail, beside: [vip3]}
+  notional_usd: 1000
+  deposit_usd: 16000
+
+horizon: {feature_window_min: 10080, max_hold_min: 4320, note: "impulse 24 h + waiting 48 h, 7 days so that the state at the block start does not depend on where the data begins; hold 72 h"}
+walk_forward: {test_days: 30}
+
+# Numbers that are not varied are axes with one value, so that the setup gets them as parameters.
+grid:
+  sets: 6
+  axes:
+    level: {values: [0.382, 0.5, 0.618], src: "the usual ratios, docs/plan.md INT-P13; one per set, each a trial"}
+    impulse_pct: {values: [3, 6], assumed: true, why: "about a usual and a strong daily range; at 3 % and 0.382 the target is still 8 times the costs"}
+    impulse_bars: {values: [24], assumed: true, why: "an impulse is a move of one day at most"}
+    wait_bars: {values: [48], assumed: true, why: "a retracement later than two days after the extreme is another move"}
+    hold_bars: {values: [72], assumed: true, why: "three times the longest impulse"}
+
+objective: "t-statistic of per-trade net bps on train, among sets with >= 30 train trades"
+
+trials: {count: 6, of_them: "3 levels x 2 impulse sizes, 2 coins pooled in each"}
+
+rules_note: >
+  One setup per coin at a time. After an entry, an invalidation or a time-out the next impulse is built only from bars after it, so
+  no bar belongs to two impulses. Extreme and level come from bars before the touching bar, because the order inside a bar is unknown.
+  A bar that touches both the level and the start of the swing is an invalidation.
+
+exposure:
+  rule1_queue: {exposed: false, effect: "market orders only; a resting limit order at the level would be another hypothesis"}
+  rule2_taker_price: {exposed: true, effect: "fills at the next hourly open plus 2 bps, not at the level; no book is known"}
+  rule3_far_density: {exposed: false, effect: "closed bars only"}
+  rule4_subsecond: {exposed: false, effect: "closed bars only"}
+  rule5_quoting_latency: {exposed: false, effect: "no quoting"}
+  bars_only: "bar fills are optimistic: no queue, no path inside the bar (stop before target is assumed). A verdict `evidence` leads to a check on ticks, not to paper trading"
+
+kill:
+  - "verdict negative (CI entirely below 0): retracement entries at fixed ratios are retired for these coins"
+  - "OOS gross (before fees and funding) <= 0: the levels do not hold"
+  - "fewer than 30 OOS trades: parked as too few trades; no new sets"
+
+prior_look: "the period was on screen in the pairs screener, scan S01 and H08, and its large moves are general knowledge; no run or chart of this rule was made before registration"
+data_gaps: "BTC and ETH move together, so the trades of the two coins are not independent; a trade still open at the end of a block does not stop one in the next block (each run starts flat)"
