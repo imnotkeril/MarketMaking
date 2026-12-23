@@ -659,6 +659,14 @@ pub(super) mod tests {
         base
     }
 
+    /// Reads books up to the one with `sequence`. The limit is for all of them: a feed that is cut and reconnects
+    /// goes on publishing, so a limit per book would never end.
+    pub(in crate::market_data) async fn books_up_to(books: &mut broadcast::Receiver<Orderbook>, sequence: u64) {
+        let all = async { while books.recv().await.unwrap().sequence < sequence {} };
+        let got = tokio::time::timeout(Duration::from_secs(10), all).await;
+        assert!(got.is_ok(), "book {sequence} did not come in 10 s");
+    }
+
     /// "degraded" and then "down", both for `reason`, and by then the venue has seen reconnects.
     pub(in crate::market_data) async fn assert_goes_down_for(mut alerts: broadcast::Receiver<Alert>, reason: &str) {
         for severity in [AlertSeverity::Warning, AlertSeverity::Error] {
@@ -828,11 +836,7 @@ pub(super) mod tests {
         let (bus, _, _) = Bus::new();
         let mut books = bus.subscribe_orderbook();
         let task = feed(&bus, ws, format!("{}/api/v3/depth", venue.base), flapping(), impatient());
-        let mut last = 0;
-        while last < 110 {
-            let book = tokio::time::timeout(Duration::from_secs(5), books.recv()).await;
-            last = book.expect("no book within 5 s").unwrap().sequence;
-        }
+        books_up_to(&mut books, 110).await;
         assert_eq!(sessions.load(Ordering::SeqCst), 1);
         task.abort();
     }

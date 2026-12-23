@@ -348,8 +348,8 @@ mod tests {
 
     use super::*;
     use crate::market_data::binance::tests::{
-        assert_goes_down, assert_goes_down_for, assert_stays_up, closing_venue, deaf_venue, flapping, paced_venue,
-        reconnect,
+        assert_goes_down, assert_goes_down_for, assert_stays_up, books_up_to, closing_venue, deaf_venue, flapping,
+        paced_venue, reconnect,
     };
 
     /// A `book` snapshot and, with `update`, one delta on it.
@@ -419,11 +419,7 @@ mod tests {
         let (bus, _, _) = Bus::new();
         let mut books = bus.subscribe_orderbook();
         let task = feed(&bus, ws, flapping());
-        let mut last = 0;
-        while last < 10 {
-            let book = tokio::time::timeout(Duration::from_secs(5), books.recv()).await;
-            last = book.expect("no book within 5 s").unwrap().sequence;
-        }
+        books_up_to(&mut books, 10).await;
         assert_eq!(sessions.load(std::sync::atomic::Ordering::SeqCst), 1);
         task.abort();
     }
