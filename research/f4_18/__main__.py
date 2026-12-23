@@ -42,9 +42,7 @@ def main(argv=None):
             bad = h.verify()
             if bad:
                 raise h.HarnessError("config is not frozen: " + "; ".join(bad))
-            rd = h.readiness(spec, root)
-            if not rd["ready"]:
-                raise h.HarnessError("not ready: " + "; ".join(rd["why"]))
+            h.require_ready(h.readiness(spec, root))
             h.stage_dev(spec, root, a.out, cache, a.jobs)
         elif a.cmd == "holdout":
             if h.verify():
