@@ -1,5 +1,7 @@
 # LEAD-01 - quoting off a leading venue (2026-12-22)
 
+**Window defect in the numbers below (warm-up counted twice): see the note of 2026-12-23 at the end.**
+
 **Verdict (preliminary - step 3 dev only, hold-out NOT read yet).** Binance perps do not lead Binance spot by more
 than the bot's latency (~10-20 ms), but Binance leads MEXC spot by ~0.25-0.5 s. On the MEXC dev windows the `lead_*`
 part (k = 2 bps, hold 500 ms, skew 0.5) improves gross by **+0.18 bps (SE 0.05) on BTC, 8/8 windows better, and
@@ -189,3 +191,23 @@ Binary: `target/release/replay_lead01` in volume `mm-build-1`, built from d4772f
 
 Tests (d4772f9 + this commit, no Rust change since): `cargo test --workspace` 29 suites, 1525 passed, 0 failed,
 72 ignored. `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+
+## Note 2026-12-23: warm-up counted twice (BT-01)
+
+`run.sh` moved `--from` back by the warm-up although `replay` subtracts `--warmup-mins` itself, so every step 3 run began
+trading one warm-up early: MEXC 10 min (a1 +67 %, d1-d7 +33 %, h1-h2 +25 % of the window), Binance 15 min (+4 %). The script
+is fixed. Step 1 does not use `replay`.
+
+One cell rerun before and after the fix, the one with the most fills: Binance BTC `base`, d07b (12-07 08:00-14:00Z), binary
+`replay_lead01`. "Before" equals the stored output (digest c5857ada7de4a2af).
+
+| run | first fill | fills | notional $ | net bps | gross bps | net $/h | gross $/h |
+|---|---|---:|---:|---:|---:|---:|---:|
+| before | 07:45:06Z | 9,179 | 306,523 | -10.85 | -1.21 | -55.4 | -6.2 |
+| after | 08:02:15Z | 9,330 | 303,916 | -10.92 | -1.25 | -55.3 | -6.3 |
+
+- This cell: no material change (bps within 0.07, net $/h within 0.2 %, gross $/h within 3 %). The Binance conclusion stands.
+- **Not measured: MEXC**, where the verdict lives and the extra share is far larger. The deltas are paired (base and variant
+  had the same window), but ETH +0.13 (SE 0.06) is close to its bound. 48 dev runs, about 8-24 min one at a time, would check it.
+- **Before the hold-out is read:** the stored h1 / h2 runs have the defect and `run.sh` skips them (`done` marker). The
+  command under "To finish step 3" would mix them with a fixed h3. Run h1-h3 into an empty `out/` instead.

@@ -271,6 +271,92 @@ def test_regime_loader_reads_the_whole_look_back_and_nothing_later(monkeypatch):
     assert ev.regime_loader(None) is None
 
 
+# -- forward check against the registered interval (AL-07) ------------------------------------------------------------
+
+def _forward_run(before, after, *, times=True, start=DAY0, days=10):
+    """One run with `before` trades ahead of the registration (day 5) and `after` trades behind it."""
+    cut = start + pd.Timedelta(days=days // 2)
+    ts = np.concatenate([start.value + np.arange(len(before)) * 10**9, cut.value + np.arange(len(after)) * 10**9])
+    x = np.concatenate([before, after]).astype(float)
+    rd = ev.RunData(start, start + pd.Timedelta(days=days), pd.Series(dtype=float), x, x,
+                    trade_ts=ts.astype(np.int64) if times else None)
+    return rd, cut
+
+
+def _normal(mean, n, seed, sd=10.0):
+    return np.random.default_rng(seed).normal(mean, sd, n)
+
+
+def test_a_planted_decay_is_reported():
+    rd, cut = _forward_run(_normal(20, 200, 1), np.concatenate([_normal(20, 30, 2), _normal(-20, 30, 3)]))
+    f = ev.forward_check([rd], cut, seed=5)
+    assert f["decay"] is True and f["windows_looked_at"] == 2 == len(f["windows"])
+    assert f["windows"][-1]["net_bps_ci"][1] < f["reference"]["net_bps_ci"][0]
+    assert [w["trades"] for w in f["windows"]] == [30, 30] and (f["reference"]["trades"], f["forward_trades"]) == (200, 60)
+    assert f["windows"][0]["to"] < f["windows"][1]["from"] and f["pending_trades"] == 0
+
+
+def test_only_the_newest_full_window_can_raise_the_flag():
+    after = np.concatenate([_normal(-20, 30, 2), _normal(20, 30, 3), _normal(-50, 29, 4)])  # old dip, young tail
+    rd, cut = _forward_run(_normal(20, 200, 1), after)
+    f = ev.forward_check([rd], cut, seed=5)
+    assert f["decay"] is False and (f["windows_looked_at"], f["pending_trades"]) == (2, 29)
+
+
+def test_without_a_full_window_or_a_reference_there_is_no_number_but_a_reason():
+    rd, cut = _forward_run(_normal(20, 200, 1), _normal(-20, 29, 2))
+    f = ev.forward_check([rd], cut, seed=5)
+    assert f["decay"] is None and f["windows"] == [] and f["windows_looked_at"] == 0 and "29" in f["reason"]
+    rd, cut = _forward_run(_normal(20, 29, 1), _normal(-20, 30, 2))
+    f = ev.forward_check([rd], cut, seed=5)
+    assert f["decay"] is None and f["reference"]["net_bps"] is None and "before registration" in f["reason"]
+    rd, cut = _forward_run(np.full(40, 3.0), _normal(-20, 30, 2))  # no variance: no interval
+    assert ev.forward_check([rd], cut, seed=5)["decay"] is None
+    assert ev.forward_check([rd], None, seed=5) is None
+
+
+def test_a_run_without_trade_times_counts_on_one_side_only():
+    before = _forward_run(_normal(20, 40, 1), [], times=False, days=1)
+    after = _forward_run(_normal(-20, 40, 2), [], times=False, start=DAY0 + pd.Timedelta(days=3), days=1)
+    across = _forward_run(_normal(0, 7, 3), [], times=False, start=DAY0 + pd.Timedelta(days=1), days=2)
+    cut = DAY0 + pd.Timedelta(days=2)
+    f = ev.forward_check([before[0], across[0], after[0]], cut, seed=5)
+    assert (f["reference"]["trades"], f["forward_trades"], f["untimed_across_registration"]) == (40, 40, 7)
+    assert f["decay"] is True
+
+
+@pytest.mark.parametrize("reference", [30, 200])
+def test_noise_raises_the_flag_in_at_most_5_percent_of_seeds(reference):
+    flags = 0
+    for seed in range(300):
+        x = np.random.default_rng(seed).normal(0, 10, reference + 90)
+        rd, cut = _forward_run(x[:reference], x[reference:])
+        f = ev.forward_check([rd], cut, seed=seed)
+        assert f["decay"] is not None
+        flags += f["decay"]
+    assert flags <= 15, flags
+
+
+def test_the_forward_check_informs_only():
+    sp = spec(sets=1)
+
+    def run_data(r):
+        start = ev._ts(r["window_start"])
+        x = _normal(20 if start < DAY0 + pd.Timedelta(days=7) else -20, 40, start.day)
+        hours = pd.Series(0.0, index=pd.date_range(start, periods=24, freq="h"))
+        return ev.RunData(start, ev._ts(r["window_end"]), hours, x, x, trade_ts=start.value + np.arange(40) * 10**9)
+
+    def study(created):
+        return ev.evaluate(sp, make_runs(sp, [0.0]), run_data=run_data, parity="passed", created_at=created)
+
+    with_, without = study(DAY0 + pd.Timedelta(days=7)), study(None)
+    assert without["forward_check"] is None and with_["forward_check"]["decay"] is True
+    forward = [k for k in with_ if k.startswith("forward_")]
+    assert json.dumps({k: v for k, v in with_.items() if k not in forward}, sort_keys=True) \
+        == json.dumps({k: v for k, v in without.items() if k not in forward}, sort_keys=True)
+    text = "\n".join(ev.info_lines(with_))
+    assert "DECAY" in text and "no verdict input" in text and "4 windows" in text
+
 def test_excursions_are_summed_up_when_the_runs_have_them_and_none_for_old_runs():
     sp = spec(sets=1)
     runs = make_runs(sp, [1.0], days=4, per_day=12)

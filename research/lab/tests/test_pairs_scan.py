@@ -7,7 +7,8 @@ import pytest
 import yaml
 from conftest import LAB_DOWN, LAB_UP, REPO, apply_sql
 
-from lab import scan
+from lab import registry, scan
+from lab.data import quality
 
 COINS = ["TPSCAN_A", "TPSCAN_B", "TPSCAN_C", "TPSCAN_D"]
 BARS_UP = REPO / "migrations" / "20260101000032_bars.up.sql"
@@ -89,6 +90,10 @@ def test_every_pair_is_one_run(scratch, tmp_path, capsys):
     assert by["TPSCAN_A/TPSCAN_B", "1h"]["q"] <= 0.05
     assert by["TPSCAN_A/TPSCAN_D", "1h"]["n_bars"] == 2400  # cut at D's last traded bar
     assert (verdict, trials, meta["family_size"], meta["candidates"]) == ("no evidence", 12, 6, 12)
+    # D is flat after 100 days: named in the output and in the stored summary, still in the pairs
+    gone = "TPSCAN_D: stopped earlier, last traded bar 2024-04-09"
+    assert out.count(f"universe: {gone}") == 1 and out.index("universe: ") < out.index("family size 6, computed")
+    assert meta["universe_warning"].count(gone) == 1 and meta["universe_warning"][-1] == quality.LIMIT_NOTE
 
 
 def test_a_coin_without_bars_stops_the_scan(scratch, tmp_path, capsys):
@@ -106,3 +111,13 @@ def test_dry_run_stores_nothing(scratch, tmp_path):
     with scratch.cursor() as cur:
         cur.execute("SELECT count(*) FROM lab_runs")
         assert cur.fetchone()[0] == 0
+
+
+def test_no_write_credentials_stops_the_scan_before_it_computes(scratch, tmp_path, monkeypatch, capsys):
+    def refuse(*_a, **_k):
+        raise RuntimeError("no database password: looked in nowhere")
+
+    monkeypatch.setattr(registry, "connect", refuse)
+    monkeypatch.setattr(scan, "compute", lambda *_a, **_k: pytest.fail("computed before the write check"))
+    assert scan.main([str(small_spec(tmp_path)), "--to", "2024-05-01"]) == 1
+    assert "no database password" in capsys.readouterr().err

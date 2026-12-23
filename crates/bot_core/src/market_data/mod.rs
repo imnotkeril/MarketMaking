@@ -30,6 +30,8 @@ use std::time::Duration;
 
 use chrono::Utc;
 use shared_core::types::{Alert, AlertKind, AlertSeverity, Venue};
+use tokio::net::TcpStream;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tracing::{error, warn};
 
 use crate::bus::Bus;
@@ -40,6 +42,18 @@ pub use clock::ClockOffsetEstimator;
 pub use fresh_mids::FreshMids;
 pub use orderbook_store::OrderbookStore;
 pub use tape_store::TapeStore;
+
+/// Time a spot feed's websocket has to connect, as long as a REST snapshot has.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Connects a spot feed's websocket; one not open after `timeout` is a failed attempt.
+async fn connect_ws(url: &str, timeout: Duration) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, String> {
+    match tokio::time::timeout(timeout, tokio_tungstenite::connect_async(url)).await {
+        Ok(Ok((stream, _))) => Ok(stream),
+        Ok(Err(e)) => Err(format!("connect: {e}")),
+        Err(_) => Err(format!("connect: not open after {}s", timeout.as_secs())),
+    }
+}
 
 /// Computes the exponential backoff delay for reconnect `attempt` (1-indexed)
 /// per §7.3: `wait = min(initial_backoff_secs * 2^(attempt-1), max_backoff_secs)`.
