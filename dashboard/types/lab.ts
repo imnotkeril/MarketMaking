@@ -108,7 +108,65 @@ export interface LabMetrics {
   failed?: number | null;
   /** Scan kind only: UTC window, end excluded. */
   window?: [string, string] | null;
+  /** Walk-forward folds with the chosen set's train and test numbers (information only). */
+  folds?: LabFoldIsOos[] | null;
+  /** The same over all folds. Missing on results evaluated before AL-01. */
+  is_oos?: LabIsOos | null;
+  /** Every parameter set on the test blocks, in grid order (information only). */
+  oos_by_set?: LabSetOos[] | null;
+  oos_by_set_note?: string | null;
+  /** null = the runs behind the result stored no excursions; missing = evaluated before AL-08. */
+  mae_mfe?: { mae_bps: LabDistribution | null; mfe_bps: LabDistribution | null; note?: string } | null;
   [key: string]: unknown;
+}
+
+/** One entry of `metrics.folds` (`research/lab/eval.py` `walk_forward`). */
+export interface LabFoldIsOos {
+  fold: number;
+  test_from: string;
+  test_to: string;
+  /** Index of the chosen set; null = none could be chosen. */
+  chosen: number | null;
+  is_trades: number | null;
+  is_mean_bps: number | null;
+  oos_trades: number | null;
+  oos_mean_bps: number | null;
+  /** null without a positive in-sample mean. */
+  oos_is_ratio: number | null;
+}
+
+/** `metrics.is_oos` (`eval.py` `in_out`). */
+export interface LabIsOos {
+  folds: number;
+  oos_trades: number;
+  is_mean_bps: number | null;
+  oos_mean_bps: number | null;
+  oos_is_ratio: number | null;
+  note?: string;
+}
+
+/** One row of `metrics.oos_by_set` (`eval.py` `oos_by_set`). */
+export interface LabSetOos {
+  set: number;
+  params: Record<string, unknown>;
+  trades: number;
+  net_bps: number | null;
+  net_bps_ci: [number, number] | null;
+  blocks: number;
+  folds_chosen: number;
+}
+
+/** `engine/bars.py` `distribution`. */
+export interface LabDistribution {
+  n: number;
+  mean: number;
+  min: number;
+  p10: number;
+  p25: number;
+  p50: number;
+  p75: number;
+  p90: number;
+  max: number;
 }
 
 /** Out-of-sample trades of one hour of the day or weekday (by entry time, UTC). */

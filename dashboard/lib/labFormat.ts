@@ -346,6 +346,41 @@ export function equityPoints(eq: LabEquityPoint[] | null | undefined): { t: numb
   return out.sort((a, b) => a.t - b.t);
 }
 
+/** Running maximum of the cumulative series (starting at 0) minus the series: how far below its best it stands, bps. */
+export function drawdownPoints(eq: LabEquityPoint[] | null | undefined): { t: number; dd: number }[] {
+  let best = 0;
+  return equityPoints(eq).map((p) => {
+    best = Math.max(best, p.net_bps);
+    return { t: p.t, dd: best - p.net_bps };
+  });
+}
+
+/** `thin` for a drawdown: keeps the ends and the deepest point of every slice, so that the maximum stays on the chart. */
+export function thinDeepest<T extends { dd: number }>(points: T[], max: number): T[] {
+  if (points.length <= max || max < 3) return points;
+  const inner = points.slice(1, -1);
+  const size = inner.length / (max - 2);
+  const out = [points[0]];
+  for (let i = 0; i < max - 2; i++) {
+    const slice = inner.slice(Math.floor(i * size), Math.floor((i + 1) * size));
+    out.push(slice.reduce((a, b) => (b.dd > a.dd ? b : a)));
+  }
+  out.push(points[points.length - 1]);
+  return out;
+}
+
+// ---------------------------------------------------------------- in sample / out of sample
+
+/** Why a fold, or all folds together, has no OOS / IS ratio; null when it has one. */
+export function noRatioReason(r: { oos_is_ratio?: number | null; is_mean_bps?: number | null; oos_mean_bps?: number | null; chosen?: number | null }): string | null {
+  if (num(r.oos_is_ratio) !== null) return null;
+  if (r.chosen === null) return "no set chosen";
+  const is = num(r.is_mean_bps);
+  if (is === null) return "no in-sample trades";
+  if (is <= 0) return "in-sample mean not positive";
+  return num(r.oos_mean_bps) === null ? "no out-of-sample trades" : "not recorded";
+}
+
 export function engineParityTone(v: unknown): LabTone {
   return v === "passed" ? "buy" : v === "failed" ? "sell" : "neutral";
 }

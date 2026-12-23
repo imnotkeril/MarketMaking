@@ -1,6 +1,7 @@
 // Lab page helper tests (F4-08). Run: node dashboard/lib/labFormat.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   STALE_DAYS,
   bucketRows,
@@ -10,11 +11,13 @@ import {
   bpsCi,
   ciTone,
   count,
+  drawdownPoints,
   equityPoints,
   errorText,
   feedStatus,
   fixed,
   newestEvaluation,
+  noRatioReason,
   parseExposure,
   parseGrid,
   powerSentence,
@@ -22,6 +25,7 @@ import {
   signed,
   sortBoard,
   thin,
+  thinDeepest,
   utcDay,
   utcShort,
   verdictLabel,
@@ -210,4 +214,43 @@ test("buckets come in numeric order with bar shares; plain() flattens registry v
   assert.equal(plain(["a", "b"]), "a, b");
   assert.equal(plain(false), "false");
   assert.equal(plain(null), "–");
+});
+
+// labMetrics.fixture.json is cut from one real `lab.eval.evaluate` of synthetic bars runs (oos_equity as bare numbers).
+const real = JSON.parse(readFileSync(new URL("./labMetrics.fixture.json", import.meta.url), "utf8"));
+const curve = (values) => values.map((net_bps, i) => ({ ts: new Date(Date.UTC(2026, 0, 1, i)).toISOString(), net_bps }));
+
+test("drawdown: running maximum from 0, its largest value is the stored max_drawdown_bps", () => {
+  assert.deepEqual(drawdownPoints(curve([-2, 3, 1, 5, 0])).map((p) => p.dd), [2, 0, 2, 0, 5]);
+  assert.deepEqual(drawdownPoints(null), []);
+  const dd = drawdownPoints(curve(real.oos_equity));
+  const max = Math.max(...dd.map((p) => p.dd));
+  assert.ok(Math.abs(max - real.bars.max_drawdown_bps) < 1e-4, `${max} != ${real.bars.max_drawdown_bps}`);
+  const thinned = thinDeepest(dd, 50);
+  assert.equal(thinned.length, 50);
+  assert.equal(Math.max(...thinned.map((p) => p.dd)), max);
+  assert.deepEqual([thinned[0], thinned.at(-1)], [dd[0], dd.at(-1)]);
+});
+
+test("no OOS / IS ratio without a positive in-sample mean, with the reason", () => {
+  assert.equal(noRatioReason(real.is_oos), null);
+  const losing = real.folds.find((f) => f.is_mean_bps <= 0);
+  assert.equal(noRatioReason(losing), "in-sample mean not positive");
+  assert.equal(noRatioReason({ chosen: null }), "no set chosen");
+  assert.equal(noRatioReason({ oos_is_ratio: null, is_mean_bps: 1, oos_mean_bps: null }), "no out-of-sample trades");
+});
+
+test("every metrics key the panels read is in the real result and still written by eval.py", () => {
+  const py = ["../../research/lab/eval.py", "../../research/lab/engine/bars.py"].map((f) => readFileSync(new URL(f, import.meta.url), "utf8")).join("\n");
+  const read = {
+    is_oos: [real.is_oos, ["folds", "oos_trades", "is_mean_bps", "oos_mean_bps", "oos_is_ratio"]],
+    folds: [real.folds[0], ["fold", "test_from", "test_to", "chosen", "is_trades", "is_mean_bps", "oos_trades", "oos_mean_bps", "oos_is_ratio"]],
+    oos_by_set: [real.oos_by_set[0], ["set", "params", "trades", "net_bps", "net_bps_ci", "blocks", "folds_chosen"]],
+    mae_mfe: [real.mae_mfe.mae_bps, ["n", "mean", "min", "p10", "p25", "p50", "p75", "p90", "max"]],
+  };
+  for (const [name, [object, keys]] of Object.entries(read)) {
+    for (const k of [name, ...keys]) assert.ok(py.includes(`"${k}"`), `eval.py no longer writes "${k}"`);
+    for (const k of keys) assert.ok(k in object, `${name}.${k} missing from the fixture`);
+  }
+  for (const k of ["oos_by_set_note", "mae_bps", "mfe_bps", "max_drawdown_bps"]) assert.ok(py.includes(`"${k}"`), k);
 });
