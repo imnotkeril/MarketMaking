@@ -13,16 +13,19 @@ import {
   parseExposure,
   parseGrid,
   periodSuffix,
+  price,
   prob,
   signed,
+  tradePrices,
   utcShort,
   windowText,
 } from "@/lib/labFormat";
 import { cn } from "@/lib/utils";
 import type { LabHypothesisDetail, LabTrade } from "@/types/lab";
 import { BarsPanel } from "./BarsPanel";
-import { EquityChart } from "./EquityChart";
+import { DrawdownChart, EquityChart } from "./EquityChart";
 import { Banner, Disclaimer, Panel, PowerNote, TONE_TEXT, VerdictBadge } from "./LabParts";
+import { IsOosPanel, MaeMfePanel, SetsPanel } from "./OosPanels";
 import { ScanPanel } from "./ScanPanel";
 
 const TH = "px-2 py-1 text-left font-ui text-xs font-semibold uppercase tracking-wide text-text-muted whitespace-nowrap";
@@ -156,6 +159,9 @@ function FoldsPanel({ folds }: { folds: LabHypothesisDetail["folds"] }) {
 
 function TradesPanel({ trades }: { trades: LabTrade[] }) {
   const shown = trades.slice(0, 50);
+  const prices = shown.map(tradePrices);
+  // A `bars` sample of several-leg trades has no one price: no columns of dashes.
+  const priced = prices.some((p) => p.entry !== null || p.exit !== null);
   return (
     <div className="overflow-x-auto">
       <table className="w-full min-w-[640px] border-collapse">
@@ -164,8 +170,8 @@ function TradesPanel({ trades }: { trades: LabTrade[] }) {
             <th className={TH}>Entry (UTC)</th>
             <th className={TH}>Symbol</th>
             <th className={TH}>Side</th>
-            <th className={cn(TH, "text-right")}>Entry</th>
-            <th className={cn(TH, "text-right")}>Exit</th>
+            {priced && <th className={cn(TH, "text-right")}>Entry</th>}
+            {priced && <th className={cn(TH, "text-right")}>Exit</th>}
             <th className={cn(TH, "text-right")}>Net bps</th>
             <th className={TH}>Exit reason</th>
             <th className={cn(TH, "text-right")}>Fold</th>
@@ -177,8 +183,8 @@ function TradesPanel({ trades }: { trades: LabTrade[] }) {
               <td className={TD}>{utcShort(t.entry_ts)}</td>
               <td className={TD}>{t.symbol ?? "–"}</td>
               <td className={cn(TD, t.side === "buy" ? "text-buy" : t.side === "sell" ? "text-sell" : "")}>{t.side ?? "–"}</td>
-              <td className={cn(TD, "text-right")}>{fixed(t.entry_price, 2)}</td>
-              <td className={cn(TD, "text-right")}>{fixed(t.exit_price, 2)}</td>
+              {priced && <td className={cn(TD, "text-right")}>{price(prices[i].entry)}</td>}
+              {priced && <td className={cn(TD, "text-right")}>{price(prices[i].exit)}</td>}
               <td className={cn(TD, "text-right", num(t.net_bps) === null ? "" : (t.net_bps as number) >= 0 ? "text-buy" : "text-sell")}>{signed(t.net_bps, 2)}</td>
               <td className={TD}>{t.exit_reason ?? "–"}</td>
               <td className={cn(TD, "text-right")}>{t.fold ?? "–"}</td>
@@ -216,11 +222,22 @@ function Body({ d }: { d: LabHypothesisDetail }) {
       {!scan && (
         <Panel title={h.kind === "bars" ? "Out-of-sample equity (cumulative net bps of deposit, marked to market)" : "Out-of-sample equity (cumulative net bps, retail tier)"}>
           {d.oos_equity && d.oos_equity.length > 0 ? (
-            <EquityChart points={d.oos_equity} />
+            <div className="flex flex-col gap-3">
+              <EquityChart points={d.oos_equity} />
+              <DrawdownChart points={d.oos_equity} />
+            </div>
           ) : (
             <p className="py-8 text-center font-ui text-sm text-text-muted">{d.result ? "The evaluation stored no equity curve." : "No out-of-sample result yet."}</p>
           )}
         </Panel>
+      )}
+
+      {!scan && d.result && (
+        <>
+          <IsOosPanel metrics={d.result.metrics} />
+          <SetsPanel metrics={d.result.metrics} />
+          <MaeMfePanel metrics={d.result.metrics} />
+        </>
       )}
 
       <div className="grid gap-2 xl:grid-cols-2">

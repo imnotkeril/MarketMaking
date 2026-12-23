@@ -4,7 +4,7 @@
  * power sentence. Type imports only, so `node dashboard/lib/labFormat.test.mjs`
  * can run it as it is. Every metric may be missing: a missing one shows as a dash.
  */
-import type { LabBoardRow, LabBucket, LabEquityPoint, LabError, LabMetrics } from "@/types/lab";
+import type { LabBoardRow, LabBucket, LabEquityPoint, LabError, LabMetrics, LabTrade } from "@/types/lab";
 
 const DASH = "–";
 /** A board whose newest evaluation is older than this is called stale. */
@@ -83,6 +83,13 @@ export function signed(v: unknown, digits = 2): string {
 export function count(v: unknown): string {
   const n = num(v);
   return n === null ? DASH : Math.round(n).toLocaleString("en-US");
+}
+
+/** A price: 2 decimals from 1000 up, else up to 6 significant digits, so that a cheap coin keeps its digits. */
+export function price(v: unknown): string {
+  const n = num(v);
+  if (n === null) return DASH;
+  return Math.abs(n) >= 1000 ? n.toFixed(2) : String(Number(n.toPrecision(6)));
 }
 
 /** A probability-like number (DSR, PBO, q): 0..1 shown with 3 decimals. */
@@ -172,6 +179,12 @@ export function utcDay(iso: string | null | undefined): string {
   if (!Number.isFinite(t)) return iso;
   const d = new Date(t);
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+}
+
+/** A date on a time axis: month and day, or year and month when the axis covers more than a year. */
+export function axisDate(t: number, spanMs: number): string {
+  const iso = new Date(t).toISOString();
+  return spanMs > 365 * 86_400_000 ? iso.slice(0, 7) : iso.slice(5, 10);
 }
 
 /** `2026-12-12 → 2026-12-15`, either end may be missing. */
@@ -324,6 +337,14 @@ export function parseExposure(exposure: unknown): ExposureRow[] {
   return rows.sort((a, b) => (a.rule ?? 99) - (b.rule ?? 99));
 }
 
+// ---------------------------------------------------------------- trades
+
+/** Prices of a sampled trade: its own, else those of its only leg (a `bars` trade). Several legs have no one price. */
+export function tradePrices(t: Partial<LabTrade>): { entry: number | null; exit: number | null } {
+  const leg = t.legs?.length === 1 ? t.legs[0] : undefined;
+  return { entry: num(t.entry_price) ?? num(leg?.entry_px), exit: num(t.exit_price) ?? num(leg?.exit_px) };
+}
+
 // ---------------------------------------------------------------- equity
 
 /** At most `max` points, always keeping the first and the last. */
@@ -344,6 +365,41 @@ export function equityPoints(eq: LabEquityPoint[] | null | undefined): { t: numb
     if (Number.isFinite(t) && v !== null) out.push({ t, net_bps: v, fold: p.fold });
   }
   return out.sort((a, b) => a.t - b.t);
+}
+
+/** Running maximum of the cumulative series (starting at 0) minus the series: how far below its best it stands, bps. */
+export function drawdownPoints(eq: LabEquityPoint[] | null | undefined): { t: number; dd: number }[] {
+  let best = 0;
+  return equityPoints(eq).map((p) => {
+    best = Math.max(best, p.net_bps);
+    return { t: p.t, dd: best - p.net_bps };
+  });
+}
+
+/** `thin` for a drawdown: keeps the ends and the deepest point of every slice, so that the maximum stays on the chart. */
+export function thinDeepest<T extends { dd: number }>(points: T[], max: number): T[] {
+  if (points.length <= max || max < 3) return points;
+  const inner = points.slice(1, -1);
+  const size = inner.length / (max - 2);
+  const out = [points[0]];
+  for (let i = 0; i < max - 2; i++) {
+    const slice = inner.slice(Math.floor(i * size), Math.floor((i + 1) * size));
+    out.push(slice.reduce((a, b) => (b.dd > a.dd ? b : a)));
+  }
+  out.push(points[points.length - 1]);
+  return out;
+}
+
+// ---------------------------------------------------------------- in sample / out of sample
+
+/** Why a fold, or all folds together, has no OOS / IS ratio; null when it has one. */
+export function noRatioReason(r: { oos_is_ratio?: number | null; is_mean_bps?: number | null; oos_mean_bps?: number | null; chosen?: number | null }): string | null {
+  if (num(r.oos_is_ratio) !== null) return null;
+  if (r.chosen === null) return "no set chosen";
+  const is = num(r.is_mean_bps);
+  if (is === null) return "no in-sample trades";
+  if (is <= 0) return "in-sample mean not positive";
+  return num(r.oos_mean_bps) === null ? "no out-of-sample trades" : "not recorded";
 }
 
 export function engineParityTone(v: unknown): LabTone {
