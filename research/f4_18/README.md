@@ -47,7 +47,14 @@ Split (UTC, `[from, to)`): **dev 2026-12-15 .. 12-26 (11 days), hold-out 2026-12
 with >= 20 hours holding both depth and trade files; a calendar day counts with >= 3 of 5 instruments. Ready = dev >= 8 usable days,
 hold-out >= 3, all >= 14, and UTC day 12-29 complete.
 
-**If the data is short** (see the finding below): `run` refuses and says which part is short. Do not shorten the thresholds or move
+**Finding of 2026-12-23: the split above can no longer be filled.** 12-15, 12-18, 12-19 and 12-21 are not usable (first day, recorder
+gaps), so dev reaches 7 usable days at best (needs 8) and both parts 11 (needs 14), even without another gap. `run` will refuse
+on 12-30; `ready` shows this under `best_case` and `out_of_reach`. Waiting alone does not help, because the dates are fixed.
+Trades are the larger problem: the dry run had 3 trades in its best sets over 30 instrument-days. At that rate the 10 dev trades take
+about 20 usable days and the 30 hold-out trades about 60 (five instruments; 3 trades are a very rough estimate, the true rate can
+be five times lower or three times higher). A move by a week would make the run possible, not the verdict.
+
+**If the data is short** (see the finding above): `run` refuses and says which part is short. Do not shorten the thresholds or move
 the split after looking at anything. The honest options are to wait (the recorder keeps going; the hold-out dates stay unseen)
 or to commit an amendment that moves BOTH dates later (say, +7 days) before any hold-out read.
 

@@ -139,7 +139,10 @@ def usable_symbol_days(spec, root=None, *, only=None, min_hours=None):
 
 def readiness(spec, root=None, today=None):
     """Counts of usable calendar days per part and the reasons it is not ready. A calendar day is usable with >=
-    `min_symbols_per_day` usable instruments. Only whole UTC days before `today` count."""
+    `min_symbols_per_day` usable instruments. Only whole UTC days before `today` count.
+
+    `best_case` counts today and every later day as usable; `out_of_reach` names the minimums that even then stay unmet, so
+    a lost recording is seen when it is lost and not on the day of the run."""
     sp = split_of(spec)
     today = today or datetime.now(timezone.utc).date()
     dev_days, hold_days = days_between(sp["dev_from"], sp["dev_to"]), days_between(sp["holdout_from"], sp["holdout_to"])
@@ -155,8 +158,23 @@ def readiness(spec, root=None, today=None):
         why.append(f"hold-out has {nh} usable days, needs {sp['min_holdout_days']}")
     if nd + nh < sp["min_total_days"]:
         why.append(f"{nd + nh} usable days in all, needs {sp['min_total_days']}")
-    return {"ready": not why, "why": why, "dev_days": nd, "holdout_days": nh, "usable": {str(d): cov[d] for d in sorted(cov)},
+    bd, bh = nd + len([d for d in dev_days if d >= today]), nh + len([d for d in hold_days if d >= today])
+    lost = [f"{name} at best, needs {need}" for name, n, need in (
+        (f"dev can reach {bd} usable days", bd, sp["min_dev_days"]), (f"hold-out can reach {bh} usable days", bh, sp["min_holdout_days"]),
+        (f"{bd + bh} usable days in all", bd + bh, sp["min_total_days"])) if n < need]
+    return {"ready": not why, "why": why, "dev_days": nd, "holdout_days": nh,
+            "best_case": {"dev_days": bd, "holdout_days": bh}, "out_of_reach": lost, "usable": {str(d): cov[d] for d in sorted(cov)},
             "dev_missing": [str(d) for d in dev_days if d not in good], "holdout_missing": [str(d) for d in hold_days if d not in good]}
+
+
+def require_ready(rd):
+    if rd["ready"]:
+        return
+    msg = "not ready: " + "; ".join(rd["why"])
+    if rd["out_of_reach"]:
+        msg += (". Waiting does not help: " + "; ".join(rd["out_of_reach"])
+                + ". Only an amendment that moves the split, committed before any hold-out read, does (README)")
+    raise HarnessError(msg)
 
 
 # -- running ------------------------------------------------------------------------------------------------------------
@@ -389,9 +407,7 @@ def run_all(spec, root, out=OUT, cache=None, jobs=4, log=print):
     bad = verify()
     if bad:
         raise HarnessError("config is not frozen: " + "; ".join(bad))
-    rd = readiness(spec, root)
-    if not rd["ready"]:
-        raise HarnessError("not ready: " + "; ".join(rd["why"]))
+    require_ready(readiness(spec, root))
     stage_dev(spec, root, out, cache, jobs, log=log)
     return stage_holdout(spec, root, out, cache, jobs, log=log)
 

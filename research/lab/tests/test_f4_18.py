@@ -297,6 +297,29 @@ def test_readiness(monkeypatch):
     assert h.readiness(spec, today=after)["dev_days"] == 0
 
 
+def test_readiness_says_early_when_the_split_can_no_longer_be_filled(monkeypatch):
+    spec = h.load_spec()
+    sp = h.split_of(spec)
+    all_days = h.days_between(sp["dev_from"], sp["holdout_to"])
+    today = date(2026, 12, 23)
+
+    def recorded(*lost):
+        days = [d for d in all_days if d < today and d.day not in lost]
+        monkeypatch.setattr(perps_rec, "coverage", lambda syms, root=None: fake_cov(days))
+        return h.readiness(spec, today=today)
+
+    r = recorded(15)  # 7 days recorded; 12-23 to 12-25 and the hold-out can still come: 10 + 4
+    assert not r["ready"] and r["best_case"] == {"dev_days": 10, "holdout_days": 4} and r["out_of_reach"] == []
+    r = recorded(15, 18)  # 9 + 4 = 13 of 14
+    assert len(r["out_of_reach"]) == 1 and "13 usable days in all" in r["out_of_reach"][0]
+    r = recorded(15, 18, 19, 21)  # what really happened: 7 of 8 dev days and 11 of 14 at best
+    assert r["best_case"] == {"dev_days": 7, "holdout_days": 4}
+    assert [w.split(",")[0] for w in r["out_of_reach"]] == ["dev can reach 7 usable days at best", "11 usable days in all at best"]
+    with pytest.raises(h.HarnessError, match="amendment"):
+        h.require_ready(r)
+    assert h.readiness(spec, today=date(2026, 12, 30))["best_case"]["holdout_days"] == 0  # a day that is over and was not recorded is lost
+
+
 # -- selection, statistics, report -----------------------------------------------------------------------------------------
 
 def trades_of(per_set, gross_add=2.0):
