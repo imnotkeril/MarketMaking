@@ -203,6 +203,7 @@ fn keys(v: &impl serde::Serialize) -> BTreeSet<String> {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn dtos_have_the_fields_of_lab_ts() {
     let trials = LabTrialsDto { hypothesis: 2, family: 3, global: 3 };
     let hypothesis = LabHypothesisDto {
