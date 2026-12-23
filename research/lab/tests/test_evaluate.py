@@ -123,6 +123,104 @@ def test_eval_twice_gives_the_same_numbers():
     assert json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
 
 
+# -- in sample beside out of sample (AL-01) ---------------------------------------------------------------------------
+
+def _by_hand(sp, value, *, days=4, per_day=(12, 12, 12, 24)):
+    """A chosen-set study worked out by hand: on day d every set has `per_day[d]` trades whose mean is exactly
+    `value(set, d)`."""
+    def run_data(r):
+        d = (ev._ts(r["window_start"]) - DAY0).days
+        noise = np.random.default_rng(d).normal(0.0, 1.0, per_day[d])
+        x = value(r["params"]["k"], d) + noise - noise.mean()
+        start = ev._ts(r["window_start"])
+        ts = np.full(len(x), (start + pd.Timedelta(hours=1)).value)
+        hours = pd.Series(0.0, index=pd.date_range(start, periods=24, freq="h"))
+        return ev.RunData(start, ev._ts(r["window_end"]), hours, x, x, trade_ts=ts)
+
+    return ev.evaluate(sp, make_runs(sp, [0.0] * sp["grid"]["sets"], days=days), run_data=run_data, parity="passed")
+
+
+def test_every_fold_shows_the_in_sample_mean_of_the_chosen_set_beside_the_oos_mean():
+    # set 2 earns d + 1 on day d, set 1 loses 1: set 2 is chosen every time. Test day t: train = days 0..t-1.
+    m = _by_hand(spec(sets=2), lambda k, d: d + 1.0 if k == 2 else -1.0)
+    assert [f["chosen"] for f in m["folds"]] == [1, 1, 1]
+    assert [f["is_mean_bps"] for f in m["folds"]] == pytest.approx([1.0, 1.5, 2.0])
+    assert [f["is_trades"] for f in m["folds"]] == [12, 24, 36]
+    assert [f["oos_mean_bps"] for f in m["folds"]] == pytest.approx([2.0, 3.0, 4.0])
+    assert [f["oos_trades"] for f in m["folds"]] == [12, 12, 24]
+    assert [f["oos_is_ratio"] for f in m["folds"]] == pytest.approx([2.0, 2.0, 2.0])
+    # over all folds: both means weigh a fold by its OOS trades, so the OOS one is the headline number
+    s = m["is_oos"]
+    assert (s["folds"], s["oos_trades"]) == (3, 48)
+    assert s["is_mean_bps"] == pytest.approx((1.0 * 12 + 1.5 * 12 + 2.0 * 24) / 48)
+    assert s["oos_mean_bps"] == pytest.approx(3.25) and s["oos_mean_bps"] == pytest.approx(m["net_bps_retail"])
+    assert s["oos_is_ratio"] == pytest.approx(3.25 / 1.625)
+    assert "information only" in s["note"] and not any(k.startswith("is_") for k in m["verdict_inputs"])
+
+
+def test_no_ratio_without_a_positive_in_sample_mean_and_none_on_a_skipped_fold():
+    m = _by_hand(spec(sets=1), lambda k, d: -2.0 if d < 3 else 5.0)
+    assert [f["is_mean_bps"] for f in m["folds"]] == pytest.approx([-2.0, -2.0, -2.0])
+    assert [f["oos_is_ratio"] for f in m["folds"]] == [None, None, None]
+    assert m["is_oos"]["oos_is_ratio"] is None and m["is_oos"]["is_mean_bps"] == pytest.approx(-2.0)
+    none = _by_hand(spec(sets=1), lambda k, d: 1.0, per_day=(4, 4, 4, 4))  # 4 trades a day, 10 needed on train
+    assert none["folds"][0]["chosen"] is None and none["folds"][0]["is_mean_bps"] is None
+    assert none["folds"][0]["oos_mean_bps"] is None and none["folds"][0]["oos_is_ratio"] is None
+
+
+def test_every_set_has_a_row_on_the_same_oos_blocks_and_none_is_chosen_by_it():
+    # set 3 is the lonely good one on the test days of the last block only; train never favours it
+    def value(k, d):
+        return {1: -1.0, 2: d + 1.0, 3: 50.0 if d == 3 else -5.0}[k]
+
+    m = _by_hand(spec(sets=3), value)
+    rows = m["oos_by_set"]
+    assert [r["params"] for r in rows] == [{"k": 1}, {"k": 2}, {"k": 3}]
+    assert [r["trades"] for r in rows] == [48, 48, 48] and [r["blocks"] for r in rows] == [3, 3, 3]
+    assert [r["net_bps"] for r in rows] == pytest.approx([-1.0, 3.25, (-5 * 24 + 50 * 24) / 48])
+    assert [r["folds_chosen"] for r in rows] == [0, 3, 0]
+    for r in rows:
+        assert r["net_bps_ci"][0] <= r["net_bps"] <= r["net_bps_ci"][1]
+    assert "not used to choose" in m["oos_by_set_note"]
+    assert [f["chosen"] for f in m["folds"]] == [1, 1, 1]
+    text = "\n".join(ev.info_lines(m))
+    assert "not used to choose" in text and '{"k": 3}' in text
+
+
+def test_excursions_are_summed_up_when_the_runs_have_them_and_none_for_old_runs():
+    sp = spec(sets=1)
+    runs = make_runs(sp, [1.0], days=4, per_day=12)
+    assert ev.evaluate(sp, runs, parity="passed")["mae_mfe"] is None  # stored before the engines wrote them
+    for r in runs:
+        r["metrics"] |= {"per_trade_mae_bps": [-5.0] * 12, "per_trade_mfe_bps": [7.0] * 12}
+    m = ev.evaluate(sp, runs, parity="passed")
+    assert m["mae_mfe"]["mae_bps"]["n"] == m["oos_trades"] > 0 and m["mae_mfe"]["mfe_bps"]["p50"] == 7.0
+    assert "information only" in m["mae_mfe"]["note"]
+
+
+def test_every_kind_reads_the_build_commit_so_a_dirty_tree_is_seen(monkeypatch):
+    sp = spec(sets=1)
+    runs = [dict(r, build_commit="abc-dirty") for r in make_runs(sp, [1.0], days=4, per_day=12)]
+    monkeypatch.setattr(ev, "load_hypothesis", lambda *a: (sp, DAY0, sp["family"]))
+    monkeypatch.setattr(ev, "load_runs", lambda conn, hid, ver, cols=ev.RUN_COLS: [{c: r.get(c) for c in cols} for r in runs])
+    monkeypatch.setattr(ev, "family_sharpes", lambda *a, **k: {})
+    monkeypatch.setattr(ev, "board_rows", lambda conn: [])
+    monkeypatch.setattr(registry, "trial_count", lambda *a, **k: 1)
+    _, m = ev.run_eval(None, "T01", parity="passed")
+    assert m["code_issue"] == "4 run(s) from a dirty tree" and m["verdict"] != "evidence"
+
+
+def test_board_names_the_sharpe_period_and_shows_the_gate():
+    rows = [("H09", 1, "f", "bars", "no evidence", {"sharpe": 0.1, "sharpe_period": "day", "gate": "passed"}, 1, 1),
+            ("H02", 1, "g", "event", "no evidence", {"sharpe": 0.02, "sharpe_period": "hour"}, 1, 1)]
+    head, _, *lines = board.render(rows).splitlines()
+    cells = [[c.strip() for c in ln.split("|")[1:-1]] for ln in (head, *lines)]
+    assert "Sharpe/h" not in head
+    by = {row[0]: dict(zip(cells[0], row, strict=True)) for row in cells[1:]}
+    assert (by["H09@v1"]["Sharpe per period"], by["H09@v1"]["gate"]) == ("0.100/d", "passed")
+    assert (by["H02@v1"]["Sharpe per period"], by["H02@v1"]["gate"]) == ("0.020/h", "-")
+
+
 # -- rules and pieces ---------------------------------------------------------------------------------------------------
 
 def test_verdict_rule_known_answers():

@@ -92,6 +92,13 @@ TAKER_PRINT_S = 5
 H = pd.Timedelta(hours=1)
 DAY = pd.Timedelta(days=1)
 SCAN = "scan"
+FOLD_IS_OOS = ("is_trades", "is_mean_bps", "oos_trades", "oos_mean_bps", "oos_is_ratio")
+IS_OOS_NOTE = ("information only, never a verdict input: mean net bps per trade (verdict tier) of the chosen set on its train"
+               " part and on its test part")
+EXCURSION_NOTE = ("information only: worst (MAE) and best (MFE) open P&L of the out-of-sample trades between entry and"
+                  " exit, bps, before fees and funding")
+BY_SET_NOTE = ("information only, not used to choose a set and no verdict input: every parameter set on the same"
+               " out-of-sample blocks; picking a row from this table would be choosing on test data")
 
 
 # -- inputs -----------------------------------------------------------------------------------------------------------
@@ -114,6 +121,7 @@ class RunData:
     run_id: int | None = None
     exit_ts: np.ndarray | None = None  # bars: exit time of each trade (same order), int64 ns UTC
     metrics: dict | None = None  # bars: the run's own metrics (extra numbers of the result)
+    excursions: np.ndarray | None = None  # (trades, 2): MAE, MFE in bps, same order as `trades`; None = run without them
 
 
 @dataclass(frozen=True)
@@ -183,6 +191,14 @@ def objective(spec):
     raise ValueError(f"{spec.get('id')}: objective not understood by lab.eval: {spec.get('objective')!r}")
 
 
+def _excursions(m, n):
+    """The stored (MAE, MFE) of every trade of a run, or None (runs written before the engines had them)."""
+    a, b = m.get("per_trade_mae_bps"), m.get("per_trade_mfe_bps")
+    if a is None or b is None or not len(a) == len(b) == n:
+        return None
+    return np.column_stack([np.asarray(a, dtype=float), np.asarray(b, dtype=float)]).reshape(n, 2)
+
+
 def event_run_data(run, chosen_tier, verdict_tier="retail"):
     m = run["metrics"]
     start, end = _ts(run["window_start"]), _ts(run["window_end"])
@@ -200,16 +216,18 @@ def event_run_data(run, chosen_tier, verdict_tier="retail"):
         delta = num / den if den else 0.0
     notional = float(m.get("notional_usd") or 0)
     traded, exact, ts = 2 * notional * len(trades), False, None
+    exc = _excursions(m, len(trades))
     df = _event_trades(run, trades)
     if df is not None:  # the engine's own trade file: entry times (R-17 / R-13) and the real notional (R-10)
         ts = pd.to_datetime(df["entry_t"], utc=True).astype("datetime64[ns, UTC]").astype("int64").to_numpy()
         order = np.argsort(ts, kind="mergesort")
         trades, ts = trades[order], ts[order]
+        exc = None if exc is None else exc[order]
         traded, exact = 2 * float((df["qty"] * df["entry_px"]).sum()), True
     syms = tuple(sorted(k.split(":")[-1] for k, im in (m.get("instruments") or {}).items() if im.get("trades")))
     return RunData(start, end, hour_series(m.get("per_hour_net_bps") or [], start), trades, trades + delta,
                    traded_usd=traded, traded_exact=exact, run_id=run.get("id"), sample=_event_sample(run),
-                   trade_ts=ts, symbols=syms)
+                   trade_ts=ts, symbols=syms, excursions=exc)
 
 
 def bars_run_data(run, chosen_tier):
@@ -228,8 +246,10 @@ def bars_run_data(run, chosen_tier):
     syms = tuple(sorted(k.split(":")[-1] for k, im in (m.get("instruments") or {}).items() if im.get("trades")))
     sample = [{"symbol": x.get("key"), "side": {1: "buy", -1: "sell"}.get(x.get("side"), "legs"), "entry_ts": x.get("entry_t"),
                "exit_ts": x.get("exit_t"), "net_bps": x.get("net_bps"), "exit_reason": x.get("exit_reason"),
+               "mae_bps": x.get("mae_bps"), "mfe_bps": x.get("mfe_bps"),
                "legs": json.loads(x["legs"]) if x.get("legs") else None} for x in m.get("sample_trades") or []]
-    return RunData(start, end, ser, trades[order], chosen[order], traded_usd=float(m.get("traded_usd") or 0),
+    exc = _excursions(m, len(trades))
+    return RunData(start, end, ser, trades[order], chosen[order], excursions=None if exc is None else exc[order], traded_usd=float(m.get("traded_usd") or 0),
                    trade_ts=t_in[order], exit_ts=t_out[order], symbols=syms, sample=sample, run_id=run.get("id"), metrics=m)
 
 
@@ -256,7 +276,8 @@ def _event_sample(run):
     for r in df.to_dict("records"):
         out.append({"symbol": r.get("symbol"), "side": "buy" if r.get("side", 0) > 0 else "sell",
                     "entry_ts": str(r.get("entry_t")), "exit_ts": str(r.get("exit_t")), "entry_price": r.get("entry_px"),
-                    "exit_price": r.get("exit_px"), "net_bps": r.get("net_bps"), "exit_reason": r.get("exit_reason")})
+                    "exit_price": r.get("exit_px"), "net_bps": r.get("net_bps"), "exit_reason": r.get("exit_reason"),
+                    "mae_bps": r.get("mae_bps"), "mfe_bps": r.get("mfe_bps")})
     return out
 
 
@@ -439,6 +460,56 @@ def pool(rds):
     return np.concatenate([rd.trades for rd in rds])[order], np.concatenate([rd.trades_chosen for rd in rds])[order]
 
 
+def test_runs(runs, t0, t1):
+    """The runs of one set that lie in the test part [t0, t1)."""
+    return [rd for rd in runs if rd.start >= t0 and rd.end <= t1]
+
+
+def _mean(x):
+    return float(np.mean(x)) if len(x) else None
+
+
+def _oos_is(oos_mean, is_mean):
+    """Out-of-sample over in-sample mean; none without a positive in-sample mean (the ratio would read backwards)."""
+    return oos_mean / is_mean if oos_mean is not None and is_mean is not None and is_mean > 0 else None
+
+
+def in_out(log):
+    """The in-sample / out-of-sample pair over all folds (information only). Both means weigh a fold by its OOS trades, so
+    that they describe the same mix of choices; a fold without train or OOS trades is left out."""
+    rows = [f for f in log if f.get("is_mean_bps") is not None and f.get("oos_trades")]
+    n = sum(f["oos_trades"] for f in rows)
+    means = {k: sum(f[k] * f["oos_trades"] for f in rows) / n if n else None for k in ("is_mean_bps", "oos_mean_bps")}
+    return {"folds": len(rows), "oos_trades": n, **means,
+            "oos_is_ratio": _oos_is(means["oos_mean_bps"], means["is_mean_bps"]), "note": IS_OOS_NOTE}
+
+
+def oos_by_set(sets, grid, data, log, seed):
+    """Every parameter set on every test block of the walk-forward, chosen or not (information only): a lonely good set
+    with bad neighbours shows here. Computed after the choice; nothing reads it back."""
+    blocks = [(_ts(f["test_from"]), _ts(f["test_to"])) for f in log]
+    rows = []
+    for idx, ph in sets:
+        parts = [p for p in (test_runs(data.get(ph, []), t0, t1) for t0, t1 in blocks) if p]
+        x = pool([rd for p in parts for rd in p])[0]
+        mean, lo, hi, _ = mean_ci(x, seed + 100 + idx)
+        rows.append({"set": idx, "params": grid[idx], "trades": int(len(x)), "net_bps": mean,
+                     "net_bps_ci": [lo, hi] if lo is not None else None, "blocks": len(parts),
+                     "folds_chosen": sum(f["chosen"] == idx for f in log)})
+    return rows
+
+
+def mae_mfe(rds):
+    """Distribution of the OOS trades' worst and best open P&L; None unless every OOS run with trades stored them."""
+    have = [rd.excursions for rd in rds if len(rd.trades)]
+    if not have or any(x is None for x in have):
+        return None
+    from lab.engine import bars  # noqa: PLC0415
+
+    x = np.concatenate(have)
+    return {"mae_bps": bars.distribution(x[:, 0]), "mfe_bps": bars.distribution(x[:, 1]), "note": EXCURSION_NOTE}
+
+
 def walk_forward(sets, data, rule, purge_h, *, chooser=None, cut=Folds()):  # noqa: B008 - frozen
     """`sets`: [(index, params_hash)] in grid order; `data[params_hash]` = [RunData]. Returns the OOS pieces and fold log."""
     chooser = chooser or choose
@@ -470,13 +541,17 @@ def walk_forward(sets, data, rule, purge_h, *, chooser=None, cut=Folds()):  # no
             train.append((idx, hrs, trs))
         pick = chooser(rule, train)
         entry = {"fold": f.fold, "train_to": tr_end.isoformat(), "test_from": t0.isoformat(), "test_to": t1.isoformat(),
-                 "chosen": pick}
+                 "chosen": pick, **dict.fromkeys(FOLD_IS_OOS)}
         if pick is not None:
-            ph = dict(sets)[pick]
-            test = [rd for rd in data.get(ph, []) if rd.start >= t0 and rd.end <= t1]
+            test = test_runs(data.get(dict(sets)[pick], []), t0, t1)
             entry["test_runs"] = len(test)
             if test:
                 oos.append((f.fold, t0, test))
+            seen = next(trs for idx, _, trs in train if idx == pick)
+            out = pool(test)[0]
+            is_mean, oos_mean = _mean(seen), _mean(out)
+            entry |= {"is_trades": int(len(seen)), "is_mean_bps": is_mean, "oos_trades": int(len(out)),
+                      "oos_mean_bps": oos_mean, "oos_is_ratio": _oos_is(oos_mean, is_mean)}
         else:
             entry["skipped"] = "no set qualifies on train"
         log.append(entry)
@@ -769,7 +844,9 @@ def evaluate(spec, runs, *, created_at=None, family_trials=None, trial_sharpes=N
     m = {
         "verdict": v, "verdict_reasons": why, "verdict_inputs": inputs,
         "kind": kind, "trade_unit": "bps of deposit" if kind == "plugin" else "bps of trade notional",
-        "objective_rule": list(rule), "folds": log, "walk_forward": grid_info,
+        "objective_rule": list(rule), "folds": log, "walk_forward": grid_info, "is_oos": in_out(log),
+        "oos_by_set": oos_by_set(sets, grid, data, log, seed), "oos_by_set_note": BY_SET_NOTE,
+        "mae_mfe": mae_mfe(oos_runs),
         "data_from": min(s for s, _ in all_windows).isoformat() if all_windows else None,
         "data_to": max(e for _, e in all_windows).isoformat() if all_windows else None,
         "oos_trades": int(len(trades)), "oos_hours": int(len(hours)), "oos_days": len(oos),
@@ -867,7 +944,7 @@ def _clean(v):
 # -- database -----------------------------------------------------------------------------------------------------------
 
 RUN_COLS = ("id", "params_hash", "params", "fold", "window_start", "window_end", "status", "engine", "metrics",
-            "output_path", "created_at")
+            "output_path", "created_at", "build_commit")
 
 
 def load_hypothesis(conn, hid, version=None):
@@ -967,8 +1044,7 @@ def run_eval(conn, hid, version=None, *, data_conn=None, parity=None, chooser=No
     """Evaluate from the registry. Returns (spec, metrics); writes nothing."""
     spec, created_at, family = load_hypothesis(conn, hid, version)
     ver, kind = spec["version"], spec.get("kind", "event")
-    # build_commit (dirty-tree check of `code_issue_of`) is read for bars only: the other kinds were evaluated without it
-    runs = load_runs(conn, hid, ver, (*RUN_COLS, "build_commit") if kind == "bars" else RUN_COLS)
+    runs = load_runs(conn, hid, ver)
     if kind == SCAN:
         m = evaluate(spec, runs)
         return spec, m | {"trials_family": registry.trial_count(conn, family=family), "trials_global": registry.trial_count(conn)}
@@ -1003,6 +1079,25 @@ def run_eval(conn, hid, version=None, *, data_conn=None, parity=None, chooser=No
     return spec, m
 
 
+def info_lines(m):
+    """The printed lines of the numbers that inform only (none for a scan)."""
+    s = m.get("is_oos")
+    if not s:
+        return []
+
+    def n(v):
+        return "-" if v is None else f"{v:.2f}"
+
+    out = [f"in sample {n(s['is_mean_bps'])} -> out of sample {n(s['oos_mean_bps'])} bps per trade, ratio"
+           f" {n(s['oos_is_ratio'])}, {s['folds']} folds (information only)",
+           f"all sets out of sample ({m['oos_by_set_note']}):"]
+    for r in m["oos_by_set"]:
+        ci = r["net_bps_ci"] or [None, None]
+        out.append(f"  {json.dumps(r['params'], sort_keys=True)}: {n(r['net_bps'])} [{n(ci[0])}, {n(ci[1])}] bps,"
+                   f" {r['trades']} trades, chosen in {r['folds_chosen']} folds")
+    return out
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog="python -m lab eval")
     ap.add_argument("hypothesis", help="hypothesis id")
@@ -1031,6 +1126,8 @@ def main(argv):
             short |= {k: m[k] for k in ("gate", "sharpe_period", "sharpe_annual", "bars", "family_size", "nominated") if k in m}
         print(f"{spec['id']}@v{spec['version']} " + json.dumps(short, default=str))
         print("reasons: " + "; ".join(m["verdict_reasons"]) if m["verdict_reasons"] else "reasons: -")
+        for line in info_lines(m):
+            print(line)
     return 0
 
 

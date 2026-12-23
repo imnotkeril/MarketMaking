@@ -105,6 +105,7 @@ candidates; trading one needs a hypothesis of kind `bars` that selects inside th
 
 - The universe is a declared axis, `pair: {pairs_of: [BTCUSDT, ETHUSDT, ...]}` = every unordered pair, "BTCUSDT/ETHUSDT";
   `sets` is the full count, n (n - 1) / 2 times the other axes.
-- `python -m lab scan` (a later task, not written yet) stores every candidate as one run (`lab.run.record_scan`), so each one counts as a trial of the family. A
+- `python -m lab scan` stores every candidate as one run (`lab.run.record_scan`), so each one counts as a trial of the family. A
   scan that returns fewer, more or other candidates than declared is refused; one that could not be computed is stored as failed.
-- `metrics` of a candidate: `p, q, beta, half_life_bars, hurst, net_edge_bps, n_bars`, with q over all candidates tested.
+- `metrics` of a candidate: `p, q, beta, half_life_bars, hurst, net_edge_bps, n_bars`. With several intervals (S01) `q` is over the pairs of one
+  interval and `q_all` over every candidate of the scan.

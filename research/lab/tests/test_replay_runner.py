@@ -143,6 +143,28 @@ def test_run_is_registered_for_kind_plugin():
     assert lab_run.resolve("plugin") is rr.run
 
 
+# -- `lab run --jobs` -------------------------------------------------------------------------------------------------------
+
+def test_lab_run_hands_jobs_to_the_replay_runner_and_refuses_what_it_cannot_do(monkeypatch, capsys):
+    import lab.data.db  # noqa: PLC0415
+
+    seen = []
+
+    def fake(spec, params, **options):
+        seen.append(options.get("jobs"))
+        return {"engine": "test", "status": "ok", "metrics": {}, "digest": "d", "config_hash": "c", "output_path": None}
+
+    monkeypatch.setattr(lab_run, "resolve", lambda kind: fake)
+    monkeypatch.setattr(lab.data.db, "connect", lambda *a, **k: None)
+    args = ["H05", "--from", SEG_A[0], "--to", SEG_A[0].replace("T01", "T02"), "--dry-run"]
+    assert lab_run.main(args) == 0 and lab_run.main([*args, "--jobs", "4"]) == 0 and seen == [1, 4]
+    for bad in ("5", "0"):
+        assert lab_run.main([*args, "--jobs", bad]) == 2
+        assert "1 to 4" in capsys.readouterr().err
+    assert lab_run.main(["H01", *args[1:], "--jobs", "2"]) == 2  # kind event
+    assert "one at a time" in capsys.readouterr().err and seen == [1, 4]
+
+
 # -- failed replay = failed run ---------------------------------------------------------------------------------------------
 
 def test_a_failed_replay_is_stored_as_a_failed_run(monkeypatch, tmp_path, request):
@@ -282,3 +304,14 @@ def test_pairs_spends_its_warmup_inside_the_window(data_conn, tmp_path):
     (rep,) = out["metrics"]["replays"]
     assert rep["from"] == "2026-12-13T05:37:00Z" and rep["warmup_mins"] == 480  # first order at or after 05:37, data from 21:37
     assert len(out["metrics"]["per_hour_net_bps"]) == 10
+
+
+@replay
+def test_three_instruments_give_the_same_digest_with_one_and_two_jobs(data_conn, tmp_path):
+    s = spec("H05")
+    window = ("2026-12-11T22:43:00Z", "2026-12-12T00:45:00Z")
+    one, two = (lab_run.execute(s, {"spacing_bps": "30", "trend_stop_bps": "250"}, window=window, fold=0, conn=data_conn,
+                                options={"out_dir": tmp_path / str(j), "jobs": j}) for j in (1, 2))
+    assert one["status"] == two["status"] == "ok", (one["metrics"].get("error"), two["metrics"].get("error"))
+    assert one["digest"] == two["digest"] and one["config_hash"] == two["config_hash"]
+    assert one["metrics"]["per_hour_net_bps"] == two["metrics"]["per_hour_net_bps"] and len(two["metrics"]["replays"]) >= 3

@@ -22,6 +22,12 @@ contract stopped trading, and nobody could have traded there. It is dropped befo
 - no such bar before the data ends (the contract stopped trading, or the data is not there yet): the trade is closed at the last
   close of each leg that had trades, with full costs, `exit_reason = "end"`, `marked` (a valuation, not a fill).
 
+MAE / MFE (`mae_bps`, `mfe_bps`, information only): the worst and the best open P&L from the entry to the exit against the
+entry fill, from high and low, the entry bar from its open; no exit costs, fees or funding. A bar an exit opens at is not
+held, only its open counts. In a bar an exit happens inside, what may have come after the exit is not credited and what may
+have come before is assumed only against the trade (stop: the exit price and the open; target: the target and the adverse
+extreme). For several legs the extremes of the legs are added as if they came together: both are outer bounds.
+
 Funding: a settlement is charged when entry < settlement <= exit, `side x rate x qty x price at the settlement` (long pays a
 positive rate). After an exit inside a bar it is not known whether the position was still open at a settlement later in the
 same bar: it is charged when it costs and not credited when it pays.
@@ -424,13 +430,43 @@ def _funding(g, inst, side, qty, i, j, how):
     return out
 
 
+def distribution(x):
+    """Count, mean and quantiles of a per-trade list; None without trades."""
+    x = np.asarray(x, dtype=float)
+    if not len(x):
+        return None
+    q = np.percentile(x, (0, 10, 25, 50, 75, 90, 100))
+    return {"n": int(len(x)), "mean": float(x.mean()),
+            **{k: float(v) for k, v in zip(("min", "p10", "p25", "p50", "p75", "p90", "max"), q, strict=True)}}
+
+
+def _held(g, inst, side, i, j, px_out, reason, how):
+    """(adverse, favourable) price of one leg in every bar i..j that the trade can be said to have seen (module doc)."""
+    low, high = g.px[inst]["low"], g.px[inst]["high"]
+    bad = (low if side > 0 else high)[i:j + 1].copy()
+    good = (high if side > 0 else low)[i:j + 1].copy()
+    mark = g.mark[inst][i:j + 1]
+    bad, good = np.where(np.isfinite(bad), bad, mark), np.where(np.isfinite(good), good, mark)
+    if how == "open":
+        bad[-1] = good[-1] = px_out
+    elif how == "inside":
+        first = g.px[inst]["open"][j]
+        if reason == "stop":
+            bad[-1], good[-1] = px_out, first
+        else:
+            good[-1] = px_out
+            if (first - px_out) * side >= 0:  # opened at or past the target: gone at once
+                bad[-1] = px_out
+    return bad, good
+
+
 def _trade(g, sig, i, exits, costs):
     """One trade entered at the open of bar i: (trade dict, P&L per bar i..j at the verdict tier in USD, first free bar)."""
     legs = _legs(sig)
     j, raw_out, reason, how, due = _exit(g, sig, legs, i, exits, costs.hold_bars)
     slip = costs.slippage_bps / 1e4
     tiers = list(costs.taker)
-    path = np.zeros(j - i + 1)
+    path, worst, best = np.zeros(j - i + 1), np.zeros(j - i + 1), np.zeros(j - i + 1)
     gross = slipped = funded = 0.0
     fee = dict.fromkeys(tiers, 0.0)
     detail, gap = [], False
@@ -438,6 +474,9 @@ def _trade(g, sig, i, exits, costs):
         px_in = g.px[inst]["open"][i]
         in_fill, out_fill = px_in * (1 + side * slip), px_out * (1 - side * slip)
         qty = costs.notional_usd * share / in_fill
+        bad, good = _held(g, inst, side, i, j, px_out, reason, how)
+        worst += share * side * (bad / in_fill - 1)
+        best += share * side * (good / in_fill - 1)
         path += side * qty * np.diff(np.concatenate(([px_in], g.mark[inst][i:j], [px_out])))
         s_in, s_out = qty * abs(in_fill - px_in), qty * abs(out_fill - px_out)
         paid = _funding(g, inst, side, qty, i, j, how)
@@ -461,7 +500,7 @@ def _trade(g, sig, i, exits, costs):
     tr = {"entry_t": event._ts(g.time(i)), "exit_t": event._ts(g.time(j) + (0 if how == "open" else g.step)),
           "key": sig.position(), "tag": sig.tag, "side": legs[0][1] if len(legs) == 1 else 0, "n_legs": len(legs),
           "bars_held": j - i, "exit_reason": reason, "marked": how == "mark", "delayed": how == "open" and j > due,
-          "funding_gap": gap, "gross_bps": gross / n * 1e4, "slippage_bps": slipped / n * 1e4, "funding_bps": funded / n * 1e4}
+          "funding_gap": gap, "mae_bps": float(worst.min()) * 1e4, "mfe_bps": float(best.max()) * 1e4, "gross_bps": gross / n * 1e4, "slippage_bps": slipped / n * 1e4, "funding_bps": funded / n * 1e4}
     for m, t in enumerate(tiers):
         sfx = "" if m == 0 else f"_{t}"
         net = gross - slipped - funded - fee[t]
@@ -778,6 +817,8 @@ def run(spec, params, *, window, fold=None, conn=None, hypothesis=None, loader=N
          "study_hit_rate": float(np.mean([bool(pristine.success(r)) for r in trades.to_dict("records")])) if n else None,
          "per_trade_entry": epoch("entry_t"), "per_trade_exit": epoch("exit_t"),
          "series_period": p.period, "per_period_net_bps": [round(float(x), 6) for x in ser],
+         **{f"per_trade_{c}": [round(float(x), 6) for x in col(c)] for c in ("mae_bps", "mfe_bps")},
+         **{c: distribution(col(c)) for c in ("mae_bps", "mfe_bps")},
          "baseline_random": baseline, "gate": gate, "fit": _fit_record(state),
          "train": {"from": tr_from.isoformat(), "to": tr_to.isoformat(), "bars": sum(len(b) for b in train.bars.values())},
          "instruments": {k: {"trades": per_inst[k], **dropped[k],  # dropped: whole range read; missing: window, dropped included
