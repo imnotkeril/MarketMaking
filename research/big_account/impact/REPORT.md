@@ -1,5 +1,7 @@
 # BIG-03 - own impact and capacity (2026-12-20)
 
+**Window defect in the numbers below (warm-up counted twice): see the note of 2026-12-23 at the end.**
+
 **Result in one line:** own impact is small next to the existing loss: at a $50k quote it costs Binance 0.1-0.3 bps,
 Coinbase / Kraken 0.4-2.6 bps. `mm_pro` (toxkeep) is negative at every size on every venue and pair, before fees too
 (Binance gross -1.2 at $500 to -2.5 bps at $50k). So there is **no size where net = 0**: a maker fee of -1.2 to -2.5 bps
@@ -79,3 +81,23 @@ rebate of 1.2 bps at $500 rising to 2.0-2.5 bps at $50k; the best Binance spot t
   "more takers hit a bigger quote" is not modelled; capacity shows up as notional that stops growing with size.
 - Coefficients are upper bounds (informed flow inside); the resting term exists for Binance only.
 - 8 windows of 6 h, one strategy (toxkeep), single-venue runs: no cross-venue netting of the position as in `bot`.
+
+## Note 2026-12-23: warm-up counted twice (BT-01)
+
+`capacity.sh` moved `--from` back by 15 min although `replay` subtracts `--warmup-mins 15` itself, so every run above traded
+from 15 min before its 6 h window (+4 % of the time). The script is fixed. `run` skips cells that have a `done` marker: a full
+rerun needs a new `CAP_SET`.
+
+One cell rerun before and after the fix, the one with the most fills: Binance BTC, $1M deposit, impact on, d06
+(12-06 08:00-14:00Z), binary `replay_big03` (2ba6813). "Before" equals the stored output (digest aee4037406cbc09a).
+
+| run | first fill | fills | notional $ | net bps | gross bps | net $/h | gross $/h |
+|---|---|---:|---:|---:|---:|---:|---:|
+| before | 07:45:57Z | 46,080 | 14,836,258 | -10.13 | -2.63 | -2,504 | -650 |
+| after | 08:00:09Z | 44,165 | 14,087,190 | -9.80 | -2.30 | -2,302 | -541 |
+
+- Net and gross bps 0.32 higher (less bad), net $ loss 8 % smaller. 0.32 bps is above one SE of the pooled row (0.28) and
+  inside its 95 % band; signs are unchanged.
+- Conclusions: "negative at every size, before fees too" and "a rebate is needed" hold. The break-even rebate (here and in
+  `../REPORT.md`, BIG-05, which reads these outputs) may be too high by about that much; one cell only, not measured for the
+  other sizes, venues or windows. `capacity_holdout` was made by the same script.

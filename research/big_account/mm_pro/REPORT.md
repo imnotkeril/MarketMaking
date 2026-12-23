@@ -1,5 +1,7 @@
 # BIG-04 - `mm_pro` parts against `mm` (final, 2026-12-15)
 
+**Window defect in the numbers below (warm-up counted twice): see the note of 2026-12-23 at the end.**
+
 **Result in one line:** the toxic-flow pull is a real improvement (+0.3-0.4 bps gross, hold-out confirmed), but every
 configuration still loses about 10 bps of notional, and the quotes are negative **before** fees (gross -0.9 bps for the
 best set). No fee tier with a non-negative maker fee makes this book of quotes net positive. Paper / recorded data only.
@@ -104,3 +106,23 @@ caps are mm-eth's 12 / 6, the runs used 40 / 20).
   at zero fee. Net positive would need a maker **rebate** above ~1 bps on the traded mix (exchange MM-programme level), not
   merely a lower fee tier. For BIG-05: account size alone cannot fix it; only a rebate tier, or a better toxic-flow model
   (tox is the one lever that moved gross), can.
+
+## Note 2026-12-23: warm-up counted twice (BT-01)
+
+`ab.sh` moved `--from` back by the warm-up although `replay` subtracts `--warmup-mins` itself (`Window::start()`), so every
+run above began trading one warm-up before its window: 15 min (w15, +4 % of 6 h) or 45 min (w45, +12.5 %). "Each run trades
+exactly [from, to)" and "the replicates differ only in the history" were not true. The script is fixed.
+
+One cell rerun before and after the fix, `toxkeep`, BTC, d06 (12-06 08:00-14:00Z), w45, the largest warm-up. The original
+outputs and binaries of BIG-04 are gone, so both runs used `replay_big03` (2ba6813, has the ladder fix); $/h = run $ / 6 h.
+
+| run | first fill | fills | notional $ | net bps | gross bps | net $/h | gross $/h |
+|---|---|---:|---:|---:|---:|---:|---:|
+| before | 07:15:07Z | 13,670 | 531,848 | -10.24 | -0.60 | -90.8 | -5.3 |
+| after | 08:00:09Z | 11,423 | 464,122 | -10.26 | -0.88 | -79.4 | -6.8 |
+
+- Net bps unchanged (-0.02); gross bps 0.29 lower; net $ loss 13 % smaller, fills 16 % fewer. No sign changes.
+- Verdicts: not expected to change. The $ totals and $ deltas above are too large (all configs had the same extra minutes);
+  "loses before fees" holds in this cell and more clearly so.
+- Not measured: the other cells, and the `mm` run of this cell, so the change of the delta `toxkeep - mm` (+0.27 bps gross
+  on dev) is not known; only one config was rerun.
