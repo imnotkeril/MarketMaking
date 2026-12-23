@@ -6,7 +6,7 @@
 //! default) or once per interval of book time and per venue ([`VenueVols`]).
 
 use serde::Deserialize;
-use shared_core::math::RealizedVolTracker;
+use shared_core::math::{annualized_volatility, log_return, RollingWindow};
 use shared_core::types::Venue;
 
 /// `signals.vol_sampling`: when a mid becomes a sample of the volatility.
@@ -26,7 +26,10 @@ pub enum VolSampling {
 /// Tracks realized volatility and its instantaneous rate of change
 /// (the difference between consecutive realized-vol readings).
 pub struct VolAcceleration {
-    tracker: RealizedVolTracker,
+    /// Log returns, as in `RealizedVolTracker`, which computes the volatility on every sample.
+    returns: RollingWindow,
+    last_price: Option<f64>,
+    sample_interval_secs: f64,
     last_vol: Option<f64>,
     last_accel: f64,
 }
@@ -39,7 +42,9 @@ impl VolAcceleration {
     #[must_use]
     pub fn new(window_size: usize, sample_interval_secs: f64) -> Self {
         Self {
-            tracker: RealizedVolTracker::new(window_size, sample_interval_secs),
+            returns: RollingWindow::new(window_size),
+            last_price: None,
+            sample_interval_secs,
             last_vol: None,
             last_accel: 0.0,
         }
@@ -49,11 +54,30 @@ impl VolAcceleration {
     /// reading (difference between the new and previous realized-vol
     /// values).
     pub fn observe(&mut self, mid_price: f64) {
-        let vol = self.tracker.observe(mid_price);
+        self.push(mid_price);
+        let vol = self.realized_vol();
         if let Some(prev) = self.last_vol {
             self.last_accel = vol - prev;
         }
         self.last_vol = Some(vol);
+    }
+
+    fn push(&mut self, mid_price: f64) {
+        if let Some(prev) = self.last_price {
+            self.returns.push(log_return(prev, mid_price));
+        }
+        self.last_price = Some(mid_price);
+    }
+
+    /// [`Self::observe`] `times` times with one price. Only the last two readings
+    /// are computed: each one reads the whole window, and only these two show.
+    fn observe_repeated(&mut self, mid_price: f64, times: usize) {
+        for _ in 2..times {
+            self.push(mid_price);
+        }
+        for _ in 0..times.min(2) {
+            self.observe(mid_price);
+        }
     }
 
     /// Returns the most recently computed `d(realized_vol)/dt` (per-sample
@@ -66,7 +90,7 @@ impl VolAcceleration {
     /// Returns the current annualized realized volatility.
     #[must_use]
     pub fn realized_vol(&self) -> f64 {
-        self.tracker.current()
+        annualized_volatility(&self.returns, self.sample_interval_secs)
     }
 }
 
@@ -122,9 +146,7 @@ impl TimedVol {
                 self.vol = VolAcceleration::new(self.window_size, self.interval_secs);
                 self.samples = 0;
             } else {
-                for _ in 0..closed {
-                    self.vol.observe(last_mid);
-                }
+                self.vol.observe_repeated(last_mid, closed);
                 self.samples = (self.samples + closed).min(self.window_size);
             }
         }
@@ -142,26 +164,37 @@ impl TimedVol {
 ///
 /// The readings are those of one reference venue: the one with the most samples
 /// in its window, the first in routing order if several have as many, so
-/// normally Binance. A venue whose newest book is a whole window older than the
-/// newest of all is out. A lead venue that goes away is thus replaced, and takes
-/// over again only when its window is full.
+/// normally Binance. A venue whose newest book is stamped more than the stale
+/// limit away from the latest book of any venue is out, ahead of it too (the
+/// clock was set back). The limit is [`REFERENCE_STALE_US`], at least two
+/// sample intervals and at most a window. A lead venue that goes away is thus
+/// replaced; after more than a window it takes over again only when its window
+/// is full.
 pub struct VenueVols {
     venues: [(Venue, TimedVol); Venue::ALL.len()],
-    /// A window in microseconds.
-    window_us: i64,
+    stale_us: u64,
+    /// Stamp of the latest book of any venue.
+    now_us: i64,
 }
+
+/// The longest gap between two books of one venue in 3 h of recorded ETH/USDT
+/// (2026-12-22 02:40-05:47Z) was 3.8 s (Coinbase; Binance 0.5 s, Kraken 2.2 s).
+const REFERENCE_STALE_US: i64 = 5_000_000;
 
 impl VenueVols {
     /// `window_size` samples, one every `interval_secs`.
     #[must_use]
     pub fn new(window_size: usize, interval_secs: f64) -> Self {
         let venues = Venue::ALL.map(|v| (v, TimedVol::new(window_size, interval_secs)));
-        let window_us = venues[0].1.interval_us.saturating_mul(i64::try_from(window_size).unwrap_or(i64::MAX));
-        Self { venues, window_us }
+        let interval_us = venues[0].1.interval_us;
+        let window_us = interval_us.saturating_mul(i64::try_from(window_size).unwrap_or(i64::MAX));
+        let stale_us = REFERENCE_STALE_US.max(interval_us.saturating_mul(2)).min(window_us);
+        Self { venues, stale_us: stale_us.unsigned_abs(), now_us: 0 }
     }
 
     /// Feeds the mid of a book of `venue`, stamped `ts_us` (Unix microseconds).
     pub fn observe(&mut self, venue: Venue, ts_us: i64, mid: f64) {
+        self.now_us = ts_us;
         for (_, vol) in self.venues.iter_mut().filter(|(v, _)| *v == venue) {
             vol.observe(ts_us, mid);
         }
@@ -171,11 +204,10 @@ impl VenueVols {
     #[must_use]
     pub fn reference(&self) -> Option<&VolAcceleration> {
         let stamp = |v: &TimedVol| v.last.map(|(ts_us, _)| ts_us);
-        let newest = self.venues.iter().filter_map(|(_, v)| stamp(v)).max()?;
         self.venues
             .iter()
             .map(|(_, v)| v)
-            .filter(|v| stamp(v).is_some_and(|ts_us| newest - ts_us <= self.window_us))
+            .filter(|v| stamp(v).is_some_and(|ts_us| self.now_us.abs_diff(ts_us) <= self.stale_us))
             .rev() // `max_by_key` keeps the last of equals
             .max_by_key(|v| v.samples)
             .map(|v| &v.vol)
@@ -276,6 +308,69 @@ mod tests {
     fn should_ignore_a_late_book() {
         let vol = timed(&[(500, 100.0), (1_500, 101.0), (2_100, 100.0), (1_100, 5.0), (3_500, 0.0)]);
         assert_eq!(vol.vol.realized_vol(), sampled(&[100.0, 101.0, 100.0]));
+    }
+
+    /// Books of `venue` once a second, the mid moving by `step` and back.
+    fn feed(vols: &mut VenueVols, venue: Venue, secs: std::ops::Range<i64>, step: f64) {
+        for s in secs {
+            vols.observe(venue, s * SEC + SEC / 2, 2_000.0 + step * f64::from(s % 2 == 0));
+        }
+    }
+
+    /// Binance moves 1 USD a second, Kraken 3 USD, both for `secs`.
+    fn both(secs: std::ops::Range<i64>) -> VenueVols {
+        let mut vols = VenueVols::new(120, 1.0);
+        feed(&mut vols, Venue::Binance, secs.clone(), 1.0);
+        feed(&mut vols, Venue::Kraken, secs, 3.0);
+        vols
+    }
+
+    fn reads(vols: &VenueVols, venue: Venue) -> bool {
+        let of_venue = vols.venues.iter().find(|(v, _)| *v == venue).map(|(_, t)| &t.vol);
+        std::ptr::eq(vols.reference().unwrap(), of_venue.unwrap())
+    }
+
+    #[test]
+    fn should_leave_a_dead_reference_venue_after_five_seconds() {
+        let mut vols = both(0..130); // full windows; the last Binance book: 129.5 s
+        feed(&mut vols, Venue::Kraken, 130..135, 3.0);
+        assert!(reads(&vols, Venue::Binance), "a gap of 5 s is still a live venue");
+        feed(&mut vols, Venue::Kraken, 135..136, 3.0);
+        assert!(reads(&vols, Venue::Kraken), "6 s without a book");
+    }
+
+    #[test]
+    fn should_not_stay_on_a_dead_venue_when_the_clock_is_set_back() {
+        let hour = 3_600;
+        let mut vols = both(hour..hour + 130);
+        feed(&mut vols, Venue::Kraken, 0..10, 3.0); // Binance died, then the clock went back an hour
+        assert!(reads(&vols, Venue::Kraken), "the stamps of Binance are in the future now");
+    }
+
+    #[test]
+    fn should_read_the_same_after_a_gap_as_point_by_point() {
+        for gap in [1_u32, 2, 3, 7, 9] {
+            let mut vol = timed(&[(500, 100.0), (1_500, 104.0), (2_500, 99.0)]);
+            vol.observe((3 + i64::from(gap)) * SEC + SEC / 2, 101.0);
+            let mut one_by_one = VolAcceleration::new(10, 1.0);
+            for price in [100.0, 104.0].into_iter().chain((0..=gap).map(|_| 99.0)) {
+                one_by_one.observe(price);
+            }
+            let bits = |v: &VolAcceleration| (v.realized_vol().to_bits(), v.value().to_bits());
+            assert_eq!(bits(&vol.vol), bits(&one_by_one), "gap of {gap}");
+        }
+    }
+
+    /// Reading the whole window for every missed point took seconds here.
+    #[test]
+    fn should_fill_a_long_gap_of_a_large_window_fast() {
+        const WINDOW: i64 = 30_000;
+        let mut vol = TimedVol::new(30_000, 1.0);
+        vol.observe(SEC / 2, 100.0);
+        let start = std::time::Instant::now();
+        vol.observe((WINDOW - 1) * SEC + SEC / 2, 101.0);
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
     }
 
     #[test]
