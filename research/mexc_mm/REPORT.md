@@ -88,7 +88,7 @@ pool volume `mm-build-2`. Removed: nothing else created (no scratch DB, no new v
 
 ## Rerun on 24 h without a gap (2026-12-23)
 
-**Answer: still negative.** All 48 window x cell values lie between -0.90 and -2.18 bps before fees; the maker fee is 0 and there was no
+**Answer: still negative.** All 48 window x cell values lie between -0.92 and -2.27 bps before fees; the maker fee is 0 and there was no
 taker fill, so net = gross.
 
 - Data: `mdx_book` / `mdx_trades` 2026-12-22 07:00Z .. 12-23 07:00Z, no gap above 10 min. 12 windows of 2 h, dev = first 16 h, hold-out =
@@ -97,17 +97,21 @@ taker fill, so net = gross.
 
 | set | pair | deposit | fills | notional | gross = net bps (SE over windows) | $/h | markout 30 s bps |
 |---|---|---:|---:|---:|---:|---:|---:|
-| dev | btc | $10k | 29,433 | $7.0M | -1.52 (0.13) | -67 | -2.13 |
-| dev | btc | $50k | 46,187 | $24.6M | -1.63 (0.14) | -251 | -2.01 |
-| dev | eth | $10k | 28,929 | $7.4M | -1.58 (0.11) | -73 | -2.08 |
-| dev | eth | $50k | 47,685 | $25.6M | -1.68 (0.12) | -270 | -1.99 |
-| hold-out | btc | $10k | 10,831 | $3.3M | -1.32 (0.13) | -55 | -1.24 |
-| hold-out | btc | $50k | 17,575 | $12.1M | -1.45 (0.14) | -220 | -1.35 |
-| hold-out | eth | $10k | 12,306 | $3.4M | -1.42 (0.11) | -61 | -1.59 |
-| hold-out | eth | $50k | 19,771 | $11.6M | -1.46 (0.09) | -211 | -1.66 |
+| dev | btc | $10k | 26,734 | $6.4M | -1.56 (0.14) | -62 | -2.23 |
+| dev | btc | $50k | 42,257 | $22.7M | -1.68 (0.14) | -239 | -2.04 |
+| dev | eth | $10k | 26,794 | $6.9M | -1.59 (0.12) | -68 | -2.15 |
+| dev | eth | $50k | 44,135 | $23.6M | -1.71 (0.13) | -252 | -2.14 |
+| hold-out | btc | $10k | 10,097 | $3.0M | -1.29 (0.12) | -49 | -1.19 |
+| hold-out | btc | $50k | 16,051 | $10.9M | -1.41 (0.14) | -193 | -1.29 |
+| hold-out | eth | $10k | 11,272 | $3.2M | -1.45 (0.13) | -57 | -1.50 |
+| hold-out | eth | $50k | 17,953 | $10.5M | -1.50 (0.13) | -197 | -1.66 |
 
-- The size of the loss agrees with the first look (-1.2 .. -1.5). The two worst windows of every dev cell are 19:00-23:00Z (-1.9 .. -2.2).
+- The size of the loss agrees with the first look (-1.2 .. -1.5). The two worst windows of every dev cell are 19:00-23:00Z (-1.9 .. -2.3).
 - What it does not say: one weekday only; the biases listed above (placeholder latency, no own impact, no touch path) are unchanged.
+- **Window defect, found and fixed in this rerun:** `run.sh` moved `--from` back by the warm-up, and `replay` subtracts the warm-up itself, so
+  trading began 10 minutes before each window. The table above is from the corrected `run.sh` (the first pass of this rerun gave -1.32 .. -1.68 bps
+  and about 8 % more $/h). The first look above was made with the defect: its bps stand, but its fills, notional and $/h contain up to
+  10 extra minutes per window (up to 38 % of the dev minutes, 25 % of the hold-out minutes) and are too high by about that much.
 - Verdict: `mm_pro` as it is does not earn on MEXC spot BTC / ETH at zero maker fee. More hours of the same setup are not worth the compute.
 
 ```bash

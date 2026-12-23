@@ -65,9 +65,8 @@ binary() { # path of the built replay inside the container (release first unless
 }
 
 one() { # <config> <from> <to> <outdir>  (outdir relative to the repo root)
-  local cfg="$1" from="$2" to="$3" dir="$4" start exe
+  local cfg="$1" from="$2" to="$3" dir="$4" exe  # replay subtracts the warm-up itself: --from is the first traded instant
   exe="$(binary)"
-  start="$(date -u -d "$from - $warm minutes" +%Y-%m-%dT%H:%M:%SZ)"
   rm -rf "${root:?}/$dir"; mkdir -p "$root/$dir"
   in_rust --memory 3g --network marketmaking_default -v "$repo/.env:/run/mm.env:ro" -e EXE="$exe" -- bash -c '
     set -a; . /run/mm.env; set +a
@@ -77,7 +76,7 @@ one() { # <config> <from> <to> <outdir>  (outdir relative to the repo root)
     "./$EXE" --db-url "$db" --instance "$1" --source md --md-tables mdx --from "$2" --to "$3" --warmup-mins "$5" --out "$4" >/dev/null
     grep -h "mm_pro counters" "$4/decisions.log" | tail -1 >"$4/counters.txt" || true
     rm -f "$4/decisions.log"
-  ' x "$cfg" "$start" "$to" "$dir" "$warm" 2>"$root/$dir/stderr.txt" \
+  ' x "$cfg" "$from" "$to" "$dir" "$warm" 2>"$root/$dir/stderr.txt" \
     && { echo "$from $to" >"$root/$dir/window.txt"; touch "$root/$dir/done"; echo "ok $dir"; } \
     || echo "FAILED $dir: $(tail -1 "$root/$dir/stderr.txt")" >&2
 }

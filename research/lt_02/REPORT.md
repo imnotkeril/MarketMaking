@@ -3,7 +3,7 @@
 Why: on majors adverse selection is larger than the spread (BIG-05, MM-X01: gross -1.2 .. -1.5 bps even at MEXC's
 0 maker fee). Long-tail alts quote wide spreads and MEXC charges 0 maker on them. S4-L01 (Gate, 3.5 h) was
 inconclusive. This task picks 10 MEXC alts by public data, records them next to BTC/ETH, and prepares the mm_pro
-replay that runs once >= 24 h are recorded. **No result yet: the only replay here is a DRY RUN of the pipeline.**
+replay that runs once >= 24 h are recorded. **Result of the first 24 h (2026-12-23): no sign of a profit, see the last section.**
 Paper / public market data only: no key, no order endpoint, read-only DB.
 
 ## 1. Selection
@@ -139,3 +139,40 @@ See the end of this file for the workspace test and clippy counts.
 - `cargo test --workspace --offline`: **1519 passed, 0 failed, 72 ignored** (develop 1515 / 0 / 72, +4 new tests).
 - `cargo clippy --workspace --all-targets --offline -- -D warnings`: clean (one `format_collect` in a new test fixed,
   `persistence::mdx` 12 / 12 re-run after the fix).
+
+## Result on the first 24 h (2026-12-23)
+
+**Answer: no sign of a profit, and too few fills to call it a firm no.** Ten pairs, deposit $1,000 each, maker fee 0, no taker fill.
+
+- Data: 2026-12-22 07:00Z .. 12-23 07:00Z without a gap above 10 min; dev = first 16 h, hold-out = last 8 h, fixed in `run.sh` before the
+  recording started. Replay built from f92af32, settings as in `configs/`, nothing tuned.
+- Pooled over the pairs, bps of notional; interval = bootstrap over the 10 pairs:
+
+| set | fills | notional | P&L | gross = net bps | spread earned | inventory | pairs in plus |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| dev | 1,297 | $17,880 | -$108.21 | -60.5 [-160, +35] | +27.8 | -88.3 | 3 of 10 |
+| hold-out | 245 | $4,573 | -$6.00 | -13.1 [-74, +23] | +24.2 | -37.3 | 3 of 10 |
+| both | 1,542 | $22,454 | -$114.21 | -50.9 [-141, +14] | +27.0 | -77.9 | 2 of 10 |
+
+| pair | dev: fills, P&L | hold-out: fills, P&L |
+|---|---|---|
+| ACT | 12, -$2.53 | 2, +$0.25 |
+| BSV | 13, +$1.46 | 24, -$6.65 |
+| DEP | 45, -$0.44 | 26, +$0.16 |
+| KAS | 539, -$14.04 | 133, -$1.33 |
+| MIRA | 555, -$101.65 | 32, +$2.82 |
+| SKR | 69, +$4.48 | 6, -$0.79 |
+| TLM | 0 | 1, -$0.06 |
+| TRADOOR | 7, -$3.23 | 7, -$0.29 |
+| WFI | 42, -$1.13 | 10, -$0.01 |
+| XDC | 15, +$8.87 | 4, -$0.09 |
+
+- No pair is in plus in both parts. MIRA makes 89 % of the loss; without it the pooled result is -9.0 bps, still negative.
+- The spread is earned as hoped (about +27 bps), unlike on BTC / ETH. The loss is the position: with a handful of fills a day the bot
+  holds what it bought while the price moves, and the marked position decides the result.
+- Size: all ten pairs together traded $22,454 in a day. Even if the whole spread were kept, that is about $60 a day on $10,000.
+- Not covered: one day only; no own impact on very thin books; placeholder latency; open positions are marked, not closed.
+- What could change the answer: more days (the recorder runs on), and a rule against holding inventory. Neither is started here.
+
+Both this run and MM-X01 were first made with the warm-up subtracted twice (`run.sh` moved `--from` back, and `replay` does it again), so
+trading began 10 minutes early. Fixed in both scripts, all numbers here are from the corrected run; the picture was the same before.
