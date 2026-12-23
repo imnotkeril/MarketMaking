@@ -162,6 +162,8 @@ pub struct Engine {
     last_pnl_ms: i64,
     /// Recorded mids per condition id, taken when the market first appears (`seed_trend`).
     trend_seeds: HashMap<String, Vec<(i64, f64)>>,
+    /// Carried positions per condition id whose market is not known yet (`await_listing`).
+    unlisted: HashMap<String, Position>,
 }
 
 impl Engine {
@@ -190,6 +192,7 @@ impl Engine {
             last_book_ms: 0,
             last_pnl_ms: 0,
             trend_seeds: HashMap::new(),
+            unlisted: HashMap::new(),
         }
     }
 
@@ -472,27 +475,31 @@ impl Engine {
                 continue;
             }
             let mut s = self.new_state(r.market);
-            s.inv = r.position.inv;
-            s.cost = r.position.cost;
-            s.cash = r.position.cash;
             s.last_mid = r.mid;
             self.markets.insert(id.clone(), s);
-            self.event(
-                now,
-                &id,
-                "restored",
-                format!("position {} shares, cost ${:.2}, cash ${:.2}", r.position.inv, r.position.cost, r.position.cash),
-            );
+            self.carry(now, &id, r.position);
         }
         self.sync_tokens();
+    }
+
+    /// PM-05: positions whose market has no stored description. The selection keeps such a market as soon as the venue
+    /// lists it and it starts with the position; started flat, its first fill would overwrite the stored row.
+    pub fn await_listing(&mut self, unlisted: HashMap<String, Position>) {
+        self.unlisted = unlisted;
+    }
+
+    fn carry(&mut self, now: i64, id: &str, p: Position) {
+        let Some(s) = self.markets.get_mut(id) else { return };
+        (s.inv, s.cost, s.cash) = (p.inv, p.cost, p.cash);
+        self.event(now, id, "restored", format!("position {} shares, cost ${:.2}, cash ${:.2}", p.inv, p.cost, p.cash));
     }
 
     /// Applies a selector result: keeps markets with inventory, adds new ones,
     /// drops the rest (pulling their quotes), resubscribes the WS.
     pub fn apply_selection(&mut self, mut cands: Vec<Candidate>) {
         let now = Utc::now().timestamp_millis();
-        let keep: Vec<String> =
-            self.markets.iter().filter(|(_, s)| !s.inv.is_zero()).map(|(k, _)| k.clone()).collect();
+        let held = self.markets.iter().filter(|(_, s)| !s.inv.is_zero()).map(|(k, _)| k);
+        let keep: Vec<String> = held.chain(self.unlisted.keys()).cloned().collect();
         select(&mut cands, &keep, &self.cfg.selector);
         let chosen: Vec<&Candidate> = cands.iter().filter(|c| c.selected).collect();
         let drop: Vec<String> = self
@@ -516,6 +523,9 @@ impl Engine {
                 let est = c.estimate.map_or(String::new(), |e| format!("est share {:.1} %, ${:.1}/day", e.share * 100.0, e.reward_day));
                 self.markets.insert(id.clone(), state);
                 self.event(now, &id, "selected", format!("pool ${:.0}/day; {est}", c.market.rewards.rate_per_day));
+                if let Some(p) = self.unlisted.remove(&id) {
+                    self.carry(now, &id, p);
+                }
             }
         }
         self.sync_tokens();
@@ -1052,6 +1062,28 @@ mod tests {
         select_market(&mut c);
         snapshot(&mut c, t1);
         assert!(c.markets["C"].quotes.ask.is_some());
+    }
+
+    /// PM-05: the stored position had no market row. It waits, keeps its market in the selection without an estimate, and
+    /// is what the next fill adds to.
+    #[test]
+    fn a_position_without_a_stored_market_comes_back_when_the_market_is_listed() {
+        let (mut e, mut rx, assets) = engine();
+        let stored = Position { inv: dec!(-70), cost: dec!(34.30), cash: dec!(36.30) };
+        e.await_listing(HashMap::from([("C".to_string(), stored)]));
+        e.apply_selection(Vec::new());
+        assert!(e.markets.is_empty(), "the venue does not list it yet");
+        e.apply_selection(vec![Candidate { market: market(), estimate: None, reject: Some("ends soon"), selected: false }]);
+        assert_eq!(e.markets["C"].position(), stored);
+        assert_eq!(*assets.borrow(), vec!["N".to_string(), "Y".to_string()]);
+        let kinds: Vec<String> = drain(&mut rx).into_iter().filter_map(|r| if let Row::Event { kind, .. } = r { Some(kind) } else { None }).collect();
+        assert_eq!(kinds, ["selected", "restored"]);
+        // Applied once: closed later, the market is let go and comes back flat.
+        e.markets.get_mut("C").expect("market").inv = Decimal::ZERO;
+        e.apply_selection(Vec::new());
+        assert!(e.markets.is_empty());
+        select_market(&mut e);
+        assert_eq!(e.markets["C"].position(), Position::default());
     }
 
     #[test]

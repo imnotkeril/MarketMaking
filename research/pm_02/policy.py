@@ -37,7 +37,10 @@ class Rule:
 
 def side_allowed(side, inv, cost, mid, size, rule: Rule, move_c=0.0):
     """Would `rule` quote `side` (bid = buy YES) with inventory `inv`, cost basis `cost`, mark `mid`, quote `size`
-    and a mid move of `move_c` cents over the trend window?"""
+    and a mid move of `move_c` cents over the trend window?
+
+    The `cost` rule is the one the report was made with. pm_bot has changed since (860fcf1): a quote larger than the open
+    position it closes pays there only for the shares past flat, here for the whole quote, so this one blocks it earlier."""
     after = inv + size if side == "bid" else inv - size
     if abs(after) <= abs(inv) + 1e-9:
         return True  # the reducing side always quotes
