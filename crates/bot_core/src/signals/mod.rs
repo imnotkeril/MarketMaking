@@ -188,7 +188,11 @@ mod tests {
 
     /// `vol_sampling: time`, one sample a second.
     fn engine(window: usize) -> SignalEngine {
-        SignalEngine::from_config(&SignalsConfig {
+        SignalEngine::from_config(&signals_config(window))
+    }
+
+    fn signals_config(window: usize) -> SignalsConfig {
+        SignalsConfig {
             cum_delta_window_secs: 60,
             ofi_levels: 5,
             momentum_window_trades: 100,
@@ -198,7 +202,7 @@ mod tests {
             large_print_threshold_eth: Decimal::TEN,
             large_print_tail_window_secs: 60,
             large_print_tail_threshold: 3,
-        })
+        }
     }
 
     /// Mids 100 ms apart, every `keep`-th one delivered.
@@ -233,7 +237,7 @@ mod tests {
     }
 
     /// The lead venue goes away and comes back: the next one is read as soon as
-    /// the last window of the lead is old, and until the lead is warm again.
+    /// the lead is stale, and until the lead is warm again.
     #[test]
     fn should_read_another_venue_while_the_lead_one_is_not_warm() {
         const WINDOW: i64 = 20;
@@ -250,8 +254,8 @@ mod tests {
             engine.realized_vol()
         };
         let calm = feed(0..60, true);
-        assert_eq!(feed(60..60 + WINDOW - 1, false).to_bits(), calm.to_bits(), "the last window of the lead still counts");
-        let wild = feed(60 + WINDOW - 1..100, false);
+        assert_eq!(feed(60..64, false).to_bits(), calm.to_bits(), "a gap of under 5 s");
+        let wild = feed(64..100, false);
         assert!((wild / calm - 3.0).abs() < 0.1, "{wild} after {calm}");
         let warming = feed(100..100 + WINDOW, true);
         assert!((warming / wild - 1.0).abs() < 0.1, "{warming}: the lead has less than a window");
@@ -272,7 +276,13 @@ mod tests {
     /// `vol_sampling` existed.
     #[test]
     fn should_keep_the_per_update_numbers_by_default() {
-        let mut engine = SignalEngine::new(60, 5, 100, 120, 1.0, Decimal::TEN, 60, 3);
+        assert_per_update_numbers(SignalEngine::new(60, 5, 100, 120, 1.0, Decimal::TEN, 60, 3));
+        let mut config = signals_config(120);
+        config.vol_sampling = VolSampling::default();
+        assert_per_update_numbers(SignalEngine::from_config(&config));
+    }
+
+    fn assert_per_update_numbers(mut engine: SignalEngine) {
         let mut accel = 0.0;
         for (i, mid) in (0_i64..).zip(walk(500)) {
             let venue = Venue::ALL[usize::try_from(i % 3).unwrap()];
