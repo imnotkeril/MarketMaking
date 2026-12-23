@@ -710,3 +710,25 @@ signals:
     parity: no Rust counterpart
     consumers: []
     evidence: unknown
+
+  - name: market_regime
+    version: 1
+    impl:
+      - {language: python, path: research/lab/features/regime_label.py, symbol: label_bars, stage: lab}
+    inputs: {stream: [bars], depth: none, venues: "one kline series (lab eval: binance_usdm BTCUSDT)"}
+    sampling: {kind: bar, assumed_interval: 1h}
+    params:
+      - {name: VOL_BARS, type: int, default: 24, bounds: fixed constant}
+      - {name: REFERENCE_BARS, type: int, default: 2160, bounds: fixed constant}
+      - {name: TREND_BARS, type: int, default: 168, bounds: fixed constant}
+      - {name: TREND_Z, type: float, default: 1.0, bounds: fixed constant}
+    output: {type: state, fields: [volatility, trend], unit: none, range: "calm / normal / wild / unknown; up / down / flat / unknown"}
+    warmup: unknown until 2208 closes (volatility) or 169 closes (trend) without a gap
+    known_at: close of the last bar whose data the label uses; it holds for the hour that starts there
+    deterministic: true
+    causality_test: research/lab/tests/test_regime_label.py::test_labels_use_only_the_past
+    parity: no Rust counterpart; regime (bot_core) is a different definition
+    consumers:
+      - research/lab/eval.py
+    evidence: unknown
+    notes: Splits results after the fact (by_regime in lab eval); no setup reads it. The upper and lower tercile of the reference are the volatility cuts.
