@@ -12,6 +12,8 @@ use serde::Deserialize;
 use shared_core::types::{BotError, Venue};
 use shared_core::venues::{FeeConfig, FillModel, LatencyConfig};
 
+use crate::signals::vol_acceleration::VolSampling;
+
 /// Default path to the YAML config file, relative to the process working
 /// directory (overridable via `CONFIG_PATH`).
 const DEFAULT_CONFIG_PATH: &str = "config/config.yaml";
@@ -68,9 +70,33 @@ pub struct SignalsConfig {
     pub momentum_window_trades: usize,
     pub vol_window_size: usize,
     pub vol_sample_interval_secs: f64,
+    /// What a volatility sample is: every book update (default) or one mid per
+    /// `vol_sample_interval_secs` and venue.
+    #[serde(default)]
+    pub vol_sampling: VolSampling,
     pub large_print_threshold_eth: Decimal,
     pub large_print_tail_window_secs: u64,
     pub large_print_tail_threshold: usize,
+}
+
+impl SignalsConfig {
+    /// Checks what only `vol_sampling: time` needs, so that every config that
+    /// loaded before still does.
+    fn validate(&self) -> Result<(), BotError> {
+        if self.vol_sampling == VolSampling::Time {
+            if !(0.001..=3600.0).contains(&self.vol_sample_interval_secs) {
+                return Err(BotError::ConfigError(
+                    "signals.vol_sample_interval_secs must be in 0.001..=3600 with vol_sampling: time".to_string(),
+                ));
+            }
+            if self.vol_window_size < 2 {
+                return Err(BotError::ConfigError(
+                    "signals.vol_window_size must be >= 2 with vol_sampling: time".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1533,6 +1559,7 @@ impl AppConfig {
                 "dashboard.port must be > 0".to_string(),
             ));
         }
+        self.signals.validate()?;
         self.recorder.validate()?;
         Ok(())
     }
@@ -1702,6 +1729,23 @@ reconciler:
         let cfg = AppConfig::load_from(&file.path).expect("load config");
         assert!((cfg.worst_case_quote_distance_bps() - 62.5).abs() < 1e-9);
         assert!(cfg.worst_case_quote_distance_bps() > 0.9 * 50.0);
+    }
+
+    #[test]
+    fn vol_sampling_defaults_to_update_and_time_needs_an_interval() {
+        set_env();
+        let load = |yaml: &str| AppConfig::load_from(&TempFile::new(yaml).path);
+        assert_eq!(load(VALID_YAML).expect("load").signals.vol_sampling, VolSampling::Update);
+
+        let interval = "vol_sample_interval_secs: 1.0";
+        let time = VALID_YAML.replace(interval, &format!("{interval}\n  vol_sampling: time"));
+        assert_eq!(load(&time).expect("load").signals.vol_sampling, VolSampling::Time);
+        for (from, to) in [(interval, "vol_sample_interval_secs: 0.0"), ("vol_window_size: 120", "vol_window_size: 1")] {
+            let err = load_err(&time.replace(from, to));
+            assert!(err.contains(from.split(':').next().unwrap()), "{to}: {err}");
+            assert!(load(&VALID_YAML.replace(from, to)).is_ok(), "{to}: the default mode never checked it");
+        }
+        assert!(load(&time.replace("vol_sampling: time", "vol_sampling: tick")).is_err());
     }
 
     #[test]

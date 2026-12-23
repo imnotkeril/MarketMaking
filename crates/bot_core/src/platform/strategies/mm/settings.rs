@@ -43,6 +43,7 @@ const ROWS: &[Row] = &[
     ("momentum_window_trades", "signals", "momentum_window_trades", Int(1, 100_000), "100", "Trade momentum window, prints."),
     ("vol_window_size", "signals", "vol_window_size", Int(2, 100_000), "120", "Realized volatility window, samples."),
     ("vol_sample_interval_secs", "signals", "vol_sample_interval_secs", Float("0.001", "3600"), "1.0", "Assumed sample interval of the volatility, s."),
+    ("vol_sampling", "signals", "vol_sampling", Text(&["update", "time"]), "update", "Volatility sample: update = every book of any venue; time = one mid per interval, per venue."),
     ("large_print_threshold_eth", "signals", "large_print_threshold_eth", Dec("0", "1000000000"), "10", "Large print size, base units."),
     ("large_print_tail_window_secs", "signals", "large_print_tail_window_secs", Int(1, 86_400), "60", "Window of a large-print cluster, s."),
     ("large_print_tail_threshold", "signals", "large_print_tail_threshold", Int(1, 10_000), "3", "Large prints that make a cluster."),

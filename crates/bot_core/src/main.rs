@@ -397,16 +397,7 @@ fn spawn_feeds(cfg: &AppConfig, bus: &Bus) {
 }
 
 fn spawn_signal_and_regime(cfg: &AppConfig, bus: &Bus, classifier: Box<dyn Classifier>) {
-    let mut engine = SignalEngine::new(
-        cfg.signals.cum_delta_window_secs,
-        cfg.signals.ofi_levels,
-        cfg.signals.momentum_window_trades,
-        cfg.signals.vol_window_size,
-        cfg.signals.vol_sample_interval_secs,
-        cfg.signals.large_print_threshold_eth,
-        cfg.signals.large_print_tail_window_secs,
-        cfg.signals.large_print_tail_threshold,
-    );
+    let mut engine = SignalEngine::from_config(&cfg.signals);
     let regime_confirm_ticks = cfg.regime.confirm_ticks;
     let bus = bus.clone();
     tokio::spawn(async move {
