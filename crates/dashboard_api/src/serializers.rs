@@ -6,7 +6,7 @@
 //! arrays would not match `msgpack-lite`'s object decode).
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use crate::halt::HaltInfo;
 use shared_core::math::decimal::to_f64;
 use shared_core::types::{
@@ -33,7 +33,7 @@ pub enum WsOut {
     PerExchange(Vec<PerExchangeStatDto>),
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TradeDto {
     pub trade_id: String,
     pub venue: String,
@@ -44,14 +44,14 @@ pub struct TradeDto {
     pub is_our_fill: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SeriesPointDto {
     /// Unix seconds (lightweight-charts time).
     pub time: i64,
     pub value: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TickDto {
     pub trades: Vec<TradeDto>,
     pub mid: f64,
@@ -64,7 +64,7 @@ pub struct TickDto {
     pub timestamp: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FillDto {
     pub fill_id: String,
     pub venue: String,
@@ -83,7 +83,7 @@ pub struct FillDto {
 
 /// Mean markout of one slice (venue x side, `"all"` = not split) at one
 /// horizon. Positive = good for us. `GET /api/history/markouts`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MarkoutPointDto {
     /// Venue name, or `"all"`.
     pub venue: String,
@@ -98,7 +98,7 @@ pub struct MarkoutPointDto {
 
 /// Markout curve response: every `(venue, side)` combination, including the
 /// `all`/`all` total, at each horizon (1, 5, 30, 60 s).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MarkoutCurveDto {
     pub symbol: String,
     /// RFC3339 start of the window.
@@ -110,7 +110,7 @@ pub struct MarkoutCurveDto {
 
 /// Latest result of a research tool (S4), `GET /api/research/{kind}`. The
 /// payload is the tool's own JSON; its shape depends on `kind`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResearchResultDto {
     pub kind: String,
     /// RFC3339 time the tool published it.
@@ -121,7 +121,7 @@ pub struct ResearchResultDto {
 /// P&L attribution over a window (F-05): `edge_usd + adverse_usd +
 /// inventory_usd + fees_usd == net_usd` (fees are negative). `*_bps` are the
 /// same parts as basis points of traded notional. `GET /api/history/attribution`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AttributionDto {
     pub symbol: String,
     pub since: String,
@@ -151,7 +151,7 @@ pub struct AttributionDto {
     pub net_source: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuoteDto {
     pub venue: String,
     pub bid: f64,
@@ -170,7 +170,7 @@ pub struct QuoteDto {
     pub timestamp: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegimeDto {
     pub regime: String,
     pub confidence: f64,
@@ -184,7 +184,7 @@ pub struct RegimeDto {
     pub timestamp: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PositionDto {
     pub net_eth: f64,
     pub net_usd: f64,
@@ -210,7 +210,7 @@ pub struct PositionDto {
     pub timestamp: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PnlDto {
     pub realized: f64,
     pub unrealized_mid: f64,
@@ -225,7 +225,7 @@ pub struct PnlDto {
     pub timestamp: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignalDto {
     pub cum_delta: f64,
     pub ofi: f64,
@@ -236,7 +236,7 @@ pub struct SignalDto {
     pub timestamp: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlertDto {
     pub id: String,
     pub severity: String,
@@ -246,7 +246,7 @@ pub struct AlertDto {
     pub timestamp: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AggregatedLevelDto {
     pub price: f64,
     pub total: f64,
@@ -255,7 +255,7 @@ pub struct AggregatedLevelDto {
     pub kraken: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AggregatedOrderbookDto {
     pub bids: Vec<AggregatedLevelDto>,
     pub asks: Vec<AggregatedLevelDto>,
@@ -267,7 +267,7 @@ pub struct AggregatedOrderbookDto {
     pub timestamp: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComponentHealthDto {
     pub name: String,
     pub status: String,
@@ -276,7 +276,7 @@ pub struct ComponentHealthDto {
     pub latency_ms: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VenueHealthDto {
     pub venue: String,
     pub status: String,
@@ -285,7 +285,7 @@ pub struct VenueHealthDto {
     pub gap_events_1h: u32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResourceUsageDto {
     pub cpu_pct: f64,
     pub mem_mb: f64,
@@ -295,7 +295,7 @@ pub struct ResourceUsageDto {
     pub redis_lag_ms: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LatencyPointDto {
     pub timestamp: String,
     pub binance_ms: f64,
@@ -303,13 +303,13 @@ pub struct LatencyPointDto {
     pub kraken_ms: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResourceHistoryPointDto {
     pub timestamp: String,
     pub resources: ResourceUsageDto,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ErrorRateBucketDto {
     pub hour: u32,
     pub venue_error: u32,
@@ -318,7 +318,7 @@ pub struct ErrorRateBucketDto {
     pub risk_warning: u32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthDto {
     pub components: Vec<ComponentHealthDto>,
     pub venues: Vec<VenueHealthDto>,
@@ -332,7 +332,7 @@ pub struct HealthDto {
     pub timestamp: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PerExchangeStatDto {
     pub venue: String,
     pub latency_ms: f64,
@@ -342,7 +342,7 @@ pub struct PerExchangeStatDto {
     pub status: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhaseSpacePointDto {
     pub imbalance: f64,
     pub momentum: f64,
@@ -528,14 +528,14 @@ pub enum PmWsOut {
     PmEvent(PmEventDto),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PmLevelDto {
     pub price: f64,
     pub size: f64,
 }
 
 /// One of our paper quotes.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PmQuoteDto {
     pub price: f64,
     /// Remaining size (shares).
@@ -547,7 +547,7 @@ pub struct PmQuoteDto {
 }
 
 /// A market we make.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PmMarketDto {
     pub condition_id: String,
     pub question: String,
@@ -592,7 +592,7 @@ pub struct PmMarketDto {
 }
 
 /// A market the selector scored.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PmCandidateDto {
     pub condition_id: String,
     pub question: String,
@@ -605,7 +605,7 @@ pub struct PmCandidateDto {
     pub reject: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PmTotalsDto {
     pub rewards_usd: f64,
     pub trade_pnl: f64,
@@ -619,7 +619,7 @@ pub struct PmTotalsDto {
 }
 
 /// Full `pm_bot` state, sent once a second and served by `GET /api/pm/state`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PmStateDto {
     pub run_id: String,
     pub started_at: String,
@@ -631,7 +631,7 @@ pub struct PmStateDto {
     pub totals: PmTotalsDto,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PmFillDto {
     pub timestamp: String,
     pub condition_id: String,
@@ -644,7 +644,7 @@ pub struct PmFillDto {
     pub mid: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PmEventDto {
     pub timestamp: String,
     pub condition_id: String,
@@ -655,7 +655,7 @@ pub struct PmEventDto {
 }
 
 /// Per-minute totals of a run, `GET /api/pm/pnl`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PmPnlPointDto {
     /// Unix seconds.
     pub time: i64,
@@ -679,14 +679,14 @@ pub enum ArbWsOut {
     ArbTrade(ArbTradeDto),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArbFeeDto {
     pub venue: String,
     pub taker_bps: f64,
 }
 
 /// The cost model in force (shown on the page next to every number).
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ArbConfigDto {
     pub size_usd: f64,
     pub tri_size_usd: f64,
@@ -703,7 +703,7 @@ pub struct ArbConfigDto {
 }
 
 /// Top of one venue book.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArbBookDto {
     pub symbol: String,
     pub venue: String,
@@ -722,7 +722,7 @@ pub struct ArbBookDto {
 
 /// One route: `cross` (buy on `buy`, sell on `sell`) or `tri` (a cycle on one
 /// venue, `buy` = `sell` = venue, `symbol` = the cycle).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArbRouteDto {
     pub kind: String,
     pub key: String,
@@ -753,7 +753,7 @@ pub struct ArbRouteDto {
 }
 
 /// Funding / basis of one perp.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArbFundingDto {
     pub venue: String,
     pub coin: String,
@@ -776,7 +776,7 @@ pub struct ArbFundingDto {
 }
 
 /// A closed positive episode (opportunity feed).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArbOppDto {
     pub kind: String,
     pub key: String,
@@ -790,7 +790,7 @@ pub struct ArbOppDto {
 }
 
 /// A paper would-trade: signalled at `timestamp`, re-priced `delay_ms` later.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArbTradeDto {
     pub id: u64,
     pub timestamp: String,
@@ -808,7 +808,7 @@ pub struct ArbTradeDto {
     pub delay_ms: i64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ArbTotalsDto {
     pub trades_retail: u64,
     pub wins_retail: u64,
@@ -821,7 +821,7 @@ pub struct ArbTotalsDto {
 }
 
 /// Full `arb_bot` state, sent once a second and served by `GET /api/arb/state`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ArbStateDto {
     pub run_id: String,
     pub started_at: String,
@@ -837,7 +837,7 @@ pub struct ArbStateDto {
 }
 
 /// One settled funding print, `GET /api/arb/funding_history`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArbFundingPrintDto {
     pub venue: String,
     pub coin: String,
@@ -848,7 +848,7 @@ pub struct ArbFundingPrintDto {
 }
 
 /// One basis / predicted funding snapshot, `GET /api/arb/basis_history`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArbBasisPointDto {
     pub venue: String,
     pub coin: String,
@@ -954,7 +954,7 @@ mod tests {
 // ---------------------------------------------------------------------------
 
 /// One coin of the ranking (rolling window or one UTC day).
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScrRowDto {
     pub venue: String,
     pub symbol: String,
@@ -993,7 +993,7 @@ pub struct ScrRowDto {
 }
 
 /// `GET /api/scr/ranking`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScrRankingDto {
     /// 1h | 6h | 24h | day
     pub window: String,
@@ -1003,7 +1003,7 @@ pub struct ScrRankingDto {
 }
 
 /// One sampled window of a coin (drill-down series).
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScrPointDto {
     /// Window end, unix seconds.
     pub time: i64,
@@ -1025,7 +1025,7 @@ pub struct ScrPointDto {
 }
 
 /// `GET /api/scr/coin`: windows + daily rows of one coin.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScrCoinDto {
     pub venue: String,
     pub symbol: String,
@@ -1039,7 +1039,7 @@ pub struct ScrCoinDto {
 }
 
 /// `GET /api/scr/listings`: recently listed coins with last-7-day metrics.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScrListingDto {
     pub venue: String,
     pub symbol: String,
@@ -1056,7 +1056,7 @@ pub struct ScrListingDto {
 }
 
 /// A coin being sampled right now.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScrSlotDto {
     pub symbol: String,
     pub started_at: String,
@@ -1064,7 +1064,7 @@ pub struct ScrSlotDto {
     pub n_trades: u32,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScrVenueStatusDto {
     pub venue: String,
     pub universe: u32,
@@ -1082,7 +1082,7 @@ pub struct ScrVenueStatusDto {
 }
 
 /// `GET /api/scr/status`: the collector's live state.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScrStatusDto {
     pub run_id: String,
     pub started_at: String,
@@ -1106,7 +1106,7 @@ pub enum PfWsOut {
 }
 
 /// One catalog instrument (`platform_instruments` row).
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PfInstrumentDto {
     pub venue: String,
     pub symbol: String,
@@ -1132,7 +1132,7 @@ pub struct PfInstrumentDto {
 }
 
 /// Instrument counts of one venue.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PfVenueCountDto {
     pub venue: String,
     pub instruments: u32,
@@ -1146,7 +1146,7 @@ pub struct PfVenueCountDto {
 }
 
 /// `GET /api/pf/catalog`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PfCatalogDto {
     pub refreshed_at: Option<String>,
     pub refresh_min: u64,
@@ -1158,7 +1158,7 @@ pub struct PfCatalogDto {
 }
 
 /// Health of one (venue, stream), see `bot_core::platform::dq`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PfStreamDto {
     pub venue: String,
     pub stream: String,
@@ -1171,7 +1171,7 @@ pub struct PfStreamDto {
 }
 
 /// Latest funding / mark / OI of one recorded perp.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PfFundingDto {
     pub venue: String,
     pub symbol: String,
@@ -1188,7 +1188,7 @@ pub struct PfFundingDto {
 }
 
 /// One forced liquidation.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PfLiquidationDto {
     pub time: String,
     pub venue: String,
@@ -1201,7 +1201,7 @@ pub struct PfLiquidationDto {
 }
 
 /// Rolling liquidation totals of one venue (since start, capped window).
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PfLiqTotalDto {
     pub venue: String,
     pub count: u64,
@@ -1210,7 +1210,7 @@ pub struct PfLiqTotalDto {
 }
 
 /// Recorder counters.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PfRecorderDto {
     pub db: bool,
     pub full_instruments: u32,
@@ -1220,7 +1220,7 @@ pub struct PfRecorderDto {
 }
 
 /// `pf_state` (1 Hz) and `GET /api/pf/state`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PfStateDto {
     pub run_id: String,
     pub started_at: String,
@@ -1235,7 +1235,7 @@ pub struct PfStateDto {
 }
 
 /// One fee tier x symbol group (`GET /api/pf/fees`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PfFeeDto {
     pub venue: String,
     pub tier: String,
@@ -1256,7 +1256,7 @@ pub struct PfFeeDto {
 // Prices / sizes are f64 for display; order commands carry decimal strings (parsed exactly server-side).
 
 /// A tradable instrument of the terminal.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmInstrumentDto {
     pub symbol: String,
     pub venue: String,
@@ -1271,7 +1271,7 @@ pub struct TmInstrumentDto {
 }
 
 /// Top-N book frame (bids descending, asks ascending), `[price, size]` pairs.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmBookDto {
     pub symbol: String,
     pub ts: i64,
@@ -1283,7 +1283,7 @@ pub struct TmBookDto {
 /// `[price, size, since_ms]`; bids descending, asks ascending. `full` frames
 /// replace the client copy; delta frames carry changed rows and removals
 /// (`size` 0). `synced` false = the local book is resyncing (show `tm_book`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmDepthDto {
     pub symbol: String,
     pub ts: i64,
@@ -1296,7 +1296,7 @@ pub struct TmDepthDto {
 }
 
 /// One cluster-search hit (F2-11).
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmClusterDto {
     /// Bar open, ms.
     pub t: i64,
@@ -1307,7 +1307,7 @@ pub struct TmClusterDto {
 }
 
 /// `GET /api/tm/clusters` answer.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmClustersDto {
     pub symbol: String,
     pub bar: String,
@@ -1323,7 +1323,7 @@ pub struct TmClustersDto {
 }
 
 /// One density row (F2-07).
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmDensLvlDto {
     /// Ladder row price (at the frame's step).
     pub p: f64,
@@ -1337,7 +1337,7 @@ pub struct TmDensLvlDto {
 }
 
 /// Densities on the ladder, 2 Hz (F2-07).
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmDensityDto {
     pub symbol: String,
     pub ts: i64,
@@ -1353,7 +1353,7 @@ pub struct TmDensityDto {
 }
 
 /// Iceberg suspect at an exact price (F2-07).
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmIcebergDto {
     pub symbol: String,
     pub ts: i64,
@@ -1366,7 +1366,7 @@ pub struct TmIcebergDto {
 }
 
 /// One candle of `GET /api/tm/klines` (venue public klines, F2-05).
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmKlineDto {
     /// Open time, ms.
     pub t: i64,
@@ -1379,7 +1379,7 @@ pub struct TmKlineDto {
 }
 
 /// One price cell of a footprint bar / profile (F2-08).
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmFpCellDto {
     /// Bucket price (lower edge).
     pub p: f64,
@@ -1392,7 +1392,7 @@ pub struct TmFpCellDto {
 }
 
 /// One footprint bar of `GET /api/tm/footprint`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmFpBarDto {
     /// Open time (time bars: bucket start), ms.
     pub t: i64,
@@ -1417,7 +1417,7 @@ pub struct TmFpBarDto {
 }
 
 /// `GET /api/tm/footprint` answer.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmFootprintDto {
     pub symbol: String,
     /// Bar spec as asked (`1m`, `t500`, `r20`).
@@ -1435,7 +1435,7 @@ pub struct TmFootprintDto {
 }
 
 /// `GET /api/tm/profile` answer.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmProfileDto {
     pub symbol: String,
     pub step: f64,
@@ -1452,7 +1452,7 @@ pub struct TmProfileDto {
 }
 
 /// One print.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmTradeDto {
     pub ts: i64,
     pub price: f64,
@@ -1464,14 +1464,14 @@ pub struct TmTradeDto {
 }
 
 /// Prints batched per 50 ms.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmTradesDto {
     pub symbol: String,
     pub trades: Vec<TmTradeDto>,
 }
 
 /// Perp context of one symbol (1 Hz).
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmMarketDto {
     pub symbol: String,
     pub ts: i64,
@@ -1486,7 +1486,7 @@ pub struct TmMarketDto {
 }
 
 /// An order as the terminal shows it.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmOrderDto {
     pub client_id: String,
     pub symbol: String,
@@ -1510,7 +1510,7 @@ pub struct TmOrderDto {
 }
 
 /// A position with its valuation.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmPositionDto {
     pub symbol: String,
     /// Signed: > 0 long.
@@ -1525,7 +1525,7 @@ pub struct TmPositionDto {
 }
 
 /// Daily lock.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmLockDto {
     pub at: i64,
     pub reason: String,
@@ -1533,7 +1533,7 @@ pub struct TmLockDto {
 }
 
 /// Paper account (on change + 1 Hz).
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmAccountDto {
     pub account: String,
     pub deposit: f64,
@@ -1558,7 +1558,7 @@ pub struct TmAccountDto {
 }
 
 /// An execution event.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmExecDto {
     pub ts: i64,
     pub client_id: String,
@@ -1576,7 +1576,7 @@ pub struct TmExecDto {
 }
 
 /// A stored fill.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmFillDto {
     pub ts: i64,
     pub client_id: String,
@@ -1590,7 +1590,7 @@ pub struct TmFillDto {
 
 /// Reply to an order command. `ok = false` with `reason` when refused
 /// (validation or risk gate); `replayed = true` when the client id was seen.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmOrderResultDto {
     pub ok: bool,
     pub reason: Option<String>,
@@ -1600,7 +1600,7 @@ pub struct TmOrderResultDto {
 }
 
 /// A round trip built from paper fills (F2-14 / F2-15).
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmRoundTripDto {
     pub id: String,
     pub symbol: String,
@@ -1641,7 +1641,7 @@ pub struct TmJournalNoteDto {
 }
 
 /// A journal row: trip + excursions from recorded trades + R + note (F2-15).
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmJournalRowDto {
     pub trip: TmRoundTripDto,
     /// Worst / best open P&L in quote over the trip (largest position), from `pf_trades`; `None` when not recorded.
@@ -1653,7 +1653,7 @@ pub struct TmJournalRowDto {
 }
 
 /// Closed-trip statistics of the UTC day (F2-14), `GET /api/tm/day_stats`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmDayStatsDto {
     pub day: String,
     pub trades: u32,
@@ -1670,7 +1670,7 @@ pub struct TmDayStatsDto {
 }
 
 /// Reply to `POST /api/tm/unlock`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmUnlockDto {
     pub trade_token: String,
     pub expires_at: i64,
@@ -1678,7 +1678,7 @@ pub struct TmUnlockDto {
 
 /// A saved terminal setting (F2-12): a named grid layout or a per-symbol settings body.
 /// `body` is the UI's own JSON object, stored as-is (`tm_layouts` / `tm_symbol_settings`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmSettingDto {
     /// Layout name or symbol.
     pub name: String,
@@ -1706,7 +1706,7 @@ pub enum TmWsOut {
 // `state`, `kind`, `status` and `reason` are open sets of strings: show an unknown one as it is.
 
 /// One position of an instance.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StPositionDto {
     pub instrument: String,
     pub qty: f64,
@@ -1720,7 +1720,7 @@ pub struct StPositionDto {
 /// One configured instance. The first part is what its task last reported
 /// (counters start at zero with every generation), the second what the host
 /// knows about it.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StInstanceDto {
     pub id: String,
     pub strategy: String,
@@ -1785,7 +1785,7 @@ pub struct StInstanceDto {
 }
 
 /// Limits and halts over all instances.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StHostDto {
     /// Global kill, until cleared.
     pub killed: bool,
@@ -1804,7 +1804,7 @@ pub struct StHostDto {
 }
 
 /// Payload of `GET /api/st/state` and of the 1 Hz WS message.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StStateDto {
     pub host: StHostDto,
     /// In config order.
@@ -1812,7 +1812,7 @@ pub struct StStateDto {
 }
 
 /// One compiled-in strategy.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StStrategyDto {
     pub name: String,
     pub category: String,
@@ -1825,7 +1825,7 @@ pub struct StStrategyDto {
 }
 
 /// One instance with everything that is too large for the list.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StInstanceDetailDto {
     pub instance: StInstanceDto,
     /// The config file as loaded, `params` included. Read-only.
@@ -1840,7 +1840,7 @@ pub struct StInstanceDetailDto {
 }
 
 /// One page of history, newest first.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StPageDto<T> {
     pub items: Vec<T>,
     /// `cursor` of the next, older page; `null` = the end.
@@ -1848,7 +1848,7 @@ pub struct StPageDto<T> {
 }
 
 /// Equity of one minute.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StEquityDto {
     pub ts: DateTime<Utc>,
     pub equity: f64,
@@ -1859,7 +1859,7 @@ pub struct StEquityDto {
     pub equity_retail: Option<f64>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StFillDto {
     pub id: i64,
     pub client_id: String,
@@ -1874,7 +1874,7 @@ pub struct StFillDto {
     pub ts: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StOrderDto {
     pub client_id: String,
     pub instrument: String,
@@ -1895,7 +1895,7 @@ pub struct StOrderDto {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StEventDto {
     pub id: i64,
     pub generation: Option<i64>,
@@ -1906,7 +1906,7 @@ pub struct StEventDto {
 }
 
 /// Answer to every accepted command.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StCommandDto {
     /// `null` for the commands of the whole host.
     pub id: Option<String>,
@@ -1921,7 +1921,7 @@ pub struct StCommandDto {
 }
 
 /// Body of every refused `/api/st` call.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StErrorDto {
     /// Stable code, see `strategies.rs`.
     pub error: String,
