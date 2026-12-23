@@ -131,3 +131,9 @@ def test_training_picks_the_variant():
     t.loc[("train", "N1 vol units"), "G"] = 0.5
     v = R.verdict(t, coin_rows(12))["versions"]
     assert v["N1"]["variant"] == "N1 vol units" and v["P"]["variant"] == "P as written"
+
+
+def test_addendum_puts_100_contributions_in_at_the_start():
+    from dca_01 import addendum
+    t = addendum.starting_capital(market(), DAYS, {"test": PERIODS["test"]}, 4, months=12)  # asserts the money put in
+    assert len(t) == 2 and (t["ledger_error"] < 1e-3).all() and t["cash_share"].between(0, 0.6).all()

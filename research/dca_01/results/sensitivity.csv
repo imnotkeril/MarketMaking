@@ -1,0 +1,65 @@
+period,case,variant,accounts,G,cash_share
+train,base,P as written,212,-0.966472,0.231533
+train,base,P vol units,212,-0.94198,0.233755
+train,base,N1 as written,212,-0.187921,0.044992
+train,base,N1 vol units,212,-0.450732,0.270337
+train,base,N2 as written,212,-0.00557118,0.000300157
+train,base,N2 vol units,212,-0.049261,0.00604834
+train,cash earns 4 %/yr,P as written,212,-0.954089,0.234534
+train,cash earns 4 %/yr,P vol units,212,-0.928962,0.236733
+train,cash earns 4 %/yr,N1 as written,212,-0.182338,0.0450913
+train,cash earns 4 %/yr,N1 vol units,212,-0.436221,0.273788
+train,cash earns 4 %/yr,N2 as written,212,-0.00550985,0.000300299
+train,cash earns 4 %/yr,N2 vol units,212,-0.045275,0.00606845
+train,slippage 30 bps,P as written,212,-0.964086,0.23187
+train,slippage 30 bps,P vol units,212,-0.939567,0.234097
+train,slippage 30 bps,N1 as written,212,-0.187514,0.0450676
+train,slippage 30 bps,N1 vol units,212,-0.449243,0.270685
+train,slippage 30 bps,N2 as written,212,-0.00556007,0.000300686
+train,slippage 30 bps,N2 vol units,212,-0.049157,0.00605802
+train,12-month accounts,P as written,344,-0.310037,0.227457
+train,12-month accounts,P vol units,344,-0.324667,0.241311
+train,12-month accounts,N1 as written,344,-0.132276,0.0691127
+train,12-month accounts,N1 vol units,344,-0.349267,0.307226
+train,12-month accounts,N2 as written,344,-0.00653597,0.00080682
+train,12-month accounts,N2 vol units,344,-0.05122,0.0143572
+train,36-month accounts,P as written,80,-1.7298,0.218143
+train,36-month accounts,P vol units,80,-1.66879,0.219821
+train,36-month accounts,N1 as written,80,-0.279509,0.0330279
+train,36-month accounts,N1 vol units,80,-1.50979,0.282916
+train,36-month accounts,N2 as written,80,-0.00963805,0.000133813
+train,36-month accounts,N2 vol units,80,-0.0820832,0.0042225
+train,starting capital 100 x,P as written,212,-0.965589,0.230643
+train,starting capital 100 x,P vol units,212,-0.941664,0.233316
+test,base,P as written,396,-0.0624985,0.254414
+test,base,P vol units,396,-0.0507119,0.253276
+test,base,N1 as written,396,-0.0166465,0.0704691
+test,base,N1 vol units,396,-0.0936716,0.360713
+test,base,N2 as written,396,-0.00137442,0.000917225
+test,base,N2 vol units,396,0.000314543,0.00575078
+test,cash earns 4 %/yr,P as written,396,-0.0514933,0.25788
+test,cash earns 4 %/yr,P vol units,396,-0.0394918,0.256669
+test,cash earns 4 %/yr,N1 as written,396,-0.0138096,0.0709015
+test,cash earns 4 %/yr,N1 vol units,396,-0.0780441,0.365278
+test,cash earns 4 %/yr,N2 as written,396,-0.00134353,0.000917717
+test,cash earns 4 %/yr,N2 vol units,396,0.000506342,0.0057606
+test,slippage 30 bps,P as written,396,-0.0618798,0.254781
+test,slippage 30 bps,P vol units,396,-0.0501139,0.253645
+test,slippage 30 bps,N1 as written,396,-0.0165381,0.0705797
+test,slippage 30 bps,N1 vol units,396,-0.0927555,0.361156
+test,slippage 30 bps,N2 as written,396,-0.00137168,0.000918789
+test,slippage 30 bps,N2 vol units,396,0.000314839,0.00576032
+test,12-month accounts,P as written,519,-0.0223972,0.262145
+test,12-month accounts,P vol units,519,-0.0183224,0.267512
+test,12-month accounts,N1 as written,519,-0.0105267,0.0999117
+test,12-month accounts,N1 vol units,519,-0.0315041,0.381386
+test,12-month accounts,N2 as written,519,-0.00115348,0.00125397
+test,12-month accounts,N2 vol units,519,0.000414375,0.00927569
+test,36-month accounts,P as written,264,-0.0865291,0.246024
+test,36-month accounts,P vol units,264,-0.0665753,0.241248
+test,36-month accounts,N1 as written,264,-0.0154524,0.051417
+test,36-month accounts,N1 vol units,264,-0.130533,0.346783
+test,36-month accounts,N2 as written,264,-0.00118416,0.000662129
+test,36-month accounts,N2 vol units,264,0.00119439,0.00421128
+test,starting capital 100 x,P as written,396,-0.0624854,0.253342
+test,starting capital 100 x,P vol units,396,-0.050769,0.252529
