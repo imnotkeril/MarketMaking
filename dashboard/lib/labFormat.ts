@@ -181,6 +181,12 @@ export function utcDay(iso: string | null | undefined): string {
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
 }
 
+/** A date on a time axis: month and day, or year and month when the axis covers more than a year. */
+export function axisDate(t: number, spanMs: number): string {
+  const iso = new Date(t).toISOString();
+  return spanMs > 365 * 86_400_000 ? iso.slice(0, 7) : iso.slice(5, 10);
+}
+
 /** `2026-12-12 → 2026-12-15`, either end may be missing. */
 export function windowText(from: unknown, to: unknown): string {
   const a = typeof from === "string" ? utcDay(from) : DASH;

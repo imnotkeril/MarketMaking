@@ -34,6 +34,7 @@ import {
   windowText,
   price,
   tradePrices,
+  axisDate,
 } from "./labFormat.ts";
 
 const row = (verdict, dsr) => ({ verdict, metrics: dsr === undefined ? {} : { dsr } });
@@ -273,4 +274,10 @@ test("a price keeps its digits for a cheap coin", () => {
   assert.equal(price(0.0123456789), "0.0123457");
   assert.equal(price(101.5), "101.5");
   assert.equal(price(null), "–");
+});
+
+test("a time axis names the year once it covers more than one", () => {
+  const t = Date.UTC(2026, 4, 20);
+  assert.equal(axisDate(t, 40 * 86_400_000), "05-20");
+  assert.equal(axisDate(t, 900 * 86_400_000), "2026-05");
 });

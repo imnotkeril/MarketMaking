@@ -35,7 +35,7 @@ function Ratio({ row }: { row: Parameters<typeof noRatioReason>[0] }) {
   if (why === null) return <>{fixed(row.oos_is_ratio, 2)}</>;
   return (
     <>
-      – <span className="font-ui text-xs text-text-muted">{why}</span>
+      – <span className="inline-block max-w-[7rem] whitespace-normal text-left align-middle font-ui text-xs text-text-muted">{why}</span>
     </>
   );
 }
