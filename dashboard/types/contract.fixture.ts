@@ -123,6 +123,8 @@ import type {
   LabPage,
   LabResult,
   LabRun,
+  LabScan,
+  LabScanRow,
   LabTrials,
 } from "./lab";
 
@@ -3742,6 +3744,120 @@ export const LabHypothesisDetailDto_sparse: LabHypothesisDetail = {
   "sample_trades": null,
   "folds": [],
   "runs": {
+    "items": [],
+    "total": 1,
+    "limit": 1,
+    "offset": 1
+  }
+};
+
+export const LabPageDtoLabScanRowDto_full: Required<LabPage<LabScanRow>> = {
+  "items": [
+    {
+      "pair": "s",
+      "interval": "s",
+      "status": "ok",
+      "p": 1.5,
+      "q": 1.5,
+      "beta": 1.5,
+      "half_life_bars": 1.5,
+      "hurst": 1.5,
+      "net_edge_bps": 1.5,
+      "n_bars": 1,
+      "error": "s"
+    }
+  ],
+  "total": 1,
+  "limit": 1,
+  "offset": 1
+};
+
+export const LabPageDtoLabScanRowDto_sparse: LabPage<LabScanRow> = {
+  "items": [],
+  "total": 1,
+  "limit": 1,
+  "offset": 1
+};
+
+export const LabScanRowDto_full: Required<LabScanRow> = {
+  "pair": "s",
+  "interval": "s",
+  "status": "ok",
+  "p": 1.5,
+  "q": 1.5,
+  "beta": 1.5,
+  "half_life_bars": 1.5,
+  "hurst": 1.5,
+  "net_edge_bps": 1.5,
+  "n_bars": 1,
+  "error": "s"
+};
+
+export const LabScanRowDto_sparse: LabScanRow = {
+  "pair": "s",
+  "interval": "s",
+  "status": "ok",
+  "p": null,
+  "q": null,
+  "beta": null,
+  "half_life_bars": null,
+  "hurst": null,
+  "net_edge_bps": null,
+  "n_bars": null,
+  "error": null
+};
+
+export const LabScanDto_full: Required<LabScan> = {
+  "id": "s",
+  "version": 1,
+  "family": "s",
+  "statement": "s",
+  "evaluated_at": "s",
+  "verdict": "s",
+  "family_size": 1,
+  "window_start": "s",
+  "window_end": "s",
+  "intervals": [
+    "s"
+  ],
+  "candidates": 1,
+  "failed": 1,
+  "rows": {
+    "items": [
+      {
+        "pair": "s",
+        "interval": "s",
+        "status": "ok",
+        "p": 1.5,
+        "q": 1.5,
+        "beta": 1.5,
+        "half_life_bars": 1.5,
+        "hurst": 1.5,
+        "net_edge_bps": 1.5,
+        "n_bars": 1,
+        "error": "s"
+      }
+    ],
+    "total": 1,
+    "limit": 1,
+    "offset": 1
+  }
+};
+
+export const LabScanDto_sparse: LabScan = {
+  "id": "s",
+  "version": 1,
+  "family": "s",
+  "statement": "s",
+  "evaluated_at": "s",
+  "verdict": null,
+  "family_size": null,
+  "window_start": null,
+  "window_end": null,
+  "intervals": [],
+  "candidates": null,
+  "failed": null,
+  "rows": {
     "items": [],
     "total": 1,
     "limit": 1,
