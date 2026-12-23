@@ -220,6 +220,29 @@ impl HostCfg {
 /// Streams wanted per instrument.
 pub type Wants = BTreeMap<InstrumentId, BTreeSet<Stream>>;
 
+/// Currencies worth one US dollar. Accounts and the portfolio add the `PnL` of all
+/// instruments up as one currency, so any other money would give wrong totals
+/// without a word. The same list as the catalog's private `USD_QUOTES`.
+const USD_UNITS: [&str; 5] = ["USDT", "USDC", "USD", "FDUSD", "USDE"];
+
+/// An instrument whose prices or margin are not in US dollars.
+#[derive(Debug, thiserror::Error)]
+#[error("instance {instance}: {instrument} has {role} currency {currency:?}, which is not a USD unit")]
+struct NotUsd {
+    instance: String,
+    instrument: InstrumentId,
+    role: &'static str,
+    currency: String,
+}
+
+fn in_usd(instance: &str, listed: &Instrument) -> Result<(), NotUsd> {
+    let money = [("quote", &listed.quote), ("settle", &listed.settle)];
+    let Some((role, currency)) = money.into_iter().find(|(_, c)| !USD_UNITS.contains(&c.as_str())) else {
+        return Ok(());
+    };
+    Err(NotUsd { instance: instance.into(), instrument: listed.id.clone(), role, currency: currency.clone() })
+}
+
 /// A configured instance and the market data its strategy asks for.
 #[derive(Debug, Clone)]
 pub struct Planned {
@@ -252,6 +275,10 @@ impl Planned {
             let Some(listed) = catalog.iter().find(|i| i.id == *id) else {
                 return Some(format!("{id} is not listed by its venue"));
             };
+            // Asked before trading only: a position held from before can still be closed.
+            if let Err(error) = in_usd(&self.cfg.id, listed) {
+                return Some(error.to_string());
+            }
             if let Some(trouble) = not_trading(listed.status) {
                 return Some(format!("{id}: {trouble}"));
             }
