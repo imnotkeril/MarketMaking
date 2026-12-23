@@ -21,7 +21,9 @@ moving-block bootstrap 95 % CI and a null-centred one-sided p (H0: mean <= 0); p
 DSR with the family trial count from the registry and the variance of the family's trial Sharpes (fewer than 2 trial Sharpes:
 the null variance 1 / (n - 1)); PBO over the grid (CSCV); BH q across every evaluated hypothesis on the board (this
 evaluation re-computes q and the verdict of the other rows too); minimum detectable effect (80 % power, 5 %, two-sided,
-AR(1) effective n); forward-since-registration window (OOS rows recorded after `lab_hypotheses.created_at`); capacity =
+AR(1) effective n); forward-since-registration window (OOS rows recorded after `lab_hypotheses.created_at`); forward check
+(`forward_check`, AL-07, information only): the OOS trades after registration in consecutive windows of 30 against the interval
+of the OOS trades before it, `decay` only when the newest full window lies wholly below that interval; capacity =
 traded notional / printed notional of the instruments in the OOS windows (`pf_trades`).
 
 Plugin runs (F4-05 left these to evaluation): each fill of the run's `fills.csv` (under `output_path`) is repriced:
@@ -92,6 +94,10 @@ ALPHA = 0.05
 POWER = 0.8
 N_BOOT = 2000
 SAMPLE_TRADES = 50
+FORWARD_WINDOW = MIN_TRADES
+FORWARD_NOTE = ("information only, no verdict input: out-of-sample trades after registration, in consecutive windows that do"
+                " not overlap, against the interval of the out-of-sample trades before it; decay = the newest full window"
+                " lies wholly below that interval")
 TAKER_PRINT_S = 5
 H = pd.Timedelta(hours=1)
 DAY = pd.Timedelta(days=1)
@@ -522,6 +528,57 @@ def mae_mfe(rds):
     return {"mae_bps": bars.distribution(x[:, 0]), "mfe_bps": bars.distribution(x[:, 1]), "note": EXCURSION_NOTE}
 
 
+def forward_check(rds, created, seed):
+    """Forward result against the registered interval (AL-07); None without a registration time. A trade is split by its own
+    time (entry; plugin: exit). A run without trade times counts only when it lies wholly on one side."""
+    if created is None:
+        return None
+    sides, across = {False: [], True: []}, 0
+    for rd in rds:
+        t = _times(rd)
+        if t is None:
+            if rd.start < created < rd.end:
+                across += len(rd.trades)
+                continue
+            t = np.full(len(rd.trades), rd.start.value, dtype=np.int64)
+        for after in (False, True):
+            keep = (t >= created.value) == after
+            sides[after].append((t[keep], rd.trades[keep]))
+    out = {}
+    for after, parts in sides.items():
+        t = np.concatenate([p[0] for p in parts] or [np.zeros(0, dtype=np.int64)])
+        x = np.concatenate([p[1] for p in parts] or [np.zeros(0)])
+        order = np.argsort(t, kind="mergesort")
+        out[after] = t[order], x[order]
+
+    def interval(x, seed):
+        if len(x) < FORWARD_WINDOW:
+            return {"trades": int(len(x)), "net_bps": None, "net_bps_ci": None}
+        mean, lo, hi, _ = mean_ci(x, seed)
+        return {"trades": int(len(x)), "net_bps": mean, "net_bps_ci": [lo, hi] if lo is not None else None}
+
+    ref = interval(out[False][1], seed)
+    t, x = out[True]
+    windows = []
+    for i in range(len(x) // FORWARD_WINDOW):
+        part = slice(i * FORWARD_WINDOW, (i + 1) * FORWARD_WINDOW)
+        first, last = (pd.Timestamp(int(v), tz="UTC").isoformat() for v in (t[part][0], t[part][-1]))
+        windows.append({"from": first, "to": last} | interval(x[part], seed + 1 + i))
+    decay, reason = None, None
+    if not windows:
+        reason = f"{len(x)} trades after registration, a window needs {FORWARD_WINDOW}"
+    elif ref["trades"] < FORWARD_WINDOW:
+        reason = f"{ref['trades']} trades before registration, the reference needs {FORWARD_WINDOW}"
+    elif ref["net_bps_ci"] is None or windows[-1]["net_bps_ci"] is None:
+        reason = "no interval (trades without variance)"
+    else:
+        decay = bool(windows[-1]["net_bps_ci"][1] < ref["net_bps_ci"][0])
+    return {"note": FORWARD_NOTE, "window_trades": FORWARD_WINDOW, "reference": ref, "windows": windows,
+            "windows_looked_at": len(windows), "forward_trades": int(len(x)),
+            "pending_trades": int(len(x)) - len(windows) * FORWARD_WINDOW, "untimed_across_registration": int(across),
+            "decay": decay, "reason": reason}
+
+
 def walk_forward(sets, data, rule, purge_h, *, chooser=None, cut=Folds()):  # noqa: B008 - frozen
     """`sets`: [(index, params_hash)] in grid order; `data[params_hash]` = [RunData]. Returns the OOS pieces and fold log."""
     chooser = chooser or choose
@@ -905,6 +962,7 @@ def evaluate(spec, runs, *, created_at=None, family_trials=None, trial_sharpes=N
         "forward_net_bps": float(fwd_trades.mean()) if len(fwd_trades) else None,
         "forward_hours": int(len(fwd_hours)),
         "forward_hourly_bps": float(fwd_hours.mean()) if len(fwd_hours) else None,
+        "forward_check": forward_check(oos_runs, created, seed + 1000),
         "capacity_share": cap, "capacity_exact": all(rd.traded_exact for rd in oos_runs) if oos_runs else None,
         "engine_parity": par, "taker_repriced": repriced, "code_ok": code_issue is None, "code_issue": code_issue,
         "taker_reprice_bps": (float(np.mean([rd.reprice_bps for rd in oos_runs])) if kind == "plugin" and oos_runs else None),
@@ -1163,6 +1221,19 @@ def info_lines(m):
                 share = "-" if r["oos_hours_share"] is None else f"{r['oos_hours_share']:.0%}"
                 out.append(f"  {name} {r['label']}: {n(r['net_bps'])} [{n(ci[0])}, {n(ci[1])}] bps, sum {n(r['sum_bps'])},"
                            f" {r['trades']} trades, {share} of the hours")
+    f = m.get("forward_check")
+    if f:
+        def span(r):
+            ci = r["net_bps_ci"] or [None, None]
+            return f"{n(r['net_bps'])} [{n(ci[0])}, {n(ci[1])}] bps, {r['trades']} trades"
+
+        flag = {True: "DECAY", False: "no decay flag", None: f"no flag: {f['reason']}"}[f["decay"]]
+        out.append(f"forward check: {flag}; {f['windows_looked_at']} windows of {f['window_trades']} trades looked at,"
+                   f" {f['pending_trades']} trades waiting ({f['note']}):")
+        out.append(f"  before registration: {span(f['reference'])}")
+        out += [f"  window {i} {w['from'][:10]} .. {w['to'][:10]}: {span(w)}" for i, w in enumerate(f["windows"], 1)]
+        if f["untimed_across_registration"]:
+            out.append(f"  left out: {f['untimed_across_registration']} trades without a time in runs across the registration")
     return out
 
 
