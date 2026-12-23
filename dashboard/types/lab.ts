@@ -102,6 +102,12 @@ export interface LabMetrics {
   gate?: string | null;
   /** Bars kind only; shown beside the verdict, never an input of it. */
   bars?: LabBarsExtra | null;
+  /** Scan kind only (`research/lab/scan.py`): pairs per interval, pairs tried, pairs not computed. */
+  family_size?: number | null;
+  candidates?: number | null;
+  failed?: number | null;
+  /** Scan kind only: UTC window, end excluded. */
+  window?: [string, string] | null;
   [key: string]: unknown;
 }
 

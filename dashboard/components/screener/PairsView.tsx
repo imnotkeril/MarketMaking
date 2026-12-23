@@ -8,8 +8,11 @@ import { SCAN_LIMIT, scanPath, useLabScan, useLatestScan } from "@/lib/labApi";
 import { count, fixed, pValue, signed, utcDay, utcShort, windowText } from "@/lib/labFormat";
 import { cn } from "@/lib/utils";
 
-const TH = "px-2 py-1.5 text-right font-ui text-xs font-semibold uppercase tracking-wide text-text-muted whitespace-nowrap";
-const TD = "px-2 py-1 text-right font-data text-sm tabular-nums whitespace-nowrap";
+// Alignment is added per cell: `cn` only joins, so a base `text-right` would beat a later `text-left`.
+const TH = "px-2 py-1.5 font-ui text-xs font-semibold uppercase tracking-wide text-text-muted whitespace-nowrap";
+const TD = "px-2 py-1 font-data text-sm tabular-nums whitespace-nowrap";
+const TH_NUM = cn(TH, "text-right");
+const TD_NUM = cn(TD, "text-right");
 const BTN = "rounded-sm border border-bg-border px-2 py-1 font-data text-xs text-text-secondary hover:bg-bg-tertiary disabled:opacity-40";
 
 export function PairsView() {
@@ -89,13 +92,13 @@ export function PairsView() {
               <thead>
                 <tr className="border-b border-bg-border">
                   <th className={cn(TH, "sticky left-0 bg-bg-secondary text-left")}>Pair</th>
-                  <th className={TH}>Interval</th>
-                  <th className={TH} title="Engle-Granger p-value on log closes">p</th>
-                  <th className={TH} title="Benjamini-Hochberg q over every pair of the interval">q</th>
-                  <th className={TH} title="Hedge ratio">Beta</th>
-                  <th className={TH} title="Half-life of the spread, bars">Half-life</th>
-                  <th className={TH} title="One round trip after fees, slippage and funding">Net edge bps</th>
-                  <th className={TH}>Bars</th>
+                  <th className={TH_NUM}>Interval</th>
+                  <th className={TH_NUM} title="Engle-Granger p-value on log closes">p</th>
+                  <th className={TH_NUM} title="Benjamini-Hochberg q over every pair of the interval">q</th>
+                  <th className={TH_NUM} title="Hedge ratio">Beta</th>
+                  <th className={TH_NUM} title="Half-life of the spread, bars">Half-life</th>
+                  <th className={TH_NUM} title="One round trip after fees, slippage and funding">Net edge bps</th>
+                  <th className={TH_NUM}>Bars</th>
                 </tr>
               </thead>
               <tbody>
@@ -103,15 +106,16 @@ export function PairsView() {
                   <tr key={`${x.pair}@${x.interval}`} title={x.error ?? undefined} className="border-b border-bg-border/60 last:border-0 hover:bg-bg-tertiary/50">
                     <td className={cn(TD, "sticky left-0 bg-bg-secondary text-left text-text-primary")}>
                       {x.pair}
-                      {x.status === "failed" && <span className="ml-2 text-xs text-warn">{x.error ?? "not computed"}</span>}
+                      {/* The sticky column must stay narrow: a long error wraps under the pair. */}
+                      {x.status === "failed" && <span className="block w-40 whitespace-normal break-words text-xs text-warn sm:w-72">{x.error ?? "not computed"}</span>}
                     </td>
-                    <td className={TD}>{x.interval}</td>
-                    <td className={TD}>{pValue(x.p)}</td>
-                    <td className={TD}>{pValue(x.q)}</td>
-                    <td className={TD}>{fixed(x.beta, 3)}</td>
-                    <td className={TD}>{fixed(x.half_life_bars, 1)}</td>
-                    <td className={cn(TD, x.net_edge_bps === null ? "" : x.net_edge_bps > 0 ? "text-buy" : "text-sell")}>{signed(x.net_edge_bps, 1)}</td>
-                    <td className={TD}>{count(x.n_bars)}</td>
+                    <td className={TD_NUM}>{x.interval}</td>
+                    <td className={TD_NUM}>{pValue(x.p)}</td>
+                    <td className={TD_NUM}>{pValue(x.q)}</td>
+                    <td className={TD_NUM}>{fixed(x.beta, 3)}</td>
+                    <td className={TD_NUM}>{fixed(x.half_life_bars, 1)}</td>
+                    <td className={cn(TD_NUM, x.net_edge_bps === null ? "" : x.net_edge_bps > 0 ? "text-buy" : "text-sell")}>{signed(x.net_edge_bps, 1)}</td>
+                    <td className={TD_NUM}>{count(x.n_bars)}</td>
                   </tr>
                 ))}
               </tbody>
