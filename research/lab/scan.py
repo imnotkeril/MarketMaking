@@ -1,7 +1,8 @@
 """`python -m lab scan`: test every pair of the registered universe on stored bars (INT-P03, SPEC-INTEGRATION M3).
 
 Reads `bars` and `funding_hist` (`LAB_DATA_DSN`, else the stack database, read-only) and stores one `lab_runs` row per
-(pair, interval) with `lab.run.record_scan` (`LAB_DSN`, else the stack database), so each one counts as a trial. A scan
+(pair, interval) with `lab.run.record_scan` (`LAB_DSN`, else the stack database), so each one counts as a trial. What is
+wrong with the universe (listed late, stopped early: `lab.data.quality`) is printed and stored; it drops no pair. A scan
 nominates candidates and nothing else: its verdict is always `no evidence`. `q` is over the n (n - 1) / 2 pairs of one
 interval, `q_all` over every candidate of the scan.
 """
@@ -15,7 +16,7 @@ from pathlib import Path
 import yaml
 
 from lab import registry, run
-from lab.data import bars, db
+from lab.data import bars, db, quality
 from lab.pairs import stats
 
 REPO = Path(__file__).resolve().parents[2]
@@ -45,6 +46,14 @@ def load_interval(spec, interval, start, end, conn):
         funding[symbol] = settled
         hashes += [bars.frame_hash(frame), bars.frame_hash(settled)]
     return series, funding, hashes
+
+
+def universe_lines(spec, start, end, conn):
+    """`quality.universe_warning` over the stored bars of every interval of the scan, each line once."""
+    venue, coins = spec["data_spec"]["venue"], spec["data_spec"]["instruments"]
+    lines = [line for interval in spec["grid"]["axes"]["interval"]["values"]
+             for line in quality.universe_warning(coins, start, end, quality.read_store(conn, venue, interval))]
+    return [*dict.fromkeys(x for x in lines if x != quality.LIMIT_NOTE), quality.LIMIT_NOTE]
 
 
 def compute(spec, start, end, conn, log=print):
@@ -111,8 +120,18 @@ def main(argv=None):
     print(f"{spec['id']}@v{spec['version']}: {n} coins, family size {family} = {n}*{n - 1}/2 per interval, "
           f"{spec['grid']['sets']} trials, window [{start:%Y-%m-%d %H:%M}, {end:%Y-%m-%d %H:%M}) UTC")
 
+    if not a.dry_run:
+        try:
+            registry.connect().close()  # no way to store the result: say so before the long part, not after it
+        except RuntimeError as e:
+            print(f"lab scan: {e}", file=sys.stderr)
+            return 1
+
     data = db.connect()
     try:
+        warnings = universe_lines(spec, start, end, data)
+        for line in warnings:
+            print(f"universe: {line}")
         rows, digest, read = compute(spec, start, end, data)
     except RuntimeError as e:
         print(f"lab scan: {e}", file=sys.stderr)
@@ -127,7 +146,7 @@ def main(argv=None):
         return 0
 
     meta = {"family_size": family, "candidates": len(rows), "window": [start.isoformat(), end.isoformat()],
-            "bars_read": read, "failed": sum("error" in m for _, m in rows), "digest": digest}
+            "bars_read": read, "failed": sum("error" in m for _, m in rows), "digest": digest, "universe_warning": warnings}
     conn = registry.connect()
     try:
         trials = store(spec, rows, window=(start, end), digest=digest, meta=meta, conn=conn)
