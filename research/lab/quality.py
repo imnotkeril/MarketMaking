@@ -47,6 +47,8 @@ def row(symbol, flags, store):
 
 def examples(symbol, interval, flags, n):
     """The first n open times of each kind of flag, and the first n holes."""
+    if n <= 0:
+        return []
     out = [f"  {symbol} {interval} {kind}: " + ", ".join(f"{t:%Y-%m-%d %H:%M}" for t in getattr(flags, kind)[:n])
            for kind in KINDS if getattr(flags, kind)]
     out += [f"  {symbol} {interval} hole: {a:%Y-%m-%d %H:%M} .. {b:%Y-%m-%d %H:%M} ({k} bars)" for a, b, k in flags.holes[:n]]

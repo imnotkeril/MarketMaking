@@ -156,5 +156,7 @@ def test_the_command_reads_the_store_and_changes_nothing(filled, capsys):
     assert by["LATEUSDT"]["listing"] == "listed later (2025-01-21)" and by["LATEUSDT"]["spikes"] == "0"
     assert "TESTUSDT 1h spikes: 2025-01-13 12:00" in out and "| TESTUSDT | 4 | 2025-01-01 | 2025-01-02 | 1 |" in out
     assert quality.LIMIT_NOTE in out
+    assert cmd.main([], connect=lambda: db.connect(filled)) == 0
+    assert " 1h spikes: " not in capsys.readouterr().out  # examples only when asked for
     assert db.rows(conn, "SELECT count(*), sum(close), sum(volume) FROM bars") == before
     conn.close()
