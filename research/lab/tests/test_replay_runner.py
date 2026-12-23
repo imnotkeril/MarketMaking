@@ -216,6 +216,38 @@ def _has_dsn():
     return bool(os.environ.get("LAB_TEST_DSN"))
 
 
+def test_the_binary_is_keyed_by_the_rust_sources_not_by_the_commit(tmp_path, monkeypatch):
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=tmp_path, check=True, capture_output=True)
+
+    def commit(path, text):
+        (tmp_path / path).parent.mkdir(exist_ok=True)
+        (tmp_path / path).write_text(text, encoding="utf-8")
+        git("add", ".")
+        git("commit", "-qm", path)
+        return rr.source_key(tmp_path)
+
+    git("init", "-q")
+    for p in ("migrations/1.sql", "Cargo.toml", "Cargo.lock"):
+        (tmp_path / p).parent.mkdir(exist_ok=True)
+        (tmp_path / p).write_text("1", encoding="utf-8")
+    first = commit("crates/a.rs", "fn a() {}")
+    assert commit("research.py", "1") == first
+    second = commit("crates/a.rs", "fn b() {}")
+    assert second != first and commit("migrations/1.sql", "2") not in (first, second)
+    assert commit("crates/a.rs", "fn a() {}") != first  # the migration is another one now
+
+    # a volume without this state of the sources: cleaned, then built, whatever a binary named after the commit says
+    calls = []
+    answers = iter((3, 0, 0))
+    monkeypatch.setattr(rr, "_docker", lambda args, **kw: calls.append(args[-1]) or subprocess.CompletedProcess(args, next(answers), "", ""))
+    rr.binary(tmp_path)
+    assert calls[2].index("flock") < calls[2].index("cargo clean") < calls[2].index("cargo build")
+    monkeypatch.setattr(rr, "_docker", lambda args, **kw: subprocess.CompletedProcess(args, 125, "", "no such image"))
+    with pytest.raises(rr.ReplayError, match="no such image"):
+        rr.binary(tmp_path)
+
+
 # -- Docker + live database (read only) -------------------------------------------------------------------------------------
 
 def _replay_available():
