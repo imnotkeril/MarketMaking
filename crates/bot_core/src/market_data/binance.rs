@@ -42,6 +42,8 @@ const PUBLISH_DEPTH: usize = 200;
 const MAX_WAITING: usize = 100;
 /// A hold at least this long raises an alert, as the reconnects of about this long did.
 const ALERT_HOLD: Duration = Duration::from_secs(30);
+/// A snapshot request not answered in this time ends the session, so that the next one asks again.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Runs the Binance market data feed task until `bus.is_shutdown()`.
 ///
@@ -52,6 +54,19 @@ pub async fn run(bus: Bus, symbol: String, depth: usize, reconnect_cfg: Reconnec
     // other venues; Binance now maintains a full book, so it's ignored here.
     let _ = depth;
     let budget = rest_budget::spot();
+    run_at(bus, symbol, reconnect_cfg, WS_BASE, REST_BASE, &budget, SNAPSHOT_TIMEOUT).await;
+}
+
+/// [`run`] against the given venue.
+async fn run_at(
+    bus: Bus,
+    symbol: String,
+    reconnect_cfg: ReconnectConfig,
+    ws_base: &str,
+    rest_base: &str,
+    budget: &VenueBudget,
+    snapshot_timeout: Duration,
+) {
     let mut attempt: u32 = 0;
 
     loop {
@@ -59,7 +74,14 @@ pub async fn run(bus: Bus, symbol: String, depth: usize, reconnect_cfg: Reconnec
             return;
         }
 
-        match run_once(&bus, &symbol, WS_BASE, REST_BASE, &budget).await {
+        let mut synced = false;
+        let outcome = session(&bus, &symbol, ws_base, rest_base, budget, snapshot_timeout, &mut synced).await;
+        // Only disconnects in a row count towards "down". The REST book alone is no sign of a
+        // working feed: the stream has to have continued it.
+        if synced {
+            attempt = 0;
+        }
+        match outcome {
             Ok(()) => {
                 attempt = 0;
                 info!(venue = %Venue::Binance, "stream ended, reconnecting");
@@ -153,16 +175,31 @@ fn apply_level(side: &mut BTreeMap<Decimal, Decimal>, pair: &[String; 2]) {
     }
 }
 
-/// Connects, seeds the book via REST snapshot, then maintains it from the
-/// diff-depth stream until the connection closes, errors, or a sequence gap is
-/// detected (which is surfaced as an error so the caller re-snapshots). Without
-/// room in `budget` the session goes on and asks for the snapshot later.
+/// One [`session`] with the production snapshot timeout.
+#[cfg(test)]
 pub(crate) async fn run_once(
     bus: &Bus,
     symbol: &str,
     ws_base: &str,
     rest_base: &str,
     budget: &VenueBudget,
+) -> Result<(), String> {
+    session(bus, symbol, ws_base, rest_base, budget, SNAPSHOT_TIMEOUT, &mut false).await
+}
+
+/// Connects, seeds the book via REST snapshot, then maintains it from the
+/// diff-depth stream until the connection closes, errors, or a sequence gap is
+/// detected (which is surfaced as an error so the caller re-snapshots). Without
+/// room in `budget` the session goes on and asks for the snapshot later.
+/// `synced` is set once the stream has continued the snapshot.
+async fn session(
+    bus: &Bus,
+    symbol: &str,
+    ws_base: &str,
+    rest_base: &str,
+    budget: &VenueBudget,
+    snapshot_timeout: Duration,
+    synced: &mut bool,
 ) -> Result<(), String> {
     let sym = symbol.to_lowercase();
     // Diff-depth (full book) + trade. NB: connect BEFORE snapshotting so no diff
@@ -179,18 +216,17 @@ pub(crate) async fn run_once(
     let (_write, mut read) = ws_stream.split();
 
     let mut book: Option<LocalBook> = None;
-    let mut synced = false;
     let mut waiting: VecDeque<RawDiffDepth> = VecDeque::new();
     let mut ask_at = Instant::now();
     let mut reported: Option<Duration> = None;
 
     loop {
         if book.is_none() && Instant::now() >= ask_at {
-            match fetch_snapshot(rest_base, symbol, budget).await {
+            match fetch_snapshot(rest_base, symbol, budget, snapshot_timeout).await {
                 Ok(mut loaded) => {
                     let _ = bus.orderbook_tx.send(loaded.to_orderbook());
                     for raw in waiting.drain(..) {
-                        if loaded.follow(&raw, &mut synced)? {
+                        if loaded.follow(&raw, synced)? {
                             let _ = bus.orderbook_tx.send(loaded.to_orderbook());
                         }
                     }
@@ -269,7 +305,7 @@ pub(crate) async fn run_once(
             waiting.push_back(raw);
             continue;
         };
-        if book.follow(&raw, &mut synced)? {
+        if book.follow(&raw, synced)? {
             let _ = bus.orderbook_tx.send(book.to_orderbook());
         }
     }
@@ -303,10 +339,23 @@ impl From<Hold> for NoSnapshot {
 }
 
 /// Pays for and fetches the initial REST depth snapshot to seed the local book.
-async fn fetch_snapshot(rest_base: &str, symbol: &str, budget: &VenueBudget) -> Result<LocalBook, NoSnapshot> {
+async fn fetch_snapshot(
+    rest_base: &str,
+    symbol: &str,
+    budget: &VenueBudget,
+    timeout: Duration,
+) -> Result<LocalBook, NoSnapshot> {
     let _pass = budget.live(weight::SPOT_DEPTH_1000)?;
     let url = format!("{rest_base}?symbol={}&limit={SNAPSHOT_LIMIT}", symbol.to_uppercase());
-    let resp = reqwest::get(&url).await.map_err(|e| NoSnapshot::Failed(format!("rest snapshot: {e}")))?;
+    // The timeout covers the body too.
+    let resp = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| NoSnapshot::Failed(format!("rest client: {e}")))?
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| NoSnapshot::Failed(format!("rest snapshot: {e}")))?;
     let status = resp.status();
     budget.observe(status.as_u16(), resp.headers());
     if !status.is_success() {
@@ -379,13 +428,14 @@ struct RestSnapshot {
 
 #[cfg(test)]
 #[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
-mod tests {
+pub(super) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     use futures_util::SinkExt;
     use rust_decimal_macros::dec;
     use tokio::net::TcpListener;
+    use tokio::sync::broadcast;
     use tokio::task::JoinHandle;
 
     use super::*;
@@ -528,6 +578,133 @@ mod tests {
                 assert!(late.expect("the wait got long").unwrap().message.contains("BTCUSDT"));
             }
         }
+    }
+
+    /// A socket that sends every client `frames` and closes. Returns its URL and the number of sessions.
+    pub(in crate::market_data) async fn closing_venue(frames: Vec<String>) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("ws://{}/stream", listener.local_addr().unwrap());
+        let sessions = Arc::new(AtomicUsize::new(0));
+        let n = sessions.clone();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                n.fetch_add(1, Ordering::SeqCst);
+                let frames = frames.clone();
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+                    for frame in frames {
+                        let _ = ws.send(Message::text(frame)).await;
+                    }
+                    let _ = ws.close(None).await;
+                    // Reads until the client is gone, so that nothing it sent resets the connection.
+                    while let Some(Ok(_)) = ws.next().await {}
+                });
+            }
+        });
+        (base, sessions)
+    }
+
+    pub(in crate::market_data) fn reconnect(backoff_secs: (u64, u64), alerts_at: (u32, u32)) -> ReconnectConfig {
+        ReconnectConfig {
+            initial_backoff_secs: backoff_secs.0,
+            max_backoff_secs: backoff_secs.1,
+            degraded_after_attempts: alerts_at.0,
+            down_after_attempts: alerts_at.1,
+        }
+    }
+
+    /// For [`assert_stays_up`]: a counter that is never reset alerts at the 3rd disconnect.
+    pub(in crate::market_data) fn flapping() -> ReconnectConfig {
+        reconnect((1, 60), (3, 4))
+    }
+
+    /// Five sessions come with the first backoff (4 s in all, 15 s if it doubles) and no alert.
+    pub(in crate::market_data) async fn assert_stays_up(sessions: &AtomicUsize, mut alerts: broadcast::Receiver<Alert>) {
+        let five = async {
+            while sessions.load(Ordering::SeqCst) < 5 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let in_time = tokio::time::timeout(Duration::from_secs(9), five).await;
+        assert!(in_time.is_ok(), "only {} sessions in 9 s", sessions.load(Ordering::SeqCst));
+        let got: Vec<_> = std::iter::from_fn(|| alerts.try_recv().ok()).collect();
+        assert!(got.is_empty(), "{got:?}");
+    }
+
+    /// "degraded" and then "down".
+    pub(in crate::market_data) async fn assert_goes_down(mut alerts: broadcast::Receiver<Alert>) {
+        for severity in [AlertSeverity::Warning, AlertSeverity::Error] {
+            let alert = tokio::time::timeout(Duration::from_secs(5), alerts.recv()).await;
+            assert_eq!(alert.expect("no alert in 5 s").unwrap().severity, severity);
+        }
+    }
+
+    /// A trade and diffs 101..=104, of which 103 and 104 continue the snapshot of [`MockVenue`].
+    fn frames_with_data() -> Vec<String> {
+        (101..=104)
+            .map(|id| {
+                format!(r#"{{"stream":"btcusdt@depth@100ms","data":{{"U":{id},"u":{id},"b":[["99","1"]],"a":[]}}}}"#)
+            })
+            .collect()
+    }
+
+    /// The feed of `BTCUSDT` against the given venues, as [`run`] starts it.
+    fn feed(bus: &Bus, ws: String, rest: String, cfg: ReconnectConfig, snapshot_timeout: Duration) -> JoinHandle<()> {
+        let bus = bus.clone();
+        tokio::spawn(async move {
+            let budget = VenueBudget::isolated();
+            run_at(bus, "BTCUSDT".to_string(), cfg, &ws, &rest, &budget, snapshot_timeout).await;
+        })
+    }
+
+    #[tokio::test]
+    async fn should_not_add_up_disconnects_of_sessions_that_delivered_a_book() {
+        let venue = MockVenue::start(1, 1).await;
+        let (ws, sessions) = closing_venue(frames_with_data()).await;
+        let (bus, _, _) = Bus::new();
+        let alerts = bus.alert_tx.subscribe();
+        let task = feed(&bus, ws, format!("{}/api/v3/depth", venue.base), flapping(), SNAPSHOT_TIMEOUT);
+        assert_stays_up(&sessions, alerts).await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn should_go_down_when_the_stream_never_continues_the_snapshot() {
+        // The REST book alone is no sign of a working feed.
+        let venue = MockVenue::start(1, 1).await;
+        let (ws, _) = closing_venue(Vec::new()).await;
+        let (bus, _, _) = Bus::new();
+        let alerts = bus.alert_tx.subscribe();
+        let cfg = reconnect((0, 0), (5, 10));
+        let task = feed(&bus, ws, format!("{}/api/v3/depth", venue.base), cfg, SNAPSHOT_TIMEOUT);
+        assert_goes_down(alerts).await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn should_give_up_a_snapshot_that_never_answers_and_ask_again() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rest = format!("http://{}/api/v3/depth", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let n = requests.clone();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((s, _)) = listener.accept().await {
+                n.fetch_add(1, Ordering::SeqCst);
+                open.push(s);
+            }
+        });
+        let (ws, _) = stream().await;
+        let (bus, _, _) = Bus::new();
+        let task = feed(&bus, ws, rest, reconnect((0, 0), (5, 10)), Duration::from_millis(200));
+        let second = async {
+            while requests.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let asked_again = tokio::time::timeout(Duration::from_secs(5), second).await;
+        task.abort();
+        assert!(asked_again.is_ok(), "{} requests in 5 s", requests.load(Ordering::SeqCst));
     }
 
     fn pair(p: &str, q: &str) -> [String; 2] {

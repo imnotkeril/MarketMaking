@@ -27,6 +27,11 @@ const WS_URL: &str = "wss://ws.kraken.com/v2";
 ///
 /// `symbol` is the Kraken-native symbol (e.g. `"ETH/USDC"`).
 pub async fn run(bus: Bus, symbol: String, depth: usize, reconnect_cfg: ReconnectConfig) {
+    run_at(bus, symbol, depth, reconnect_cfg, WS_URL).await;
+}
+
+/// [`run`] against the given venue.
+async fn run_at(bus: Bus, symbol: String, depth: usize, reconnect_cfg: ReconnectConfig, ws_url: &str) {
     let mut attempt: u32 = 0;
 
     loop {
@@ -34,7 +39,19 @@ pub async fn run(bus: Bus, symbol: String, depth: usize, reconnect_cfg: Reconnec
             return;
         }
 
-        match run_once(&bus, &symbol, depth).await {
+        let mut book = Orderbook {
+            venue: Venue::Kraken,
+            bids: vec![],
+            asks: vec![],
+            timestamp: Utc::now(),
+            sequence: 0,
+        };
+        let outcome = run_once(&bus, ws_url, &symbol, depth, &mut book).await;
+        // Only disconnects in a row count towards "down": a delta on the snapshot was delivered.
+        if book.sequence >= 2 {
+            attempt = 0;
+        }
+        match outcome {
             Ok(()) => {
                 attempt = 0;
                 info!(venue = %Venue::Kraken, "stream ended, reconnecting");
@@ -54,8 +71,14 @@ pub async fn run(bus: Bus, symbol: String, depth: usize, reconnect_cfg: Reconnec
     }
 }
 
-async fn run_once(bus: &Bus, symbol: &str, depth: usize) -> Result<(), String> {
-    let (ws_stream, _) = tokio_tungstenite::connect_async(WS_URL)
+async fn run_once(
+    bus: &Bus,
+    ws_url: &str,
+    symbol: &str,
+    depth: usize,
+    book: &mut Orderbook,
+) -> Result<(), String> {
+    let (ws_stream, _) = tokio_tungstenite::connect_async(ws_url)
         .await
         .map_err(|e| format!("connect: {e}"))?;
     info!(venue = %Venue::Kraken, %symbol, "connected");
@@ -96,14 +119,6 @@ async fn run_once(bus: &Bus, symbol: &str, depth: usize) -> Result<(), String> {
         .await
         .map_err(|e| format!("ws send: {e}"))?;
 
-    let mut book = Orderbook {
-        venue: Venue::Kraken,
-        bids: vec![],
-        asks: vec![],
-        timestamp: Utc::now(),
-        sequence: 0,
-    };
-
     while let Some(msg) = read.next().await {
         if bus.is_shutdown() {
             return Ok(());
@@ -112,7 +127,7 @@ async fn run_once(bus: &Bus, symbol: &str, depth: usize) -> Result<(), String> {
         let msg = msg.map_err(|e| format!("ws read: {e}"))?;
         match msg {
             Message::Text(text) => {
-                handle_message(bus, &text, &mut book, depth);
+                handle_message(bus, &text, book, depth);
             }
             Message::Ping(_) | Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => {}
             Message::Close(frame) => {
@@ -308,6 +323,45 @@ mod tests {
     use rust_decimal_macros::dec;
 
     use super::*;
+    use crate::market_data::binance::tests::{assert_goes_down, assert_stays_up, closing_venue, flapping, reconnect};
+
+    /// A `book` snapshot and, with `update`, one delta on it.
+    fn session_frames(update: bool) -> Vec<String> {
+        let frame = |kind: &str, bid_qty: &str| {
+            serde_json::json!({
+                "channel": "book", "type": kind,
+                "data": [{ "bids": [{"price": "100", "qty": bid_qty}], "asks": [{"price": "101", "qty": "1"}] }]
+            })
+            .to_string()
+        };
+        let mut frames = vec![frame("snapshot", "1")];
+        if update {
+            frames.push(frame("update", "2"));
+        }
+        frames
+    }
+
+    #[tokio::test]
+    async fn should_not_add_up_disconnects_of_sessions_that_delivered_a_book() {
+        let (ws, sessions) = closing_venue(session_frames(true)).await;
+        let (bus, _, _) = Bus::new();
+        let alerts = bus.alert_tx.subscribe();
+        let b = bus.clone();
+        let task = tokio::spawn(async move { run_at(b, "ETH/USDC".to_string(), 10, flapping(), &ws).await });
+        assert_stays_up(&sessions, alerts).await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn should_go_down_when_no_session_gets_past_the_snapshot() {
+        let (ws, _) = closing_venue(session_frames(false)).await;
+        let (bus, _, _) = Bus::new();
+        let alerts = bus.alert_tx.subscribe();
+        let (b, cfg) = (bus.clone(), reconnect((0, 0), (5, 10)));
+        let task = tokio::spawn(async move { run_at(b, "ETH/USDC".to_string(), 10, cfg, &ws).await });
+        assert_goes_down(alerts).await;
+        task.abort();
+    }
 
     #[test]
     fn depth_mapping_rounds_up_to_supported_values() {

@@ -38,6 +38,11 @@ const WS_URL: &str = "wss://advanced-trade-ws.coinbase.com";
 ///
 /// `product_id` is the Coinbase-native symbol (e.g. `"ETH-USDC"`).
 pub async fn run(bus: Bus, product_id: String, depth: usize, reconnect_cfg: ReconnectConfig) {
+    run_at(bus, product_id, depth, reconnect_cfg, WS_URL).await;
+}
+
+/// [`run`] against the given venue.
+async fn run_at(bus: Bus, product_id: String, depth: usize, reconnect_cfg: ReconnectConfig, ws_url: &str) {
     let mut attempt: u32 = 0;
 
     loop {
@@ -45,7 +50,13 @@ pub async fn run(bus: Bus, product_id: String, depth: usize, reconnect_cfg: Reco
             return;
         }
 
-        match run_once(&bus, &product_id, depth).await {
+        let mut state = FeedState::default();
+        let outcome = run_once(&bus, ws_url, &product_id, depth, &mut state).await;
+        // Only disconnects in a row count towards "down": a delta on the snapshot was delivered.
+        if state.published >= 2 {
+            attempt = 0;
+        }
+        match outcome {
             Ok(()) => {
                 attempt = 0;
                 info!(venue = %Venue::Coinbase, "stream ended, reconnecting");
@@ -65,8 +76,14 @@ pub async fn run(bus: Bus, product_id: String, depth: usize, reconnect_cfg: Reco
     }
 }
 
-async fn run_once(bus: &Bus, product_id: &str, depth: usize) -> Result<(), String> {
-    let (ws_stream, _) = tokio_tungstenite::connect_async(WS_URL)
+async fn run_once(
+    bus: &Bus,
+    ws_url: &str,
+    product_id: &str,
+    depth: usize,
+    state: &mut FeedState,
+) -> Result<(), String> {
+    let (ws_stream, _) = tokio_tungstenite::connect_async(ws_url)
         .await
         .map_err(|e| format!("connect: {e}"))?;
     info!(venue = %Venue::Coinbase, %product_id, "connected");
@@ -101,8 +118,6 @@ async fn run_once(bus: &Bus, product_id: &str, depth: usize) -> Result<(), Strin
         .await
         .map_err(|e| format!("ws send: {e}"))?;
 
-    let mut state = FeedState::default();
-
     while let Some(msg) = read.next().await {
         if bus.is_shutdown() {
             return Ok(());
@@ -111,7 +126,7 @@ async fn run_once(bus: &Bus, product_id: &str, depth: usize) -> Result<(), Strin
         let msg = msg.map_err(|e| format!("ws read: {e}"))?;
         match msg {
             Message::Text(text) => {
-                handle_message(bus, &text, &mut state, depth)?;
+                handle_message(bus, &text, state, depth)?;
             }
             Message::Ping(_) | Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => {}
             Message::Close(frame) => {
@@ -328,9 +343,46 @@ mod tests {
     use rust_decimal_macros::dec;
 
     use super::*;
+    use crate::market_data::binance::tests::{assert_goes_down, assert_stays_up, closing_venue, flapping, reconnect};
 
     fn upd(side: &str, price: &str, qty: &str) -> L2Update {
         L2Update { side: side.to_string(), price_level: price.to_string(), new_quantity: qty.to_string() }
+    }
+
+    /// An `l2_data` snapshot and, with `update`, one delta on it.
+    fn session_frames(update: bool) -> Vec<String> {
+        let snap = serde_json::json!([{ "type": "snapshot", "updates": [
+            { "side": "bid", "price_level": "100", "new_quantity": "1" },
+            { "side": "offer", "price_level": "101", "new_quantity": "1" } ] }]);
+        let delta = serde_json::json!([{ "type": "update", "updates": [
+            { "side": "bid", "price_level": "100", "new_quantity": "2" } ] }]);
+        let mut frames = vec![envelope(0, "l2_data", &snap)];
+        if update {
+            frames.push(envelope(1, "l2_data", &delta));
+        }
+        frames
+    }
+
+    #[tokio::test]
+    async fn should_not_add_up_disconnects_of_sessions_that_delivered_a_book() {
+        let (ws, sessions) = closing_venue(session_frames(true)).await;
+        let (bus, _, _) = Bus::new();
+        let alerts = bus.alert_tx.subscribe();
+        let b = bus.clone();
+        let task = tokio::spawn(async move { run_at(b, "ETH-USDC".to_string(), 20, flapping(), &ws).await });
+        assert_stays_up(&sessions, alerts).await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn should_go_down_when_no_session_gets_past_the_snapshot() {
+        let (ws, _) = closing_venue(session_frames(false)).await;
+        let (bus, _, _) = Bus::new();
+        let alerts = bus.alert_tx.subscribe();
+        let (b, cfg) = (bus.clone(), reconnect((0, 0), (5, 10)));
+        let task = tokio::spawn(async move { run_at(b, "ETH-USDC".to_string(), 20, cfg, &ws).await });
+        assert_goes_down(alerts).await;
+        task.abort();
     }
 
     #[test]
