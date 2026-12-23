@@ -8,6 +8,7 @@ import pytest
 
 from lab import quality as cmd
 from lab.data import db, quality
+from test_bars import assert_scratch_store
 
 REPO = Path(__file__).resolve().parents[3]
 UP = REPO / "migrations" / "20260101000032_bars.up.sql"
@@ -114,9 +115,8 @@ def filled():
     if not dsn:
         pytest.skip("LAB_TEST_DSN not set (scratch TimescaleDB needed)")
     conn = db.connect(dsn, readonly=False)
+    assert_scratch_store(conn)  # never drop the tables of the stack database
     with conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('pf_book') IS NOT NULL")
-        assert not cur.fetchone()[0], "LAB_TEST_DSN is not a scratch database"
         cur.execute(DOWN.read_text(encoding="utf-8"))
         cur.execute(UP.read_text(encoding="utf-8"))
     conn.commit()
@@ -126,7 +126,7 @@ def filled():
         dead.loc[24 * 30:, "volume"] = 0.0
         spiky = market(seed=3)
         reshape(spiky, 300, 1.2)
-        frames = {"TESTUSDT": spiky, "DEADUSDT": dead, "LATEUSDT": market(N - 480, start=at(480), seed=4)}
+        frames = {"TESTUSDT": spiky, "TESTDEAD": dead, "TESTLATE": market(N - 480, start=at(480), seed=4)}
         for symbol, f in frames.items():
             cur.executemany("INSERT INTO bars VALUES ('binance_usdm', %s, '1h', %s, %s, %s, %s, %s, %s, 0, 0, 0)",
                             [(symbol, r.open_time.to_pydatetime(), r.open, r.high, r.low, r.close, r.volume)
@@ -144,7 +144,7 @@ def filled():
 def test_the_command_reads_the_store_and_changes_nothing(filled, capsys):
     conn = db.connect(filled)  # read only, as the command opens it
     s = quality.read_store(conn, interval="1h")
-    assert s.start == at(0) and s.end == at(N) and s.traded["DEADUSDT"] == (at(0), at(24 * 30 - 1))
+    assert s.start == at(0) and s.end == at(N) and s.traded["TESTDEAD"] == (at(0), at(24 * 30 - 1))
     before = db.rows(conn, "SELECT count(*), sum(close), sum(volume) FROM bars")
     assert cmd.main(["--examples", "3"], connect=lambda: db.connect(filled)) == 0
     out = capsys.readouterr().out
@@ -152,8 +152,8 @@ def test_the_command_reads_the_store_and_changes_nothing(filled, capsys):
              if ln.startswith("| ") and "| 1h |" in ln}
     by = {k: dict(zip(cmd.HEAD, v, strict=True)) for k, v in cells.items()}
     assert (by["TESTUSDT"]["spikes"], by["TESTUSDT"]["listing"]) == ("1", "-")
-    assert by["DEADUSDT"]["no volume / flat tail"] == f"0 / {N - 24 * 30}" and by["DEADUSDT"]["listing"].startswith("stopped")
-    assert by["LATEUSDT"]["listing"] == "listed later (2025-01-21)" and by["LATEUSDT"]["spikes"] == "0"
+    assert by["TESTDEAD"]["no volume / flat tail"] == f"0 / {N - 24 * 30}" and by["TESTDEAD"]["listing"].startswith("stopped")
+    assert by["TESTLATE"]["listing"] == "listed later (2025-01-21)" and by["TESTLATE"]["spikes"] == "0"
     assert "TESTUSDT 1h spikes: 2025-01-13 12:00" in out and "| TESTUSDT | 4 | 2025-01-01 | 2025-01-02 | 1 |" in out
     assert quality.LIMIT_NOTE in out
     assert cmd.main([], connect=lambda: db.connect(filled)) == 0
