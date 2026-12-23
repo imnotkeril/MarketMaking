@@ -26,7 +26,7 @@ use crate::config::ReconnectConfig;
 
 /// No book for this long ends the session. A quiet Kraken book sends nothing but `heartbeat`, and its books are the
 /// thinnest of the three venues, so it gets twice the time of the others.
-const STALE_AFTER: Duration = Duration::from_secs(60);
+const STALE_AFTER: Duration = Duration::from_mins(1);
 const WS_URL: &str = "wss://ws.kraken.com/v2";
 
 /// Runs the Kraken market data feed task until `bus.is_shutdown()`.
