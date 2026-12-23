@@ -72,4 +72,4 @@ kill:
   - "fewer than 30 OOS trades: parked as too few trades; no new sets"
 
 prior_look: "the period was on screen in the pairs screener, scan S01 and H08, and its large moves are general knowledge; no run, chart or IC of this rule was made before registration (lab.validation.ic was not used)"
-data_gaps: "breaks come in clusters: most coins break on the same few days, so the number of trades overstates the evidence; the daily series (Sharpe, DSR) carries it correctly and is part of the verdict rule"
+data_gaps: "breaks come in clusters: most coins break on the same few days, so the number of trades overstates the evidence. Checked on synthetic walks without an effect (24 coins, correlation 0.5, 900 days, 255 markets x 3 sets, no costs): the 95 % interval of the pooled trades missed 0 in 9 % of the cases (3.5 % above, 5.6 % below, instead of 2.5 % each). So a verdict `negative` whose interval ends just below 0 is weak; for `evidence` the daily series (DSR) has to pass too"
