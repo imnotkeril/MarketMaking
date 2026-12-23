@@ -478,7 +478,8 @@ def quantile_returns(
     Groups are formed from the signal alone, as a trader would at bar t: a coin that stops later keeps its place and is
     only missing from the mean. A date counts when every group has ``min_per_group`` returns, so all groups are
     averaged over the same dates. Turnover is per bar (not per holding period) between two rows that both have groups; a
-    coin that enters the panel counts as a new member. A panel with fewer than ``groups * min_per_group`` columns raises.
+    coin that enters the panel counts as a new member. A panel with fewer than ``groups * min_per_group`` columns
+    raises.
     """
     if groups < 2 or min_per_group < 2:
         raise ValueError("need groups >= 2 and min_per_group >= 2: one coin is not a group")
