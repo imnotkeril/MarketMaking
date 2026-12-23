@@ -57,6 +57,7 @@ MARKOUTS_S = (5, 30, 300)
 MARKOUT_TOLERANCE = pd.Timedelta(seconds=5)
 MIN_PIECE = timedelta(hours=1)
 FEE_TIERS = ("retail",)
+RUST_SOURCES = ("crates", "migrations", "Cargo.toml", "Cargo.lock")
 # Registered before cross fills became the default (2026-12-23): these keep the fill model their stored runs used.
 WITHOUT_CROSS_FILL = frozenset({("H05", 1), ("H06", 1), ("H07", 1)})
 
@@ -210,21 +211,36 @@ def _in_rust(extra, command, repo=REPO):
     return ["run", "--rm", "-v", f"{_posix(repo)}:/src", "-v", f"{TARGET_VOLUME}:/src/target", "-w", "/src", *extra, IMAGE, *command]
 
 
+def source_key(repo=REPO, commit="HEAD"):
+    """Hash of what the replay binary is compiled from at `commit`: the same for commits that only differ elsewhere."""
+    return hashlib.sha256(_git("rev-parse", *(f"{commit}:{p}" for p in RUST_SOURCES), cwd=repo).encode()).hexdigest()[:16]
+
+
 def binary(repo=REPO, *, build=True):
-    """(name of the replay binary in the target volume, commit it was built from). Built once per commit of crates/."""
+    """(name of the replay binary in the target volume, commit it stands for). Built once per state of `RUST_SOURCES`.
+
+    The volume is shared by all checkouts, and cargo compares file times only: sources of an older checkout look fresh to it,
+    and it would hand out the binary of another branch; new migrations, compiled in, it does not see at all. So the workspace crates are always cleaned before a build (the
+    dependencies stay), one build at a time, and the result is kept as `replay_src_<source_key>`."""
     repo = Path(repo)
-    if _git("status", "--porcelain", "--", "crates", "Cargo.toml", "Cargo.lock", cwd=repo):
-        raise ReplayError("crates/ has uncommitted changes: the replay binary would not match a commit")
+    if _git("status", "--porcelain", "--", *RUST_SOURCES, cwd=repo):
+        raise ReplayError("the Rust sources have uncommitted changes: the replay binary would not match a commit")
     commit = _git("rev-parse", "HEAD", cwd=repo)
     name = f"replay_lab_{commit[:12]}"
-    have = _docker(_in_rust([], ["test", "-x", f"target/release/{name}"], repo))
+    kept = f"replay_src_{source_key(repo, commit)}"
+    # `name` may exist from before `kept` did, with other sources in it: it is always made equal to `kept`
+    link = (f"test -x {kept} || exit 3; cmp -s {kept} {name} || {{ cp {kept} {name}.$$; mv -f {name}.$$ {name}; }}")
+    have = _docker(_in_rust([], ["bash", "-c", f"cd target/release 2>/dev/null || exit 3; {link}"], repo))
     if have.returncode == 0:
         return name, commit
+    if have.returncode != 3:
+        raise ReplayError(f"looking for the replay binary failed: {have.stderr.strip()[-400:]}")
     if not build:
         raise ReplayError(f"{name} is not built")
     _docker(["volume", "create", TARGET_VOLUME])
-    cmd = ["bash", "-c", f"set -e; cargo build --offline --release --quiet -j 3 -p bot_core --bin replay;"
-                         f" cp target/release/replay target/release/{name}"]
+    cmd = ["bash", "-c", "set -e; exec 9>target/.lab_build.lock; flock 9; cargo clean --offline --release --quiet -p bot_core -p shared_core;"
+                         " cargo build --offline --release --quiet -j 3 -p bot_core --bin replay; cd target/release;"
+                         f" cp replay {kept}.$$; mv -f {kept}.$$ {kept}; {link}"]
     done = _docker(_in_rust(["--memory", "6g", "--cpus", "3", "-v", f"{REGISTRY_VOLUME}:/usr/local/cargo/registry",
                              "-e", "SQLX_OFFLINE=true", "-e", "CARGO_INCREMENTAL=0", "-e", "CARGO_PROFILE_DEV_DEBUG=0"], cmd, repo))
     if done.returncode:
