@@ -2,16 +2,19 @@
 verdict (`evidence`, `no evidence`, `negative`, other) then DSR descending. `--all` adds registered versions with no result.
 
 Every number is read from `lab_results.metrics` as `python -m lab eval` wrote it; trial counts come from `lab_trial_counts`
-at print time (a run added after the evaluation shows here before the next eval).
+at print time (a run added after the evaluation shows here before the next eval). The correlation column is also computed at
+print time, from the stored out-of-sample series (`lab.validation.correlation`); it informs only.
 """
 import argparse
 import sys
 
 from lab import registry
+from lab.validation import correlation
 
 ORDER = {"evidence": 0, "no evidence": 1, "negative": 2}
 HEAD = ("hypothesis", "kind", "data", "trials fam / glob", "OOS trades", "net bps retail [95 % CI]", "net bps chosen [CI]",
-        "Sharpe per period", "DSR", "PBO", "q", "MDE bps", "forward (trades, bps)", "capacity", "parity", "gate", "verdict")
+        "Sharpe per period", "DSR", "PBO", "q", "MDE bps", "forward (trades, bps)", "capacity", "parity", "gate", "verdict",
+        "largest correlation (info only)")
 
 SQL = """
 SELECT h.id, h.version, h.family, h.spec ->> 'kind', r.verdict, r.metrics,
@@ -33,7 +36,7 @@ def _ci(mean, ci):
     return f"{mean:.2f} [{ci[0]:.2f}, {ci[1]:.2f}]"
 
 
-def row(r):
+def row(r, found=None):
     hid, ver, _fam, kind, verdict, m, tf, tg = r
     m = m or {}
     data = f"{(m.get('data_from') or '')[:10]} .. {(m.get('data_to') or '')[:10]}" if m.get("data_from") else "-"
@@ -49,7 +52,7 @@ def row(r):
             _ci(m.get("net_bps_retail"), m.get("net_bps_retail_ci")), chosen, sharpe,
             _n(m.get("dsr"), "{:.3f}"), _n(m.get("pbo"), "{:.2f}"), _n(m.get("bh_q"), "{:.3f}"), _n(m.get("mde_bps")),
             fwd, "-" if cap is None else f"{cap:.2e}", m.get("engine_parity") or "-",
-            m.get("gate") or "-", verdict or "not evaluated")
+            m.get("gate") or "-", verdict or "not evaluated", correlation.cell(f"{hid}@v{ver}", found or {}, m))
 
 
 def sort_key(r):
@@ -60,7 +63,8 @@ def sort_key(r):
 
 def render(rows):
     lines = ["| " + " | ".join(HEAD) + " |", "|" + "---|" * len(HEAD)]
-    lines += ["| " + " | ".join(row(r)) + " |" for r in sorted(rows, key=sort_key)]
+    found = correlation.largest({f"{r[0]}@v{r[1]}": r[5] for r in rows})
+    lines += ["| " + " | ".join(row(r, found)) + " |" for r in sorted(rows, key=sort_key)]
     return "\n".join(lines)
 
 
@@ -78,6 +82,9 @@ def main(argv):
     print(render(rows) if rows else "(no evaluated hypotheses)")
     print("\nVerdict rule (plan F4): evidence = retail CI > 0, DSR >= 0.95, PBO <= 0.2, q <= 0.10, >= 30 OOS trades,"
           " engine parity passed (event), taker repricing (plugin). 'no evidence' mostly means the sample is too short.")
+    print(f"Correlation (information only, not part of the verdict): out-of-sample net P&L of each row against every other one,"
+          f" on the hours or days both cover, with a 95 % block bootstrap interval. |r| > {correlation.FLAG_ABS_R} = not"
+          f" independent; under {correlation.MIN_DAYS} common days there is no number.")
     return 0
 
 
