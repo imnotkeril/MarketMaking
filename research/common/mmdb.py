@@ -1,5 +1,5 @@
-"""Shared helpers for the research tools: DB connection from the repo's .env (never printed)
-and publishing a result to the dashboard's `research_results` table.
+"""Shared helpers for the research tools: DB connection from the repo's .env (never printed; in a git worktree without
+one, the main checkout's) and publishing a result to the dashboard's `research_results` table.
 
 The DB is the main stack's TimescaleDB on 127.0.0.1:${MM_TSDB_PORT:-5434}.
 """
@@ -16,16 +16,34 @@ import psycopg2
 REPO = Path(__file__).resolve().parents[2]
 
 
+def main_checkout(repo: Path) -> Path:
+    """The main checkout of a git worktree (`.git` is a file there), else `repo` itself. Same rule as
+    `lab.data.db.main_checkout`, copied because `common` must not import `lab`."""
+    git = repo / ".git"
+    if not git.is_file():
+        return repo
+    gitdir = Path(git.read_text(encoding="utf-8").split(":", 1)[1].strip())
+    if not gitdir.is_absolute():
+        gitdir = (repo / gitdir).resolve()
+    return gitdir.parents[2]  # <main>/.git/worktrees/<name>
+
+
+def _env_files() -> list[Path]:
+    """Where `.env` is looked for, in order: this checkout, then the main checkout of a worktree."""
+    return list(dict.fromkeys(root / ".env" for root in (REPO, main_checkout(REPO))))
+
+
 def _env() -> dict[str, str]:
-    """`.env` of the repo root overlaid with the POSTGRES_* / MM_TSDB* environment variables (values are never printed)."""
+    """The first `.env` of `_env_files()` overlaid with the POSTGRES_* / MM_TSDB* environment variables (never printed)."""
     env: dict[str, str] = {}
-    p = REPO / ".env"
-    if p.exists():
-        for line in p.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                k, v = line.split("=", 1)
-                env[k.strip()] = v.strip().strip('"').strip("'")
+    for p in _env_files():
+        if p.exists():
+            for line in p.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    env[k.strip()] = v.strip().strip('"').strip("'")
+            break
     env.update({k: v for k, v in os.environ.items() if k.startswith(("POSTGRES_", "MM_TSDB"))})
     return env
 
@@ -33,6 +51,9 @@ def _env() -> dict[str, str]:
 def connect() -> Any:
     """Open a psycopg2 connection to the stack TimescaleDB (read-write: use `lab.data.db.connect()` for read-only research reads)."""
     e = _env()
+    if not e.get("POSTGRES_PASSWORD"):
+        looked = ", ".join(str(p) for p in _env_files())
+        raise RuntimeError(f"no database password: POSTGRES_PASSWORD is not set in the environment or in {looked}")
     return psycopg2.connect(
         host=e.get("MM_TSDB_HOST", "127.0.0.1"),
         port=int(e.get("MM_TSDB_PORT", "5434")),
