@@ -8,7 +8,7 @@ from lab import registry
 from lab import run as lab_run
 from lab.engine import bars
 from lab.engine.bars import BarData, funding_frame
-from lab.eval import evaluate
+from lab.eval import evaluate, run_eval, write as write_result
 from lab.setups import h08
 
 T0 = pd.Timestamp("2026-01-01", tz="UTC")
@@ -180,6 +180,13 @@ def test_every_scanned_pair_counts_as_a_trial(cleared):
     with db.cursor() as cur:
         cur.execute("SELECT metrics FROM lab_runs WHERE hypothesis_id = 'TH8T' AND params ->> 'pair' = 'AAA/BBB'")
         assert cur.fetchone()[0] == {"scan_candidate": True, "blocks_scanned": 2, "blocks_selected": 2}
+    db.rollback()
+    stored, res = run_eval(db, "TH8T")  # what `lab eval` does: the pair rows are trials, never data
+    write_result(db, stored, res)
+    assert res["trials_family"] == 7 and res["runs_used"] == 2 and res["gate"] == "passed"
+    with db.cursor() as cur:
+        cur.execute("SELECT trials, verdict FROM lab_results WHERE hypothesis_id = 'TH8T'")
+        assert cur.fetchone() == (7, res["verdict"])
 
 
 @pytest.mark.parametrize("bad", [{}, {"state": None}])
