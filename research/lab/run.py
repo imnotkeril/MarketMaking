@@ -1,4 +1,4 @@
-"""`python -m lab run <H> --from T --to T [--fold N] [--params JSON] [--dry-run]`: run a registered hypothesis, one
+"""`python -m lab run <H> --from T --to T [--fold N] [--params JSON] [--jobs N] [--dry-run]`: run a registered hypothesis, one
 `lab_runs` row per parameter set (F4-04). `--dry-run` is a smoke test only (one set, <= 2 h, outcome not printed; F4-16).
 
 Dispatch by the spec's `kind` through `RUNNERS` ("module:function"). F4-05 adds `"plugin": "lab.engine.replay_runner:run"`.
@@ -12,7 +12,10 @@ Event and bars hypotheses need a Python implementation: module `lab.setups.<id l
 Kind `bars`: --from / --to is cut into whole test blocks of `walk_forward.test_days`, one run per (block, set), fold = block
 number on the grid that starts at `data_spec.from`.
 
-Kind `scan` has no runner here: `python -m lab scan` (a later task) computes all candidates at once and stores them with `record_scan`, one
+`--jobs N` (1 to 4) replays the instruments and pieces of one kind `plugin` run in parallel; same digest as with 1. The other
+kinds run one at a time and refuse more.
+
+Kind `scan` has no runner here: `python -m lab scan` computes all candidates at once and stores them with `record_scan`, one
 run per candidate, so each one counts as a trial. `lab.eval` never gives a scan the verdict `evidence`.
 """
 import argparse
@@ -34,6 +37,7 @@ RUNNERS = {
     "bars": "lab.engine.bars:run",
 }
 SCAN = "scan"
+MAX_JOBS = 4  # one replay is one container; the owner's PC takes no more
 SCAN_METRICS = ("p", "q", "beta", "half_life_bars", "hurst", "net_edge_bps", "n_bars")
 
 
@@ -212,6 +216,7 @@ def main(argv):
     ap.add_argument("--params", help="one parameter set as JSON (default: every set of the grid)")
     ap.add_argument("--module", help="EventHypothesis module (default lab.setups.<id>)")
     ap.add_argument("--out", help="directory for the trades CSV")
+    ap.add_argument("--jobs", type=int, default=1, help=f"parallel replays, 1 to {MAX_JOBS} (kind plugin only; default 1)")
     ap.add_argument("--dry-run", action="store_true",
                     help=f"smoke test: first set only, <= {DRY_RUN_MAX_H} h (kind bars: <= {DRY_RUN_MAX_BARS} bars),"
                          " no lab_runs row, outcome not shown")
@@ -221,6 +226,14 @@ def main(argv):
     spec = registry.load_spec(path)
     if spec.get("kind") == SCAN:
         print(f"{spec['id']}@v{spec['version']}: a scan is run by `python -m lab scan`, not `lab run`", file=sys.stderr)
+        return 2
+    refused = None
+    if not 1 <= a.jobs <= MAX_JOBS:
+        refused = f"--jobs {a.jobs}: 1 to {MAX_JOBS}"
+    elif a.jobs > 1 and spec.get("kind") != "plugin":
+        refused = f"--jobs {a.jobs}: kind {spec.get('kind', 'event')} runs one at a time, only kind plugin has parallel runs"
+    if refused:
+        print(f"{spec['id']}@v{spec['version']}: {refused}", file=sys.stderr)
         return 2
     is_bars = spec.get("kind") == "bars"
     sets = [json.loads(a.params)] if a.params else param_sets(spec)
@@ -246,6 +259,8 @@ def main(argv):
             return 2
         write = db_writer(reg)
     opts = {"hypothesis": hypothesis_impl(spec, a.module), "out_dir": a.out}
+    if spec.get("kind") == "plugin":
+        opts["jobs"] = a.jobs
     if is_bars:
         from lab.engine import bars  # noqa: PLC0415
 
