@@ -168,6 +168,25 @@ def test_no_ratio_without_a_positive_in_sample_mean_and_none_on_a_skipped_fold()
     assert none["folds"][0]["oos_mean_bps"] is None and none["folds"][0]["oos_is_ratio"] is None
 
 
+def test_every_set_has_a_row_on_the_same_oos_blocks_and_none_is_chosen_by_it():
+    # set 3 is the lonely good one on the test days of the last block only; train never favours it
+    def value(k, d):
+        return {1: -1.0, 2: d + 1.0, 3: 50.0 if d == 3 else -5.0}[k]
+
+    m = _by_hand(spec(sets=3), value)
+    rows = m["oos_by_set"]
+    assert [r["params"] for r in rows] == [{"k": 1}, {"k": 2}, {"k": 3}]
+    assert [r["trades"] for r in rows] == [48, 48, 48] and [r["blocks"] for r in rows] == [3, 3, 3]
+    assert [r["net_bps"] for r in rows] == pytest.approx([-1.0, 3.25, (-5 * 24 + 50 * 24) / 48])
+    assert [r["folds_chosen"] for r in rows] == [0, 3, 0]
+    for r in rows:
+        assert r["net_bps_ci"][0] <= r["net_bps"] <= r["net_bps_ci"][1]
+    assert "not used to choose" in m["oos_by_set_note"]
+    assert [f["chosen"] for f in m["folds"]] == [1, 1, 1]
+    text = "\n".join(ev.info_lines(m))
+    assert "not used to choose" in text and '{"k": 3}' in text
+
+
 # -- rules and pieces ---------------------------------------------------------------------------------------------------
 
 def test_verdict_rule_known_answers():

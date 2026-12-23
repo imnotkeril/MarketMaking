@@ -95,6 +95,8 @@ SCAN = "scan"
 FOLD_IS_OOS = ("is_trades", "is_mean_bps", "oos_trades", "oos_mean_bps", "oos_is_ratio")
 IS_OOS_NOTE = ("information only, never a verdict input: mean net bps per trade (verdict tier) of the chosen set on its train"
                " part and on its test part")
+BY_SET_NOTE = ("information only, not used to choose a set and no verdict input: every parameter set on the same"
+               " out-of-sample blocks; picking a row from this table would be choosing on test data")
 
 
 # -- inputs -----------------------------------------------------------------------------------------------------------
@@ -466,6 +468,21 @@ def in_out(log):
             "oos_is_ratio": _oos_is(means["oos_mean_bps"], means["is_mean_bps"]), "note": IS_OOS_NOTE}
 
 
+def oos_by_set(sets, grid, data, log, seed):
+    """Every parameter set on every test block of the walk-forward, chosen or not (information only): a lonely good set
+    with bad neighbours shows here. Computed after the choice; nothing reads it back."""
+    blocks = [(_ts(f["test_from"]), _ts(f["test_to"])) for f in log]
+    rows = []
+    for idx, ph in sets:
+        parts = [p for p in (test_runs(data.get(ph, []), t0, t1) for t0, t1 in blocks) if p]
+        x = pool([rd for p in parts for rd in p])[0]
+        mean, lo, hi, _ = mean_ci(x, seed + 100 + idx)
+        rows.append({"set": idx, "params": grid[idx], "trades": int(len(x)), "net_bps": mean,
+                     "net_bps_ci": [lo, hi] if lo is not None else None, "blocks": len(parts),
+                     "folds_chosen": sum(f["chosen"] == idx for f in log)})
+    return rows
+
+
 def walk_forward(sets, data, rule, purge_h, *, chooser=None, cut=Folds()):  # noqa: B008 - frozen
     """`sets`: [(index, params_hash)] in grid order; `data[params_hash]` = [RunData]. Returns the OOS pieces and fold log."""
     chooser = chooser or choose
@@ -801,6 +818,7 @@ def evaluate(spec, runs, *, created_at=None, family_trials=None, trial_sharpes=N
         "verdict": v, "verdict_reasons": why, "verdict_inputs": inputs,
         "kind": kind, "trade_unit": "bps of deposit" if kind == "plugin" else "bps of trade notional",
         "objective_rule": list(rule), "folds": log, "walk_forward": grid_info, "is_oos": in_out(log),
+        "oos_by_set": oos_by_set(sets, grid, data, log, seed), "oos_by_set_note": BY_SET_NOTE,
         "data_from": min(s for s, _ in all_windows).isoformat() if all_windows else None,
         "data_to": max(e for _, e in all_windows).isoformat() if all_windows else None,
         "oos_trades": int(len(trades)), "oos_hours": int(len(hours)), "oos_days": len(oos),
@@ -1043,8 +1061,14 @@ def info_lines(m):
     def n(v):
         return "-" if v is None else f"{v:.2f}"
 
-    return [f"in sample {n(s['is_mean_bps'])} -> out of sample {n(s['oos_mean_bps'])} bps per trade, ratio"
-            f" {n(s['oos_is_ratio'])}, {s['folds']} folds (information only)"]
+    out = [f"in sample {n(s['is_mean_bps'])} -> out of sample {n(s['oos_mean_bps'])} bps per trade, ratio"
+           f" {n(s['oos_is_ratio'])}, {s['folds']} folds (information only)",
+           f"all sets out of sample ({m['oos_by_set_note']}):"]
+    for r in m["oos_by_set"]:
+        ci = r["net_bps_ci"] or [None, None]
+        out.append(f"  {json.dumps(r['params'], sort_keys=True)}: {n(r['net_bps'])} [{n(ci[0])}, {n(ci[1])}] bps,"
+                   f" {r['trades']} trades, chosen in {r['folds_chosen']} folds")
+    return out
 
 
 def main(argv):
