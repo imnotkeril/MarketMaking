@@ -56,6 +56,11 @@ signals:
   # annualization (§5.2 vol_accel).
   vol_window_size: 120
   vol_sample_interval_secs: 1.0
+  # What a sample is. update: the mid of every book update, all venues in one
+  # series (the result depends on the update rate of the feeds). time: one mid
+  # per vol_sample_interval_secs, each venue on its own; the reading is that of
+  # the lead venue. chaotic_vol_threshold was set with "update".
+  vol_sampling: update
   # Large print detector (§5.2).
   large_print_threshold_eth: "10"
   large_print_tail_window_secs: 60
