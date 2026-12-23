@@ -1881,6 +1881,51 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn an_instrument_that_is_not_in_us_dollars_is_refused_by_name() {
+        let planned = Planned::new(testkit::cfg(50)).unwrap();
+        let streams = BTreeMap::from([(btc().venue, vec![Stream::Book, Stream::Trades])]);
+        let listed = |quote: &str, settle: &str| [Instrument { quote: quote.into(), settle: settle.into(), ..instrument() }];
+        // JPY-quoted, coin-settled, and a settle currency the venue left empty.
+        for (quote, settle, named) in [
+            ("JPY", "JPY", "quote currency \"JPY\""),
+            ("USD", "BTC", "settle currency \"BTC\""),
+            ("JPY", "USDT", "quote currency \"JPY\""),
+            ("USDT", "", "settle currency \"\""),
+        ] {
+            let reason = planned.refusal(&listed(quote, settle), &streams).expect("refused");
+            assert_eq!(reason, format!("instance probe: {} has {named}, which is not a USD unit", btc()));
+        }
+        for unit in ["USDT", "USDC", "USD", "FDUSD", "USDE"] {
+            assert_eq!(planned.refusal(&listed(unit, unit), &streams), None, "{unit}");
+        }
+    }
+
+    #[test]
+    fn every_shipped_instance_loads_and_passes_the_currency_guard() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/strategies");
+        let shipped = load_instances(&dir).unwrap();
+        assert!(!shipped.is_empty());
+        for planned in shipped {
+            let catalog: Vec<Instrument> = planned
+                .cfg
+                .instruments
+                .iter()
+                .map(|id| {
+                    // Offline: the currency is the one the symbol ends with.
+                    let unit = ["USDT", "USDC", "USD"].into_iter().find(|u| id.symbol.ends_with(u));
+                    let unit = unit.unwrap_or_else(|| panic!("{id}: no USD unit in the symbol"));
+                    Instrument { id: id.clone(), quote: unit.into(), settle: unit.into(), ..instrument() }
+                })
+                .collect();
+            let mut supported: BTreeMap<VenueId, Vec<Stream>> = BTreeMap::new();
+            for (id, streams) in &planned.wants {
+                supported.entry(id.venue.clone()).or_default().extend(streams.iter().copied());
+            }
+            assert_eq!(planned.refusal(&catalog, &supported), None, "{}", planned.cfg.id);
+        }
+    }
+
+    #[test]
     fn one_subscription_per_venue_covers_all_instances() {
         let eth: InstrumentId = "binance_usdm:ETHUSDT:perp".parse().unwrap();
         let okx: InstrumentId = "okx_swap:BTC-USDT-SWAP:perp".parse().unwrap();
