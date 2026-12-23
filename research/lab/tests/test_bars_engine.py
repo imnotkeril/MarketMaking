@@ -643,3 +643,27 @@ def test_setup_objects_are_copied():
     df, fund = market(days=10)
     go(spec(), hyp, Store({A: df}, {A: fund}), (T0, T0 + 10 * DAY))
     assert vars(hyp) == before
+
+
+# -- worst and best open P&L (AL-08) -----------------------------------------------------------------------------------
+
+def test_mae_and_mfe_of_a_buy_and_a_sell_come_from_high_and_low():
+    """In at the open of bar 1 (100), out at the open of bar 4 (104): highest 110, lowest 95; bar 4 is not held."""
+    rows = [FLAT, (100, 103, 98, 101), (101, 110, 99, 105), (105, 106, 95, 104), (104, 130, 80, 90)]
+    for weight, worst, best in ((1, -500.0, 1000.0), (-1, -1000.0, 500.0)):
+        tr, _ = one(rows, BarSignal(T0, ((A, weight),), hold_bars=3))
+        assert (tr["mae_bps"], tr["mfe_bps"]) == pytest.approx((worst, best))
+
+
+def test_the_exit_bar_counts_only_what_can_be_known_or_is_worse():
+    # stop at 96 inside bar 2: nothing beyond the stop is held, and the high of that bar is not credited (it may come later)
+    tr, _ = one([FLAT, (100, 103, 99, 101), (102, 120, 90, 95)], BarSignal(T0, ((A, 1),), stop_px=96.0))
+    assert tr["exit_reason"] == "stop" and (tr["mae_bps"], tr["mfe_bps"]) == pytest.approx((-400.0, 300.0))
+    # target at 108: never better than the target, and the low of that bar may have come first
+    tr, _ = one([FLAT, (100, 103, 99, 101), (102, 120, 97, 110)], BarSignal(T0, ((A, 1),), target_px=108.0))
+    assert tr["exit_reason"] == "target" and (tr["mae_bps"], tr["mfe_bps"]) == pytest.approx((-300.0, 800.0))
+
+
+def test_open_pnl_is_measured_from_the_fill_so_slippage_shows():
+    tr, _ = one([FLAT, FLAT, FLAT], BarSignal(T0, ((A, 1),), hold_bars=1), slip=10.0)
+    assert (tr["mae_bps"], tr["mfe_bps"]) == pytest.approx((-0.1 / 100.1 * 1e4,) * 2)

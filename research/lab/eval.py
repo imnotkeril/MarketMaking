@@ -95,6 +95,8 @@ SCAN = "scan"
 FOLD_IS_OOS = ("is_trades", "is_mean_bps", "oos_trades", "oos_mean_bps", "oos_is_ratio")
 IS_OOS_NOTE = ("information only, never a verdict input: mean net bps per trade (verdict tier) of the chosen set on its train"
                " part and on its test part")
+EXCURSION_NOTE = ("information only: worst (MAE) and best (MFE) open P&L of the out-of-sample trades between entry and"
+                  " exit, bps, before fees and funding")
 BY_SET_NOTE = ("information only, not used to choose a set and no verdict input: every parameter set on the same"
                " out-of-sample blocks; picking a row from this table would be choosing on test data")
 
@@ -119,6 +121,7 @@ class RunData:
     run_id: int | None = None
     exit_ts: np.ndarray | None = None  # bars: exit time of each trade (same order), int64 ns UTC
     metrics: dict | None = None  # bars: the run's own metrics (extra numbers of the result)
+    excursions: np.ndarray | None = None  # (trades, 2): MAE, MFE in bps, same order as `trades`; None = run without them
 
 
 @dataclass(frozen=True)
@@ -188,6 +191,14 @@ def objective(spec):
     raise ValueError(f"{spec.get('id')}: objective not understood by lab.eval: {spec.get('objective')!r}")
 
 
+def _excursions(m, n):
+    """The stored (MAE, MFE) of every trade of a run, or None (runs written before the engines had them)."""
+    a, b = m.get("per_trade_mae_bps"), m.get("per_trade_mfe_bps")
+    if a is None or b is None or not len(a) == len(b) == n:
+        return None
+    return np.column_stack([np.asarray(a, dtype=float), np.asarray(b, dtype=float)]).reshape(n, 2)
+
+
 def event_run_data(run, chosen_tier, verdict_tier="retail"):
     m = run["metrics"]
     start, end = _ts(run["window_start"]), _ts(run["window_end"])
@@ -205,16 +216,18 @@ def event_run_data(run, chosen_tier, verdict_tier="retail"):
         delta = num / den if den else 0.0
     notional = float(m.get("notional_usd") or 0)
     traded, exact, ts = 2 * notional * len(trades), False, None
+    exc = _excursions(m, len(trades))
     df = _event_trades(run, trades)
     if df is not None:  # the engine's own trade file: entry times (R-17 / R-13) and the real notional (R-10)
         ts = pd.to_datetime(df["entry_t"], utc=True).astype("datetime64[ns, UTC]").astype("int64").to_numpy()
         order = np.argsort(ts, kind="mergesort")
         trades, ts = trades[order], ts[order]
+        exc = None if exc is None else exc[order]
         traded, exact = 2 * float((df["qty"] * df["entry_px"]).sum()), True
     syms = tuple(sorted(k.split(":")[-1] for k, im in (m.get("instruments") or {}).items() if im.get("trades")))
     return RunData(start, end, hour_series(m.get("per_hour_net_bps") or [], start), trades, trades + delta,
                    traded_usd=traded, traded_exact=exact, run_id=run.get("id"), sample=_event_sample(run),
-                   trade_ts=ts, symbols=syms)
+                   trade_ts=ts, symbols=syms, excursions=exc)
 
 
 def bars_run_data(run, chosen_tier):
@@ -233,8 +246,10 @@ def bars_run_data(run, chosen_tier):
     syms = tuple(sorted(k.split(":")[-1] for k, im in (m.get("instruments") or {}).items() if im.get("trades")))
     sample = [{"symbol": x.get("key"), "side": {1: "buy", -1: "sell"}.get(x.get("side"), "legs"), "entry_ts": x.get("entry_t"),
                "exit_ts": x.get("exit_t"), "net_bps": x.get("net_bps"), "exit_reason": x.get("exit_reason"),
+               "mae_bps": x.get("mae_bps"), "mfe_bps": x.get("mfe_bps"),
                "legs": json.loads(x["legs"]) if x.get("legs") else None} for x in m.get("sample_trades") or []]
-    return RunData(start, end, ser, trades[order], chosen[order], traded_usd=float(m.get("traded_usd") or 0),
+    exc = _excursions(m, len(trades))
+    return RunData(start, end, ser, trades[order], chosen[order], excursions=None if exc is None else exc[order], traded_usd=float(m.get("traded_usd") or 0),
                    trade_ts=t_in[order], exit_ts=t_out[order], symbols=syms, sample=sample, run_id=run.get("id"), metrics=m)
 
 
@@ -261,7 +276,8 @@ def _event_sample(run):
     for r in df.to_dict("records"):
         out.append({"symbol": r.get("symbol"), "side": "buy" if r.get("side", 0) > 0 else "sell",
                     "entry_ts": str(r.get("entry_t")), "exit_ts": str(r.get("exit_t")), "entry_price": r.get("entry_px"),
-                    "exit_price": r.get("exit_px"), "net_bps": r.get("net_bps"), "exit_reason": r.get("exit_reason")})
+                    "exit_price": r.get("exit_px"), "net_bps": r.get("net_bps"), "exit_reason": r.get("exit_reason"),
+                    "mae_bps": r.get("mae_bps"), "mfe_bps": r.get("mfe_bps")})
     return out
 
 
@@ -481,6 +497,17 @@ def oos_by_set(sets, grid, data, log, seed):
                      "net_bps_ci": [lo, hi] if lo is not None else None, "blocks": len(parts),
                      "folds_chosen": sum(f["chosen"] == idx for f in log)})
     return rows
+
+
+def mae_mfe(rds):
+    """Distribution of the OOS trades' worst and best open P&L; None unless every OOS run with trades stored them."""
+    have = [rd.excursions for rd in rds if len(rd.trades)]
+    if not have or any(x is None for x in have):
+        return None
+    from lab.engine import event  # noqa: PLC0415
+
+    x = np.concatenate(have)
+    return {"mae_bps": event.distribution(x[:, 0]), "mfe_bps": event.distribution(x[:, 1]), "note": EXCURSION_NOTE}
 
 
 def walk_forward(sets, data, rule, purge_h, *, chooser=None, cut=Folds()):  # noqa: B008 - frozen
@@ -819,6 +846,7 @@ def evaluate(spec, runs, *, created_at=None, family_trials=None, trial_sharpes=N
         "kind": kind, "trade_unit": "bps of deposit" if kind == "plugin" else "bps of trade notional",
         "objective_rule": list(rule), "folds": log, "walk_forward": grid_info, "is_oos": in_out(log),
         "oos_by_set": oos_by_set(sets, grid, data, log, seed), "oos_by_set_note": BY_SET_NOTE,
+        "mae_mfe": mae_mfe(oos_runs),
         "data_from": min(s for s, _ in all_windows).isoformat() if all_windows else None,
         "data_to": max(e for _, e in all_windows).isoformat() if all_windows else None,
         "oos_trades": int(len(trades)), "oos_hours": int(len(hours)), "oos_days": len(oos),

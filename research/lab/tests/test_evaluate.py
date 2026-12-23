@@ -187,6 +187,17 @@ def test_every_set_has_a_row_on_the_same_oos_blocks_and_none_is_chosen_by_it():
     assert "not used to choose" in text and '{"k": 3}' in text
 
 
+def test_excursions_are_summed_up_when_the_runs_have_them_and_none_for_old_runs():
+    sp = spec(sets=1)
+    runs = make_runs(sp, [1.0], days=4, per_day=12)
+    assert ev.evaluate(sp, runs, parity="passed")["mae_mfe"] is None  # stored before the engines wrote them
+    for r in runs:
+        r["metrics"] |= {"per_trade_mae_bps": [-5.0] * 12, "per_trade_mfe_bps": [7.0] * 12}
+    m = ev.evaluate(sp, runs, parity="passed")
+    assert m["mae_mfe"]["mae_bps"]["n"] == m["oos_trades"] > 0 and m["mae_mfe"]["mfe_bps"]["p50"] == 7.0
+    assert "information only" in m["mae_mfe"]["note"]
+
+
 # -- rules and pieces ---------------------------------------------------------------------------------------------------
 
 def test_verdict_rule_known_answers():
