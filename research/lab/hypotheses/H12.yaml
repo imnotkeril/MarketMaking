@@ -1,0 +1,66 @@
+# H12 v1 (AL-05, SPEC-INTEGRATION M9-5). Frozen by its first run; a change is version 2. Format: README.md in this folder.
+id: H12
+version: 1
+family: MO-1-time-series-momentum
+kind: bars
+statement: |
+  time-series momentum: trade every coin in the direction of its own past return, one week at a time
+  Every Monday 00:00 UTC each eligible coin is bought if its return over the last L days is above 0 and sold if it is below 0
+  (L = 7, 14 or 28, one per parameter set), held for 7 days and closed at the next Monday open. One trade per coin and week,
+  the same notional for each. Claim: the net result per trade at the retail tier is positive. Null: net bps <= 0.
+rationale: "slow spread of news and attention, and trend-following money, make a move of weeks go on; a market that overreacts gives the opposite sign"
+sources:
+  - "docs/plan.md AL-05; SPEC-INTEGRATION M9-5"
+  - "Liu, Tsyvinski, Risks and Returns of Cryptocurrency, NBER WP 24877 (Rev. Financ. Stud. 2021): the return of this week predicts the returns of the next one to four weeks"
+
+data_spec:
+  source: tables bars and funding_hist (python -m lab backfill), lab.data.bars
+  venue: binance_usdm
+  interval: 1d
+  interval_why: "chosen before any run: the claim is about moves of one to four weeks, whose usual size is hundreds of bps against 14 bps of costs; an hourly clock adds noise and orders, not information about them"
+  instruments: [BTCUSDT, ETHUSDT, SOLUSDT, BNBUSDT, XRPUSDT, ADAUSDT, DOGEUSDT, LINKUSDT, AVAXUSDT, DOTUSDT, LTCUSDT, BCHUSDT, ATOMUSDT, NEARUSDT, APTUSDT, ARBUSDT, OPUSDT, INJUSDT, SUIUSDT, TIAUSDT, FILUSDT, AAVEUSDT, UNIUSDT, ETCUSDT, HBARUSDT, ICPUSDT, TRXUSDT, XLMUSDT, ENAUSDT, 1000PEPEUSDT, 1000SHIBUSDT, WLDUSDT, SEIUSDT, JUPUSDT, FETUSDT, ONDOUSDT, STXUSDT, TAOUSDT, ZECUSDT, HYPEUSDT, MKRUSDT, CRVUSDT, LDOUSDT, RUNEUSDT, ALGOUSDT, VETUSDT, GRTUSDT, SANDUSDT, MANAUSDT]
+  from: "2024-01-01"
+  to: "blocks 3 to 35 of the 30-day grid: --from 2024-03-31 --to 2026-12-16 (the first blocks have no 60 train days; the last entry, Monday 2026-12-14, leaves on 2026-12-21)"
+  cut: "a bar with volume 0 is no bar; in every block a coin takes part only if the train slice of that block holds 90 % of its 60 days and a trade on its last day (h08.eligible). The slice ends 28 days before the block, so a new coin joins about 82 days after its listing"
+  universe_src: "the 49 coins of S01 (hourly scan list of the owner's pairs screener)"
+  survivorship: "the list was made with today's knowledge: it holds the coins that survived and are still large. In a rising market the survivors went on rising, which favours long momentum: a positive result of this rule is an upper bound"
+
+engine:
+  slippage_bps: {value: 2, assumed: true, why: "per fill, as H08; right for the large coins, low for the smallest of the 49 on a bad day"}
+  funding: settled
+  fees: {verdict_tier: retail, beside: [vip3]}
+  notional_usd: 320
+  deposit_usd: 16000
+  notional_why: "49 coins x 320 = the deposit: no leverage with every coin open; a scale only, the verdict is in bps of the trade"
+
+horizon: {feature_window_min: 40320, max_hold_min: 10080, note: "look-back 28 days of the longest set, hold 7 days; purge 28 days"}
+walk_forward: {test_days: 30, train_days: 60}
+
+# Numbers that are not varied are axes with one value, so that the setup gets them as parameters.
+grid:
+  sets: 3
+  axes:
+    lookback_days: {values: [7, 14, 28], assumed: true, why: "one week is the horizon of Liu and Tsyvinski; two and four weeks are doubling steps inside the range where the literature finds the effect. Longer ones (3 to 12 months, usual for futures) would cost that much history at every block and are not tested"}
+    hold_days: {values: [7], assumed: true, why: "the weekly rebalance of the literature; two or four weeks would leave about 68 or 34 separate entry dates out of sample instead of 135"}
+    train_bars: {values: [60], assumed: true, why: "about two months of daily bars show that a coin really trades; = walk_forward.train_days"}
+    min_coverage: {values: [0.9], src: "H08, MIN_COVERAGE_PCT of the pairs plugin"}
+
+objective: "t-statistic of per-trade net bps on train, among sets with >= 30 train trades"
+
+trials: {count: 3, of_them: "3 look-backs, all eligible coins pooled in each. H12, H13 and H14 are three forms of one idea in three families: 10 sets together"}
+
+exposure:
+  rule1_queue: {exposed: false, effect: "market orders only"}
+  rule2_taker_price: {exposed: true, effect: "fills at the next daily open (00:00 UTC) plus 2 bps; no book is known"}
+  rule3_far_density: {exposed: false, effect: "closed bars only"}
+  rule4_subsecond: {exposed: false, effect: "closed bars only"}
+  rule5_quoting_latency: {exposed: false, effect: "no quoting"}
+  bars_only: "bar fills are optimistic: no queue, no book, every coin filled at the same open. A verdict `evidence` leads to a check on ticks, not to paper trading"
+
+kill:
+  - "verdict negative (CI entirely below 0): weekly time-series momentum is retired for this universe"
+  - "OOS gross (before fees and funding) <= 0: past returns do not go on"
+  - "fewer than 30 OOS trades: parked as too few trades; no new sets"
+
+prior_look: "the period was on screen in the pairs screener, scan S01 and H08, and its large moves are general knowledge; no run, chart or IC of this rule was made before registration (lab.validation.ic was not used)"
+data_gaps: "the coins of one Monday move together, so the trades are not independent: what counts is about 135 entry dates, not several thousand trades. The block bootstrap over the pooled trades was checked on synthetic returns with 40 coins (correlation 0.6, 107 weeks, no effect): 11 of 180 intervals at 95 % missed 0. A position that keeps its side is closed and opened again every week, so costs are overstated, never understated"

@@ -1,0 +1,75 @@
+# H13 v1 (AL-05, SPEC-INTEGRATION M9-5). Frozen by its first run; a change is version 2. Format: README.md in this folder.
+id: H13
+version: 1
+family: MO-2-trend-breakout
+kind: bars
+statement: |
+  trend: enter at a break of the n-day high or low, leave at the opposite n/2-day channel
+  A daily close above the highest high of the n days before it is bought, a close below their lowest low is sold (n = 10, 20
+  or 40, one per parameter set). A long leaves after the first close below the lowest low of the n/2 days before it (short:
+  mirrored), at the latest 28 days after the entry. Only the first break of a trend is taken, see rules_note. One position per
+  coin, the same notional for each. Claim: the net result per trade at the retail tier is positive. Null: net bps <= 0.
+rationale: "a new extreme shows that supply or demand of the range is used up; many small losses are paid for by a few long moves"
+sources:
+  - "docs/plan.md AL-05; SPEC-INTEGRATION M9-5"
+  - "the turtle rules, system 1: entry at the 20-day break, exit at the 10-day break on the other side"
+
+rules_note: >
+  A break is the first one of its trend, and is traded, when no other break to the same side lies in the 28 days before it, or when
+  an exit close for that side came in between. So a trend is joined once, a trade that ended by time is not opened again while the
+  same trend makes new extremes, and a trade still open from the block before is not doubled in the next one. The turtles' stop,
+  pyramiding and sizing by volatility are left out: the claim is about the channel. A day without a bar inside the entry channel
+  gives no entry; the exit channel uses the days there are.
+
+data_spec:
+  source: tables bars and funding_hist (python -m lab backfill), lab.data.bars
+  venue: binance_usdm
+  interval: 1d
+  interval_why: "chosen before any run: the claim is about moves of one to four weeks, whose usual size is hundreds of bps against 14 bps of costs; an hourly clock adds noise and orders, not information about them"
+  instruments: [BTCUSDT, ETHUSDT, SOLUSDT, BNBUSDT, XRPUSDT, ADAUSDT, DOGEUSDT, LINKUSDT, AVAXUSDT, DOTUSDT, LTCUSDT, BCHUSDT, ATOMUSDT, NEARUSDT, APTUSDT, ARBUSDT, OPUSDT, INJUSDT, SUIUSDT, TIAUSDT, FILUSDT, AAVEUSDT, UNIUSDT, ETCUSDT, HBARUSDT, ICPUSDT, TRXUSDT, XLMUSDT, ENAUSDT, 1000PEPEUSDT, 1000SHIBUSDT, WLDUSDT, SEIUSDT, JUPUSDT, FETUSDT, ONDOUSDT, STXUSDT, TAOUSDT, ZECUSDT, HYPEUSDT, MKRUSDT, CRVUSDT, LDOUSDT, RUNEUSDT, ALGOUSDT, VETUSDT, GRTUSDT, SANDUSDT, MANAUSDT]
+  from: "2024-01-01"
+  to: "blocks 5 to 34 of the 30-day grid: --from 2024-05-30 --to 2026-11-16 (the first blocks have no 60 train days; with holds of 28 days the exits of block 35 are not in the data yet)"
+  cut: "a bar with volume 0 is no bar; in every block a coin takes part only if the train slice of that block holds 90 % of its 60 days and a trade on its last day (h08.eligible). The slice ends 68 days before the block, so a new coin joins about 122 days after its listing"
+  universe_src: "the 49 coins of S01 (hourly scan list of the owner's pairs screener)"
+  survivorship: "the list was made with today's knowledge: it holds the coins that survived and are still large. Coins that rose from small to large are in it, those that fell to nothing are not: this favours long breaks, a positive result is an upper bound"
+
+engine:
+  slippage_bps: {value: 2, assumed: true, why: "per fill, as H08; right for the large coins, low for the smallest of the 49 on a bad day"}
+  funding: settled
+  fees: {verdict_tier: retail, beside: [vip3]}
+  notional_usd: 320
+  deposit_usd: 16000
+  notional_why: "49 coins x 320 = the deposit: no leverage with every coin open; a scale only, the verdict is in bps of the trade"
+
+horizon: {feature_window_min: 97920, max_hold_min: 40320, note: "look-back = 40 days of the longest channel + 28 days in which an earlier break counts; hold 28 days; purge 68 days"}
+walk_forward: {test_days: 30, train_days: 60}
+
+# Numbers that are not varied are axes with one value, so that the setup gets them as parameters.
+grid:
+  sets: 3
+  axes:
+    entry_days: {values: [10, 20, 40], assumed: true, why: "20 is the turtle rule; half and double of it. The 55 days of system 2 would cost 15 more days of purge at every block"}
+    exit_share: {values: [0.5], src: "turtle system 1: exit channel 10 days for an entry channel of 20"}
+    max_hold_days: {values: [28], assumed: true, why: "the engine needs a longest hold and the purge grows with it. It cuts the longest winners, which hurts this rule: a negative result says nothing about trends held for months"}
+    train_bars: {values: [60], assumed: true, why: "about two months of daily bars show that a coin really trades; = walk_forward.train_days"}
+    min_coverage: {values: [0.9], src: "H08, MIN_COVERAGE_PCT of the pairs plugin"}
+
+objective: "t-statistic of per-trade net bps on train, among sets with >= 30 train trades"
+
+trials: {count: 3, of_them: "3 channels, all eligible coins pooled in each. H12, H13 and H14 are three forms of one idea in three families: 10 sets together"}
+
+exposure:
+  rule1_queue: {exposed: false, effect: "market orders only"}
+  rule2_taker_price: {exposed: true, effect: "fills at the next daily open (00:00 UTC) plus 2 bps; no book is known"}
+  rule3_far_density: {exposed: false, effect: "closed bars only"}
+  rule4_subsecond: {exposed: false, effect: "closed bars only"}
+  rule5_quoting_latency: {exposed: false, effect: "no quoting"}
+  bars_only: "bar fills are optimistic: no queue, no book, every coin filled at the same open. A verdict `evidence` leads to a check on ticks, not to paper trading"
+
+kill:
+  - "verdict negative (CI entirely below 0): daily channel breaks with holds up to 28 days are retired for this universe"
+  - "OOS gross (before fees and funding) <= 0: breaks do not go on"
+  - "fewer than 30 OOS trades: parked as too few trades; no new sets"
+
+prior_look: "the period was on screen in the pairs screener, scan S01 and H08, and its large moves are general knowledge; no run, chart or IC of this rule was made before registration (lab.validation.ic was not used)"
+data_gaps: "breaks come in clusters: most coins break on the same few days, so the number of trades overstates the evidence; the daily series (Sharpe, DSR) carries it correctly and is part of the verdict rule"
