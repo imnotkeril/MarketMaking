@@ -74,7 +74,7 @@ signals:
   - name: realized_vol
     version: 1
     impl:
-      - {language: rust, path: crates/shared_core/src/math/stats.rs, symbol: RealizedVolTracker, stage: live}
+      - {language: rust, path: crates/shared_core/src/math/stats.rs, symbol: annualized_volatility, stage: live}
       - {language: rust, path: crates/bot_core/src/signals/mod.rs, symbol: "SignalEngine::realized_vol", stage: live}
     inputs: {stream: [book], depth: best bid and ask (mid), venues: "mids of every venue fed into one SignalEngine, in one return series"}
     sampling: {kind: per_event, assumed_interval: "1.0 s (vol_sample_interval_secs)"}
@@ -94,8 +94,36 @@ signals:
       - crates/bot_core/src/bin/backtest.rs
     evidence: unknown
     notes: >-
-      One log return is added per book update, while the annualisation assumes the configured sample interval of 1 s.
-      The window is 120 returns, not 120 seconds.
+      `signals.vol_sampling: update` (the default). One log return is added per book update, while the annualisation
+      assumes the configured sample interval of 1 s. The window is 120 returns, not 120 seconds.
+
+  - name: realized_vol
+    version: 2
+    impl:
+      - {language: rust, path: crates/bot_core/src/signals/vol_acceleration.rs, symbol: VenueVols, stage: live}
+      - {language: rust, path: crates/bot_core/src/signals/mod.rs, symbol: "SignalEngine::realized_vol", stage: live}
+    inputs: {stream: [book], depth: best bid and ask (mid), venues: "one return series per venue; one reference venue is read"}
+    sampling: {kind: timer, assumed_interval: "vol_sample_interval_secs of book time (1.0 s)"}
+    params:
+      - {name: vol_window_size, type: int, default: 120, bounds: ">= 2"}
+      - {name: vol_sample_interval_secs, type: float, default: 1.0, bounds: "0.001 to 3600"}
+    output: {type: scalar, fields: [realized_vol], unit: "annualised fraction, 365 x 24 x 3600 s", range: ">= 0"}
+    warmup: none enforced; 0 with fewer than 2 returns; a venue starts again after a gap longer than the window
+    known_at: at the first book of the venue after the grid point
+    deterministic: true
+    causality_test: {none: "no causality test in the code; streaming state takes past events only"}
+    parity: none; no twin implementation
+    consumers:
+      - crates/bot_core/src/main.rs
+      - crates/bot_core/src/platform/strategies/mm/mod.rs
+      - crates/bot_core/src/platform/strategies/mm_pro/mod.rs
+      - crates/bot_core/src/bin/backtest.rs
+    evidence: unknown
+    notes: >-
+      `signals.vol_sampling: time`, not switched on. The reference is the venue with the most samples, the first in
+      routing order on a tie (normally Binance), among those whose newest book is at most 5 s (at least two
+      intervals, at most a window) from the latest book of any venue. chaotic_vol_threshold was not re-checked
+      for this definition.
 
   - name: vol_accel
     version: 1
@@ -116,7 +144,30 @@ signals:
       - crates/bot_core/src/persistence/repositories/signals.rs
       - crates/bot_core/src/regime/features.rs
     evidence: unknown
-    notes: A difference of consecutive readings, not divided by elapsed time.
+    notes: "`signals.vol_sampling: update` (the default). A difference of consecutive readings, not divided by elapsed time."
+
+  - name: vol_accel
+    version: 2
+    impl:
+      - {language: rust, path: crates/bot_core/src/signals/vol_acceleration.rs, symbol: VenueVols, stage: live}
+    inputs: {stream: [book], depth: best bid and ask (mid), venues: "as realized_vol version 2"}
+    sampling: {kind: timer, assumed_interval: "vol_sample_interval_secs of book time (1.0 s)"}
+    params:
+      - {name: vol_window_size, type: int, default: 120, bounds: ">= 2"}
+      - {name: vol_sample_interval_secs, type: float, default: 1.0, bounds: "0.001 to 3600"}
+    output: {type: scalar, fields: [vol_accel], unit: change of annualised volatility per sample interval, range: unknown}
+    warmup: 0 until 2 samples are in
+    known_at: at the first book of the venue after the grid point
+    deterministic: true
+    causality_test: {none: "no causality test in the code; streaming state takes past events only"}
+    parity: none; no twin implementation
+    consumers:
+      - crates/bot_core/src/persistence/repositories/signals.rs
+      - crates/bot_core/src/regime/features.rs
+    evidence: unknown
+    notes: >-
+      `signals.vol_sampling: time`, not switched on. A difference of consecutive readings of the reference venue,
+      not divided by elapsed time.
 
   - name: spread_bps
     version: 1
