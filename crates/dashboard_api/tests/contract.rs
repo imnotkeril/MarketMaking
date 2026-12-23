@@ -67,7 +67,7 @@ fn text(owner: &str, field: &str) -> &'static str {
         ("StCommandDto", "effect") => "now",
         ("StErrorDto", "error") => "internal",
         ("LabErrorDto", "error") => "database",
-        ("LabRunDto", "status") => "ok",
+        ("LabRunDto" | "LabScanRowDto", "status") => "ok",
         ("TmJournalNoteDto", "tag") => "breakout",
         _ => "s",
     }
@@ -407,6 +407,9 @@ fn terminal_strategies_lab(f: &mut Fixture) {
         LabFoldDto => "LabFold",
         LabRunDto => "LabRun",
         LabHypothesisDetailDto => "LabHypothesisDetail",
+        LabPageDto<LabScanRowDto> => "LabPage<LabScanRow>",
+        LabScanRowDto => "LabScanRow",
+        LabScanDto => "LabScan",
         LabErrorDto => "LabError",
     }
 }

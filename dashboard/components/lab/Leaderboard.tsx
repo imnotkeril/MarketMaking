@@ -1,7 +1,7 @@
 /** The leaderboard table: one row per evaluated hypothesis version, sorted by verdict then DSR. */
 import Link from "next/link";
 import { Badge } from "@/components/ui/Badge";
-import { bpsCi, ciTone, count, engineParityTone, fixed, prob, signed, sortBoard, utcDay, utcShort, windowText } from "@/lib/labFormat";
+import { bpsCi, ciTone, count, engineParityTone, fixed, periodSuffix, prob, signed, sortBoard, utcDay, utcShort, windowText } from "@/lib/labFormat";
 import { cn } from "@/lib/utils";
 import type { LabBoardRow } from "@/types/lab";
 import { TONE_TEXT, VerdictBadge } from "./LabParts";
@@ -48,7 +48,9 @@ export function Leaderboard({ rows, fresh }: { rows: LabBoardRow[]; fresh: boole
             <th className={cn(TH, "text-right")} title="The same at the chosen fee tier; never the verdict">
               Net bps chosen
             </th>
-            <th className={cn(TH, "text-right")}>Sharpe</th>
+            <th className={cn(TH, "text-right")} title="Sharpe per period of the series: /h hourly, /d daily">
+              Sharpe
+            </th>
             <th className={cn(TH, "text-right")} title="Deflated Sharpe with the family trial count">
               DSR
             </th>
@@ -97,7 +99,10 @@ export function Leaderboard({ rows, fresh }: { rows: LabBoardRow[]; fresh: boole
                   <NetBps v={m.net_bps_chosen} ci={m.net_bps_chosen_ci} />
                   {typeof m.fee_tier_chosen === "string" && <span className="block text-xs text-text-muted">{m.fee_tier_chosen}</span>}
                 </td>
-                <td className={cn(TD, NUM)}>{fixed(m.sharpe, 2)}</td>
+                <td className={cn(TD, NUM)}>
+                  {fixed(m.sharpe, 2)}
+                  {typeof m.sharpe === "number" && <span className="text-xs text-text-muted">{periodSuffix(m.sharpe_period)}</span>}
+                </td>
                 <td className={cn(TD, NUM)}>{prob(m.dsr)}</td>
                 <td className={cn(TD, NUM)}>{prob(m.pbo)}</td>
                 <td className={cn(TD, NUM)}>{prob(m.bh_q)}</td>

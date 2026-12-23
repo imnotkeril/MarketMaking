@@ -4,7 +4,7 @@
  * power sentence. Type imports only, so `node dashboard/lib/labFormat.test.mjs`
  * can run it as it is. Every metric may be missing: a missing one shows as a dash.
  */
-import type { LabBoardRow, LabEquityPoint, LabError, LabMetrics } from "@/types/lab";
+import type { LabBoardRow, LabBucket, LabEquityPoint, LabError, LabMetrics } from "@/types/lab";
 
 const DASH = "–";
 /** A board whose newest evaluation is older than this is called stale. */
@@ -110,6 +110,47 @@ export function ciTone(v: unknown, ci: unknown): LabTone {
     return "neutral";
   }
   return "neutral";
+}
+
+/** Suffix of a per-period Sharpe: `/h` hourly series, `/d` daily, empty when not recorded. */
+export function periodSuffix(period: unknown): string {
+  return period === "hour" ? "/h" : period === "day" ? "/d" : "";
+}
+
+/** A p-value or q: 3 decimals, scientific notation below 0.001 (never shown as a false zero). */
+export function pValue(v: unknown): string {
+  const n = num(v);
+  if (n === null) return DASH;
+  return n > 0 && n < 0.001 ? n.toExponential(1) : n.toFixed(3);
+}
+
+export interface BucketRow extends LabBucket {
+  key: number;
+  label: string;
+  /** Bar length, 0..1 of the largest |net_bps|. */
+  share: number;
+}
+
+const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+/** `metrics.bars.by_hour` / `by_weekday` in numeric order; keys without numbers are dropped. */
+export function bucketRows(buckets: Record<string, LabBucket> | null | undefined, kind: "hour" | "weekday"): BucketRow[] {
+  const rows: BucketRow[] = [];
+  for (const [k, b] of Object.entries(buckets ?? {})) {
+    const key = Number(k);
+    if (!Number.isInteger(key) || num(b?.net_bps) === null || num(b?.trades) === null) continue;
+    const label = kind === "hour" ? `${pad(key)}:00` : (WEEKDAYS[key] ?? k);
+    rows.push({ key, label, trades: b.trades, net_bps: b.net_bps, share: 0 });
+  }
+  const max = Math.max(0, ...rows.map((r) => Math.abs(r.net_bps)));
+  return rows.sort((a, b) => a.key - b.key).map((r) => ({ ...r, share: max > 0 ? Math.abs(r.net_bps) / max : 0 }));
+}
+
+/** A free-form registry value as one line of text. */
+export function plain(v: unknown): string {
+  if (v === null || v === undefined || v === "") return DASH;
+  if (Array.isArray(v)) return v.length === 0 ? DASH : v.map(plain).join(", ");
+  return typeof v === "object" ? JSON.stringify(v) : String(v);
 }
 
 // ---------------------------------------------------------------- time
