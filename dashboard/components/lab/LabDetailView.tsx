@@ -23,6 +23,7 @@ import type { LabHypothesisDetail, LabTrade } from "@/types/lab";
 import { BarsPanel } from "./BarsPanel";
 import { EquityChart } from "./EquityChart";
 import { Banner, Disclaimer, Panel, PowerNote, TONE_TEXT, VerdictBadge } from "./LabParts";
+import { ScanPanel } from "./ScanPanel";
 
 const TH = "px-2 py-1 text-left font-ui text-xs font-semibold uppercase tracking-wide text-text-muted whitespace-nowrap";
 const TD = "px-2 py-1 font-data text-sm text-text-primary whitespace-nowrap";
@@ -192,6 +193,8 @@ function TradesPanel({ trades }: { trades: LabTrade[] }) {
 
 function Body({ d }: { d: LabHypothesisDetail }) {
   const h = d.hypothesis;
+  // A scan nominates pairs only: the out-of-sample panels would be empty or misleading.
+  const scan = h.kind === "scan";
   return (
     <>
       <Panel title="Statement">
@@ -206,17 +209,19 @@ function Body({ d }: { d: LabHypothesisDetail }) {
         </p>
       </Panel>
 
-      <Result d={d} />
+      {scan && d.result ? <ScanPanel result={d.result} /> : <Result d={d} />}
 
       {h.kind === "bars" && d.result && <BarsPanel metrics={d.result.metrics} />}
 
-      <Panel title={h.kind === "bars" ? "Out-of-sample equity (cumulative net bps of deposit, marked to market)" : "Out-of-sample equity (cumulative net bps, retail tier)"}>
-        {d.oos_equity && d.oos_equity.length > 0 ? (
-          <EquityChart points={d.oos_equity} />
-        ) : (
-          <p className="py-8 text-center font-ui text-sm text-text-muted">{d.result ? "The evaluation stored no equity curve." : "No out-of-sample result yet."}</p>
-        )}
-      </Panel>
+      {!scan && (
+        <Panel title={h.kind === "bars" ? "Out-of-sample equity (cumulative net bps of deposit, marked to market)" : "Out-of-sample equity (cumulative net bps, retail tier)"}>
+          {d.oos_equity && d.oos_equity.length > 0 ? (
+            <EquityChart points={d.oos_equity} />
+          ) : (
+            <p className="py-8 text-center font-ui text-sm text-text-muted">{d.result ? "The evaluation stored no equity curve." : "No out-of-sample result yet."}</p>
+          )}
+        </Panel>
+      )}
 
       <div className="grid gap-2 xl:grid-cols-2">
         <Panel title="Parameter grid">
@@ -227,17 +232,21 @@ function Body({ d }: { d: LabHypothesisDetail }) {
         </Panel>
       </div>
 
-      <Panel title={`Folds (${d.folds.length}) · runs ${d.runs.total}`}>
-        <FoldsPanel folds={d.folds} />
-      </Panel>
+      {!scan && (
+        <>
+          <Panel title={`Folds (${d.folds.length}) · runs ${d.runs.total}`}>
+            <FoldsPanel folds={d.folds} />
+          </Panel>
 
-      <Panel title="Sample of out-of-sample trades">
-        {d.sample_trades && d.sample_trades.length > 0 ? (
-          <TradesPanel trades={d.sample_trades} />
-        ) : (
-          <p className="py-4 text-center font-ui text-sm text-text-muted">{d.result ? "The evaluation stored no trade sample." : "No out-of-sample result yet."}</p>
-        )}
-      </Panel>
+          <Panel title="Sample of out-of-sample trades">
+            {d.sample_trades && d.sample_trades.length > 0 ? (
+              <TradesPanel trades={d.sample_trades} />
+            ) : (
+              <p className="py-4 text-center font-ui text-sm text-text-muted">{d.result ? "The evaluation stored no trade sample." : "No out-of-sample result yet."}</p>
+            )}
+          </Panel>
+        </>
+      )}
     </>
   );
 }
