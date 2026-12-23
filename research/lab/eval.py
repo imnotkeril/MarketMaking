@@ -944,7 +944,7 @@ def _clean(v):
 # -- database -----------------------------------------------------------------------------------------------------------
 
 RUN_COLS = ("id", "params_hash", "params", "fold", "window_start", "window_end", "status", "engine", "metrics",
-            "output_path", "created_at")
+            "output_path", "created_at", "build_commit")
 
 
 def load_hypothesis(conn, hid, version=None):
@@ -1044,8 +1044,7 @@ def run_eval(conn, hid, version=None, *, data_conn=None, parity=None, chooser=No
     """Evaluate from the registry. Returns (spec, metrics); writes nothing."""
     spec, created_at, family = load_hypothesis(conn, hid, version)
     ver, kind = spec["version"], spec.get("kind", "event")
-    # build_commit (dirty-tree check of `code_issue_of`) is read for bars only: the other kinds were evaluated without it
-    runs = load_runs(conn, hid, ver, (*RUN_COLS, "build_commit") if kind == "bars" else RUN_COLS)
+    runs = load_runs(conn, hid, ver)
     if kind == SCAN:
         m = evaluate(spec, runs)
         return spec, m | {"trials_family": registry.trial_count(conn, family=family), "trials_global": registry.trial_count(conn)}

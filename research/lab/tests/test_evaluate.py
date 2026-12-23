@@ -198,6 +198,29 @@ def test_excursions_are_summed_up_when_the_runs_have_them_and_none_for_old_runs(
     assert "information only" in m["mae_mfe"]["note"]
 
 
+def test_every_kind_reads_the_build_commit_so_a_dirty_tree_is_seen(monkeypatch):
+    sp = spec(sets=1)
+    runs = [dict(r, build_commit="abc-dirty") for r in make_runs(sp, [1.0], days=4, per_day=12)]
+    monkeypatch.setattr(ev, "load_hypothesis", lambda *a: (sp, DAY0, sp["family"]))
+    monkeypatch.setattr(ev, "load_runs", lambda conn, hid, ver, cols=ev.RUN_COLS: [{c: r.get(c) for c in cols} for r in runs])
+    monkeypatch.setattr(ev, "family_sharpes", lambda *a, **k: {})
+    monkeypatch.setattr(ev, "board_rows", lambda conn: [])
+    monkeypatch.setattr(registry, "trial_count", lambda *a, **k: 1)
+    _, m = ev.run_eval(None, "T01", parity="passed")
+    assert m["code_issue"] == "4 run(s) from a dirty tree" and m["verdict"] != "evidence"
+
+
+def test_board_names_the_sharpe_period_and_shows_the_gate():
+    rows = [("H09", 1, "f", "bars", "no evidence", {"sharpe": 0.1, "sharpe_period": "day", "gate": "passed"}, 1, 1),
+            ("H02", 1, "g", "event", "no evidence", {"sharpe": 0.02, "sharpe_period": "hour"}, 1, 1)]
+    head, _, *lines = board.render(rows).splitlines()
+    cells = [[c.strip() for c in ln.split("|")[1:-1]] for ln in (head, *lines)]
+    assert "Sharpe/h" not in head
+    by = {row[0]: dict(zip(cells[0], row, strict=True)) for row in cells[1:]}
+    assert (by["H09@v1"]["Sharpe per period"], by["H09@v1"]["gate"]) == ("0.100/d", "passed")
+    assert (by["H02@v1"]["Sharpe per period"], by["H02@v1"]["gate"]) == ("0.020/h", "-")
+
+
 # -- rules and pieces ---------------------------------------------------------------------------------------------------
 
 def test_verdict_rule_known_answers():

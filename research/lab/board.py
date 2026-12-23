@@ -11,7 +11,7 @@ from lab import registry
 
 ORDER = {"evidence": 0, "no evidence": 1, "negative": 2}
 HEAD = ("hypothesis", "kind", "data", "trials fam / glob", "OOS trades", "net bps retail [95 % CI]", "net bps chosen [CI]",
-        "Sharpe/h", "DSR", "PBO", "q", "MDE bps", "forward (trades, bps)", "capacity", "parity", "verdict")
+        "Sharpe per period", "DSR", "PBO", "q", "MDE bps", "forward (trades, bps)", "capacity", "parity", "gate", "verdict")
 
 SQL = """
 SELECT h.id, h.version, h.family, h.spec ->> 'kind', r.verdict, r.metrics,
@@ -42,10 +42,14 @@ def row(r):
         chosen = f"{m['fee_tier_chosen']}: {chosen}"
     fwd = "-" if m.get("forward_since") is None else f"{m.get('forward_trades', 0)}, {_n(m.get('forward_net_bps'))}"
     cap = m.get("capacity_share")
+    sharpe = _n(m.get("sharpe"), "{:.3f}")
+    if sharpe != "-" and m.get("sharpe_period"):
+        sharpe += "/" + m["sharpe_period"][0]  # /h hourly series, /d daily
     return (f"{hid}@v{ver}", kind or "-", data, f"{tf or 0} / {tg or 0}", _n(m.get("oos_trades"), "{}"),
-            _ci(m.get("net_bps_retail"), m.get("net_bps_retail_ci")), chosen, _n(m.get("sharpe"), "{:.3f}"),
+            _ci(m.get("net_bps_retail"), m.get("net_bps_retail_ci")), chosen, sharpe,
             _n(m.get("dsr"), "{:.3f}"), _n(m.get("pbo"), "{:.2f}"), _n(m.get("bh_q"), "{:.3f}"), _n(m.get("mde_bps")),
-            fwd, "-" if cap is None else f"{cap:.2e}", m.get("engine_parity") or "-", verdict or "not evaluated")
+            fwd, "-" if cap is None else f"{cap:.2e}", m.get("engine_parity") or "-",
+            m.get("gate") or "-", verdict or "not evaluated")
 
 
 def sort_key(r):
