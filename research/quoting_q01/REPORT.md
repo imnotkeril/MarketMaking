@@ -1,5 +1,7 @@
 # MM-Q01 - quoting changes for `mm_pro` pre-fee edge (2026-12-21)
 
+**Window defect in the numbers below (warm-up counted twice): see the note of 2026-12-23 at the end.**
+
 **Verdict: negative.** No candidate lifts the pre-fee (gross) edge of `mm_pro` toxkeep on Binance spot by anything near the +1.2 bps
 needed. Best delta over 16 dev window-pairs: **+0.10 bps (SE 0.12)** (`as4`), i.e. zero within noise. The four candidates are in the
 code behind default-off flags and stay there as measured dead ends. Hold-out was **not read** (nothing to confirm). Paper / recorded data only.
@@ -65,3 +67,27 @@ orchestrator's decision (round 1 already answers the question; auto mode also bl
 `research/quoting_q01/run.sh build; run.sh run $PWD/research/quoting_q01/configs_dev.txt 4; python research/quoting_q01/agg.py dev 10000`
 (needs the main stack's read-only database). Outputs in git-ignored `research/quoting_q01/out/` of this worktree (about 230 run dirs,
 ~0.5 GB); nothing outside it.
+
+## Note 2026-12-23: warm-up counted twice (BT-02)
+
+`run.sh` moved `--from` back by 15 min although `replay` subtracts `--warmup-mins 15` itself, so every run above traded from 15 min
+before its 6 h window (+4 % of the time); "each run trades exactly [from, to)" was not true. The script is fixed. `run` skips cells that
+have a `done` marker: a full rerun needs a new `SET`.
+
+Base and the best candidate (`as4`) rerun before and after the fix in the window with the most fills, d07a (12-07 00:00-06:00Z), binary
+`replay_q01`. All four "before" runs equal the stored outputs (same digests).
+
+| pair | config | run | first fill | fills | notional $ | net bps | gross bps | net $/h | gross $/h |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| BTC | base | before | 23:45:07Z | 12,464 | 528,698 | -8.35 | -0.85 | -73.6 | -7.5 |
+| BTC | base | after | 00:00:39Z | 12,046 | 512,553 | -8.40 | -0.90 | -71.7 | -7.7 |
+| BTC | as4 | before | 23:45:07Z | 12,141 | 541,712 | -8.39 | -0.89 | -75.8 | -8.1 |
+| BTC | as4 | after | 00:00:39Z | 11,743 | 521,008 | -8.45 | -0.95 | -73.4 | -8.3 |
+| ETH | base | before | 23:45:28Z | 11,842 | 444,982 | -8.58 | -1.08 | -63.6 | -8.0 |
+| ETH | base | after | 00:00:10Z | 11,809 | 441,555 | -8.52 | -1.02 | -62.7 | -7.5 |
+| ETH | as4 | before | 23:45:28Z | 12,148 | 426,564 | -8.83 | -1.33 | -62.8 | -9.5 |
+| ETH | as4 | after | 00:00:10Z | 11,724 | 426,023 | -8.69 | -1.19 | -61.7 | -8.4 |
+
+- Gross moves by at most 0.14 bps, no sign changes. The delta `as4 - base` goes from -0.05 to -0.06 (BTC) and from -0.26 to -0.16 bps
+  (ETH): changes of the size of the table's SE (0.12), far from the +1.2 bps needed. The verdict stands.
+- Not measured: the other candidates. For `base` in all 16 window-pairs see the same note in `../sim_01/REPORT.md` (the same cell).

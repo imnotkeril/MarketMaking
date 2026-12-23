@@ -64,10 +64,9 @@ instance() { # <config> <params> <pair>: writes the instance file, prints its pa
 }
 
 one() { # "<cell> <label> <from> <to>"
-  local cell label from to dir start
+  local cell label from to dir  # replay subtracts the warm-up itself: --from is the first traded instant
   read -r cell label from to <<<"$1"
   dir="$rel/$cell/$label"
-  start="$(date -u -d "$from - 15 minutes" +%Y-%m-%dT%H:%M:%SZ)"
   rm -rf "${root:?}/$dir"; mkdir -p "$root/$dir"
   in_rust --cpus 1 --memory 3g --network marketmaking_default -v "$repo/.env:/run/mm.env:ro" -e BIN="$bin" -- bash -c '
     set -a; . /run/mm.env; set +a
@@ -78,7 +77,7 @@ one() { # "<cell> <label> <from> <to>"
       --warmup-mins 15 --out "$4" >/dev/null
     grep -h "mm_pro counters" "$4/decisions.log" | tail -1 >"$4/counters.txt" || true
     rm -f "$4/decisions.log"
-  ' x "$rel/$cell/instance.yaml" "$start" "$to" "$dir" "$schema" 2>"$root/$dir/stderr.txt" \
+  ' x "$rel/$cell/instance.yaml" "$from" "$to" "$dir" "$schema" 2>"$root/$dir/stderr.txt" \
     && touch "$root/$dir/done" || echo "FAILED $dir: $(tail -1 "$root/$dir/stderr.txt")" >&2
 }
 

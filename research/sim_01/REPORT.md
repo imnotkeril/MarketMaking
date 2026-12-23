@@ -1,5 +1,7 @@
 # SIM-01 - how realistic is the replay fill model? (2026-12-22)
 
+**Window defect in the numbers below (warm-up counted twice): see the note of 2026-12-23 at the end.**
+
 **Answer: the negative verdicts survive.** Every fill-model choice we can defend moves the BIG-05 headline cells by
 **-0.09 .. +0.27 bps** of gross, against the **+1.2 bps** that BIG-05 says is missing (MM-Q01 asks the same). The most
 optimistic model this report calls credible (pro-rata queue, 50 ms to the venue, cross fills) gives Binance gross
@@ -127,3 +129,45 @@ bash research/sim_01/live.sh export && bash research/sim_01/live.sh run && pytho
 ```
 
 Each replay container runs with `--cpus 1`; keep `run 1` while the owner's one-heavy-container limit holds.
+
+## Note 2026-12-23: warm-up counted twice (BT-02)
+
+`live.sh` and `sens.sh` moved `--from` back by 15 min although `replay` subtracts `--warmup-mins 15` itself, so every replay above
+traded from 15 min before its window (+4 % of a 6 h window, +11 / +13 % of W1 / W2). Both scripts are fixed. Binary `replay_sim01`;
+the "before" runs made again (W1 and W2 ETH, `base` BTC d07a) equal the stored outputs (same digests).
+
+**Section 3, the headline cells rerun in full** ($10k, 8 windows, `base` and the most optimistic credible variant `prx50`):
+
+| pair | variant | run | fills/h | notional $ | gross bps (SE) | d vs base | net bps | net $/h |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| BTC | base | before | 1,088 | 1,803,453 | -1.23 (0.17) | | -8.73 | -32.8 |
+| BTC | base | after | 1,042 | 1,726,387 | -1.19 (0.15) | | -8.69 | -31.2 |
+| BTC | prx50 | before | 880 | 1,912,256 | -1.18 (0.13) | +0.04 | -8.68 | -34.6 |
+| BTC | prx50 | after | 851 | 1,843,826 | -1.14 (0.19) | +0.04 | -8.64 | -33.2 |
+| ETH | base | before | 1,014 | 1,694,574 | -1.27 (0.23) | | -8.77 | -31.0 |
+| ETH | base | after | 981 | 1,651,719 | -1.34 (0.26) | | -8.84 | -30.4 |
+| ETH | prx50 | before | 825 | 2,032,195 | -1.00 (0.13) | +0.27 | -8.50 | -36.0 |
+| ETH | prx50 | after | 819 | 1,976,808 | -1.02 (0.16) | +0.32 | -8.52 | -35.1 |
+
+(fills/h = fills / 48 h; the table of section 3 divides by the time from the first replay input and reads lower.)
+
+- Pooled gross moves by at most 0.07 bps, a single window by up to 0.67 bps. **The answer of this report stands**: the most optimistic
+  credible model gains +0.04 / +0.32 bps where +1.2 bps are missing. `base` is also the headline cell of BIG-05 and the base of
+  MM-Q01, so those two numbers move by the same +0.04 / -0.07 bps. Not measured: the other nine variants and the $1M cells.
+
+**Section 2, live paper against replay, does change.** Both ETH windows rerun (`live_cmp.py`):
+
+| ETH | W1 live | W1 replay before / after | d before / after | W2 live | W2 replay before / after | d before / after |
+|---|---:|---:|---:|---:|---:|---:|
+| orders/h (all venues) | 20,350 | 22,389 / 20,247 | +10 / -1 % | 19,392 | 22,302 / 19,746 | +15 / +2 % |
+| Binance fills/h | 717 | 730 / 754 | +2 / +5 % | 829 | 1,071 / 1,132 | +29 / +37 % |
+| Binance notional/h | $21,673 | $20,306 / $20,886 | -6 / -4 % | $18,642 | $27,344 / $28,474 | +47 / +53 % |
+| Binance edge vs mid at fill, bps | +0.70 | +1.20 / +1.12 | +0.50 / +0.42 | +0.07 | +0.95 / +0.97 | +0.89 / +0.90 |
+| Binance markout 1 s, bps | -0.86 | -1.06 / -0.88 | -0.21 / -0.03 | -1.09 | -1.05 / -1.06 | +0.04 / +0.03 |
+| Binance markout 5 s, bps | -1.31 | -1.27 / -1.02 | +0.03 / +0.28 | -0.69 | -1.02 / -1.26 | -0.32 / -0.57 |
+
+- The gap in orders/h was this defect: `orders` never held the muted orders of the warm-up, it held 15 more minutes of trading.
+- "The 5 s markout is the same or worse in replay" is no longer true for W1: replay is 0.28 bps better there and 0.57 bps worse in W2.
+  The windows point in opposite directions, and a start 15 min earlier alone moved the 5 s markout by about 0.25 bps, so two
+  windows cannot show a bias either way. "No sign that replay is more optimistic than the live engine" has to be read as: **not
+  shown, in either direction**. The verdicts of section 4 do not rest on it, they rest on section 3.

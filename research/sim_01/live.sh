@@ -29,7 +29,7 @@ case "${1:-}" in
     ;;
   run)
     while read -r w from to; do for p in eth btc; do
-      dir="$rel/${w}_$p"; start="$(date -u -d "$from - 15 minutes" +%Y-%m-%dT%H:%M:%SZ)"
+      dir="$rel/${w}_$p"  # replay subtracts the warm-up itself: --from is the first traded instant
       [ -f "$root/$dir/done" ] && continue
       mkdir -p "$root/$dir"
       MSYS_NO_PATHCONV=1 docker run --rm -v "$root:/src" -v "$vol:/src/target" -w /src --cpus 1 --memory 3g --network marketmaking_default \
@@ -41,7 +41,7 @@ case "${1:-}" in
         "./target/release/$BIN" --db-url "$db" --instance "$1" --source md --md-schema public --from "$2" --to "$3" \
           --warmup-mins 15 --out "$4" >/dev/null
         rm -f "$4/decisions.log"
-      ' x "config/strategies/mm-$p.yaml" "$start" "$to" "$dir" 2>"$root/$dir/stderr.txt" && touch "$root/$dir/done" \
+      ' x "config/strategies/mm-$p.yaml" "$from" "$to" "$dir" 2>"$root/$dir/stderr.txt" && touch "$root/$dir/done" \
         || echo "FAILED $dir: $(tail -1 "$root/$dir/stderr.txt")" >&2
     done; done <<<"$WINDOWS"
     ;;
