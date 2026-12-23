@@ -430,6 +430,16 @@ def _funding(g, inst, side, qty, i, j, how):
     return out
 
 
+def distribution(x):
+    """Count, mean and quantiles of a per-trade list; None without trades."""
+    x = np.asarray(x, dtype=float)
+    if not len(x):
+        return None
+    q = np.percentile(x, (0, 10, 25, 50, 75, 90, 100))
+    return {"n": int(len(x)), "mean": float(x.mean()),
+            **{k: float(v) for k, v in zip(("min", "p10", "p25", "p50", "p75", "p90", "max"), q, strict=True)}}
+
+
 def _held(g, inst, side, i, j, px_out, reason, how):
     """(adverse, favourable) price of one leg in every bar i..j that the trade can be said to have seen (module doc)."""
     low, high = g.px[inst]["low"], g.px[inst]["high"]
@@ -808,7 +818,7 @@ def run(spec, params, *, window, fold=None, conn=None, hypothesis=None, loader=N
          "per_trade_entry": epoch("entry_t"), "per_trade_exit": epoch("exit_t"),
          "series_period": p.period, "per_period_net_bps": [round(float(x), 6) for x in ser],
          **{f"per_trade_{c}": [round(float(x), 6) for x in col(c)] for c in ("mae_bps", "mfe_bps")},
-         **{c: event.distribution(col(c)) for c in ("mae_bps", "mfe_bps")},
+         **{c: distribution(col(c)) for c in ("mae_bps", "mfe_bps")},
          "baseline_random": baseline, "gate": gate, "fit": _fit_record(state),
          "train": {"from": tr_from.isoformat(), "to": tr_to.isoformat(), "bars": sum(len(b) for b in train.bars.values())},
          "instruments": {k: {"trades": per_inst[k], **dropped[k],  # dropped: whole range read; missing: window, dropped included

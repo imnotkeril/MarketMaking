@@ -405,36 +405,3 @@ def test_r12_no_impulse_rule_is_resolved_by_the_engine():
     short = Signal(t=at(0.5), side=-1, entry="market", qty=1.0, impulse_s=5.0, impulse_min=0.2)  # 100.2 -> 99.9 = 0.3 down
     tr, _ = simulate(md, [short], cfg())
     assert tr.iloc[0]["exit_reason"] == "end"
-
-
-# -- worst and best open P&L (AL-08) -----------------------------------------------------------------------------------
-
-def _excursion_market(side):
-    first = "buy" if side > 0 else "sell"
-    return MarketData("binance_usdm", "BTCUSDT",
-                      tape([(1, 100, 1, first), (2, 100, 1000, first), (10, 97, 1, "sell"), (20, 106, 1, "buy"),
-                            (101, 102, 1, "buy"), (102, 102, 1000, "sell" if side > 0 else "buy"), (200, 150, 1, "buy")]),
-                      books([(0, 100, 100.0, 100.0, 50.0), (100, 210, 102.0, 102.0, 50.0)]))
-
-
-@pytest.mark.parametrize(("side", "worst", "best"), [(1, -300.0, 600.0), (-1, -600.0, 300.0)])
-def test_mae_and_mfe_of_a_taker_trade_by_hand(side, worst, best):
-    # in at 100, held 100 s over prints between 97 and 106, out near 102; the 150 print comes after the exit
-    tr, _ = simulate(_excursion_market(side), [Signal(at(0.5), side, time_exit_s=100)], cfg())
-    row = tr.iloc[0]
-    assert row["entry_px"] == pytest.approx(100.0) and row["exit_reason"] == "time"
-    assert (row["mae_bps"], row["mfe_bps"]) == pytest.approx((worst, best))
-
-
-def test_the_run_metrics_hold_the_excursions_and_their_distribution():
-    class Once(EventHypothesis):
-        def signals(self, data, params):
-            return [Signal(at(0.5), 1, time_exit_s=100)]
-
-    spec = {"id": "T", "data_spec": {"venue": "binance_usdm", "instruments": ["BTCUSDT"]}}
-    out = ev.run(spec, {}, window=(T0, T0 + pd.Timedelta(hours=1)), hypothesis=Once(),
-                 data={("binance_usdm", "BTCUSDT"): _excursion_market(1)})
-    m = out["metrics"]
-    assert m["per_trade_mae_bps"] == pytest.approx([-300.0]) and m["per_trade_mfe_bps"] == pytest.approx([600.0])
-    assert m["mae_bps"]["n"] == 1 and m["mae_bps"]["p50"] == pytest.approx(-300.0) and m["mfe_bps"]["max"] == pytest.approx(600.0)
-    assert m["instruments"]["binance_usdm:BTCUSDT"]["mfe_bps"]["mean"] == pytest.approx(600.0)

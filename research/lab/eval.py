@@ -504,10 +504,10 @@ def mae_mfe(rds):
     have = [rd.excursions for rd in rds if len(rd.trades)]
     if not have or any(x is None for x in have):
         return None
-    from lab.engine import event  # noqa: PLC0415
+    from lab.engine import bars  # noqa: PLC0415
 
     x = np.concatenate(have)
-    return {"mae_bps": event.distribution(x[:, 0]), "mfe_bps": event.distribution(x[:, 1]), "note": EXCURSION_NOTE}
+    return {"mae_bps": bars.distribution(x[:, 0]), "mfe_bps": bars.distribution(x[:, 1]), "note": EXCURSION_NOTE}
 
 
 def walk_forward(sets, data, rule, purge_h, *, chooser=None, cut=Folds()):  # noqa: B008 - frozen

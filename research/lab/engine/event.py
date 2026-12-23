@@ -16,10 +16,6 @@ Fill rules (plan F4, "What the 1 s top-20 books rule out"):
 - A trade still open at the end of the data is closed at the last print, `exit_reason = "end"` (marked, not traded): a
   longer tape can change it, every other trade it cannot (the truncation test).
 
-MAE / MFE (`mae_bps`, `mfe_bps`, information only): the worst and the best open P&L from the entry to the exit, side x
-(price - entry price) / entry price, over the prints held through and the exit fills; no fees or funding in it. A partial
-entry or exit does not weigh it: it is the price excursion, not dollars.
-
 Costs: maker / taker bps per tier from `config/fees/<venue>.yaml` (the first tier of `fee_tiers` is the verdict tier, the
 others are shown beside it); funding from `pf_funding` (settled rate x position value at each funding time held across, long
 pays a positive rate). Markouts 5 / 30 / 300 s: signed bps of the book mid at fill + h against the entry price.
@@ -419,9 +415,6 @@ def _one(tp, cfg, sig, ia, lat, cnt, arrive):
             exits.append((int(tp.t[-1]), held, float(tp.px[-1]), False))
     if sig.entry == "limit" and touch_extra and pos < qty:
         cnt["touch_rule_changed"] += 1
-    # prints held through: from the first fill to the last one the trade reacted to, or up to the exit fill if later
-    stop = max(int(np.searchsorted(tp.t, max(e[0] for e in exits), side="left")), min(j, tp.n - 1) + 1)
-    path = np.concatenate((tp.px[i_fill:stop], [e[2] for e in exits]))
     q_in = sum(f[1] for f in fills)
     entry_px = sum(f[1] * f[2] for f in fills) / q_in
     q_out = sum(e[1] for e in exits)
@@ -431,8 +424,6 @@ def _one(tp, cfg, sig, ia, lat, cnt, arrive):
         "signal_t": pd.Timestamp(sig.t), "tag": sig.tag, "side": side, "entry_kind": sig.entry,
         "entry_t": _ts(first_t), "entry_px": entry_px, "qty": q_in, "qty_wanted": qty,
         "exit_t": _ts(exit_t), "exit_px": exit_px, "exit_reason": reason,
-        "mae_bps": float(np.min(side * (path - entry_px))) / entry_px * 1e4,
-        "mfe_bps": float(np.max(side * (path - entry_px))) / entry_px * 1e4,
         "stop_px": sig.stop_px, "target_px": sig.target_px, "flags": ",".join(flags),
         "_fills": fills, "_exits": exits,
     }
@@ -485,16 +476,6 @@ def hourly(trades, start, end, col="net_usd", notional=1.0):
     return s.reindex(idx, fill_value=0.0)
 
 
-def distribution(x):
-    """Count, mean and quantiles of a per-trade list; None without trades."""
-    x = np.asarray(x, dtype=float)
-    if not len(x):
-        return None
-    q = np.percentile(x, (0, 10, 25, 50, 75, 90, 100))
-    return {"n": int(len(x)), "mean": float(x.mean()),
-            **{k: float(v) for k, v in zip(("min", "p10", "p25", "p50", "p75", "p90", "max"), q, strict=True)}}
-
-
 def metrics(trades, cnt, cfg, start, end, hyp=None):
     m = dict(cnt)
     n = len(trades)
@@ -511,8 +492,6 @@ def metrics(trades, cnt, cfg, start, end, hyp=None):
     for h in MARKOUTS_S:
         c = f"markout_{h}s_bps"
         m[f"mean_{c}"] = float(trades[c].mean()) if n and trades[c].notna().any() else None
-    for c in ("mae_bps", "mfe_bps"):
-        m[c] = distribution(trades[c] if n else [])
     m["exit_reasons"] = {str(k): int(v) for k, v in trades["exit_reason"].value_counts().items()} if n else {}
     hr = hourly(trades, start, end, notional=cfg.deposit_usd)
     m["hours"] = len(hr)
@@ -591,15 +570,12 @@ def run(spec, params, *, window, conn=None, hypothesis=None, data=None, out_dir=
             frames.append(tr)
         per[f"{venue}:{symbol}"] = metrics(tr, cnt, cfg, start, end, hypothesis)
     trades = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["venue", "symbol", "net_bps",
-                                                                                         "net_usd", "exit_t", "mae_bps",
-                                                                                         "mfe_bps"])
+                                                                                         "net_usd", "exit_t"])
     cfg0 = cfgs[0]
     hr = hourly(trades, start, end, notional=cfg0.deposit_usd)
     m = {"instruments": per, "trades": len(trades),
          f"mean_net_bps_{cfg0.fee_tiers[0]}": float(trades["net_bps"].mean()) if len(trades) else None,
          "per_trade_net_bps": [round(float(x), 6) for x in trades["net_bps"]],
-         **{f"per_trade_{c}": [round(float(x), 6) for x in trades[c]] for c in ("mae_bps", "mfe_bps")},
-         **{c: distribution(trades[c]) for c in ("mae_bps", "mfe_bps")},
          "per_hour_net_bps": [round(float(x), 6) for x in hr], "fee_tiers": list(cfg0.fee_tiers),
          "latency_ms": cfg0.latency_ms, "notional_usd": cfg0.notional_usd, "deposit_usd": cfg0.deposit_usd, "clock": cfg0.clock}
     m = _clean(m)
