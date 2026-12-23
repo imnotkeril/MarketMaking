@@ -7,21 +7,27 @@
 //! This gives hundreds of price levels (needed for the dashboard liquidity
 //! heatmap) instead of the old top-20 partial stream. On any sequence gap the
 //! feed returns an error so the outer reconnect loop re-snapshots and resyncs.
+//! The snapshot pays from the spot REST budget of the process
+//! ([`rest_budget::spot`]). While that is spent or the venue has us on hold
+//! (429 / 418 / 403) the socket stays, trades go on and the snapshot waits.
 //! Publishes [`Orderbook`] (top [`PUBLISH_DEPTH`] levels) / [`Trade`] onto the bus.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
 
 use chrono::Utc;
 use futures_util::StreamExt;
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use shared_core::types::{Level, Orderbook, Side, Trade, Venue};
+use shared_core::types::{Alert, AlertKind, AlertSeverity, Level, Orderbook, Side, Trade, Venue};
+use tokio::time::{timeout_at, Instant};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
 use super::{alert_on_reconnect_attempt, backoff_delay};
 use crate::bus::Bus;
 use crate::config::ReconnectConfig;
+use crate::platform::terminal::rest_budget::{self, weight, Hold, VenueBudget};
 
 const WS_BASE: &str = "wss://stream.binance.com:9443/stream";
 const REST_BASE: &str = "https://api.binance.com/api/v3/depth";
@@ -32,6 +38,10 @@ const SNAPSHOT_LIMIT: usize = 1000;
 /// How many levels per side to publish on the bus. Deep enough for the heatmap
 /// to show resting walls far from mid, bounded so the broadcast stays cheap.
 const PUBLISH_DEPTH: usize = 200;
+/// Newest diffs kept while the snapshot waits (10 s at 100 ms): it may be a little older than the stream.
+const MAX_WAITING: usize = 100;
+/// A hold at least this long raises an alert, as the reconnects of about this long did.
+const ALERT_HOLD: Duration = Duration::from_secs(30);
 
 /// Runs the Binance market data feed task until `bus.is_shutdown()`.
 ///
@@ -41,6 +51,7 @@ pub async fn run(bus: Bus, symbol: String, depth: usize, reconnect_cfg: Reconnec
     // `depth` (config orderbook_depth) is the partial-stream depth used by the
     // other venues; Binance now maintains a full book, so it's ignored here.
     let _ = depth;
+    let budget = rest_budget::spot();
     let mut attempt: u32 = 0;
 
     loop {
@@ -48,7 +59,7 @@ pub async fn run(bus: Bus, symbol: String, depth: usize, reconnect_cfg: Reconnec
             return;
         }
 
-        match run_once(&bus, &symbol, WS_BASE, REST_BASE).await {
+        match run_once(&bus, &symbol, WS_BASE, REST_BASE, &budget).await {
             Ok(()) => {
                 attempt = 0;
                 info!(venue = %Venue::Binance, "stream ended, reconnecting");
@@ -88,6 +99,25 @@ impl LocalBook {
         self.last_update_id = raw.final_update_id;
     }
 
+    /// Applies the next diff of the stream; `false` = the book already has it. The first one (`synced` not
+    /// set yet) must straddle `last_update_id + 1`, every later one must start there.
+    fn follow(&mut self, raw: &RawDiffDepth, synced: &mut bool) -> Result<bool, String> {
+        if raw.final_update_id <= self.last_update_id {
+            return Ok(false);
+        }
+        let next = self.last_update_id + 1;
+        let first = raw.first_update_id;
+        if *synced && first != next {
+            return Err(format!("sequence gap: expected U={next}, got U={first}"));
+        }
+        if first > next {
+            return Err(format!("missed events after snapshot (U={first} > lastUpdateId+1={next})"));
+        }
+        self.apply(raw);
+        *synced = true;
+        Ok(true)
+    }
+
     /// Snapshot the top [`PUBLISH_DEPTH`] levels per side into an `Orderbook`.
     fn to_orderbook(&self) -> Orderbook {
         let bids = self
@@ -125,8 +155,15 @@ fn apply_level(side: &mut BTreeMap<Decimal, Decimal>, pair: &[String; 2]) {
 
 /// Connects, seeds the book via REST snapshot, then maintains it from the
 /// diff-depth stream until the connection closes, errors, or a sequence gap is
-/// detected (which is surfaced as an error so the caller re-snapshots).
-pub(crate) async fn run_once(bus: &Bus, symbol: &str, ws_base: &str, rest_base: &str) -> Result<(), String> {
+/// detected (which is surfaced as an error so the caller re-snapshots). Without
+/// room in `budget` the session goes on and asks for the snapshot later.
+pub(crate) async fn run_once(
+    bus: &Bus,
+    symbol: &str,
+    ws_base: &str,
+    rest_base: &str,
+    budget: &VenueBudget,
+) -> Result<(), String> {
     let sym = symbol.to_lowercase();
     // Diff-depth (full book) + trade. NB: connect BEFORE snapshotting so no diff
     // events are lost between the snapshot and the first stream read (the socket
@@ -139,15 +176,47 @@ pub(crate) async fn run_once(bus: &Bus, symbol: &str, ws_base: &str, rest_base: 
         .map_err(|e| format!("connect: {e}"))?;
     info!(venue = %Venue::Binance, %symbol, "connected");
 
-    let mut book = fetch_snapshot(rest_base, symbol).await?;
-    let _ = bus.orderbook_tx.send(book.to_orderbook());
-
     let (_write, mut read) = ws_stream.split();
 
+    let mut book: Option<LocalBook> = None;
     let mut synced = false;
-    let mut expected_next: u64 = 0;
+    let mut waiting: VecDeque<RawDiffDepth> = VecDeque::new();
+    let mut ask_at = Instant::now();
+    let mut reported: Option<Duration> = None;
 
-    while let Some(msg) = read.next().await {
+    loop {
+        if book.is_none() && Instant::now() >= ask_at {
+            match fetch_snapshot(rest_base, symbol, budget).await {
+                Ok(mut loaded) => {
+                    let _ = bus.orderbook_tx.send(loaded.to_orderbook());
+                    for raw in waiting.drain(..) {
+                        if loaded.follow(&raw, &mut synced)? {
+                            let _ = bus.orderbook_tx.send(loaded.to_orderbook());
+                        }
+                    }
+                    book = Some(loaded);
+                }
+                Err(NoSnapshot::Hold(hold)) => {
+                    // Once, and again when a short wait turns into a long one.
+                    if reported.is_none_or(|before| before < ALERT_HOLD && hold.wait >= ALERT_HOLD) {
+                        report_hold(bus, symbol, &hold);
+                        reported = Some(hold.wait);
+                    }
+                    ask_at = Instant::now() + hold.wait;
+                }
+                Err(NoSnapshot::Failed(e)) => return Err(e),
+            }
+        }
+
+        let msg = if book.is_some() {
+            read.next().await
+        } else {
+            match timeout_at(ask_at, read.next()).await {
+                Ok(msg) => msg,
+                Err(_) => continue,
+            }
+        };
+        let Some(msg) = msg else { return Ok(()) };
         if bus.is_shutdown() {
             return Ok(());
         }
@@ -193,46 +262,58 @@ pub(crate) async fn run_once(bus: &Bus, symbol: &str, ws_base: &str, rest_base: 
             }
         };
 
-        // Drop events fully covered by the snapshot.
-        if raw.final_update_id <= book.last_update_id {
+        let Some(book) = &mut book else {
+            if waiting.len() == MAX_WAITING {
+                waiting.pop_front();
+            }
+            waiting.push_back(raw);
             continue;
-        }
-
-        if synced {
-            if raw.first_update_id != expected_next {
-                return Err(format!(
-                    "sequence gap: expected U={expected_next}, got U={}",
-                    raw.first_update_id
-                ));
-            }
-            book.apply(&raw);
-            expected_next = raw.final_update_id + 1;
+        };
+        if book.follow(&raw, &mut synced)? {
             let _ = bus.orderbook_tx.send(book.to_orderbook());
-        } else {
-            // First event to apply must straddle snapshot.lastUpdateId + 1.
-            if raw.first_update_id <= book.last_update_id + 1 {
-                book.apply(&raw);
-                synced = true;
-                expected_next = raw.final_update_id + 1;
-                let _ = bus.orderbook_tx.send(book.to_orderbook());
-            } else {
-                return Err(format!(
-                    "missed events after snapshot (U={} > lastUpdateId+1={})",
-                    raw.first_update_id,
-                    book.last_update_id + 1
-                ));
-            }
         }
     }
-
-    Ok(())
 }
 
-/// Fetches the initial REST depth snapshot to seed the local book.
-async fn fetch_snapshot(rest_base: &str, symbol: &str) -> Result<LocalBook, String> {
+/// Logs that the snapshot waits; a long wait is an alert, since no reconnect attempts count up to one.
+fn report_hold(bus: &Bus, symbol: &str, hold: &Hold) {
+    warn!(venue = %Venue::Binance, %symbol, %hold, "depth snapshot waits");
+    if hold.wait >= ALERT_HOLD {
+        let _ = bus.alert_tx.send(Alert {
+            severity: AlertSeverity::Warning,
+            kind: AlertKind::VenueError,
+            venue: Some(Venue::Binance),
+            message: format!("{} has no {symbol} order book: {hold}", Venue::Binance),
+            timestamp: Utc::now(),
+        });
+    }
+}
+
+/// Why there is no snapshot.
+enum NoSnapshot {
+    /// Not now: the budget is spent or the venue refuses us.
+    Hold(Hold),
+    Failed(String),
+}
+
+impl From<Hold> for NoSnapshot {
+    fn from(hold: Hold) -> Self {
+        Self::Hold(hold)
+    }
+}
+
+/// Pays for and fetches the initial REST depth snapshot to seed the local book.
+async fn fetch_snapshot(rest_base: &str, symbol: &str, budget: &VenueBudget) -> Result<LocalBook, NoSnapshot> {
+    let _pass = budget.live(weight::SPOT_DEPTH_1000)?;
     let url = format!("{rest_base}?symbol={}&limit={SNAPSHOT_LIMIT}", symbol.to_uppercase());
-    let resp = reqwest::get(&url).await.map_err(|e| format!("rest snapshot: {e}"))?;
-    let raw: RestSnapshot = resp.json().await.map_err(|e| format!("rest snapshot decode: {e}"))?;
+    let resp = reqwest::get(&url).await.map_err(|e| NoSnapshot::Failed(format!("rest snapshot: {e}")))?;
+    let status = resp.status();
+    budget.observe(status.as_u16(), resp.headers());
+    if !status.is_success() {
+        budget.check()?;
+        return Err(NoSnapshot::Failed(format!("rest snapshot: HTTP {status}")));
+    }
+    let raw: RestSnapshot = resp.json().await.map_err(|e| NoSnapshot::Failed(format!("rest snapshot decode: {e}")))?;
 
     let mut bids = BTreeMap::new();
     for lvl in &raw.bids {
@@ -299,9 +380,155 @@ struct RestSnapshot {
 #[cfg(test)]
 #[allow(clippy::float_cmp)] // exact compare of constants/sentinels is intended
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use futures_util::SinkExt;
     use rust_decimal_macros::dec;
+    use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
 
     use super::*;
+    use crate::platform::terminal::mock_venue::MockVenue;
+
+    /// Time between two diffs of [`stream`].
+    const DIFF_EVERY: Duration = Duration::from_millis(25);
+
+    /// A socket that sends each client a trade and then one diff per [`DIFF_EVERY`], ids from 101 on
+    /// (the snapshot of [`MockVenue`] is 102). Returns its URL and the number of sessions.
+    async fn stream() -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("ws://{}/stream", listener.local_addr().unwrap());
+        let sessions = Arc::new(AtomicUsize::new(0));
+        let n = sessions.clone();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                n.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+                    let trade = r#"{"stream":"btcusdt@trade","data":{"t":7,"p":"100","q":"1","T":1,"m":true}}"#;
+                    let mut sent = ws.send(Message::text(trade)).await;
+                    for id in 101_u64.. {
+                        if sent.is_err() {
+                            return;
+                        }
+                        let diff = format!(
+                            r#"{{"stream":"btcusdt@depth@100ms","data":{{"U":{id},"u":{id},"b":[["99","{id}"]],"a":[]}}}}"#
+                        );
+                        sent = ws.send(Message::text(diff)).await;
+                        tokio::time::sleep(DIFF_EVERY).await;
+                    }
+                });
+            }
+        });
+        (base, sessions)
+    }
+
+    /// One session of the feed against `venue` and [`stream`].
+    struct Session {
+        bus: Bus,
+        books: tokio::sync::broadcast::Receiver<Orderbook>,
+        sessions: Arc<AtomicUsize>,
+        task: JoinHandle<Result<(), String>>,
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl Session {
+        async fn start(venue: &MockVenue, budget: &Arc<VenueBudget>) -> Self {
+            let (ws, sessions) = stream().await;
+            let (bus, _, _) = Bus::new();
+            let books = bus.subscribe_orderbook();
+            let (b, rest, budget) = (bus.clone(), format!("{}/api/v3/depth", venue.base), budget.clone());
+            let task = tokio::spawn(async move { run_once(&b, "BTCUSDT", &ws, &rest, &budget).await });
+            Self { bus, books, sessions, task }
+        }
+
+        /// The sequence of the next `n` books.
+        async fn sequences(&mut self, n: usize) -> Vec<u64> {
+            let mut out = Vec::new();
+            while out.len() < n {
+                let book = tokio::time::timeout(Duration::from_secs(5), self.books.recv()).await;
+                out.push(book.expect("no book within 5 s").unwrap().sequence);
+            }
+            out
+        }
+    }
+
+    #[tokio::test]
+    async fn should_pay_for_one_snapshot_and_follow_the_stream() {
+        let venue = MockVenue::start(1, 1).await;
+        let budget = VenueBudget::isolated();
+        let mut s = Session::start(&venue, &budget).await;
+        assert_eq!(s.sequences(4).await, [102, 103, 104, 105]);
+        assert_eq!((venue.requests(), venue.weight(), budget.spent()), (1, 50, 50));
+        assert_eq!(s.sessions.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn should_keep_the_socket_until_retry_after_and_stop_the_other_spot_callers() {
+        for status in [429, 418] {
+            let venue = MockVenue::start(1, 1).await;
+            let budget = VenueBudget::isolated();
+            venue.refuse_after(0, status, Some("1"));
+            let mut s = Session::start(&venue, &budget).await;
+            let mut trades = s.bus.subscribe_trades();
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert_eq!(venue.requests(), 1, "{status}: nothing is asked during the pause");
+            assert!(budget.poll(weight::TIME).is_err(), "{status}: the refusal counts for every caller");
+            assert!(!s.task.is_finished(), "{status}: the session goes on");
+            assert!(trades.try_recv().is_ok(), "{status}: trades are not held back");
+            venue.recover();
+            // The diffs that came during the pause are replayed on the snapshot.
+            assert_eq!(s.sequences(20).await, (102..122).collect::<Vec<_>>(), "{status}");
+            assert_eq!((venue.requests(), s.sessions.load(Ordering::SeqCst)), (2, 1), "{status}: the same socket");
+        }
+    }
+
+    #[tokio::test]
+    async fn should_ask_nothing_while_the_budget_is_spent() {
+        let venue = MockVenue::start(1, 1).await;
+        let budget = VenueBudget::isolated();
+        while budget.live(50).is_ok() {}
+        let mut s = Session::start(&venue, &budget).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!((venue.requests(), s.sessions.load(Ordering::SeqCst)), (0, 1));
+        assert!(!s.task.is_finished() && s.books.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn should_end_the_session_on_any_other_http_error() {
+        let venue = MockVenue::start(1, 1).await;
+        let budget = VenueBudget::isolated();
+        venue.refuse_after(0, 503, None);
+        let mut s = Session::start(&venue, &budget).await;
+        let end = tokio::time::timeout(Duration::from_secs(5), &mut s.task).await.unwrap().unwrap();
+        assert!(end.unwrap_err().contains("HTTP 503"));
+        assert!(budget.check().is_ok(), "no pause for the other callers");
+    }
+
+    #[tokio::test]
+    async fn should_raise_an_alert_when_the_book_stays_away_for_long() {
+        for (retry_after, alerts) in [("1", 0), ("3600", 1)] {
+            let venue = MockVenue::start(1, 1).await;
+            venue.refuse_after(0, 418, Some(retry_after));
+            let s = Session::start(&venue, &VenueBudget::isolated()).await;
+            let mut rx = s.bus.alert_tx.subscribe();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let got: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+            assert_eq!(got.len(), alerts, "Retry-After {retry_after}: {got:?}");
+            assert!(got.iter().all(|a| a.venue == Some(Venue::Binance) && a.severity == AlertSeverity::Warning));
+            if alerts == 0 {
+                venue.refuse_after(0, 418, Some("3600"));
+                let late = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+                assert!(late.expect("the wait got long").unwrap().message.contains("BTCUSDT"));
+            }
+        }
+    }
 
     fn pair(p: &str, q: &str) -> [String; 2] {
         [p.to_string(), q.to_string()]

@@ -16,6 +16,7 @@ use super::*;
 use crate::platform::connectors::binance_sbe::tests::{BbaSpec, DepthSpec, Ext, TradesSpec, BBA_FRAME, DIFF_FRAME, TRADES_FRAME};
 use crate::platform::connectors::binance_sbe::RawLevel;
 use crate::platform::connectors::LegacySpot;
+use crate::platform::terminal::rest_budget::VenueBudget;
 
 const KEY: &str = "test-key-not-real";
 /// The update id before the first of [`DIFF_FRAME`].
@@ -392,7 +393,8 @@ async fn should_build_the_same_book_from_sbe_as_from_json() {
     let (bus, _, _) = Bus::new();
     let (mut books, mut trades) = (bus.subscribe_orderbook(), bus.subscribe_trades());
     let (ws, depth) = (mock.ws.trim_end_matches("?streams=").to_string(), format!("{}/depth", mock.rest));
-    let feed = tokio::spawn(async move { crate::market_data::binance::run_once(&bus, "BTCUSDT", &ws, &depth).await });
+    let budget = VenueBudget::isolated();
+    let feed = tokio::spawn(async move { crate::market_data::binance::run_once(&bus, "BTCUSDT", &ws, &depth, &budget).await });
     let from_json = collect(&mut books, &mut trades, n).await;
     feed.abort();
 
