@@ -24,6 +24,9 @@ document is stored in `lab_hypotheses.spec` and hashed, so every other key below
   see "Kind `bars`") or `scan` (many candidates tested at once, see "Scans").
 - `rules` (event) / `plugin` (plugin): every fixed number is `{value: X, src: "..."}` when it is written in the owner's
   archive or a committed file, or `{value: X, assumed: true, why: "..."}` when nothing gives it (Q-F4-3 default).
+- `plugin.paper_cross_fill`: `true` when left out (since 2026-12-23): a resting order also fills when the recorded opposite side
+  crosses it (`research/sim_01/REPORT.md`). H05, H06 and H07 version 1 were registered before and stay without. Write `false`, with
+  the reason in the spec, only when a run has to match an older one.
 - `grid`: `axes: {name: {values: [...], src | assumed + why}}`; the parameter sets are the full product of the axes in
   file order (first axis slowest), `sets` = that count (<= 12; the only exception is `kind: scan`). A parameter set is `{axis: value, ...}` exactly as listed;
   its hash is `lab.registry.params_hash` of that mapping. Plugin values are strings, as in the instance files.

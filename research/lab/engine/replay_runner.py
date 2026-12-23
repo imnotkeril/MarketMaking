@@ -8,7 +8,8 @@ Dispatched by `lab run` for `kind: plugin` (`RUNNERS['plugin'] = 'lab.engine.rep
 What it does, per call:
   1. instance files: the committed base config (`spec.plugin.base_config`, pinned by `base_config_git_blob`) with ONLY the
      grid keys of `params` changed under `params` (values as strings, as in the committed files) and `instruments` set to
-     one instrument of `data_spec.instruments`; a base with several instruments (pairs) stays one instance;
+     one instrument of `data_spec.instruments`; a base with several instruments (pairs) stays one instance; plus
+     `paper_cross_fill: true`, the default of new research (see `cross_fill`);
   2. windows: the fold window cut at the holes of the recording (`lab.data.pf.segments`, a gap > 16 s ends a segment), pieces
      under 1 h are dropped; each piece starts cold with a fresh deposit (F3-21). `plugin.warmup_mins` (pairs: 480) is spent
      INSIDE the piece with orders muted, so no order is placed before the window start and no data before it is read;
@@ -56,6 +57,8 @@ MARKOUTS_S = (5, 30, 300)
 MARKOUT_TOLERANCE = pd.Timedelta(seconds=5)
 MIN_PIECE = timedelta(hours=1)
 FEE_TIERS = ("retail",)
+# Registered before cross fills became the default (2026-12-23): these keep the fill model their stored runs used.
+WITHOUT_CROSS_FILL = frozenset({("H05", 1), ("H06", 1), ("H07", 1)})
 
 
 class ReplayError(RuntimeError):
@@ -109,10 +112,22 @@ def load_base(spec, repo=REPO):
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
+def cross_fill(spec):
+    """Do resting orders fill when the recorded opposite side crosses them (`paper_cross_fill`, SIM-01)? On, unless the spec says
+    `plugin.paper_cross_fill: false` or is one of `WITHOUT_CROSS_FILL`."""
+    said = _plugin(spec).get("paper_cross_fill")
+    if said is None:
+        return (spec.get("id"), spec.get("version")) not in WITHOUT_CROSS_FILL
+    if not isinstance(said, bool):
+        raise ReplayError(f"{spec.get('id')}: plugin.paper_cross_fill is {said!r}, not true or false")
+    return said
+
+
 def instance_specs(spec, base, params):
     """One instance (dict) per run unit: `[(label, instance_dict, symbols)]`.
 
-    Only the grid keys under `params` change (values as str). One instance per instrument of `data_spec.instruments`
+    Only the grid keys under `params` change (values as str), and `paper_cross_fill` is set as `cross_fill` says.
+    One instance per instrument of `data_spec.instruments`
     when the base trades one instrument; a base with several instruments (pairs) is one instance as committed.
     The id stays the base id for the base's own instrument (a replay digest contains it, so F3-21 digests stay
     comparable) and becomes `<base id>-<symbol>` for any other instrument.
@@ -129,8 +144,12 @@ def instance_specs(spec, base, params):
         kind = base_instr[0].split(":", 2)[2] if base_instr[0].count(":") >= 2 else "perp"
         targets = [[f"{venue}:{s}:{kind}"] for s in spec["data_spec"]["instruments"]]
     out = []
+    cross = cross_fill(spec)
     for instr in targets:
         inst = json.loads(json.dumps(base))
+        inst.pop("paper_cross_fill", None)  # off is left out, as the engine stores it
+        if cross:
+            inst["paper_cross_fill"] = True
         inst["params"] = {**inst.get("params", {}), **{k: str(v) for k, v in params.items()}}
         inst["instruments"] = list(instr)
         symbols = [i.split(":")[1] for i in instr]

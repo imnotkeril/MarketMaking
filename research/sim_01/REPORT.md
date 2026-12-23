@@ -112,7 +112,8 @@ and those fills lose about 1 bps within a second in every model.
 - **Default not changed.** Case for turning cross fills on later: they are a real fill type that the model misses, 25-38 %
   of notional when on. Against it: they move every earlier result (+0.1 .. +0.16 bps here) and need one more check against
   a live venue's fill reports before they become the reference. Recommendation: use `paper_cross_fill: true` as the
-  default of new research runs once the owner agrees; keep it off where a run must match an older one.
+  default of new research runs once the owner agrees; keep it off where a run must match an older one. **Agreed by the owner on
+  2026-12-23**, see `research/common/README.md`; the check against a live venue's fill reports is still open.
 - Tests: `crates/bot_core/src/platform/exec/sim_tests.rs` (5: front fills behind a queue, through_only fills only through,
   a crossing book does not fill without the option, fills once per size shown and resets after the cross, shared size in
   submission order) plus config parsing / storage and `build_account` wiring.

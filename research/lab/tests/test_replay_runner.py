@@ -64,6 +64,20 @@ def test_pairs_stays_one_instance_with_both_legs():
     assert rr.diff_keys(base, inst) == {"params.entry_z", "params.exit_z"}
 
 
+def test_cross_fills_are_on_for_new_hypotheses_and_off_for_the_ones_registered_before():
+    params = {"spacing_bps": "80", "trend_stop_bps": "400"}
+    old = spec("H05")
+    base = rr.load_base(old)
+    assert all("paper_cross_fill" not in inst for _, inst, _ in rr.instance_specs(old, base, params))
+    for new in ({**old, "version": 2}, {**old, "id": "H99"}):
+        assert all(inst["paper_cross_fill"] is True for _, inst, _ in rr.instance_specs(new, base, params))
+        off = {**new, "plugin": {**new["plugin"], "paper_cross_fill": False}}
+        for _, inst, _ in rr.instance_specs(off, {**base, "paper_cross_fill": True}, params):
+            assert "paper_cross_fill" not in inst
+    with pytest.raises(rr.ReplayError, match="not true or false"):
+        rr.instance_specs({**old, "plugin": {**old["plugin"], "paper_cross_fill": "no"}}, base, params)
+
+
 def test_a_key_that_is_not_a_grid_axis_is_refused():
     s = spec("H05")
     with pytest.raises(rr.ReplayError, match="not grid axes"):
