@@ -1,4 +1,6 @@
-# MM-X01 - mm_pro on MEXC spot (maker fee 0): first look (2026-12-22) - PRELIMINARY
+# MM-X01 - mm_pro on MEXC spot (maker fee 0): first look (2026-12-22), confirmed on 24 h (2026-12-23)
+
+> **Update 2026-12-23: confirmed on 24 h without a gap, no longer preliminary for this day.** See "Rerun on 24 h" at the end. The text below is the first look.
 
 **Answer: gross is negative on MEXC too.** All 16 cells (BTC / ETH x $10k / $50k deposit x dev / hold-out) lose
 **-1.2 .. -1.5 bps before fees**. Maker fee is 0 and no taker fill happened, so net = gross: the zero fee does not
@@ -83,3 +85,32 @@ pool volume `mm-build-2`. Removed: nothing else created (no scratch DB, no new v
 ### Check results (2026-12-22, image f332-rust:1.96 `--offline`, pool volume mm-build-2)
 - `cargo test --workspace --offline`: **1515 passed, 0 failed, 72 ignored** (develop 1514 / 0 / 72, +1 new test).
 - `cargo clippy --workspace --all-targets --offline -- -D warnings`: clean (Finished, no warnings).
+
+## Rerun on 24 h without a gap (2026-12-23)
+
+**Answer: still negative.** All 48 window x cell values lie between -0.90 and -2.18 bps before fees; the maker fee is 0 and there was no
+taker fill, so net = gross.
+
+- Data: `mdx_book` / `mdx_trades` 2026-12-22 07:00Z .. 12-23 07:00Z, no gap above 10 min. 12 windows of 2 h, dev = first 16 h, hold-out =
+  last 8 h, fixed in `windows_24h.txt` and committed (f92af32) before any result was read. Same instances, same settings, nothing tuned.
+- Replay built from f92af32 (develop with INT-P10 and INT-P11; `vol_sampling` at its default).
+
+| set | pair | deposit | fills | notional | gross = net bps (SE over windows) | $/h | markout 30 s bps |
+|---|---|---:|---:|---:|---:|---:|---:|
+| dev | btc | $10k | 29,433 | $7.0M | -1.52 (0.13) | -67 | -2.13 |
+| dev | btc | $50k | 46,187 | $24.6M | -1.63 (0.14) | -251 | -2.01 |
+| dev | eth | $10k | 28,929 | $7.4M | -1.58 (0.11) | -73 | -2.08 |
+| dev | eth | $50k | 47,685 | $25.6M | -1.68 (0.12) | -270 | -1.99 |
+| hold-out | btc | $10k | 10,831 | $3.3M | -1.32 (0.13) | -55 | -1.24 |
+| hold-out | btc | $50k | 17,575 | $12.1M | -1.45 (0.14) | -220 | -1.35 |
+| hold-out | eth | $10k | 12,306 | $3.4M | -1.42 (0.11) | -61 | -1.59 |
+| hold-out | eth | $50k | 19,771 | $11.6M | -1.46 (0.09) | -211 | -1.66 |
+
+- The size of the loss agrees with the first look (-1.2 .. -1.5). The two worst windows of every dev cell are 19:00-23:00Z (-1.9 .. -2.2).
+- What it does not say: one weekday only; the biases listed above (placeholder latency, no own impact, no touch path) are unchanged.
+- Verdict: `mm_pro` as it is does not earn on MEXC spot BTC / ETH at zero maker fee. More hours of the same setup are not worth the compute.
+
+```bash
+WINDOWS="$PWD/research/mexc_mm/windows_24h.txt" REL=research/mexc_mm/out/h24 research/mexc_mm/run.sh run 1   # about 6 minutes
+# table: agg.main(Path("research/mexc_mm/out/h24"), Path("research/mexc_mm/windows_24h.txt")) from agg.py
+```
