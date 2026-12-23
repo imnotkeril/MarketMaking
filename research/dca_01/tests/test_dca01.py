@@ -138,7 +138,8 @@ def test_take_profit_step_sells_once_and_pays_the_dip_reserve():
     led.buy(led.contribute(np.array([1000.0]), np.array(S.SPLIT_P)[:, None]), np.array([50.0]))
     led.sell(led.units * 0.5, np.array([50.0]))
     led.check(led.value(np.array([50.0])))
-    assert led.dip[0] == pytest.approx(150 + 350 * (0.999 / 1.001) * 0.999 / 1.001, abs=0.01) or led.dip[0] > 498
+    # 700 bought 700 / 1.001^2 worth of coins; half of them sold at 0.999^2 of the price
+    assert led.dip[0] == pytest.approx(150 + 350 / 1.001**2 * 0.999**2, abs=1e-9)
 
 
 # --- controls ------------------------------------------------------------------------------------------------------------
@@ -179,10 +180,14 @@ def test_random_days_keep_number_and_shares_of_the_buys(mkt):
         np.testing.assert_array_equal(f, g)
     out = E.simulate(mkt, acc, E.RandomDays(strat, plan))
     # a drawn day on which the reserve is empty (all of it spent earlier that month) buys nothing
-    assert (out.buys <= r.buys).all()
-    partial = (r.plan < 0.999).all(axis=0)
-    assert partial.any() or (r.plan > 0.999).any()
-    assert (out.buys == r.buys)[partial].all()
+    assert (out.buys <= r.buys).all() and (r.plan > 0.999).any()
+    # P never empties its reserve: every account makes exactly as many buys on the random days
+    p = E.P(S.indicators(mkt.close, K))
+    rp = E.simulate(mkt, acc, p, record=True)
+    assert (rp.plan < 0.999).all() and (rp.buys > 0).all()
+    drawn = E.random_plan(rp.plan, acc, acc.end, np.random.default_rng(1))
+    assert not np.array_equal(drawn, rp.plan)
+    np.testing.assert_array_equal(E.simulate(mkt, acc, E.RandomDays(p, drawn)).buys, rp.buys)
     # the version's own days give the version back
     same = E.simulate(mkt, acc, E.RandomDays(strat, r.plan))
     np.testing.assert_allclose(same.value, r.value, rtol=0.02)
@@ -245,20 +250,61 @@ def test_log_ratio_would_reward_idle_cash_on_the_same_price():
 
 # --- no look-ahead -------------------------------------------------------------------------------------------------------
 
-def test_future_prices_never_change_past_buys(mkt):
-    cut = 800
-    r2 = noise(sd=0.05, drift=0.0005)
-    r2[cut:] = noise(seed=77, sd=0.09)[cut:]
+def spy(strat):
+    """Logs {signal row: copy of the answer} of the monthly split and of the take-profit sells."""
+    log = {"split": {}, "sell_share": {}}
+
+    def wrap(name, f):
+        def call(y, *a):
+            out = f(y, *a)
+            log[name][y] = None if out is None else np.array(out)
+            return out
+        setattr(strat, name, call)
+
+    for name in log:
+        if hasattr(strat, name):
+            wrap(name, getattr(strat, name))
+    return log
+
+
+def test_future_prices_never_change_past_buys():
+    """Two markets that part at the close of `cut`, the first day of a month: everything traded at the open of `cut` and
+    before (contribution split, reserve buys, take-profit sells) must be the same, and must differ later."""
+    r1 = noise(sd=0.05, drift=0.0005)
+    r1[620:680, :4] += 0.02  # a rally before the cut, so that every take-profit variant sells
     g = np.random.default_rng(9).normal(0, 0.002, (1100, 8))
+    mkt = market(r1, g)
+    cut = int(np.flatnonzero(mkt.month_start)[27])
+    r2 = r1.copy()
+    r2[cut:] = noise(seed=77, sd=0.09)[cut:]
     other = market(r2, g)
     np.testing.assert_array_equal(other.close[:cut], mkt.close[:cut])
+    np.testing.assert_array_equal(other.open[: cut + 1], mkt.open[: cut + 1])
     acc = accounts(mkt)
     for (name, a), b in zip(strategies(mkt.close).items(), strategies(other.close).values()):
+        la, lb = spy(a), spy(b)
         ra, rb = E.simulate(mkt, acc, a, record=True), E.simulate(other, acc, b, record=True)
         # the buy at the open of `cut` still uses only the closes before it
         np.testing.assert_array_equal(ra.plan[: cut + 1], rb.plan[: cut + 1], err_msg=str(name))
         np.testing.assert_array_equal(ra.daily[:cut], rb.daily[:cut])
         assert not np.array_equal(ra.plan[cut + 1 :], rb.plan[cut + 1 :]), name
+        assert cut - 1 in la["split"], "the cut day must be a contribution day"
+        for part in la:  # signal row y is traded at the open of y + 1, so rows up to cut - 1 are common
+            for y in (y for y in la[part] if y < cut and la[part][y] is not None):
+                np.testing.assert_array_equal(la[part][y], lb[part][y], err_msg=f"{name} {part} row {y}")
+        if "tp" in name[0]:
+            assert sum(v.sum() for y, v in la["sell_share"].items() if y < cut) > 0, name
+            assert any(not np.array_equal(v, lb["sell_share"][y]) for y, v in la["sell_share"].items() if y >= cut), name
+        if name[0].startswith("N"):
+            assert len({x for y, v in la["split"].items() if y < cut for x in v[0]}) > 1, "more than one regime"
+            assert any(not np.array_equal(v, lb["split"][y]) for y, v in la["split"].items() if y >= cut), name
+
+
+def test_separate_plain_python_calculation_gives_the_same_values(mkt):
+    from dca_01.tests import naive
+    days, ms = pd.date_range("2019-01-01", periods=1100), np.flatnonzero(mkt.month_start)
+    cases = [(f"coin {j}", j, ms[a], ms[a + 24] - 1) for j in (0, 5) for a in (7, 11)]  # from day 200 on
+    assert naive.compare(mkt, days, cases) < 1e-6
 
 
 def test_rank_uses_past_values_only_and_a_minimum():

@@ -23,6 +23,11 @@ Plain DCA itself ended at 1.24 per dollar in the test and 4.59 in training.
 other half of the rule: no gain in training and none in the test. Their intervals are wide and still contain a gain, so
 the study does not prove that they lose; it finds nothing in their favour.
 
+**A yes was almost out of reach for P by design.** The rule asks for a lower end above 0. P keeps about a quarter of the money in
+cash, so in a resampled market that rises strongly it must fall far behind plain DCA: that alone makes most of the -42 c (the
+timing part spans only -2.8 .. +1.8 c at 98.3 %). The failed interval check of P therefore says little; the lack of a gain in both
+periods says more.
+
 ## Why: the reserve costs more than the timing earns
 
 G is the sum of two parts: the same average share of cash with no timing at all, and the timing of the buys.
@@ -35,6 +40,10 @@ G is the sum of two parts: the same average share of cash with no timing at all,
 | N1, volatility units | -9.4 c | -9.4 c | +0.0 c | -6.1 .. +4.2 c | 36 % |
 | N2, as written | -0.1 c | -0.0 c | -0.1 c | -0.4 .. +0.1 c | 0.1 % |
 | N2, volatility units | +0.03 c | -0.3 c | +0.3 c | -1.3 .. +0.6 c | 0.6 % |
+
+The timing interval is approximate and is not used in the verdict. In the real periods the constant-cash control is matched to
+each account, as registered. On the resampled markets it uses one share per variant, the average of the real test accounts, not
+one matched to each account and path.
 
 - Buying dips did add about one cent for P (volatility units) and N1, better than at least 95 % of the random-day seeds. That does
   not pay for the waiting money, and on resampled markets the timing part cannot be told from zero.
@@ -72,8 +81,9 @@ three columns. "Random days" is the 95th percentile of 200 seeds. The start-mont
 Money-weighted return: median of the accounts, a year. Largest shortfall: how far the value fell below the money put in, mean.
 
 **What improved DCA does give** is a smoother ride: for P the largest shortfall is 28 % instead of 38 %. Any plan that keeps a
-quarter in cash does that. The take-profit variants hold 36-65 % cash; they win on coins that kept falling and in the median
-account, and lose more on the few coins that rose (XRP, BTC, BNB, XLM), so their mean is below plain DCA in both periods. They
+quarter in cash does that. The take-profit variants hold 36-65 % cash; in the test they win on coins that kept falling and in the median
+account, and lose more on the few coins that rose (XRP, BTC, BNB, XLM). In training the median account loses too (-152, -147, -141
+and -21 c), and the mean is below plain DCA in both periods. They
 were registered as side cases, and picking one now, after seeing the test, would be choosing by result.
 
 By start year (test, P vol units): -7.9 c for 2022, -13.3 c for 2023, +6.0 c for 2024. The gain appears when the market falls
@@ -112,6 +122,10 @@ One change was made before the freeze: amendment 1 in `PREREG.md` (a 4-day hole 
 - The mean is moved by the few coins that rose most; the median is shown beside it.
 - The random-day control can draw a day on which the reserve is already empty, so it sometimes makes fewer buys. This matters for
   N2, which empties its reserve often; its "better than random" is therefore weak evidence.
+- While Z stays at or below -1, two Z buys of P are at least 32 days apart, not 31: as in the source, the buy is checked before the flag is
+  cleared.
+- `data.py` drops a symbol without a record if the exchange answers HTTP 400 for it. It did not matter here: only one symbol was
+  known to the archive alone (NBTUSDT), the exchange still answers for it, and its archive starts in 2022.
 - One account per coin: the choice between coins and the rebalancing of the sources are not tested.
 - Slippage 10 bps and the 16 % reference volatility are assumptions. The author knew the market's history in outline.
 
@@ -119,12 +133,12 @@ Other deviations from the sources, and their defects that were fixed, are listed
 
 ## Checks
 
-- 46 tests (`tests/`): the ledger adds up on every account and day, a path worked out by hand, thresholds that never trigger equal the constant-cash
-  control, planted dips are bought, no gain on a price without drift, future prices never change past buys, and the ledger check
+- 47 tests (`tests/`): the ledger adds up on every account and day, a path worked out by hand, thresholds that never trigger equal the constant-cash
+  control, planted dips are bought, no gain on a price without drift, future prices never change past buys, sells or splits, and the ledger check
   fails when reserve money is counted twice.
 - The largest ledger error of the real run is far below one cent (`ledger_error` in `results/trials.csv`).
 - A second, separately written plain-Python calculation of plain DCA, P and N1 (as written) on 4 coins and 3 start months gave the same 36
-  final values within 1e-11 USDT. N2 was checked only by its score table, line by line against the notebook's conditions.
+  final values within 1e-11 USDT (`tests/naive.py`; a test repeats the comparison on synthetic prices). N2 was checked only by its score table, line by line against the notebook's conditions.
 
 ## Files and rerun
 
