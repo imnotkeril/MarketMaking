@@ -4,7 +4,7 @@
  * power sentence. Type imports only, so `node dashboard/lib/labFormat.test.mjs`
  * can run it as it is. Every metric may be missing: a missing one shows as a dash.
  */
-import type { LabBoardRow, LabBucket, LabEquityPoint, LabError, LabMetrics } from "@/types/lab";
+import type { LabBoardRow, LabBucket, LabEquityPoint, LabError, LabMetrics, LabTrade } from "@/types/lab";
 
 const DASH = "–";
 /** A board whose newest evaluation is older than this is called stale. */
@@ -83,6 +83,13 @@ export function signed(v: unknown, digits = 2): string {
 export function count(v: unknown): string {
   const n = num(v);
   return n === null ? DASH : Math.round(n).toLocaleString("en-US");
+}
+
+/** A price: 2 decimals from 1000 up, else up to 6 significant digits, so that a cheap coin keeps its digits. */
+export function price(v: unknown): string {
+  const n = num(v);
+  if (n === null) return DASH;
+  return Math.abs(n) >= 1000 ? n.toFixed(2) : String(Number(n.toPrecision(6)));
 }
 
 /** A probability-like number (DSR, PBO, q): 0..1 shown with 3 decimals. */
@@ -322,6 +329,14 @@ export function parseExposure(exposure: unknown): ExposureRow[] {
     });
   }
   return rows.sort((a, b) => (a.rule ?? 99) - (b.rule ?? 99));
+}
+
+// ---------------------------------------------------------------- trades
+
+/** Prices of a sampled trade: its own, else those of its only leg (a `bars` trade). Several legs have no one price. */
+export function tradePrices(t: Partial<LabTrade>): { entry: number | null; exit: number | null } {
+  const leg = t.legs?.length === 1 ? t.legs[0] : undefined;
+  return { entry: num(t.entry_price) ?? num(leg?.entry_px), exit: num(t.exit_price) ?? num(leg?.exit_px) };
 }
 
 // ---------------------------------------------------------------- equity

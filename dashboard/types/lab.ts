@@ -224,6 +224,16 @@ export interface LabEquityPoint {
   fold?: number;
 }
 
+/** One leg of a `bars` trade (`research/lab/engine/bars.py`); prices are the fills, slippage in. */
+export interface LabTradeLeg {
+  instrument: string;
+  side: 1 | -1;
+  qty: number;
+  entry_px: number;
+  exit_px: number;
+  funding_usd: number;
+}
+
 /** One sampled out-of-sample trade (proposed shape for F4-06). */
 export interface LabTrade {
   symbol?: string;
@@ -233,6 +243,8 @@ export interface LabTrade {
   exit_ts?: string | null;
   entry_price?: number;
   exit_price?: number | null;
+  /** A `bars` trade keeps its prices here, not in `entry_price` / `exit_price`. */
+  legs?: LabTradeLeg[] | null;
   net_bps?: number;
   exit_reason?: string;
   fold?: number;

@@ -32,6 +32,8 @@ import {
   verdictRank,
   verdictTone,
   windowText,
+  price,
+  tradePrices,
 } from "./labFormat.ts";
 
 const row = (verdict, dsr) => ({ verdict, metrics: dsr === undefined ? {} : { dsr } });
@@ -253,4 +255,22 @@ test("every metrics key the panels read is in the real result and still written 
     for (const k of keys) assert.ok(k in object, `${name}.${k} missing from the fixture`);
   }
   for (const k of ["oos_by_set_note", "mae_bps", "mfe_bps", "max_drawdown_bps"]) assert.ok(py.includes(`"${k}"`), k);
+});
+
+test("a sampled trade shows its own prices, else those of its only leg", () => {
+  // As `eval.py` stores a bars trade: the prices are in `legs` (research/lab/engine/bars.py).
+  const leg = { instrument: "binance_usdm:BTCUSDT", side: 1, qty: 0.1, entry_px: 101.5, exit_px: 99.25, funding_usd: 0 };
+  assert.deepEqual(tradePrices({ legs: [leg] }), { entry: 101.5, exit: 99.25 });
+  assert.deepEqual(tradePrices({ entry_price: 2978.4, exit_price: 2980 }), { entry: 2978.4, exit: 2980 });
+  for (const none of [{ legs: [leg, leg] }, { legs: null }, {}]) assert.deepEqual(tradePrices(none), { entry: null, exit: null });
+  const py = readFileSync(new URL("../../research/lab/engine/bars.py", import.meta.url), "utf8");
+  for (const k of ["legs", "entry_px", "exit_px"]) assert.ok(py.includes(`"${k}"`), `bars.py no longer writes "${k}"`);
+});
+
+test("a price keeps its digits for a cheap coin", () => {
+  assert.equal(price(97250.5), "97250.50");
+  assert.equal(price(2978.4), "2978.40");
+  assert.equal(price(0.0123456789), "0.0123457");
+  assert.equal(price(101.5), "101.5");
+  assert.equal(price(null), "–");
 });
