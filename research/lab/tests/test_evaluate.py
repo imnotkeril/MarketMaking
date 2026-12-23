@@ -123,6 +123,51 @@ def test_eval_twice_gives_the_same_numbers():
     assert json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
 
 
+# -- in sample beside out of sample (AL-01) ---------------------------------------------------------------------------
+
+def _by_hand(sp, value, *, days=4, per_day=(12, 12, 12, 24)):
+    """A chosen-set study worked out by hand: on day d every set has `per_day[d]` trades whose mean is exactly
+    `value(set, d)`."""
+    def run_data(r):
+        d = (ev._ts(r["window_start"]) - DAY0).days
+        noise = np.random.default_rng(d).normal(0.0, 1.0, per_day[d])
+        x = value(r["params"]["k"], d) + noise - noise.mean()
+        start = ev._ts(r["window_start"])
+        ts = np.full(len(x), (start + pd.Timedelta(hours=1)).value)
+        hours = pd.Series(0.0, index=pd.date_range(start, periods=24, freq="h"))
+        return ev.RunData(start, ev._ts(r["window_end"]), hours, x, x, trade_ts=ts)
+
+    return ev.evaluate(sp, make_runs(sp, [0.0] * sp["grid"]["sets"], days=days), run_data=run_data, parity="passed")
+
+
+def test_every_fold_shows_the_in_sample_mean_of_the_chosen_set_beside_the_oos_mean():
+    # set 2 earns d + 1 on day d, set 1 loses 1: set 2 is chosen every time. Test day t: train = days 0..t-1.
+    m = _by_hand(spec(sets=2), lambda k, d: d + 1.0 if k == 2 else -1.0)
+    assert [f["chosen"] for f in m["folds"]] == [1, 1, 1]
+    assert [f["is_mean_bps"] for f in m["folds"]] == pytest.approx([1.0, 1.5, 2.0])
+    assert [f["is_trades"] for f in m["folds"]] == [12, 24, 36]
+    assert [f["oos_mean_bps"] for f in m["folds"]] == pytest.approx([2.0, 3.0, 4.0])
+    assert [f["oos_trades"] for f in m["folds"]] == [12, 12, 24]
+    assert [f["oos_is_ratio"] for f in m["folds"]] == pytest.approx([2.0, 2.0, 2.0])
+    # over all folds: both means weigh a fold by its OOS trades, so the OOS one is the headline number
+    s = m["is_oos"]
+    assert (s["folds"], s["oos_trades"]) == (3, 48)
+    assert s["is_mean_bps"] == pytest.approx((1.0 * 12 + 1.5 * 12 + 2.0 * 24) / 48)
+    assert s["oos_mean_bps"] == pytest.approx(3.25) and s["oos_mean_bps"] == pytest.approx(m["net_bps_retail"])
+    assert s["oos_is_ratio"] == pytest.approx(3.25 / 1.625)
+    assert "information only" in s["note"] and not any(k.startswith("is_") for k in m["verdict_inputs"])
+
+
+def test_no_ratio_without_a_positive_in_sample_mean_and_none_on_a_skipped_fold():
+    m = _by_hand(spec(sets=1), lambda k, d: -2.0 if d < 3 else 5.0)
+    assert [f["is_mean_bps"] for f in m["folds"]] == pytest.approx([-2.0, -2.0, -2.0])
+    assert [f["oos_is_ratio"] for f in m["folds"]] == [None, None, None]
+    assert m["is_oos"]["oos_is_ratio"] is None and m["is_oos"]["is_mean_bps"] == pytest.approx(-2.0)
+    none = _by_hand(spec(sets=1), lambda k, d: 1.0, per_day=(4, 4, 4, 4))  # 4 trades a day, 10 needed on train
+    assert none["folds"][0]["chosen"] is None and none["folds"][0]["is_mean_bps"] is None
+    assert none["folds"][0]["oos_mean_bps"] is None and none["folds"][0]["oos_is_ratio"] is None
+
+
 # -- rules and pieces ---------------------------------------------------------------------------------------------------
 
 def test_verdict_rule_known_answers():

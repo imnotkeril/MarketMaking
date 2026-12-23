@@ -92,6 +92,9 @@ TAKER_PRINT_S = 5
 H = pd.Timedelta(hours=1)
 DAY = pd.Timedelta(days=1)
 SCAN = "scan"
+FOLD_IS_OOS = ("is_trades", "is_mean_bps", "oos_trades", "oos_mean_bps", "oos_is_ratio")
+IS_OOS_NOTE = ("information only, never a verdict input: mean net bps per trade (verdict tier) of the chosen set on its train"
+               " part and on its test part")
 
 
 # -- inputs -----------------------------------------------------------------------------------------------------------
@@ -439,6 +442,30 @@ def pool(rds):
     return np.concatenate([rd.trades for rd in rds])[order], np.concatenate([rd.trades_chosen for rd in rds])[order]
 
 
+def test_runs(runs, t0, t1):
+    """The runs of one set that lie in the test part [t0, t1)."""
+    return [rd for rd in runs if rd.start >= t0 and rd.end <= t1]
+
+
+def _mean(x):
+    return float(np.mean(x)) if len(x) else None
+
+
+def _oos_is(oos_mean, is_mean):
+    """Out-of-sample over in-sample mean; none without a positive in-sample mean (the ratio would read backwards)."""
+    return oos_mean / is_mean if oos_mean is not None and is_mean is not None and is_mean > 0 else None
+
+
+def in_out(log):
+    """The in-sample / out-of-sample pair over all folds (information only). Both means weigh a fold by its OOS trades, so
+    that they describe the same mix of choices; a fold without train or OOS trades is left out."""
+    rows = [f for f in log if f.get("is_mean_bps") is not None and f.get("oos_trades")]
+    n = sum(f["oos_trades"] for f in rows)
+    means = {k: sum(f[k] * f["oos_trades"] for f in rows) / n if n else None for k in ("is_mean_bps", "oos_mean_bps")}
+    return {"folds": len(rows), "oos_trades": n, **means,
+            "oos_is_ratio": _oos_is(means["oos_mean_bps"], means["is_mean_bps"]), "note": IS_OOS_NOTE}
+
+
 def walk_forward(sets, data, rule, purge_h, *, chooser=None, cut=Folds()):  # noqa: B008 - frozen
     """`sets`: [(index, params_hash)] in grid order; `data[params_hash]` = [RunData]. Returns the OOS pieces and fold log."""
     chooser = chooser or choose
@@ -470,13 +497,17 @@ def walk_forward(sets, data, rule, purge_h, *, chooser=None, cut=Folds()):  # no
             train.append((idx, hrs, trs))
         pick = chooser(rule, train)
         entry = {"fold": f.fold, "train_to": tr_end.isoformat(), "test_from": t0.isoformat(), "test_to": t1.isoformat(),
-                 "chosen": pick}
+                 "chosen": pick, **dict.fromkeys(FOLD_IS_OOS)}
         if pick is not None:
-            ph = dict(sets)[pick]
-            test = [rd for rd in data.get(ph, []) if rd.start >= t0 and rd.end <= t1]
+            test = test_runs(data.get(dict(sets)[pick], []), t0, t1)
             entry["test_runs"] = len(test)
             if test:
                 oos.append((f.fold, t0, test))
+            seen = next(trs for idx, _, trs in train if idx == pick)
+            out = pool(test)[0]
+            is_mean, oos_mean = _mean(seen), _mean(out)
+            entry |= {"is_trades": int(len(seen)), "is_mean_bps": is_mean, "oos_trades": int(len(out)),
+                      "oos_mean_bps": oos_mean, "oos_is_ratio": _oos_is(oos_mean, is_mean)}
         else:
             entry["skipped"] = "no set qualifies on train"
         log.append(entry)
@@ -769,7 +800,7 @@ def evaluate(spec, runs, *, created_at=None, family_trials=None, trial_sharpes=N
     m = {
         "verdict": v, "verdict_reasons": why, "verdict_inputs": inputs,
         "kind": kind, "trade_unit": "bps of deposit" if kind == "plugin" else "bps of trade notional",
-        "objective_rule": list(rule), "folds": log, "walk_forward": grid_info,
+        "objective_rule": list(rule), "folds": log, "walk_forward": grid_info, "is_oos": in_out(log),
         "data_from": min(s for s, _ in all_windows).isoformat() if all_windows else None,
         "data_to": max(e for _, e in all_windows).isoformat() if all_windows else None,
         "oos_trades": int(len(trades)), "oos_hours": int(len(hours)), "oos_days": len(oos),
@@ -1003,6 +1034,19 @@ def run_eval(conn, hid, version=None, *, data_conn=None, parity=None, chooser=No
     return spec, m
 
 
+def info_lines(m):
+    """The printed lines of the numbers that inform only (none for a scan)."""
+    s = m.get("is_oos")
+    if not s:
+        return []
+
+    def n(v):
+        return "-" if v is None else f"{v:.2f}"
+
+    return [f"in sample {n(s['is_mean_bps'])} -> out of sample {n(s['oos_mean_bps'])} bps per trade, ratio"
+            f" {n(s['oos_is_ratio'])}, {s['folds']} folds (information only)"]
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog="python -m lab eval")
     ap.add_argument("hypothesis", help="hypothesis id")
@@ -1031,6 +1075,8 @@ def main(argv):
             short |= {k: m[k] for k in ("gate", "sharpe_period", "sharpe_annual", "bars", "family_size", "nominated") if k in m}
         print(f"{spec['id']}@v{spec['version']} " + json.dumps(short, default=str))
         print("reasons: " + "; ".join(m["verdict_reasons"]) if m["verdict_reasons"] else "reasons: -")
+        for line in info_lines(m):
+            print(line)
     return 0
 
 
