@@ -11,6 +11,13 @@ Shared pieces of the research studies (CODE-03). Import from the submodules; the
 | `report` | `md_head` / `md_row` / `md_table`, `write_lines`, `write_json` (LF) | all migrated aggregation scripts |
 | `mmdb` | DB connection from `.env` and `research_results` publishing (psycopg2) | s4_* publishers |
 
+## Fill model of new studies
+
+Since 2026-12-23 a new study on `replay` or `backtest` instances sets `paper_cross_fill: true` in its instance files (SIM-01, section 5;
+the lab does it by itself for `kind: plugin`). The engine default stays off, so older configs, their hashes and the paper bots do not
+change. A study that has to match an older one leaves it off and says so in its report. Numbers with and without it do not mix
+in one table: it moved gross by +0.1 to +0.16 bps in SIM-01.
+
 ## Tests (no database)
 
     PYTHONPATH=research python -m pytest research/common/tests -q
