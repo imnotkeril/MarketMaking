@@ -13,8 +13,9 @@
 //!   [`ConnectorConfig::stale_after`] all end the session; the next one starts after [`backoff`].
 //! - 5 client messages a second (only pongs are sent here), 300 connection attempts per 5 minutes per IP.
 //!
-//! 429 / 418 / 403, on the upgrade or on the snapshot, put the venue on hold ([`VenuePause`], `Retry-After`): nothing
-//! is sent to it until the hold ends.
+//! 429 / 418 / 403, on the upgrade or on the snapshot, put the venue on hold (`Retry-After`): nothing is sent
+//! to it until the hold ends. Snapshots pay from the spot REST budget of the process ([`rest_budget::spot`]), which holds
+//! the other callers of Binance spot too; while it is spent the socket stays and the snapshot waits.
 //!
 //! # The key
 //! Only from the environment variable [`KEY_ENV`]: no config file holds it. tungstenite logs the whole upgrade request,
@@ -27,7 +28,7 @@
 //! delivered something is reported as one [`MdPayload::Gap`] on that channel; the relay turns it into a gap per stream.
 
 use std::fmt;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -50,7 +51,7 @@ use crate::platform::connectors::binance_depth::{parse_snapshot, DepthSnapshot};
 use crate::platform::connectors::spot_md::{Frame, SpotMdDecoder, SpotMdFormat, SpotMdMsg};
 use crate::platform::connectors::{backoff, ClockOffset, ConnectorConfig};
 use crate::platform::terminal::book::{DepthRule, DepthSync, Outcome};
-use crate::platform::terminal::rest_budget::VenuePause;
+use crate::platform::terminal::rest_budget::{self, weight, LivePass, VenueBudget};
 
 /// Environment variable with the Ed25519 API key of the SBE feed.
 pub const KEY_ENV: &str = "BINANCE_SBE_API_KEY";
@@ -64,12 +65,6 @@ const PUBLISH_DEPTH: usize = 200;
 const SNAPSHOT_EVERY: Duration = Duration::from_secs(1);
 /// A frame that does not decode is logged once in this many.
 const BAD_LOG_EVERY: u64 = 1000;
-
-/// The hold of Binance spot, one for the process (it counts for the IP).
-fn spot_pause() -> Arc<VenuePause> {
-    static PAUSE: LazyLock<Arc<VenuePause>> = LazyLock::new(Arc::default);
-    PAUSE.clone()
-}
 
 /// The API key, as the header that carries it. Never printed.
 #[derive(Clone)]
@@ -101,19 +96,19 @@ impl ApiKey {
     }
 }
 
-/// Where the feed connects to, with what key, and the hold it obeys.
+/// Where the feed connects to, with what key, and the budget its snapshots pay from.
 #[derive(Debug, Clone)]
 pub(crate) struct SbeSource {
     pub key: ApiKey,
     /// Combined-stream URL up to the stream names.
     pub ws: String,
-    pub pause: Arc<VenuePause>,
+    pub budget: Arc<VenueBudget>,
     pub snapshot_every: Duration,
 }
 
 impl SbeSource {
     pub(crate) fn live(key: ApiKey) -> Self {
-        Self { key, ws: WS.to_string(), pause: spot_pause(), snapshot_every: SNAPSHOT_EVERY }
+        Self { key, ws: WS.to_string(), budget: rest_budget::spot(), snapshot_every: SNAPSHOT_EVERY }
     }
 }
 
@@ -172,7 +167,7 @@ impl Feed {
     pub(crate) async fn run(self) {
         let mut attempt: u32 = 0;
         loop {
-            while let Err(hold) = self.source.pause.check() {
+            while let Err(hold) = self.source.budget.check() {
                 warn!(symbol = %self.id.symbol, %hold, "sbe feed waits for the venue");
                 tokio::time::sleep(hold.wait).await;
             }
@@ -192,11 +187,12 @@ impl Feed {
         }
     }
 
-    async fn snapshot(&self) -> Result<DepthSnapshot, String> {
+    /// Asks for the snapshot `_pass` paid for.
+    async fn snapshot(&self, _pass: LivePass<'_>) -> Result<DepthSnapshot, String> {
         let url = format!("{}/depth?symbol={}&limit={SNAPSHOT_LIMIT}", self.rest, self.id.symbol.to_ascii_uppercase());
         let resp = self.http.get(&url).send().await.map_err(|e| format!("GET {url}: {e}"))?;
         let status = resp.status();
-        self.source.pause.observe(status.as_u16(), resp.headers());
+        self.source.budget.observe(status.as_u16(), resp.headers());
         if !status.is_success() {
             return Err(format!("GET {url}: HTTP {status}"));
         }
@@ -227,7 +223,7 @@ impl Feed {
             Err(_) => Err("connect: timed out".into()),
             Ok(Err(WsError::Http(resp))) => {
                 let status = resp.status();
-                self.source.pause.observe(status.as_u16(), resp.headers());
+                self.source.budget.observe(status.as_u16(), resp.headers());
                 Err(format!("connect: HTTP {status}"))
             }
             Ok(Err(e)) => Err(format!("connect: {e}")),
@@ -235,12 +231,20 @@ impl Feed {
         }
     }
 
-    /// Asks for a snapshot, unless the venue holds us. `true`: the book is loaded and published.
-    async fn load_snapshot(&self, sync: &mut DepthSync) -> Result<bool, String> {
-        if self.source.pause.check().is_err() {
-            return Ok(false);
-        }
-        match self.snapshot().await {
+    /// Asks for a snapshot, unless the venue holds us or the budget is spent (`held`: logged already).
+    /// `true`: the book is loaded and published.
+    async fn load_snapshot(&self, sync: &mut DepthSync, held: &mut bool) -> Result<bool, String> {
+        let pass = match self.source.budget.live(weight::SPOT_DEPTH_1000) {
+            Ok(pass) => pass,
+            Err(hold) => {
+                if !std::mem::replace(held, true) {
+                    warn!(symbol = %self.id.symbol, %hold, "depth snapshot waits");
+                }
+                return Ok(false);
+            }
+        };
+        *held = false;
+        match self.snapshot(pass).await {
             Ok(s) => {
                 // Too old for the buffered diffs: ask again.
                 if let Outcome::Gap(reason) = sync.on_snapshot(&s) {
@@ -250,7 +254,7 @@ impl Feed {
                 self.publish_book(sync);
                 Ok(true)
             }
-            Err(e) if self.source.pause.check().is_err() => {
+            Err(e) if self.source.budget.check().is_err() => {
                 warn!(symbol = %self.id.symbol, error = %e, "depth snapshot waits for the venue");
                 Ok(false)
             }
@@ -310,7 +314,7 @@ impl Feed {
         info!(symbol = %self.id.symbol, touch = self.touch, "sbe socket connected");
 
         let mut sync = DepthSync::new(DepthRule::Spot);
-        let mut want_snapshot = true;
+        let (mut want_snapshot, mut held) = (true, false);
         let mut snapshot_at = Instant::now();
         // A snapshot alone is published data but says nothing about the socket.
         let (mut had_data, mut streamed) = (false, false);
@@ -320,7 +324,7 @@ impl Feed {
             // Asked for right after connecting, as the JSON feed does; the diffs wait in the socket meanwhile.
             if want_snapshot && Instant::now() >= snapshot_at {
                 snapshot_at = Instant::now() + self.source.snapshot_every;
-                match self.load_snapshot(&mut sync).await {
+                match self.load_snapshot(&mut sync, &mut held).await {
                     Ok(loaded) => {
                         want_snapshot = !loaded;
                         had_data |= loaded;

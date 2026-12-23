@@ -43,7 +43,15 @@ fn table(name: &str, limit: u64, one_symbol: bool) -> u32 {
     }
 }
 
-/// Serves `/fapi/v1/aggTrades`, `klines`, `depth`, `openInterest` and `time` until the runtime ends.
+/// The same for spot (`/api/v3/<name>`, Binance docs, read 2026-12-22).
+fn spot_table(name: &str, limit: u64) -> u32 {
+    match (name, limit) {
+        ("depth", 501..=1000) => 50,
+        other => panic!("no spot weight for {other:?}"),
+    }
+}
+
+/// Serves `/api/v3/depth` and `/fapi/v1/aggTrades`, `klines`, `depth`, `openInterest` and `time` until the runtime ends.
 #[derive(Debug)]
 pub struct MockVenue {
     pub base: String,
@@ -127,7 +135,8 @@ async fn answer(mut s: TcpStream, v: Arc<Inner>) {
     let n = v.requests.fetch_add(1, Ordering::SeqCst) + 1;
     let name = path.rsplit('/').next().unwrap_or_default();
     let limit = param("limit").and_then(|x| x.parse().ok()).unwrap_or(500);
-    v.weight.fetch_add(table(name, limit, param("symbol").is_some()), Ordering::SeqCst);
+    let weight = if path.starts_with("/api/v3/") { spot_table(name, limit) } else { table(name, limit, param("symbol").is_some()) };
+    v.weight.fetch_add(weight, Ordering::SeqCst);
     v.log.lock().expect("log").push(name.to_string());
     if name == "depth" {
         tokio::time::sleep(Duration::from_millis(v.depth_ms.load(Ordering::SeqCst))).await;

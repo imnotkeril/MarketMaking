@@ -48,6 +48,8 @@ pub mod weight {
     pub const DEPTH_1000: u32 = 20;
     /// `/fapi/v1/aggTrades`, any limit
     pub const AGG_TRADES: u32 = 20;
+    /// Spot `/api/v3/depth?limit=1000`
+    pub const SPOT_DEPTH_1000: u32 = 50;
 
     /// `/fapi/v1/klines`
     #[must_use]
