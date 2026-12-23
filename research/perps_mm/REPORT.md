@@ -1,5 +1,7 @@
 # MM-P01 - mm_pro on the recorded perps book: verdict (2026-12-21)
 
+**Window defect in the numbers below (warm-up counted twice): see the note of 2026-12-23 at the end.**
+
 **Answer: no tier that exists makes it pay.** `mm_pro` (toxkeep, the BIG-04 chosen set) quoting one perp on `binance_usdm`
 or `bybit_linear` is net < 0 at every retail and VIP maker tier we can read in all but 2 of 60 dev cells; those 2 are
 not significant (DSR 0.003) and flip sign on the hold-out. Gross (before fees) is negative in the dev windows in 35 of 40
@@ -69,3 +71,23 @@ it is not an edge. Reopen only with a maker rebate of >= 2 bps on a liquid perp 
 ## Checks
 `cargo test --workspace`: 1493 passed, 0 failed, 72 ignored. `cargo clippy --workspace --all-targets -- -D warnings`: clean.
 Leftovers: `research/perps_mm/out/main/` (git-ignored, ~720 run dirs, keep for the report); volume `mm-build-1` (pool); no scratch volumes, containers `--rm`.
+
+## Note 2026-12-23: warm-up counted twice (BT-02)
+
+`run.sh` moved `--from` back by 15 min although `replay` subtracts `--warmup-mins 15` itself, so every run above was allowed to
+trade from 15 min before its 6 h window (+4 % of the time). The script is fixed. `run` skips cells that have a `done` marker: a full
+rerun needs a new `SET`.
+
+Two cells rerun before and after the fix, Bybit, $1M deposit, impact off, window b (12-07 09:00-15:00Z): SOL has the most fills of
+all 480 runs. Binary `replay_mmp01`. "Before" equals the stored output (digests c2b8e42af0311235, 3f1ec4d8bbf39737).
+
+| cell | run | first fill | fills | notional $ | net bps (2.0) | gross bps | net $/h | gross $/h |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| SOL | before | 08:49:16Z | 1,361 | 1,066,338 | -13.96 | -11.96 | -248.2 | -212.6 |
+| SOL | after | 09:10:19Z | 1,292 | 1,048,829 | -14.45 | -12.45 | -252.6 | -217.6 |
+| BTC | before | 09:13:08Z | 1,348 | 867,616 | -2.59 | -0.59 | -37.5 | -8.5 |
+| BTC | after | 09:13:08Z | 1,348 | 867,616 | -2.59 | -0.59 | -37.5 | -8.5 |
+
+- SOL: gross 0.49 bps lower, no sign change. BTC: the same trades, because the first fill came after the window had begun.
+- The reading (quotes lose before fees, a rebate of about 2 bps is needed) is not in doubt: the shift is small next to the range of
+  the table, and here it goes against the strategy. Not measured: the other cells. The few cells near zero can change their sign.
