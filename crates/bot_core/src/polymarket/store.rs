@@ -47,7 +47,7 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
 ///
 /// # Errors
 /// On any SQL error.
-pub async fn prepare(pool: &PgPool) -> Result<Vec<Restored>, sqlx::Error> {
+pub async fn prepare(pool: &PgPool) -> Result<Carried, sqlx::Error> {
     ensure_schema(pool).await?;
     load_positions(pool).await
 }
@@ -72,13 +72,22 @@ pub struct Restored {
     pub mid: Option<Decimal>,
 }
 
-/// Reads every market that still holds a position, with the data needed to
-/// quote it again (from `pm_markets`). A position without a `pm_markets` row
-/// cannot be restored (no tokens to subscribe): it is logged and skipped.
+/// The positions of the previous run.
+#[derive(Debug, Clone, Default)]
+pub struct Carried {
+    /// Markets that can be quoted again at once.
+    pub held: Vec<Restored>,
+    /// Positions by condition id whose `pm_markets` row is missing (its write failed): there are no tokens to subscribe
+    /// to until a selection lists the market (`Engine::await_listing`).
+    pub unlisted: HashMap<String, Position>,
+}
+
+/// Reads every position that is still open, with the data needed to quote its
+/// market again (from `pm_markets`) where there is any.
 ///
 /// # Errors
 /// On any SQL error.
-pub async fn load_positions(pool: &PgPool) -> Result<Vec<Restored>, sqlx::Error> {
+pub async fn load_positions(pool: &PgPool) -> Result<Carried, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT p.condition_id, p.inv, p.cost, p.cash,
                 m.condition_id AS m_cond, m.question, m.slug, m.yes_token, m.no_token, m.outcome_yes, m.outcome_no,
@@ -94,15 +103,21 @@ pub async fn load_positions(pool: &PgPool) -> Result<Vec<Restored>, sqlx::Error>
     )
     .fetch_all(pool)
     .await?;
-    let mut out = Vec::with_capacity(rows.len());
+    let mut out = Carried::default();
     for r in &rows {
         if let Some(x) = restored_from_row(r)? {
-            out.push(x);
+            out.held.push(x);
         } else {
-            warn!(condition_id = %r.try_get::<String, _>("condition_id")?, "pm position has no pm_markets row; not restored");
+            let id: String = r.try_get("condition_id")?;
+            warn!(condition_id = %id, "pm position has no pm_markets row; it waits until a selection lists the market");
+            out.unlisted.insert(id, position_from_row(r)?);
         }
     }
     Ok(out)
+}
+
+fn position_from_row(r: &PgRow) -> Result<Position, sqlx::Error> {
+    Ok(Position { inv: r.try_get("inv")?, cost: r.try_get("cost")?, cash: r.try_get("cash")? })
 }
 
 fn restored_from_row(r: &PgRow) -> Result<Option<Restored>, sqlx::Error> {
@@ -130,8 +145,7 @@ fn restored_from_row(r: &PgRow) -> Result<Option<Restored>, sqlx::Error> {
         competitiveness: 0.0,
         one_day_change: 0.0,
     };
-    let position = Position { inv: r.try_get("inv")?, cost: r.try_get("cost")?, cash: r.try_get("cash")? };
-    Ok(Some(Restored { market, position, mid: r.try_get("mid")? }))
+    Ok(Some(Restored { market, position: position_from_row(r)?, mid: r.try_get("mid")? }))
 }
 
 /// Mid history per condition id since `since`, oldest first: the adjusted mid of
@@ -511,8 +525,8 @@ mod tests {
         Row::Book { ts, cond: cond.into(), bids: lv(bid_cents), asks: lv(ask_cents) }
     }
 
-    fn restored(all: Vec<Restored>, cond: &str) -> Restored {
-        all.into_iter().find(|r| r.market.condition_id == cond).expect("restored market")
+    fn restored(all: Carried, cond: &str) -> Restored {
+        all.held.into_iter().find(|r| r.market.condition_id == cond).expect("restored market")
     }
 
     #[tokio::test]
@@ -537,6 +551,29 @@ mod tests {
         let got = restored(all.clone(), &marked.condition_id);
         assert_eq!((got.position, got.mid), (position, Some(Decimal::new(40, 2))));
         assert_eq!(restored(all, &unmarked.condition_id).mid, None);
+    }
+
+    /// PM-05: the market row was never written; the position must come back, not be dropped.
+    #[tokio::test]
+    #[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+    async fn a_position_without_a_market_row_is_read_as_unlisted() {
+        let pool = scratch_pool().await;
+        let m = unique_market("unlisted");
+        let cond = m.condition_id.clone();
+        let position = Position { inv: Decimal::from(-70), cost: Decimal::new(343, 1), cash: Decimal::new(363, 1) };
+        let mut b = Batch::default();
+        b.push(Row::Position { ts: Utc::now(), cond: cond.clone(), position });
+        flush(&pool, "test", b).await;
+        let all = load_positions(&pool).await.expect("positions");
+        assert_eq!(all.unlisted.get(&cond), Some(&position));
+        assert!(all.held.iter().all(|r| r.market.condition_id != cond));
+        // Its market row arrives with the next selection: from then on it is restored like any other.
+        let mut b = Batch::default();
+        b.push(Row::Market(Box::new(m)));
+        flush(&pool, "test", b).await;
+        let all = load_positions(&pool).await.expect("positions");
+        assert!(!all.unlisted.contains_key(&cond));
+        assert_eq!(restored(all, &cond).position, position);
     }
 
     /// OPS-02: a position that cannot be read must stop the start, not give an empty list.

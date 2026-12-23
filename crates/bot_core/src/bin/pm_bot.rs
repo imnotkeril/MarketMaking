@@ -112,9 +112,10 @@ async fn run() -> Result<(), String> {
         }
     }
     // Read by `store::prepare`: the start waits until they could be read.
-    if let Some(held) = db.prepared {
-        info!(markets = held.len(), "pm positions restored from pm_positions");
-        engine.restore(held);
+    if let Some(carried) = db.prepared {
+        info!(markets = carried.held.len(), waiting = carried.unlisted.len(), "pm positions restored from pm_positions");
+        engine.restore(carried.held);
+        engine.await_listing(carried.unlisted);
     }
 
     let api_cfg = dashboard_api::ApiConfig {
