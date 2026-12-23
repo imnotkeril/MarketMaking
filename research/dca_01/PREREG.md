@@ -171,3 +171,10 @@ Sensitivities for the 6 main variants: 4 % a year on all cash; slippage 30 bps; 
 1. Commit this file. 2. Code and tests on synthetic prices. 3. Coin choice by the rule above, then the bars. 4. `FROZEN.json`:
 hashes of this file, the code and the data, committed. 5. One run; it refuses to start if a hash differs. 6. `REPORT.md`.
 Nothing is tuned after the run. If a bug is found later, the report says so and shows both results.
+
+## Amendment 1 (2026-12-23, after the bars were stored, before the freeze and before any strategy ran)
+
+The backfill reported a hole of 4 days in BCCUSDT (2018-11-16 .. 19), followed by one last bar on 2018-11-20: trading had
+stopped and the pair was then removed. By the text above this would stop the study. Changed rule: if fewer than 30 bars
+follow a hole of more than 3 days, the coin's life ends at the last bar before the hole; otherwise the run still stops. Only
+the list of missing dates was read to decide this, no price. No other coin has a hole.

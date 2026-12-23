@@ -27,6 +27,7 @@ LISTED_BY = pd.Timestamp("2018-06-01", tz="UTC")
 RANK = (pd.Timestamp("2018-06-01", tz="UTC"), pd.Timestamp("2018-07-01", tz="UTC"))
 TOP = 12
 MAX_HOLE = 3
+STRAY = 30  # fewer bars than this after a longer hole: the coin's life ended before the hole (PREREG amendment 1)
 API = "https://api.binance.com/api/v3/"
 ARCHIVE = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision?delimiter=/&prefix=data/spot/monthly/klines/"
 NOT_COINS = set("USDC TUSD PAX USDP USDS USDSB BUSD DAI FDUSD SUSD UST USTC USD1 USDE XUSD BFUSD AEUR EUR EURI GBP AUD TRY BRL "
@@ -111,7 +112,11 @@ def chosen():
 
 
 def fill_holes(frame, days, symbol):
-    """open and close on `days`; holes inside the life of up to MAX_HOLE days get the last close, longer ones raise."""
+    """open and close on `days`; holes inside the life of up to MAX_HOLE days get the last close; a longer one ends the
+    life if fewer than STRAY bars follow it, else raises."""
+    gap = frame["open_time"].diff() > pd.Timedelta(days=MAX_HOLE + 1)
+    if gap.any() and len(frame) - gap.to_numpy().argmax() < STRAY:
+        frame = frame.iloc[: gap.to_numpy().argmax()]
     f = frame.set_index("open_time")[["open", "close"]].reindex(days)
     alive = (days >= frame["open_time"].iloc[0]) & (days <= frame["open_time"].iloc[-1])
     hole = f["close"].isna().to_numpy() & alive

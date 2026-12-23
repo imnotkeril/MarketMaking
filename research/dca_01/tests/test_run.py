@@ -89,8 +89,12 @@ def test_coin_rule_uses_listing_date_and_early_volume_only():
 def test_short_holes_are_filled_and_long_ones_stop():
     days = pd.date_range("2020-01-01", periods=20, tz="UTC")
     f = pd.DataFrame({"open_time": days[3:15], "open": 1.0, "close": np.arange(12.0) + 1})
+    cut, n = D.fill_holes(f.drop(index=[4, 5, 6, 7]), days, "X")  # a few stray bars after a long hole are not traded
+    assert n == 0 and cut["close"].last_valid_index() == days[6]
     got, n = D.fill_holes(f.drop(index=[4, 5]), days, "X")
     assert n == 2 and got["close"].iloc[7] == got["open"].iloc[8] == 4.0 and got["close"].iloc[[0, 16]].isna().all()
+    days = pd.date_range("2020-01-01", periods=60, tz="UTC")
+    f = pd.DataFrame({"open_time": days, "open": 1.0, "close": 2.0})
     with pytest.raises(ValueError, match="hole of 4 days"):
         D.fill_holes(f.drop(index=[4, 5, 6, 7]), days, "X")
 
