@@ -3,6 +3,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   STALE_DAYS,
+  bucketRows,
+  pValue,
+  periodSuffix,
+  plain,
   bpsCi,
   ciTone,
   count,
@@ -186,4 +190,24 @@ test("equityPoints sorts and drops bad points", () => {
     [1, 2],
   );
   assert.deepEqual(equityPoints(null), []);
+});
+
+test("sharpe period and p-values", () => {
+  assert.equal(periodSuffix("day"), "/d");
+  assert.equal(periodSuffix("hour"), "/h");
+  assert.equal(periodSuffix(undefined), "");
+  assert.equal(pValue(0.0000123), "1.2e-5");
+  assert.equal(pValue(0.05), "0.050");
+  assert.equal(pValue(0), "0.000");
+  assert.equal(pValue(null), "–");
+});
+
+test("buckets come in numeric order with bar shares; plain() flattens registry values", () => {
+  const rows = bucketRows({ 10: { trades: 2, net_bps: -20 }, 2: { trades: 1, net_bps: 5 } }, "hour");
+  assert.deepEqual(rows.map((r) => [r.label, r.share]), [["02:00", 0.25], ["10:00", 1]]);
+  assert.equal(bucketRows({ 0: { trades: 1, net_bps: 0 } }, "weekday")[0].label, "Mon");
+  assert.deepEqual(bucketRows(undefined, "hour"), []);
+  assert.equal(plain(["a", "b"]), "a, b");
+  assert.equal(plain(false), "false");
+  assert.equal(plain(null), "–");
 });

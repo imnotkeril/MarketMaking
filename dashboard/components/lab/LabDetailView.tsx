@@ -12,6 +12,7 @@ import {
   num,
   parseExposure,
   parseGrid,
+  periodSuffix,
   prob,
   signed,
   utcShort,
@@ -19,6 +20,7 @@ import {
 } from "@/lib/labFormat";
 import { cn } from "@/lib/utils";
 import type { LabHypothesisDetail, LabTrade } from "@/types/lab";
+import { BarsPanel } from "./BarsPanel";
 import { EquityChart } from "./EquityChart";
 import { Banner, Disclaimer, Panel, PowerNote, TONE_TEXT, VerdictBadge } from "./LabParts";
 
@@ -61,7 +63,9 @@ function Result({ d }: { d: LabHypothesisDetail }) {
         <Stat label={`Net bps chosen${typeof m.fee_tier_chosen === "string" ? ` (${m.fee_tier_chosen})` : ""}`} title="Shown beside, never the verdict">
           <span className={TONE_TEXT[ciTone(m.net_bps_chosen, m.net_bps_chosen_ci)]}>{chosen.value}</span> <span className="text-text-muted">{chosen.ci}</span>
         </Stat>
-        <Stat label="Sharpe">{fixed(m.sharpe, 2)}</Stat>
+        <Stat label={`Sharpe${periodSuffix(m.sharpe_period)}`} title="Per period of the series: /h hourly, /d daily">
+          {fixed(m.sharpe, 2)}
+        </Stat>
         <Stat label="DSR" title={`Deflated Sharpe, ${r.trials} trials`}>
           {prob(m.dsr)}
         </Stat>
@@ -204,7 +208,9 @@ function Body({ d }: { d: LabHypothesisDetail }) {
 
       <Result d={d} />
 
-      <Panel title="Out-of-sample equity (cumulative net bps, retail tier)">
+      {h.kind === "bars" && d.result && <BarsPanel metrics={d.result.metrics} />}
+
+      <Panel title={h.kind === "bars" ? "Out-of-sample equity (cumulative net bps of deposit, marked to market)" : "Out-of-sample equity (cumulative net bps, retail tier)"}>
         {d.oos_equity && d.oos_equity.length > 0 ? (
           <EquityChart points={d.oos_equity} />
         ) : (
