@@ -164,6 +164,7 @@ pub struct Engine {
     trend_seeds: HashMap<String, Vec<(i64, f64)>>,
     /// Carried positions per condition id whose market is not known yet (`await_listing`).
     unlisted: HashMap<String, Position>,
+    reward_seeds: HashMap<String, f64>,
 }
 
 impl Engine {
@@ -193,6 +194,7 @@ impl Engine {
             last_pnl_ms: 0,
             trend_seeds: HashMap::new(),
             unlisted: HashMap::new(),
+            reward_seeds: HashMap::new(),
         }
     }
 
@@ -202,11 +204,20 @@ impl Engine {
         self.trend_seeds = seeds;
     }
 
+    /// PM-06: rewards of the carried positions. Call before [`Engine::restore`] and the first selection.
+    pub fn seed_rewards(&mut self, rewards: HashMap<String, f64>) {
+        self.reward_seeds = rewards;
+    }
+
     fn new_state(&mut self, m: PmMarket) -> MarketState {
         let id = m.condition_id.clone();
         let mut s = MarketState::new(m, seed_of(&id));
         if let Some(samples) = self.trend_seeds.remove(&id) {
             s.guard.seed_trend(&samples, &self.cfg.strategy);
+        }
+        // Once: a market let go and picked up again starts from nothing, like its cash.
+        if let Some(usd) = self.reward_seeds.remove(&id) {
+            s.rewards_usd = usd;
         }
         s
     }
@@ -908,7 +919,8 @@ mod tests {
 
     #[test]
     fn the_trend_guard_pulls_the_adding_side_through_the_engine() {
-        let strat = StrategyConfig { latency_ms: 0, trend_c: 5.0, trend_h: 6.0, ..StrategyConfig::default() };
+        // The jump guard is out of the way: the 10 c step below, after two quiet hours, would trip it too.
+        let strat = StrategyConfig { latency_ms: 0, trend_c: 5.0, trend_h: 6.0, jump_c: 100.0, ..StrategyConfig::default() };
         let (mut e, mut rx, _) = engine_with_market_cfg(strat);
         let t0 = Utc::now().timestamp_millis();
         snapshot(&mut e, t0);
@@ -1109,6 +1121,30 @@ mod tests {
         let long = Position { inv: dec!(10), cost: dec!(4), cash: dec!(-4) };
         l.restore(vec![Restored { market: market(), position: long, mid: None }]);
         assert!(l.markets["C"].trade_pnl().abs() < 1e-9, "{}", l.markets["C"].trade_pnl());
+    }
+
+    /// PM-06: rewards are carried with the position, so `net` keeps one scope.
+    #[test]
+    fn rewards_come_back_with_a_carried_position() {
+        let held = Position { inv: dec!(10), cost: dec!(4), cash: dec!(-4) };
+        let (mut e, _rx, _) = engine();
+        e.seed_rewards(HashMap::from([("C".to_string(), 12.5)]));
+        e.restore(vec![Restored { market: market(), position: held, mid: Some(dec!(0.40)) }]);
+        // Trade P&L is 0 here (10 x 0.40 - 4), so net is the rewards alone.
+        let totals = e.state(0).totals;
+        assert!((totals.rewards_usd - 12.5).abs() < 1e-9 && (totals.net - 12.5).abs() < 1e-9, "{totals:?}");
+        // Closed, let go and picked up again: a fresh market starts from nothing.
+        e.markets.get_mut("C").expect("market").inv = Decimal::ZERO;
+        e.apply_selection(Vec::new());
+        select_market(&mut e);
+        assert!(e.state(0).totals.rewards_usd.abs() < 1e-9);
+
+        // The same for a position that waits for its market to be listed.
+        let (mut u, _urx, _) = engine();
+        u.seed_rewards(HashMap::from([("C".to_string(), 7.0)]));
+        u.await_listing(HashMap::from([("C".to_string(), held)]));
+        select_market(&mut u);
+        assert!((u.state(0).totals.rewards_usd - 7.0).abs() < 1e-9);
     }
 
     #[test]
