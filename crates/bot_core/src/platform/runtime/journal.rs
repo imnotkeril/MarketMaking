@@ -551,14 +551,8 @@ async fn replay(pool: &PgPool, path: &Path, instance: &str) -> Result<Result<Vec
         if entry.instance != instance {
             return Ok(Err(format!("journal: {} holds a line of {}", path.display(), entry.instance)));
         }
-        let ids: Vec<String> = entry.orders.iter().map(|o| o.client_id.clone()).collect();
-        let before: Vec<String> = sqlx::query_scalar("SELECT client_id FROM tm_orders WHERE account = $1 AND client_id = ANY($2)")
-            .bind(&account)
-            .bind(&ids)
-            .fetch_all(pool)
-            .await?;
         match store::write_intents_again(pool, &account, &entry.orders, entry.at).await {
-            Ok(()) => added.extend(ids.into_iter().filter(|id| !before.contains(id))),
+            Ok(ids) => added.extend(ids),
             Err(IntentError::ReusedClientId(ids)) => {
                 return Ok(Err(format!("journal and database disagree on the request of {}", ids.join(", "))));
             }
@@ -617,7 +611,7 @@ impl PgSink {
 impl IntentSink for PgSink {
     async fn store(&self, orders: &[OrderRequest], at: DateTime<Utc>, retry: bool) -> Result<(), IntentError> {
         if retry {
-            store::write_intents_again(&self.pool, &self.account, orders, at).await
+            store::write_intents_again(&self.pool, &self.account, orders, at).await.map(|_| ())
         } else {
             store::write_intents(&self.pool, &self.account, orders, at).await
         }

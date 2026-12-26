@@ -21,6 +21,8 @@ db="$(docker ps --filter name=timescaledb --format '{{.Names}}' | head -1)"
 [ -n "$db" ] || { echo "timescaledb container not running" >&2; exit 2; }
 psq() { docker exec -i -e PGOPTIONS='-c default_transaction_read_only=on' "$db" sh -c 'psql -U "$POSTGRES_USER" -d "${POSTGRES_DB:-$POSTGRES_USER}" -X -q -A -t -F "|" -v ON_ERROR_STOP=1 "$@"' sh "$@"; }
 
+all_orders="$(psq -c "select case when to_regclass('tm_orders_all') is null then 'tm_orders' else 'tm_orders_all' end")"
+
 echo "L4 live parity  span ${T_FROM} .. ${T_TO}  active = >= ${THR} orders per 5 min on both sides; windows ${MIN_H}-${MAX_H} h"
 echo "tolerances: orders/h +-${TOL_ORD} %, fills/h +-${TOL_FILL} %, edge +-${TOL_EDGE} bps (edge = common reference: mean mid of 3 venues at fill time)"
 rc=0; waiting=0; failed=0; passed=0; blocked=0
@@ -29,7 +31,7 @@ for sym in $PAIRS; do
   echo; echo "=== $inst (strategy-host) vs $old ($pair) ==="
   # current state of both sides (why a pair may have no windows)
   new_state="$(psq -c "select 'killed='||killed||' desired='||desired_state||coalesce(' kill: '||kill_reason,'') from st_instances where id='$inst'")"
-  new_last="$(psq -c "select to_char(max(created_at),'YYYY-MM-DD\"T\"HH24:MI\"Z\"') from tm_orders where account='st:$inst'")"
+  new_last="$(psq -c "select to_char(max(created_at),'YYYY-MM-DD\"T\"HH24:MI\"Z\"') from $all_orders where account='st:$inst'")"
   new_ev="$(psq -c "select kind||' '||to_char(ts,'MM-DD HH24:MI')||' '||left(coalesce(detail->>'reason',detail->>'type',''),110) from st_events where instance='$inst' order by id desc limit 1")"
   old_kill="$(psq -c "select 'persisted kill since '||to_char(killed_at,'MM-DD HH24:MI\"Z\"')||': '||reason from kill_state where symbol='$pair'")"
   old_last="$(psq -c "select to_char(max(ts),'YYYY-MM-DD\"T\"HH24:MI\"Z\"') from order_events where symbol='$pair'")"
