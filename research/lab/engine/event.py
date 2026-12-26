@@ -18,6 +18,8 @@ Fill rules (plan F4, "What the 1 s top-20 books rule out"):
 
 MAE / MFE (`mae_bps`, `mfe_bps`, information only): the worst and the best open P&L from the entry to the exit, side x
 (price - entry price) / entry price, over the prints with a position open and the exit fill prices; no fees or funding in it.
+The entry price is the average of all entry fills and the prints count from the first fill, so a fill better than the
+average is itself an adverse print for the whole trade.
 As in `bars`: a print that fills the rest of the target is not credited beyond the target; MAE is never positive (0 when no
 price was worse than the entry), MFE is negative for a trade that was never in favour. A partial entry or exit does not weigh
 it: it is the price excursion, not dollars.

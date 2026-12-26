@@ -8,6 +8,7 @@ days (needs 8) and at most 3 hold-out days, 8 of the 14 needed: the recorder had
 UTC. The hold-out (2026-12-26 .. 12-29) was never read, so this says nothing about the idea itself. `dry-run`, `dev`, `holdout` and
 `run` refuse; `verify` and `ready` still work. A new try is a new version with its own dates, registered before it reads anything; by the
 dry run it needs about 60 usable hold-out days. The text below describes the plan as it was frozen.
+`FROZEN.sha256` matches the code up to commit 3bbc3df; later `verify` differences are expected.
 
 ## How it was to be run (closed, the commands refuse)
 

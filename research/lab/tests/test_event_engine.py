@@ -501,3 +501,32 @@ def test_mae_is_never_positive_as_in_bars():
     row = tr.iloc[0]
     assert row["entry_px"] == pytest.approx(100.2)
     assert (row["mae_bps"], row["mfe_bps"]) == pytest.approx((0.0, 1.8 / 100.2 * 1e4))
+
+
+def test_a_gap_through_the_stop_counts_the_exit_fill():
+    # in at 100.2; prints go down to the trigger 98.0, the fill is 97.9; nothing above the entry was ever seen
+    tr, _ = simulate(gap_data(), [Signal(at(0.5), 1, stop_px=99.5, qty=1.0)], cfg())
+    row = tr.iloc[0]
+    assert row["exit_reason"] == "stop" and row["exit_px"] == pytest.approx(97.9)
+    assert (row["mae_bps"], row["mfe_bps"]) == pytest.approx(((97.9 - 100.2) / 100.2 * 1e4, 0.0))
+
+
+def test_a_partly_filled_entry_is_held_from_its_first_fill():
+    # 2 of 3 units, both at the limit 100; open at the end of the data
+    md = MarketData("binance_usdm", "BTCUSDT",
+                    tape([(1, 100.5, 1, "buy"), (2, 99.9, 1, "sell"), (3, 102, 1, "buy"), (4, 99, 1, "sell"),
+                          (5, 101, 1, "buy")]), books([(0, 10, 99.9, 100.1, 50.0)]))
+    tr, _ = simulate(md, [Signal(at(0.5), 1, entry="limit", limit_px=100.0, qty=3.0)], cfg())
+    row = tr.iloc[0]
+    assert row["exit_reason"] == "end" and row["qty"] == pytest.approx(2.0)
+    assert (row["mae_bps"], row["mfe_bps"]) == pytest.approx((-100.0, 200.0))
+
+
+def test_an_entry_over_several_prints_is_measured_from_its_average():
+    # 1 unit at 100 and 1 at 101, entry 100.5: the first print is adverse by 50 cents, the last one as good
+    md = MarketData("binance_usdm", "BTCUSDT", tape([(1, 100, 1, "buy"), (1.5, 100, 1, "buy"), (2, 101, 1, "buy")]),
+                    books([(0, 10, 99.9, 100.0, 50.0)]))
+    tr, _ = simulate(md, [Signal(at(0.5), 1, qty=2.0)], cfg())
+    row = tr.iloc[0]
+    assert row["entry_px"] == pytest.approx(100.5)
+    assert (row["mae_bps"], row["mfe_bps"]) == pytest.approx((-0.5 / 100.5 * 1e4, 0.5 / 100.5 * 1e4))
