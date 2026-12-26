@@ -496,7 +496,9 @@ def hourly(trades, start, end, col="net_usd", notional=1.0):
 
 def _excursions(trades):
     """MAE and MFE distributions, the shape `bars` and `lab.eval` use."""
-    from lab.engine.bars import distribution  # noqa: PLC0415 - bars imports this module
+    # imported here: bars imports this module. Do not move `distribution` over here to tidy this up: the gate of the stored
+    # bars runs hashes bars.py, and after any edit of it new blocks cannot be pooled with them.
+    from lab.engine.bars import distribution  # noqa: PLC0415
 
     return {c: distribution(trades[c] if len(trades) else []) for c in ("mae_bps", "mfe_bps")}
 
