@@ -520,6 +520,8 @@ impl PgLedger {
             .fetch_one(&mut *tx)
             .await?;
             if stored {
+                // Now, not some time after the drop: the next alarm needs the lock.
+                tx.rollback().await?;
                 return Ok(true);
             }
         }
