@@ -30,6 +30,7 @@ use bot_core::supervisor::{
     self, build_risk_manager, persist_kill_in_background, trip_kill, AppTradingFactory,
     PgStateLoader, Supervisor, TradingFactory, PERSIST_TIMEOUT,
 };
+use bot_core::trading_alerts;
 use chrono::Utc;
 use dashboard_api::halt::{self, HaltState, KillStore, PgKillStore, GENERIC_REASON};
 use dashboard_api::storage::Storage;
@@ -156,6 +157,12 @@ async fn main() -> anyhow::Result<()> {
 
     // 11. Venue health sampler (Page 6) + all-venues-down kill (R-13)
     monitors::spawn_health_sampler(HealthSamplerConfig::from_app_config(&cfg), &bus, &clients, halt.clone());
+
+    // 11b. Trading alert rules (ALERT-01): they only inform.
+    // Only a live venue client measures latency; the paper one repeats the config.
+    let latency_is_measured = cfg!(feature = "live") && cfg.execution.mode == bot_core::config::ExecutionMode::Live;
+    let daily_loss_limit_usd = to_f64(cfg.risk.daily_loss_limit_usd());
+    trading_alerts::spawn(&bus, cfg.alerts, daily_loss_limit_usd, latency_is_measured, Utc::now);
 
     // 12. Dashboard API (§10, ADR-002)
     spawn_dashboard_api(&cfg, &secrets, &bus, database.storage, pool.clone(), &restored.today, halt.clone());

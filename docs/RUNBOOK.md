@@ -153,6 +153,15 @@ Recreating a bot is a graceful restart: it stays running afterwards unless a kil
 | Halt state | `/api/health` (no login), `kill_state` table |
 | Metrics | Prometheus (`:9090`) only scrapes itself today: the bot has no metrics endpoint. Grafana (`:3001`) has no dashboards provisioned |
 
+**Trading alerts** (`bot`, `bot-btc`; section `alerts` of `config/config.yaml`, read at start). They only inform: nothing is halted, cancelled or resized. Each comes once and again only after its cause has gone (position and loss: below 90% of the threshold; latency: below 90% of it; no fills: a fill). A paused or killed bot raises none, and after a resume or restart what still holds is told again. `strategy-host`, `terminal`, `pm-bot` and `arb-bot` have no such rules.
+
+| Message starts with | Severity, kind | Means | Key (default; `0` = off) |
+|---|---|---|---|
+| `position near limit` | WARNING, RiskWarning | net position uses this share of the position limit | `position_share` (0.80) |
+| `daily loss near limit` | WARNING, RiskWarning | this share of the daily-loss kill limit is lost | `daily_loss_share` (0.80) |
+| `venue latency high` | WARNING, VenueError | order latency above the limit for this long; in paper mode it is the simulated one (`paper.latency`, send + market data) | `venue_latency_ms` (200), `venue_latency_secs` (60) |
+| `no fills for` | WARNING, System | no fill on any venue | `no_fill_mins` (30) |
+
 Database shell (read-only queries; the container knows the credentials):
 
 ```bash
