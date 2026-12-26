@@ -1,5 +1,6 @@
 //! F3-36: a result that is saved again after a timeout is stored once, also
-//! when the attempt given up on commits only after the retry began.
+//! when the attempt given up on commits only after the retry began. F3-37: so
+//! is an alarm, and what waits for that attempt never holds up a kill.
 //!
 //! As on 2026-12-17: the database takes the COMMIT and sits on it for longer
 //! than the caller waits. A deferred trigger does that here, on the rows of
@@ -11,9 +12,11 @@
 use std::str::FromStr;
 use std::time::Duration;
 
+use bot_core::persistence::db::pool_options;
 use bot_core::platform::runtime::host::{PgStorage, Storage, Write};
+use bot_core::platform::runtime::kill::{Desk, Halts, Notifier, PgLedger};
 use bot_core::platform::runtime::store;
-use bot_core::platform::runtime::testkit::btc;
+use bot_core::platform::runtime::testkit::{self, btc};
 use chrono::Utc;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
@@ -21,7 +24,8 @@ use serde_json::json;
 use shared_core::fees::Role;
 use shared_core::market::{ExecEvent, ExecKind, FillInfo, OrderKind, OrderRequest, OrderStatus, OrderView, Position, Tif};
 use shared_core::types::Side;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::pool::PoolConnection;
+use sqlx::postgres::PgConnectOptions;
 use sqlx::{PgPool, Postgres};
 use tokio::sync::{Mutex, MutexGuard};
 
@@ -88,7 +92,7 @@ impl Stage {
         let url = std::env::var("ST_TEST_DATABASE_URL").expect("ST_TEST_DATABASE_URL");
         // The name finds the connections of this test in `pg_locks`.
         let options = PgConnectOptions::from_str(&url).unwrap().application_name(&id);
-        let pool = PgPoolOptions::new().max_connections(10).connect_with(options).await.unwrap();
+        let pool = pool_options().connect_with(options).await.unwrap();
         store::ensure_schema(&pool).await.unwrap();
         let account = store::account_id(&id);
         let (column, value) = if table == "st_events" { ("instance", &id) } else { ("account", &account) };
@@ -128,12 +132,22 @@ impl Stage {
         tokio::time::timeout(Duration::from_secs(10), all).await.unwrap_or_else(|_| panic!("never {n} waiting"));
     }
 
+    /// Commits with rows of this test wait from now on.
+    async fn shut(&self) -> PoolConnection<Postgres> {
+        let mut gate = self.pool.acquire().await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))").bind(&self.id).execute(&mut *gate).await.unwrap();
+        gate
+    }
+
+    async fn open(&self, mut gate: PoolConnection<Postgres>) {
+        sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))").bind(&self.id).execute(&mut *gate).await.unwrap();
+    }
+
     /// Saves `write` as the runner does while the database sits on the commit
     /// of the first attempt: that one and a retry are given up, the next retry
     /// is under way when the first commit lands.
     async fn stalled(&mut self, write: &Write) {
-        let mut gate = self.pool.acquire().await.unwrap();
-        sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))").bind(&self.id).execute(&mut *gate).await.unwrap();
+        let gate = self.shut().await;
         for (retry, waiting) in [(false, 1), (true, 2)] {
             assert!(tokio::time::timeout(PATIENCE, self.pg.save(write, retry)).await.is_err(), "retry {retry}: must hang");
             self.waiting(waiting).await;
@@ -141,7 +155,7 @@ impl Stage {
         let (mut pg, again) = (self.pg.clone(), write.clone());
         let last = tokio::spawn(async move { pg.save(&again, true).await });
         self.waiting(3).await;
-        sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))").bind(&self.id).execute(&mut *gate).await.unwrap();
+        self.open(gate).await;
         tokio::time::timeout(Duration::from_secs(10), last).await.expect("the retry ends").unwrap().unwrap();
         self.settled().await;
     }
@@ -216,5 +230,53 @@ async fn an_event_whose_first_commit_lands_during_the_retry_is_stored_once() {
     s.stalled(&Write::Event { at: Utc::now(), kind: "latency".into(), detail: json!({ "steps": 4 }) }).await;
     let events: i64 = s.one("SELECT COUNT(*) FROM st_events WHERE instance = $1", &s.id).await;
     assert_eq!(events, 1);
+    s.end("st_events").await;
+}
+
+/// Through the desk, as the host does it: its one task stores kills and alarms.
+#[tokio::test]
+#[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+async fn an_alarm_whose_first_commit_lands_during_the_retry_is_stored_once_and_holds_up_no_kill() {
+    let s = Stage::new("alarm", "st_events").await;
+    // Migrations 005 and 007 without the hypertable.
+    sqlx::raw_sql(
+        "CREATE TABLE IF NOT EXISTS alerts (severity TEXT NOT NULL, kind TEXT NOT NULL, venue TEXT, message TEXT NOT NULL, \
+         ts TIMESTAMPTZ NOT NULL, symbol TEXT)",
+    )
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    let mut cfg = testkit::cfg(0);
+    cfg.id.clone_from(&s.id);
+    store::register_instance(&s.pool, &cfg, Utc::now()).await.unwrap();
+    let desk = Desk::new([s.id.clone()].into(), Halts::default(), Notifier::default(), Utc::now);
+    let mut ledger = PgLedger(s.pool.clone());
+    let killed = "SELECT kill_reason FROM st_instances WHERE id = $1";
+
+    let gate = s.shut().await;
+    desk.kill(&s.id, "first").unwrap();
+    assert!(!desk.flush(&mut ledger).await, "the database sits on the alarm");
+    s.waiting(1).await;
+    assert_eq!(s.one::<Option<String>>(killed, &s.id).await.as_deref(), Some("first"));
+    // The next kill, while the first alarm may still commit.
+    desk.clear(&s.id).unwrap();
+    desk.kill(&s.id, "second").unwrap();
+    let busy = tokio::time::timeout(PATIENCE, desk.flush(&mut ledger)).await;
+    assert_eq!(s.one::<Option<String>>(killed, &s.id).await.as_deref(), Some("second"));
+    if busy.is_err() {
+        s.waiting(2).await;
+    }
+    s.open(gate).await;
+    s.settled().await;
+
+    assert!(desk.flush(&mut ledger).await, "everything is stored once the database answers");
+    let events: Vec<String> = sqlx::query_scalar("SELECT kind || ' ' || (detail->>'reason') FROM st_events WHERE instance = $1 ORDER BY ts, id")
+        .bind(&s.id)
+        .fetch_all(&s.pool)
+        .await
+        .unwrap();
+    let alerts: i64 = s.one("SELECT COUNT(*) FROM alerts WHERE symbol = $1", &s.id).await;
+    assert_eq!((events, alerts), (["kill first", "kill_cleared first", "kill second"].map(String::from).to_vec(), 2), "events, alerts");
+    assert_eq!(busy.ok(), Some(false), "the task that stores kills must not wait for the attempt before");
     s.end("st_events").await;
 }
