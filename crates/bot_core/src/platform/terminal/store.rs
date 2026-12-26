@@ -9,7 +9,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use shared_core::market::{ExecEvent, ExecKind, InstrumentId, OrderRequest, OrderStatus, OrderView, Position};
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgExecutor, PgPool, Row};
 
 use super::account::{LockInfo, RiskDay};
 
@@ -119,14 +119,28 @@ pub async fn recent_orders(pool: &PgPool, account: &str, limit: i64) -> Result<V
 /// # Errors
 /// On any SQL error.
 pub async fn record_reject(pool: &PgPool, account: &str, client_id: &str, reason: &str, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+    record_reject_on(&mut *pool.acquire().await?, account, client_id, reason, now).await
+}
+
+/// [`record_reject`] on a connection, or in a transaction, of the caller.
+///
+/// # Errors
+/// On any SQL error.
+pub async fn record_reject_on(
+    conn: &mut PgConnection,
+    account: &str,
+    client_id: &str,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE tm_orders SET status = 'rejected', reason = $3, updated_at = $4 WHERE account = $1 AND client_id = $2")
         .bind(account)
         .bind(client_id)
         .bind(reason)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
-    log_event(pool, account, now, "risk_reject", Some(client_id), &serde_json::json!({ "reason": reason })).await
+    log_event(conn, account, now, "risk_reject", Some(client_id), &serde_json::json!({ "reason": reason })).await
 }
 
 /// Appends to the event log.
@@ -134,7 +148,7 @@ pub async fn record_reject(pool: &PgPool, account: &str, client_id: &str, reason
 /// # Errors
 /// On any SQL error.
 pub async fn log_event(
-    pool: &PgPool,
+    db: impl PgExecutor<'_>,
     account: &str,
     ts: DateTime<Utc>,
     kind: &str,
@@ -147,7 +161,7 @@ pub async fn log_event(
         .bind(kind)
         .bind(client_id)
         .bind(detail.to_string())
-        .execute(pool)
+        .execute(db)
         .await
         .map(|_| ())
 }
@@ -168,6 +182,21 @@ pub async fn record(
         return Ok(());
     }
     let mut tx = pool.begin().await?;
+    record_on(&mut tx, account, events, orders, positions).await?;
+    tx.commit().await
+}
+
+/// [`record`] in the transaction of the caller, who commits it.
+///
+/// # Errors
+/// On any SQL error.
+pub async fn record_on(
+    tx: &mut PgConnection,
+    account: &str,
+    events: &[ExecEvent],
+    orders: &[OrderView],
+    positions: &[Position],
+) -> Result<(), sqlx::Error> {
     for ev in events {
         let kind = match &ev.kind {
             ExecKind::Ack => "ack",
@@ -229,17 +258,12 @@ pub async fn record(
     }
     let ts = events.last().map_or_else(Utc::now, |e| e.ts);
     for p in positions {
-        upsert_position(&mut tx, account, p, ts).await?;
+        upsert_position(tx, account, p, ts).await?;
     }
-    tx.commit().await
+    Ok(())
 }
 
-async fn upsert_position(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    account: &str,
-    p: &Position,
-    ts: DateTime<Utc>,
-) -> Result<(), sqlx::Error> {
+async fn upsert_position(tx: &mut PgConnection, account: &str, p: &Position, ts: DateTime<Utc>) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO tm_positions (account, instrument, qty, avg_entry, realized, fees, funding, contract_size, updated_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (account, instrument) DO UPDATE SET \
@@ -254,7 +278,7 @@ async fn upsert_position(
     .bind(p.funding)
     .bind(p.contract_size)
     .bind(ts)
-    .execute(&mut **tx)
+    .execute(tx)
     .await
     .map(|_| ())
 }
