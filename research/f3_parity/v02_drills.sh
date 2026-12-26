@@ -42,7 +42,7 @@ cleanup() {
   if [ -n "${V02_KEEP_LOGS:-}" ]; then
     mkdir -p "$V02_KEEP_LOGS"
     for id in $(docker ps -a --filter "name=$P-h-" --format '{{.Names}}'); do docker logs "$id" >"$V02_KEEP_LOGS/$id.log" 2>&1; done
-    cp "$work"/*.out "$V02_KEEP_LOGS"/ 2>/dev/null
+    cp "$work"/*.out "$work/sql.err" "$V02_KEEP_LOGS"/ 2>/dev/null
   fi
   ids="$(docker ps -aq --filter "name=$P")"
   # shellcheck disable=SC2086
@@ -56,14 +56,14 @@ trap 'exit 2' INT TERM
 
 # ------------------------------------------------------------------ helpers
 
-sql() { # <database> <query>: rows as a|b|c
-  docker exec -i "$DB" psql -X -q -At -v ON_ERROR_STOP=1 -U mm -d "$1" -c "$2" 2>/dev/null | tr -d '\r'
+sql() { # <database> <query>: rows as a|b|c; errors go to sql.err, shown when a drill fails
+  docker exec -i "$DB" psql -X -q -At -v ON_ERROR_STOP=1 -U mm -d "$1" -c "$2" 2>>"$work/sql.err" | tr -d '\r'
 }
 
-db_start() {
+db_start() { # Each host takes up to 10 connections; the 25 the image picks for 2 GB are used up by two hosts.
   docker network create "$NET" >/dev/null || die "no network"
   docker run -d --name "$DB" --network "$NET" --cpus 2 --memory 2g -e POSTGRES_USER=mm -e POSTGRES_PASSWORD=scratch \
-    -e POSTGRES_DB=mm timescale/timescaledb:latest-pg16 >/dev/null || die "no scratch database"
+    -e POSTGRES_DB=mm timescale/timescaledb:latest-pg16 postgres -c max_connections=100 >/dev/null || die "no scratch database"
   db_wait 90 || die "the scratch database does not answer"
 }
 
@@ -424,5 +424,9 @@ for d in $ONLY; do
   grep -q '^PASS' "$work/$d.out" || { echo "FAIL  $d: no check passed"; failed=1; }
   if grep -q '^FAIL' "$work/$d.out"; then failed=1; fi
 done
+if [ "$failed" -ne 0 ] && [ -s "$work/sql.err" ]; then
+  echo "--- errors of the queries (db_down makes some on purpose)"
+  sort "$work/sql.err" | uniq -c | sort -rn | head -n 5
+fi
 if [ "$failed" -eq 0 ]; then echo "ALL PASS"; else echo "FAILED"; fi
 exit "$failed"
