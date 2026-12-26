@@ -13,7 +13,9 @@ use std::time::Duration;
 use bot_core::config::{check_secrets, ExecutionMode};
 use bot_core::persistence::db;
 use bot_core::polymarket::connector::{run_ws, RestClient};
-use bot_core::polymarket::engine::{selection_loop, Engine, EngineConfig};
+use bot_core::polymarket::engine::{
+    check_resolutions, next_settle_wait, selection_loop, Engine, EngineConfig, SETTLE_POLL,
+};
 use bot_core::polymarket::store;
 use bot_core::polymarket::strategy::trend_horizon;
 use chrono::{TimeZone, Utc};
@@ -69,6 +71,8 @@ async fn main() {
     }
 }
 
+// The wiring of one process: config, storage, restore, tasks and the event loop.
+#[allow(clippy::too_many_lines)]
 async fn run() -> Result<(), String> {
     let cfg = load()?;
     let jwt_secret = env("JWT_SECRET")?;
@@ -140,7 +144,13 @@ async fn run() -> Result<(), String> {
         }
     });
     tokio::spawn(run_ws(assets_rx, ws_tx));
-    tokio::spawn(selection_loop(RestClient::new()?, cfg.engine.clone(), sel_tx));
+    let rest = RestClient::new()?;
+    tokio::spawn(selection_loop(rest.clone(), cfg.engine.clone(), sel_tx));
+    // PM-07: ask for the result of every market with an open position, now and then about once an hour.
+    let (res_tx, mut res_rx) = mpsc::channel(4);
+    let mut settle_wait = SETTLE_POLL;
+    let settle = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(settle);
 
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -151,11 +161,24 @@ async fn run() -> Result<(), String> {
             Some(msg) = ws_rx.recv() => engine.on_ws(msg),
             Some(c) = sel_rx.recv() => engine.apply_selection(c),
             _ = tick.tick() => engine.on_tick(Utc::now().timestamp_millis()),
+            () = &mut settle => {
+                settle.as_mut().reset(tokio::time::Instant::now() + settle_wait);
+                let due = engine.due_for_settlement();
+                if !due.is_empty() {
+                    let (rest, tx) = (rest.clone(), res_tx.clone());
+                    tokio::spawn(async move { tx.send(check_resolutions(&rest, due).await).await });
+                }
+            }
+            Some(found) = res_rx.recv() => {
+                settle_wait = next_settle_wait(settle_wait, found.back_off);
+                settle.as_mut().reset(tokio::time::Instant::now() + settle_wait);
+                engine.apply_resolutions(&found.answers, Utc::now().timestamp_millis());
+            }
             () = &mut shutdown => break,
         }
     }
     info!("pm_bot stopping; flushing storage");
-    drop(engine);
+    engine.close().await;
     if let Some(w) = writer {
         let _ = tokio::time::timeout(Duration::from_secs(10), w).await;
     }

@@ -207,6 +207,9 @@ pub enum Row {
     Pnl { ts: DateTime<Utc>, cond: String, mid: Option<f64>, inventory: f64, cash: f64, trade_pnl: f64, rewards_usd: f64, worst_loss: f64 },
     /// Latest paper position of a market (upserted into `pm_positions`; the last row per market in a flush wins).
     Position { ts: DateTime<Utc>, cond: String, position: Position },
+    /// PM-07: a settled market: the `settled` event, the flat position and the last `pm_pnl` row. Written in one
+    /// transaction and retried until it is in (a restart would else bring the position back).
+    Settled { ts: DateTime<Utc>, cond: String, detail: String, cash: Decimal, yes_pays: f64, rewards_usd: f64 },
 }
 
 #[derive(Default)]
@@ -221,6 +224,7 @@ struct Batch {
     events: Vec<Row>,
     pnl: Vec<Row>,
     positions: BTreeMap<String, (DateTime<Utc>, Position)>,
+    settled: Vec<Row>,
 }
 
 impl Batch {
@@ -239,6 +243,10 @@ impl Batch {
             Row::Position { ts, cond, position } => {
                 self.positions.insert(cond, (ts, position));
             }
+            Row::Settled { ts, ref cond, cash, .. } => {
+                self.positions.insert(cond.clone(), (ts, Position { cash, ..Position::default() }));
+                self.settled.push(r);
+            }
         }
     }
 
@@ -252,6 +260,7 @@ impl Batch {
             && self.events.is_empty()
             && self.pnl.is_empty()
             && self.positions.is_empty()
+            && self.settled.is_empty()
     }
 }
 
@@ -283,7 +292,12 @@ pub async fn run_writer(pool: PgPool, run_id: String, mut rx: mpsc::Receiver<Row
         tokio::time::sleep(FINAL_PAUSE).await;
     }
     if !batch.is_empty() {
-        warn!(markets = batch.markets.len(), positions = batch.positions.len(), "pm store writer stops with unwritten rows");
+        warn!(
+            markets = batch.markets.len(),
+            positions = batch.positions.len(),
+            settled = batch.settled.len(),
+            "pm store writer stops with unwritten rows"
+        );
     }
     info!("pm store writer stopped");
 }
@@ -344,12 +358,13 @@ async fn write_markets(pool: &PgPool, markets: BTreeMap<String, PmMarket>) -> BT
 }
 
 /// Fills and the positions they led to, in one transaction: a restart never
-/// reads a position older than the fills on record.
+/// reads a position older than the fills on record. Settlements go with them.
 async fn write_fills_and_positions(
     pool: &PgPool,
     run_id: &str,
     fills: &[Row],
     positions: &BTreeMap<String, (DateTime<Utc>, Position)>,
+    settled: &[Row],
 ) -> Result<(), sqlx::Error> {
     if fills.is_empty() && positions.is_empty() {
         return Ok(());
@@ -380,6 +395,29 @@ async fn write_fills_and_positions(
         .execute(&mut *tx)
         .await?;
     }
+    for r in settled {
+        let Row::Settled { ts, cond, detail, cash, yes_pays, rewards_usd } = r else { continue };
+        sqlx::query("INSERT INTO pm_risk_events (ts, run_id, condition_id, kind, detail) VALUES ($1,$2,$3,'settled',$4)")
+            .bind(*ts)
+            .bind(run_id)
+            .bind(cond)
+            .bind(detail)
+            .execute(&mut *tx)
+            .await?;
+        let cash = cash.to_f64().unwrap_or(0.0);
+        sqlx::query(
+            "INSERT INTO pm_pnl (ts, run_id, condition_id, mid, inventory, cash, trade_pnl, rewards_usd, worst_loss)
+             VALUES ($1,$2,$3,$4,0,$5,$5,$6,0)",
+        )
+        .bind(*ts)
+        .bind(run_id)
+        .bind(cond)
+        .bind(*yes_pays)
+        .bind(cash)
+        .bind(*rewards_usd)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await
 }
 
@@ -388,9 +426,10 @@ async fn write_fills_and_positions(
 #[allow(clippy::too_many_lines)]
 async fn flush(pool: &PgPool, run_id: &str, mut b: Batch) -> Batch {
     let mut keep = Batch { markets: write_markets(pool, std::mem::take(&mut b.markets)).await, ..Batch::default() };
-    if let Err(err) = write_fills_and_positions(pool, run_id, &b.fills, &b.positions).await {
+    if let Err(err) = write_fills_and_positions(pool, run_id, &b.fills, &b.positions, &b.settled).await {
         warn!(error = %err, fills = b.fills.len(), positions = b.positions.len(), "pm fills not written (dropped), positions retried");
         keep.positions = std::mem::take(&mut b.positions);
+        keep.settled = std::mem::take(&mut b.settled);
     }
     for chunk in split(&b.books) {
         let mut qb = QueryBuilder::new("INSERT INTO pm_book (ts, condition_id, bid_px, bid_sz, ask_px, ask_sz) ");
@@ -463,6 +502,8 @@ mod tests {
     use chrono::TimeZone as _;
 
     use super::*;
+    use crate::polymarket::connector::Resolution;
+    use crate::polymarket::engine::{Engine, EngineConfig};
 
     #[test]
     fn schema_is_the_migration_file_and_idempotent() {
@@ -758,6 +799,73 @@ mod tests {
         let got = |c: &str| all.rewards.get(c).copied().unwrap_or(f64::NAN);
         assert!((got(&cond) - 14.0).abs() < 1e-9, "{}", got(&cond));
         assert!((got(&other) - 16.0).abs() < 1e-9, "{}", got(&other));
+    }
+
+    /// PM-07: after a settlement the next start does not bring the position back, and a later position in the same
+    /// market starts with its own rewards.
+    #[tokio::test]
+    #[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+    async fn a_settled_position_does_not_come_back_after_a_restart() {
+        let pool = scratch_pool().await;
+        let m = unique_market("settled");
+        let cond = m.condition_id.clone();
+        let now = Utc::now();
+        let at = |min: i64| now - chrono::Duration::minutes(min);
+        let event = |min, kind: &str| Row::Event { ts: at(min), cond: cond.clone(), kind: kind.into(), detail: String::new() };
+        let reward = |min, usd| Row::Reward { ts: at(min), cond: cond.clone(), adj_mid: 0.5, our_q: 1.0, crowd_q: 1.0, share: 0.5, usd };
+        let position = Position { inv: Decimal::from(-70), cost: Decimal::new(343, 1), cash: Decimal::new(363, 1) };
+        let mut b = Batch::default();
+        b.push(Row::Market(Box::new(m.clone())));
+        b.push(Row::Position { ts: at(10), cond: cond.clone(), position });
+        b.push(event(60, "selected"));
+        b.push(reward(59, 4.0));
+        flush(&pool, "a", b).await;
+
+        // The next run restores it and hears that the market resolved.
+        let mut carried = load_positions(&pool).await.expect("positions");
+        carried.held.retain(|r| r.market.condition_id == cond);
+        assert_eq!(carried.held.len(), 1);
+        let (tx, mut rx) = mpsc::channel(100);
+        let (state_tx, _state) = tokio::sync::watch::channel(std::sync::Arc::default());
+        let out = tokio::sync::broadcast::channel(8).0;
+        let assets = tokio::sync::watch::channel(Vec::new()).0;
+        let mut e = Engine::new(EngineConfig::default(), "b".into(), Some(tx), state_tx, out, assets);
+        e.seed_rewards(carried.rewards);
+        e.restore(carried.held);
+        let tokens = vec![m.yes_token.clone(), m.no_token.clone()];
+        let result = Resolution::Resolved { yes_pays: Decimal::ZERO, disputed: false, tokens };
+        e.apply_resolutions(&[(cond.clone(), result)], now.timestamp_millis());
+        let mut b = Batch::default();
+        while let Ok(r) = rx.try_recv() {
+            b.push(r);
+        }
+        // The database is away at first: the settlement is kept and written by the next flush.
+        let kept = flush(&no_database(), "b", b).await;
+        assert_eq!((kept.settled.len(), kept.positions.len()), (1, 1));
+        assert!(flush(&pool, "b", kept).await.is_empty());
+        let events: i64 = sqlx::query_scalar("SELECT count(*) FROM pm_risk_events WHERE condition_id = $1 AND kind = 'settled'")
+            .bind(&cond)
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+        assert_eq!(events, 1);
+
+        let after = load_positions(&pool).await.expect("positions");
+        assert!(after.held.iter().all(|r| r.market.condition_id != cond));
+        assert!(!after.unlisted.contains_key(&cond) && !after.rewards.contains_key(&cond));
+        let (inv, cash): (Decimal, Decimal) = sqlx::query_as("SELECT inv, cash FROM pm_positions WHERE condition_id = $1").bind(&cond).fetch_one(&pool).await.expect("row");
+        assert_eq!((inv, cash), (Decimal::ZERO, Decimal::new(363, 1)));
+        assert_eq!(count(&pool, "pm_pnl", &cond).await, 1);
+
+        // Picked up afresh one day and holding again: only the rewards since then.
+        let later = |min: i64| now + chrono::Duration::minutes(min);
+        let mut b = Batch::default();
+        b.push(Row::Event { ts: later(1), cond: cond.clone(), kind: "selected".into(), detail: String::new() });
+        b.push(Row::Reward { ts: later(2), cond: cond.clone(), adj_mid: 0.5, our_q: 1.0, crowd_q: 1.0, share: 0.5, usd: 1.5 });
+        b.push(Row::Position { ts: later(3), cond: cond.clone(), position });
+        flush(&pool, "c", b).await;
+        let again = load_positions(&pool).await.expect("positions");
+        assert!((again.rewards[&cond] - 1.5).abs() < 1e-9, "{}", again.rewards[&cond]);
     }
 
     #[test]

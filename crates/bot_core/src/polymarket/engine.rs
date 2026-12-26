@@ -3,7 +3,7 @@
 //! results, a 1 s tick. Outputs: store rows, the dashboard state (watch) and
 //! encoded WS frames (broadcast). Paper only: quotes live in [`PaperQuotes`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,7 +19,9 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{info, warn};
 
 use super::book::YesBook;
-use super::connector::{RestClient, WsEvent, WsIn};
+use super::connector::{
+    parse_market_tokens, parse_resolution, Resolution, RestClient, WsEvent, WsIn, MAX_RESOLUTION_IDS,
+};
 use super::paper::{PaperFill, PaperOrder, PaperQuotes};
 use super::rewards::{accrual, qmin, score_side, share, Sampler};
 use super::selector::{estimate, reject_reason, select, Candidate, SelectorConfig};
@@ -165,6 +167,15 @@ pub struct Engine {
     /// Carried positions per condition id whose market is not known yet (`await_listing`).
     unlisted: HashMap<String, Position>,
     reward_seeds: HashMap<String, f64>,
+    /// PM-07: markets settled by this process (never taken up again) and what they leave in the run's totals.
+    settled: HashSet<String>,
+    settled_rewards: f64,
+    settled_trade_pnl: f64,
+    settled_fills: u64,
+    /// Why a position is still open, per market: each reason is logged once.
+    unsettled: HashMap<String, HashSet<String>>,
+    /// Settlement rows the full store channel did not take; offered again every tick.
+    unsent: Vec<Row>,
 }
 
 impl Engine {
@@ -195,6 +206,12 @@ impl Engine {
             trend_seeds: HashMap::new(),
             unlisted: HashMap::new(),
             reward_seeds: HashMap::new(),
+            settled: HashSet::new(),
+            settled_rewards: 0.0,
+            settled_trade_pnl: 0.0,
+            settled_fills: 0,
+            unsettled: HashMap::new(),
+            unsent: Vec::new(),
         }
     }
 
@@ -237,6 +254,12 @@ impl Engine {
     }
 
     fn event(&self, now_ms: i64, cond: &str, kind: &str, detail: String) {
+        self.announce(now_ms, cond, kind, &detail);
+        self.row(Row::Event { ts: ts(now_ms), cond: cond.to_string(), kind: kind.to_string(), detail });
+    }
+
+    /// Log line and dashboard message of an event; the stored row is the caller's.
+    fn announce(&self, now_ms: i64, cond: &str, kind: &str, detail: &str) {
         let question = self.markets.get(cond).map(|s| s.m.question.clone()).unwrap_or_default();
         info!(market = %question, kind, %detail, "pm event");
         self.send_ws(&PmWsOut::PmEvent(PmEventDto {
@@ -244,9 +267,30 @@ impl Engine {
             condition_id: cond.to_string(),
             question,
             kind: kind.to_string(),
-            detail: detail.clone(),
+            detail: detail.to_string(),
         }));
-        self.row(Row::Event { ts: ts(now_ms), cond: cond.to_string(), kind: kind.to_string(), detail });
+    }
+
+    /// A row that must reach the writer: kept when the channel is full.
+    fn row_kept(&mut self, r: Row) {
+        if let Some(tx) = &self.store {
+            if let Err(e) = tx.try_send(r) {
+                warn!("pm store channel full or closed; settlement row kept");
+                self.unsent.push(e.into_inner());
+            }
+        }
+    }
+
+    /// Hands over what the store channel has not taken yet. Call before dropping the engine.
+    pub async fn close(self) {
+        if let Some(tx) = self.store {
+            for r in self.unsent {
+                if tx.send(r).await.is_err() {
+                    warn!("pm store writer gone; a settlement was not stored (the next start asks again)");
+                    break;
+                }
+            }
+        }
     }
 
     // ---- inputs -----------------------------------------------------------
@@ -509,6 +553,8 @@ impl Engine {
     /// drops the rest (pulling their quotes), resubscribes the WS.
     pub fn apply_selection(&mut self, mut cands: Vec<Candidate>) {
         let now = Utc::now().timestamp_millis();
+        // A scan under way when a market was settled still lists it.
+        cands.retain(|c| !self.settled.contains(&c.market.condition_id));
         let held = self.markets.iter().filter(|(_, s)| !s.inv.is_zero()).map(|(k, _)| k);
         let keep: Vec<String> = held.chain(self.unlisted.keys()).cloned().collect();
         select(&mut cands, &keep, &self.cfg.selector);
@@ -559,11 +605,96 @@ impl Engine {
         info!(markets = self.markets.len(), candidates = cands.len(), "pm selection applied");
     }
 
+    // ---- settlement (PM-07) -----------------------------------------------
+
+    /// Every market with an open position: a market can resolve early and may have no end date. A position waiting
+    /// for its listing too (a resolved market is not listed any more).
+    #[must_use]
+    pub fn due_for_settlement(&self) -> Vec<String> {
+        let held = self.markets.iter().filter(|(_, s)| !s.inv.is_zero()).map(|(k, _)| k);
+        let mut due: Vec<String> = held.chain(self.unlisted.keys()).cloned().collect();
+        due.sort();
+        due
+    }
+
+    /// Books the results. An answer for a market without an open position does nothing.
+    pub fn apply_resolutions(&mut self, answers: &[(String, Resolution)], now: i64) {
+        for (id, answer) in answers {
+            let stored = self.markets.get(id).filter(|s| !s.inv.is_zero());
+            if stored.is_none() && !self.unlisted.contains_key(id) {
+                continue;
+            }
+            match answer {
+                Resolution::Resolved { yes_pays, disputed, tokens } => {
+                    // Outcome 0 must be the token the position counts as YES, or the payout could be booked reversed.
+                    if stored.is_some_and(|s| *tokens == [s.m.yes_token.as_str(), s.m.no_token.as_str()]) {
+                        self.settle(id, *yes_pays, *disputed, now);
+                    } else {
+                        let why = if stored.is_none() { "no stored market" } else { "tokens differ or are missing" };
+                        self.keep_unsettled(now, id, format!("token order not shown: {why}"));
+                    }
+                }
+                Resolution::Pending(why) | Resolution::Unclear(why) => self.keep_unsettled(now, id, why.clone()),
+            }
+        }
+    }
+
+    /// The position stays. Logged once per market and reason; "not resolved yet" and a failed lookup are no risk
+    /// event.
+    fn keep_unsettled(&mut self, now: i64, id: &str, why: String) {
+        if !self.unsettled.entry(id.to_string()).or_default().insert(why.clone()) {
+            return;
+        }
+        if why == "no resolution row" || why.starts_with("lookup failed") {
+            info!(condition_id = %id, reason = %why, "pm position not settled");
+        } else {
+            warn!(condition_id = %id, reason = %why, "pm position not settled");
+            self.event(now, id, "unsettled", why);
+        }
+    }
+
+    /// PM-07: the paper settlement. Quotes go first (nothing fills after it), then the payout is booked, the market is
+    /// let go and one row (event, flat position, last P&L) goes to the store.
+    fn settle(&mut self, id: &str, yes_pays: Decimal, disputed: bool, now: i64) {
+        let mut pulled = Vec::new();
+        if let Some(s) = self.markets.get_mut(id) {
+            for side in [BookSide::Bid, BookSide::Ask] {
+                if s.quotes.get(side).is_some() {
+                    s.quotes.cancel(side);
+                    pulled.push(side);
+                }
+            }
+        }
+        for side in pulled {
+            self.row(Row::Quote { ts: ts(now), cond: id.to_string(), side: side.as_str(), price: None, size: None, reason: Some("settled".into()) });
+        }
+        let Some(s) = self.markets.get(id) else { return };
+        let (inv, paid, rewards, fills) = (s.inv, s.inv * yes_pays, s.rewards_usd, s.fills);
+        // cash + inv x payout: long YES receives it, short YES (= long NO) pays it out of the sale proceeds.
+        let cash = s.cash + paid;
+        let was = if disputed { " (was disputed)" } else { "" };
+        let detail = format!(
+            "YES pays {yes_pays}{was}; position {inv} shares, settlement ${paid:.2}, trade P&L ${cash:.2}, rewards ${rewards:.2}"
+        );
+        self.announce(now, id, "settled", &detail);
+        self.row_kept(Row::Settled { ts: ts(now), cond: id.to_string(), detail, cash, yes_pays: f(yes_pays), rewards_usd: rewards });
+        self.settled_rewards += rewards;
+        self.settled_trade_pnl += f(cash);
+        self.settled_fills += fills;
+        self.settled.insert(id.to_string());
+        self.unsettled.remove(id);
+        self.markets.remove(id);
+        self.sync_tokens();
+    }
+
     // ---- clock ------------------------------------------------------------
 
     /// 1 s housekeeping: time-based guards, rewards samples, periodic rows,
     /// dashboard state.
     pub fn on_tick(&mut self, now: i64) {
+        for r in std::mem::take(&mut self.unsent) {
+            self.row_kept(r);
+        }
         let ids: Vec<String> = self.markets.keys().cloned().collect();
         for id in &ids {
             // Orders whose latency has passed go live even on a quiet book.
@@ -693,8 +824,9 @@ impl Engine {
         let mut markets: Vec<PmMarketDto> = self.markets.values().map(Self::market_dto).collect();
         markets.sort_by(|a, b| b.pool_per_day.total_cmp(&a.pool_per_day));
         let sum = |g: fn(&PmMarketDto) -> f64| markets.iter().map(g).sum::<f64>();
-        let rewards_usd = sum(|m| m.rewards_usd);
-        let trade_pnl = sum(|m| m.trade_pnl);
+        // Settled markets are gone from the list; what they made stays in the run's totals.
+        let rewards_usd = sum(|m| m.rewards_usd) + self.settled_rewards;
+        let trade_pnl = sum(|m| m.trade_pnl) + self.settled_trade_pnl;
         let capital_usd = sum(|m| {
             m.our_bid.as_ref().map_or(0.0, |o| o.price * o.size) + m.our_ask.as_ref().map_or(0.0, |o| (1.0 - o.price) * o.size)
         });
@@ -705,7 +837,7 @@ impl Engine {
             worst_loss: sum(|m| m.worst_loss),
             reward_rate_day: sum(|m| m.reward_rate_day),
             capital_usd,
-            fills: markets.iter().map(|m| m.fills).sum(),
+            fills: markets.iter().map(|m| m.fills).sum::<u64>() + self.settled_fills,
             markets_quoting: markets.iter().filter(|m| m.state != "pulled").count() as u64,
         };
         PmStateDto {
@@ -759,6 +891,80 @@ pub async fn scan(rest: &RestClient, cfg: &EngineConfig) -> Result<Vec<Candidate
     }
     info!(listed = total, scored = out.len(), "pm scan done");
     Ok(out)
+}
+
+/// PM-07: how often open positions are checked for a resolution, and the longest wait after refusals.
+pub const SETTLE_POLL: Duration = Duration::from_hours(1);
+const SETTLE_POLL_MAX: Duration = Duration::from_hours(8);
+
+/// The wait before the next check: doubled while the venue refuses, else back to [`SETTLE_POLL`].
+#[must_use]
+pub fn next_settle_wait(last: Duration, back_off: bool) -> Duration {
+    if back_off {
+        (last * 2).min(SETTLE_POLL_MAX)
+    } else {
+        SETTLE_POLL
+    }
+}
+
+/// What one check brought back.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Lookup {
+    pub answers: Vec<(String, Resolution)>,
+    /// A request was refused (429 or 5xx): wait longer.
+    pub back_off: bool,
+}
+
+/// `GET path: HTTP 429 ...` -> the reason without the long path, and whether it is a refusal to back off from.
+fn refusal(e: &str) -> (String, bool) {
+    let why = format!("lookup failed: {}", e.rsplit(": ").next().unwrap_or(e));
+    (why, e.contains(": HTTP 429") || e.contains(": HTTP 5"))
+}
+
+/// Asks the venue for the result of the given conditions, [`MAX_RESOLUTION_IDS`] a request. For the resolved ones it
+/// also reads their token order. After a refusal nothing more is asked in this round.
+pub async fn check_resolutions(rest: &RestClient, due: Vec<String>) -> Lookup {
+    let mut out = Lookup::default();
+    for chunk in due.chunks(MAX_RESOLUTION_IDS) {
+        if out.back_off {
+            break;
+        }
+        match rest.resolutions(chunk).await {
+            Ok(v) => out.answers.extend(chunk.iter().map(|id| (id.clone(), parse_resolution(&v, id)))),
+            Err(e) => {
+                let (why, back_off) = refusal(&e);
+                out.back_off |= back_off;
+                out.answers.extend(chunk.iter().map(|id| (id.clone(), Resolution::Pending(why.clone()))));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let resolved: Vec<String> =
+        out.answers.iter().filter(|(_, r)| matches!(r, Resolution::Resolved { .. })).map(|(id, _)| id.clone()).collect();
+    for chunk in resolved.chunks(MAX_RESOLUTION_IDS) {
+        if out.back_off {
+            break;
+        }
+        match rest.closed_markets(chunk).await {
+            Ok(v) => {
+                for (id, answer) in &mut out.answers {
+                    if let (true, Resolution::Resolved { tokens, .. }) = (chunk.contains(id), answer) {
+                        *tokens = parse_market_tokens(&v, id).unwrap_or_default();
+                    }
+                }
+            }
+            Err(e) => {
+                let (why, back_off) = refusal(&e);
+                out.back_off |= back_off;
+                for (id, answer) in &mut out.answers {
+                    if chunk.contains(id) {
+                        *answer = Resolution::Pending(why.clone());
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Runs [`scan`] now and every `reselect_hours`; failures retry in 5 min.
@@ -1205,6 +1411,205 @@ mod tests {
         let st = e.state(t0 + 1000);
         assert_eq!(st.markets[0].state, "pulled");
         assert_eq!(st.markets[0].pull_reason.as_deref(), Some("jump"));
+    }
+
+    // ---- PM-07 settlement ---------------------------------------------------
+
+    fn holding(position: Position) -> (Engine, mpsc::Receiver<Row>, watch::Receiver<Vec<String>>) {
+        let (mut e, mut rx, assets) = engine();
+        e.restore(vec![Restored { market: market(), position, mid: Some(dec!(0.40)) }]);
+        drain(&mut rx);
+        (e, rx, assets)
+    }
+
+    fn resolution(yes_pays: Decimal) -> Resolution {
+        Resolution::Resolved { yes_pays, disputed: false, tokens: vec!["Y".into(), "N".into()] }
+    }
+
+    fn answer(yes_pays: Decimal) -> Vec<(String, Resolution)> {
+        vec![("C".to_string(), resolution(yes_pays))]
+    }
+
+    fn pos(inv: Decimal, cost: Decimal, cash: Decimal) -> Position {
+        Position { inv, cost, cash }
+    }
+
+    fn event_kinds(rows: &[Row]) -> Vec<String> {
+        rows.iter().filter_map(|r| if let Row::Event { kind, .. } = r { Some(kind.clone()) } else { None }).collect()
+    }
+
+    /// `(cash, YES pays, rewards)` of every settlement row.
+    fn settlements(rows: &[Row]) -> Vec<(Decimal, f64, f64)> {
+        rows.iter()
+            .filter_map(|r| if let Row::Settled { cash, yes_pays, rewards_usd, .. } = r { Some((*cash, *yes_pays, *rewards_usd)) } else { None })
+            .collect()
+    }
+
+    #[test]
+    fn a_resolved_market_is_settled_to_cash_computed_by_hand() {
+        // Long: 100 YES bought at 0.40 (cash -40). Short: 70 YES owed (= NO), cash +36.3.
+        let long = pos(dec!(100), dec!(40), dec!(-40));
+        let short = pos(dec!(-70), dec!(34.3), dec!(36.3));
+        for (held, yes_pays, cash) in [
+            (long, dec!(1), dec!(60)),
+            (long, dec!(0), dec!(-40)),
+            (long, dec!(0.5), dec!(10)),
+            (short, dec!(1), dec!(-33.7)),
+            (short, dec!(0), dec!(36.3)),
+            (short, dec!(0.5), dec!(1.3)),
+        ] {
+            let what = format!("inv {} yes {yes_pays}", held.inv);
+            let (mut e, mut rx, assets) = holding(held);
+            e.markets.get_mut("C").expect("C").rewards_usd = 12.5;
+            let now = Utc::now().timestamp_millis();
+            assert_eq!(e.due_for_settlement(), ["C"], "{what}");
+            e.apply_resolutions(&answer(yes_pays), now);
+            let rows = drain(&mut rx);
+            assert_eq!(settlements(&rows), [(cash, f(yes_pays), 12.5)], "{what}");
+            // Let go: no market, no subscription, nothing left to ask about.
+            assert!(e.markets.is_empty() && assets.borrow().is_empty(), "{what}");
+            assert!(e.due_for_settlement().is_empty(), "{what}");
+            // The run's totals keep what the market made and earned.
+            let t = e.state(now).totals;
+            assert!((t.rewards_usd - 12.5).abs() < 1e-9 && (t.trade_pnl - f(cash)).abs() < 1e-9, "{what}: {t:?}");
+            assert!((t.net - 12.5 - f(cash)).abs() < 1e-9, "{what}: {t:?}");
+        }
+    }
+
+    #[test]
+    fn settlement_pulls_the_quotes_first_and_nothing_fills_afterwards() {
+        let (mut e, mut rx, _) = engine_with_market();
+        let t0 = Utc::now().timestamp_millis();
+        let last = trade_twice(&mut e, t0);
+        assert!(e.markets["C"].quotes.bid.is_some() || e.markets["C"].quotes.ask.is_some());
+        drain(&mut rx);
+        e.apply_resolutions(&answer(dec!(0)), last + 1);
+        let rows = drain(&mut rx);
+        let pulled = rows.iter().take_while(|r| matches!(r, Row::Quote { price: None, reason: Some(why), .. } if why == "settled")).count();
+        assert!(pulled > 0 && matches!(rows[pulled], Row::Settled { .. }) && rows.len() == pulled + 1, "{rows:?}");
+        for (asset, price) in [("Y", dec!(0.10)), ("Y", dec!(0.90)), ("N", dec!(0.10)), ("N", dec!(0.90))] {
+            for taker in [TakerSide::Buy, TakerSide::Sell] {
+                e.on_ws(ev(WsEvent::Trade { asset_id: asset.into(), price, size: dec!(1000), taker, ts_ms: last + 2 }, last + 2));
+            }
+        }
+        snapshot(&mut e, last + 3);
+        e.on_tick(last + 60_000);
+        assert!(!drain(&mut rx).iter().any(|r| matches!(r, Row::Fill { .. } | Row::Position { .. } | Row::Quote { .. })));
+    }
+
+    #[test]
+    fn a_second_answer_changes_nothing_and_the_market_does_not_come_back() {
+        let (mut e, mut rx, _) = holding(pos(dec!(100), dec!(40), dec!(-40)));
+        let now = Utc::now().timestamp_millis();
+        e.apply_resolutions(&answer(dec!(1)), now);
+        let totals = e.state(now).totals;
+        drain(&mut rx);
+        e.apply_resolutions(&answer(dec!(1)), now);
+        e.apply_resolutions(&answer(dec!(0)), now);
+        assert!(drain(&mut rx).is_empty());
+        assert_eq!(e.state(now).totals.trade_pnl.to_bits(), totals.trade_pnl.to_bits());
+        // A scan that was already under way still lists it.
+        select_market(&mut e);
+        assert!(e.markets.is_empty());
+    }
+
+    #[test]
+    fn an_answer_that_is_not_a_result_keeps_the_position_and_is_logged_once() {
+        let held = pos(dec!(-70), dec!(34.3), dec!(36.3));
+        let (mut e, mut rx, _) = holding(held);
+        let now = Utc::now().timestamp_millis();
+        let one = |r: Resolution| vec![("C".to_string(), r)];
+        // Not resolved yet, or a refused request: no risk event.
+        e.apply_resolutions(&one(Resolution::Pending("no resolution row".into())), now);
+        e.apply_resolutions(&one(Resolution::Pending("lookup failed: HTTP 429".into())), now);
+        assert!(drain(&mut rx).is_empty());
+        let disputed = one(Resolution::Pending("status disputed".into()));
+        let unclear = one(Resolution::Unclear("price 69".into()));
+        for a in [&disputed, &disputed, &unclear, &disputed, &unclear] {
+            e.apply_resolutions(a, now);
+        }
+        // The token order is not the stored one, or could not be read: never booked the other way round.
+        for tokens in [vec!["N".to_string(), "Y".to_string()], Vec::new()] {
+            e.apply_resolutions(&one(Resolution::Resolved { yes_pays: dec!(1), disputed: false, tokens }), now);
+        }
+        let rows = drain(&mut rx);
+        assert_eq!(event_kinds(&rows), ["unsettled", "unsettled", "unsettled"], "once per reason");
+        assert!(settlements(&rows).is_empty());
+        assert_eq!(e.markets["C"].position(), held);
+        // The result comes later: it still settles.
+        e.apply_resolutions(&answer(dec!(0)), now);
+        assert_eq!(settlements(&drain(&mut rx)), [(dec!(36.3), 0.0, 0.0)]);
+    }
+
+    #[test]
+    fn every_open_position_is_asked_about_whatever_its_end_date() {
+        let held = pos(dec!(10), dec!(4), dec!(-4));
+        let now = Utc::now().timestamp_millis();
+        for end_date in [None, Some(ts(now - 1000)), Some(ts(now + 3_600_000))] {
+            let (mut e, _rx, _) = engine();
+            e.restore(vec![Restored { market: PmMarket { end_date, ..market() }, position: held, mid: None }]);
+            assert_eq!(e.due_for_settlement(), ["C"], "{end_date:?}");
+            // Flat: nothing to settle.
+            e.markets.get_mut("C").expect("C").inv = Decimal::ZERO;
+            assert!(e.due_for_settlement().is_empty());
+        }
+    }
+
+    /// Without the stored market the token order cannot be shown: keep, and settle once the listing gave the market.
+    #[test]
+    fn a_position_waiting_for_its_listing_is_asked_about_but_not_booked_blind() {
+        let (mut e, mut rx, _) = engine();
+        let held = pos(dec!(-70), dec!(34.3), dec!(36.3));
+        e.seed_rewards(HashMap::from([("C".to_string(), 7.0)]));
+        e.await_listing(HashMap::from([("C".to_string(), held)]));
+        let now = Utc::now().timestamp_millis();
+        assert_eq!(e.due_for_settlement(), ["C"]);
+        e.apply_resolutions(&answer(dec!(1)), now);
+        assert_eq!(event_kinds(&drain(&mut rx)), ["unsettled"]);
+        assert_eq!(e.due_for_settlement(), ["C"]);
+        select_market(&mut e);
+        drain(&mut rx);
+        e.apply_resolutions(&answer(dec!(1)), now);
+        assert_eq!(settlements(&drain(&mut rx)), [(dec!(-33.7), 1.0, 7.0)]);
+    }
+
+    #[test]
+    fn a_settlement_the_full_channel_refused_is_sent_again() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let cfg = EngineConfig::default();
+        let state_tx = watch::channel(Arc::new(empty_state())).0;
+        let mut e = Engine::new(cfg, "t".into(), Some(tx), state_tx, broadcast::channel(8).0, watch::channel(Vec::new()).0);
+        // The `restored` event fills the channel.
+        e.restore(vec![Restored { market: market(), position: pos(dec!(10), dec!(4), dec!(-4)), mid: None }]);
+        let now = Utc::now().timestamp_millis();
+        e.apply_resolutions(&answer(dec!(1)), now);
+        assert!(matches!(rx.try_recv(), Ok(Row::Event { .. })));
+        assert!(rx.try_recv().is_err());
+        e.on_tick(now + 1000);
+        assert_eq!(settlements(&drain(&mut rx)), [(dec!(6), 1.0, 0.0)]);
+    }
+
+    #[tokio::test]
+    async fn a_lookup_reads_result_and_token_order_and_backs_off_when_refused() {
+        use crate::polymarket::connector::canned_client;
+        let due = vec!["C".to_string()];
+        let row = r#"{"data":[{"condition_id":"C","status":"resolved","payouts":[1000000,0]}]}"#;
+        let markets = r#"[{"conditionId":"C","clobTokenIds":"[\"Y\",\"N\"]"}]"#;
+        let got = check_resolutions(&canned_client("200 OK", row, markets).await, due.clone()).await;
+        assert_eq!(got, Lookup { answers: answer(dec!(1)), back_off: false });
+        // No token listing: resolved, but the order stays unshown.
+        let got = check_resolutions(&canned_client("200 OK", row, "[]").await, due.clone()).await;
+        assert!(matches!(&got.answers[0].1, Resolution::Resolved { tokens, .. } if tokens.is_empty()));
+        for status in ["429 Too Many Requests", "503 Service Unavailable"] {
+            let got = check_resolutions(&canned_client(status, "{}", "[]").await, due.clone()).await;
+            assert!(got.back_off, "{status}");
+            assert!(matches!(&got.answers[0].1, Resolution::Pending(why) if why.starts_with("lookup failed: HTTP")), "{got:?}");
+        }
+        // Waits: an hour, doubled while refused (8 h at most), an hour again after an answer.
+        let h = |n: u64| Duration::from_secs(n * 3600);
+        assert_eq!(next_settle_wait(SETTLE_POLL, true), h(2));
+        assert_eq!(next_settle_wait(h(8), true), h(8));
+        assert_eq!(next_settle_wait(h(8), false), h(1));
     }
 
     #[test]
