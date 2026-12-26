@@ -16,6 +16,14 @@ use tracing::{info, warn};
 use super::types::{BookSide, PmMarket, RewardParams, TakerSide};
 
 pub const CLOB: &str = "https://clob.polymarket.com";
+/// PM-07: the Data API, for `/v2/resolutions`
+/// (docs.polymarket.com/api-reference/markets/get-resolution-state).
+pub const DATA_API: &str = "https://data-api.polymarket.com";
+/// Condition ids `/v2/resolutions` takes in one request.
+pub const MAX_RESOLUTION_IDS: usize = 20;
+/// PM-07: the Gamma API, read only to show which token is outcome 0 of a resolved market: `clobTokenIds` is in outcome
+/// order, index 0 = YES (docs.polymarket.com/market-data/market-details).
+pub const GAMMA_API: &str = "https://gamma-api.polymarket.com";
 pub const WS_URL: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/market";
 const USER_AGENT: &str = "mm-research/1.0";
 /// Keep-alive cadence the CLOB WS expects (text "PING" -> "PONG").
@@ -214,11 +222,105 @@ pub fn parse_rest_book(v: &Value) -> RestBook {
     }
 }
 
+/// What `/v2/resolutions` says about one condition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolution {
+    /// Resolved: USD one YES share (outcome 0) pays; a NO share pays the rest of 1. `tokens` are the market's two
+    /// token ids in outcome order (empty until [`parse_market_tokens`] gave them): a position is booked only if they
+    /// match the stored YES and NO tokens.
+    Resolved { yes_pays: Decimal, disputed: bool, tokens: Vec<String> },
+    /// No row yet, or a lifecycle state before `resolved` (a running dispute too).
+    Pending(String),
+    /// An answer that cannot be read as a result. The result is never guessed.
+    Unclear(String),
+}
+
+#[must_use]
+pub fn parse_resolution(v: &Value, condition_id: &str) -> Resolution {
+    let Some(data) = v.get("data").and_then(Value::as_array) else { return Resolution::Unclear("no data array".into()) };
+    let mut pays: Option<Decimal> = None;
+    let mut disputed = false;
+    let of_condition = |r: &&Value| str_of(r, "condition_id").is_some_and(|c| c.eq_ignore_ascii_case(condition_id));
+    for row in data.iter().filter(of_condition) {
+        match str_of(row, "status") {
+            Some("resolved") => {}
+            Some(s) => return Resolution::Pending(format!("status {s}")),
+            None => return Resolution::Unclear("row without a status".into()),
+        }
+        let value = match row_yes_pays(row) {
+            Ok(x) => x,
+            Err(e) => return Resolution::Unclear(e),
+        };
+        if pays.is_some_and(|p| p != value) {
+            return Resolution::Unclear("rows disagree".into());
+        }
+        pays = Some(value);
+        disputed |= row.get("was_disputed").and_then(Value::as_bool).unwrap_or(false);
+    }
+    match pays {
+        Some(yes_pays) => Resolution::Resolved { yes_pays, disputed, tokens: Vec::new() },
+        None => Resolution::Pending("no resolution row".into()),
+    }
+}
+
+/// What a YES share pays by one `resolved` row. Newer rows carry `payouts` (micro-USDC per share of outcome 0 and 1),
+/// older UMA rows only `price` on UMA's 1e18 scale (1 = outcome 0, 0 = outcome 1).
+fn row_yes_pays(row: &Value) -> Result<Decimal, String> {
+    const SHARE: i64 = 1_000_000;
+    if let Some(p) = row.get("payouts").filter(|p| !p.is_null()) {
+        let pair: Option<Vec<i64>> = p.as_array().and_then(|a| a.iter().map(Value::as_i64).collect());
+        return match pair.as_deref() {
+            Some(&[yes, no]) if yes >= 0 && no >= 0 && yes.checked_add(no) == Some(SHARE) => {
+                Ok((Decimal::from(yes) / Decimal::from(SHARE)).normalize())
+            }
+            _ => Err(format!("payouts {p}")),
+        };
+    }
+    match str_of(row, "price") {
+        Some("1000000000000000000") => Ok(Decimal::ONE),
+        Some("0") => Ok(Decimal::ZERO),
+        other => Err(format!("price {}", other.unwrap_or("missing"))),
+    }
+}
+
+/// The two token ids of one market of a Gamma `/markets` answer, in outcome order.
+#[must_use]
+pub fn parse_market_tokens(v: &Value, condition_id: &str) -> Option<Vec<String>> {
+    let m = v.as_array()?.iter().find(|m| str_of(m, "conditionId").is_some_and(|c| c.eq_ignore_ascii_case(condition_id)))?;
+    // A JSON array inside a string.
+    let ids: Vec<String> = serde_json::from_str(str_of(m, "clobTokenIds")?).ok()?;
+    (ids.len() == 2).then_some(ids)
+}
+
+/// A client whose every request is answered with one canned response.
+#[cfg(test)]
+pub(super) async fn canned_client(status: &'static str, resolutions: &'static str, markets: &'static str) -> RestClient {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            let body = if String::from_utf8_lossy(&buf[..n]).starts_with("GET /markets?") { markets } else { resolutions };
+            let len = body.len();
+            let resp = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n{body}");
+            let _ = s.write_all(resp.as_bytes()).await;
+        }
+    });
+    let mut rest = RestClient::new().expect("client");
+    rest.data_api = format!("http://{addr}");
+    rest.gamma_api = format!("http://{addr}");
+    rest
+}
+
 /// Public REST client (GET only).
 #[derive(Clone)]
 pub struct RestClient {
     http: reqwest::Client,
     base: String,
+    data_api: String,
+    gamma_api: String,
 }
 
 impl RestClient {
@@ -230,11 +332,15 @@ impl RestClient {
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| format!("http client: {e}"))?;
-        Ok(Self { http, base: CLOB.to_string() })
+        Ok(Self { http, base: CLOB.to_string(), data_api: DATA_API.to_string(), gamma_api: GAMMA_API.to_string() })
     }
 
     async fn get(&self, path: &str) -> Result<Value, String> {
-        let url = format!("{}{path}", self.base);
+        self.get_from(&self.base, path).await
+    }
+
+    async fn get_from(&self, base: &str, path: &str) -> Result<Value, String> {
+        let url = format!("{base}{path}");
         let resp = self.http.get(&url).send().await.map_err(|e| format!("GET {path}: {e}"))?;
         if !resp.status().is_success() {
             return Err(format!("GET {path}: HTTP {}", resp.status()));
@@ -267,6 +373,23 @@ impl RestClient {
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
         Ok(out)
+    }
+
+    /// PM-07: the resolution rows of up to [`MAX_RESOLUTION_IDS`] conditions (read with [`parse_resolution`]).
+    ///
+    /// # Errors
+    /// On HTTP (a 429 too) or decode failure.
+    pub async fn resolutions(&self, condition_ids: &[String]) -> Result<Value, String> {
+        self.get_from(&self.data_api, &format!("/v2/resolutions?condition={}", condition_ids.join(","))).await
+    }
+
+    /// PM-07: the Gamma rows of up to [`MAX_RESOLUTION_IDS`] closed markets (read with [`parse_market_tokens`]).
+    ///
+    /// # Errors
+    /// On HTTP or decode failure.
+    pub async fn closed_markets(&self, condition_ids: &[String]) -> Result<Value, String> {
+        let ids = condition_ids.join("&condition_ids=");
+        self.get_from(&self.gamma_api, &format!("/markets?closed=true&limit={MAX_RESOLUTION_IDS}&condition_ids={ids}")).await
     }
 
     /// # Errors
@@ -431,6 +554,96 @@ mod tests {
         assert_eq!(b.tick, Some(dec!(0.001)));
         assert_eq!(b.min_order_size, Some(dec!(5)));
         assert_eq!(b.bids, vec![(dec!(0.15), dec!(10))]);
+    }
+
+    // PM-07. Rows recorded from data-api.polymarket.com/v2/resolutions on 2026-12-26 (hashes shortened): older UMA
+    // rows carry only `price` (1e18 scale), newer ones `payouts` (micro-USDC per share, [outcome0, outcome1]).
+    const RES_PRICE_NO: &str = r#"{"data":[{"question_id":"0xd9","condition_id":"0x1b67","status":"resolved","extended_review":false,"was_disputed":false,"new_version_q":true,"proposed_price":"0","reproposed_price":"69","price":"0","transaction_hash":"0x0f","log_index":"341","last_update_timestamp":"1798268468"}]}"#;
+    const RES_PRICE_YES: &str = r#"{"data":[{"question_id":"0x23","condition_id":"0x8207","status":"resolved","extended_review":false,"was_disputed":false,"new_version_q":true,"proposed_price":"1000000000000000000","reproposed_price":"69","price":"1000000000000000000","transaction_hash":"0x71","log_index":"506","last_update_timestamp":"1798268468"}]}"#;
+    const RES_PAYOUTS_NO: &str = r#"{"data":[{"question_id":"0x15","condition_id":"0x0237","status":"resolved","extended_review":false,"was_disputed":false,"new_version_q":false,"market_type":"INCREMENTAL_NEGRISK","payouts":[0,1000000],"reporter":"UMA_OO","resolved_at":"2026-12-26T06:57:14Z","uma":{"state":"settled","settled_price":"0","dispute_count":0}}]}"#;
+
+    fn res(body: &str, cond: &str) -> Resolution {
+        parse_resolution(&serde_json::from_str(body).expect("json"), cond)
+    }
+
+    fn resolved(yes_pays: Decimal) -> Resolution {
+        Resolution::Resolved { yes_pays, disputed: false, tokens: Vec::new() }
+    }
+
+    #[test]
+    fn recorded_resolutions_give_what_a_yes_share_pays() {
+        assert_eq!(res(RES_PRICE_NO, "0x1b67"), resolved(dec!(0)));
+        assert_eq!(res(RES_PRICE_YES, "0x8207"), resolved(dec!(1)));
+        assert_eq!(res(RES_PAYOUTS_NO, "0x0237"), resolved(dec!(0)));
+        let yes = r#"{"data":[{"condition_id":"0xAB","status":"resolved","was_disputed":true,"payouts":[1000000,0]}]}"#;
+        assert_eq!(res(yes, "0xab"), Resolution::Resolved { yes_pays: dec!(1), disputed: true, tokens: Vec::new() });
+        // An official split (the venue's 50/50 outcome) is a result too.
+        let split = r#"{"data":[{"condition_id":"c","status":"resolved","payouts":[500000,500000]}]}"#;
+        assert_eq!(res(split, "c"), resolved(dec!(0.5)));
+        // A batched answer: only the rows of the asked condition count.
+        let both = r#"{"data":[{"condition_id":"a","status":"resolved","payouts":[1000000,0]},{"condition_id":"b","status":"proposed"}]}"#;
+        assert_eq!(res(both, "a"), resolved(dec!(1)));
+        assert_eq!(res(both, "b"), Resolution::Pending("status proposed".into()));
+    }
+
+    #[test]
+    fn a_market_that_is_not_resolved_yet_is_pending() {
+        assert_eq!(res(r#"{"data":[]}"#, "c"), Resolution::Pending("no resolution row".into()));
+        for status in ["initialized", "posed", "proposed", "challenged", "reproposed", "disputed", "active", "arbitration"] {
+            // A proposed or disputed price is not a result.
+            let body = format!(r#"{{"data":[{{"condition_id":"c","status":"{status}","price":"0","proposed_price":"0","payouts":null}}]}}"#);
+            assert_eq!(res(&body, "c"), Resolution::Pending(format!("status {status}")), "{status}");
+        }
+        // One row resolved and another one still open: not final.
+        let mixed = r#"{"data":[{"condition_id":"c","status":"resolved","price":"0"},{"condition_id":"c","status":"disputed"}]}"#;
+        assert_eq!(res(mixed, "c"), Resolution::Pending("status disputed".into()));
+    }
+
+    #[test]
+    fn an_unreadable_resolution_is_unclear_never_guessed() {
+        let unclear = |body: &str| matches!(res(body, "c"), Resolution::Unclear(_));
+        assert!(unclear(r#"{"error":"nope"}"#));
+        assert!(unclear(r#"{"data":{}}"#));
+        assert!(unclear("[]"));
+        for row in [
+            r#""price":"0""#,
+            r#""status":"resolved""#,
+            r#""status":"resolved","price":null"#,
+            r#""status":"resolved","price":"69""#,
+            r#""status":"resolved","price":"500000000000000000""#,
+            r#""status":"resolved","price":"1""#,
+            r#""status":"resolved","payouts":[]"#,
+            r#""status":"resolved","payouts":[1000000]"#,
+            r#""status":"resolved","payouts":[1000000,1000000]"#,
+            r#""status":"resolved","payouts":[0,0]"#,
+            r#""status":"resolved","payouts":[2000000,-1000000]"#,
+            r#""status":"resolved","payouts":["1000000","0"]"#,
+            // Unreadable payouts are not replaced by the price.
+            r#""status":"resolved","payouts":"x","price":"0""#,
+        ] {
+            assert!(unclear(&format!(r#"{{"data":[{{"condition_id":"c",{row}}}]}}"#)), "{row}");
+        }
+        // Two rows that disagree.
+        assert!(unclear(r#"{"data":[{"condition_id":"c","status":"resolved","price":"0"},{"condition_id":"c","status":"resolved","payouts":[1000000,0]}]}"#));
+    }
+
+    #[test]
+    fn market_tokens_are_read_in_outcome_order() {
+        // As gamma-api.polymarket.com/markets writes them (ids shortened).
+        let v: Value = serde_json::from_str(r#"[{"conditionId":"0x1B67","closed":true,"clobTokenIds":"[\"8956\", \"9267\"]"},{"conditionId":"0x99","clobTokenIds":"[\"1\"]"}]"#).expect("json");
+        assert_eq!(parse_market_tokens(&v, "0x1b67"), Some(vec!["8956".to_string(), "9267".to_string()]));
+        assert_eq!(parse_market_tokens(&v, "0x99"), None);
+        assert_eq!(parse_market_tokens(&v, "0x00"), None);
+    }
+
+    #[tokio::test]
+    async fn a_refused_resolution_request_is_an_error() {
+        let ids = vec!["c".to_string()];
+        let err = canned_client("429 Too Many Requests", "{}", "[]").await.resolutions(&ids).await.expect_err("429");
+        assert!(err.contains("429"), "{err}");
+        assert!(canned_client("200 OK", "<html>", "[]").await.resolutions(&ids).await.is_err());
+        let ok = canned_client("200 OK", r#"{"data":[]}"#, "[]").await.resolutions(&ids).await.expect("200");
+        assert_eq!(ok, serde_json::json!({ "data": [] }));
     }
 
     #[test]
