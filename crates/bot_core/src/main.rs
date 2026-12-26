@@ -30,6 +30,7 @@ use bot_core::supervisor::{
     self, build_risk_manager, persist_kill_in_background, trip_kill, AppTradingFactory,
     PgStateLoader, Supervisor, TradingFactory, PERSIST_TIMEOUT,
 };
+use bot_core::trading_alerts;
 use chrono::Utc;
 use dashboard_api::halt::{self, HaltState, KillStore, PgKillStore, GENERIC_REASON};
 use dashboard_api::storage::Storage;
@@ -156,6 +157,12 @@ async fn main() -> anyhow::Result<()> {
 
     // 11. Venue health sampler (Page 6) + all-venues-down kill (R-13)
     monitors::spawn_health_sampler(HealthSamplerConfig::from_app_config(&cfg), &bus, &clients, halt.clone());
+
+    // 11b. Trading alert rules (ALERT-01): they only inform.
+    // Only a live venue client measures latency; the paper one repeats the config.
+    let latency_is_measured = cfg!(feature = "live") && cfg.execution.mode == bot_core::config::ExecutionMode::Live;
+    let daily_loss_limit_usd = to_f64(cfg.risk.daily_loss_limit_usd());
+    trading_alerts::spawn(&bus, cfg.alerts, daily_loss_limit_usd, latency_is_measured, Utc::now);
 
     // 12. Dashboard API (§10, ADR-002)
     spawn_dashboard_api(&cfg, &secrets, &bus, database.storage, pool.clone(), &restored.today, halt.clone());
@@ -397,16 +404,7 @@ fn spawn_feeds(cfg: &AppConfig, bus: &Bus) {
 }
 
 fn spawn_signal_and_regime(cfg: &AppConfig, bus: &Bus, classifier: Box<dyn Classifier>) {
-    let mut engine = SignalEngine::new(
-        cfg.signals.cum_delta_window_secs,
-        cfg.signals.ofi_levels,
-        cfg.signals.momentum_window_trades,
-        cfg.signals.vol_window_size,
-        cfg.signals.vol_sample_interval_secs,
-        cfg.signals.large_print_threshold_eth,
-        cfg.signals.large_print_tail_window_secs,
-        cfg.signals.large_print_tail_threshold,
-    );
+    let mut engine = SignalEngine::from_config(&cfg.signals);
     let regime_confirm_ticks = cfg.regime.confirm_ticks;
     let bus = bus.clone();
     tokio::spawn(async move {

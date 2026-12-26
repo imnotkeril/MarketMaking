@@ -99,6 +99,7 @@ impl MarketData for Venue {
 enum Do {
     Submit(NewOrder),
     /// Cancels every order it has open.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only the Linux-only /dev/full test builds it
     CancelAll,
 }
 

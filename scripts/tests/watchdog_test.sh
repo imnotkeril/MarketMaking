@@ -89,4 +89,55 @@ expect 2 INFO alerts "database back"
 poll
 expect 4 . alerts "database back: no repeats"
 
+# File recorders: real folders, the age comes from the files' modification time.
+today="$(date -u +%Y%m%d)"
+yesterday="$(date -u -d "@$(($(date +%s) - 86400))" +%Y%m%d)"
+files="perps|$T/perps|300 spot|$T/spot|300"
+old() { touch -d "@$(($(date +%s) - 600))" "$1"; }
+recorders() { rm -rf "$T/perps" "$T/spot"; mkdir -p "$T/perps/$today" "$T/spot/$yesterday"
+  : > "$T/perps/$today/a.jsonl.zst"; : > "$T/spot/$yesterday/b.jsonl.zst"; }
+
+reset; recorders; poll WATCHDOG_FILES="$files"; poll WATCHDOG_FILES="$files"
+expect 0 . alerts "fresh recorders (today's and yesterday's folder)"
+expect 0 . notes "fresh recorders"
+old "$T/perps/$today/a.jsonl.zst"; : > "$T/perps/meta-$today.jsonl"
+poll WATCHDOG_FILES="$files"; poll WATCHDOG_FILES="$files"
+expect 1 "CRITICAL perps" notes "stale recorder: one alert"
+expect 1 . notes "stale recorder: only that one"
+expect 2 "CRITICAL.*no data file" alerts "stale recorder rows"
+: > "$T/perps/$today/a.jsonl.zst"; poll WATCHDOG_FILES="$files"; poll WATCHDOG_FILES="$files"
+expect 1 "INFO perps" notes "recorder back: one recovery"
+expect 2 INFO alerts "recorder back rows"
+
+reset; recorders; poll WATCHDOG_FILES="gone|$T/nowhere|300"
+expect 1 "CRITICAL gone" notes "missing data folder"
+reset; recorders; old "$T/perps/$today/a.jsonl.zst"
+poll WATCHDOG_FILES="$files" WATCHDOG_STALE_DELAY_S=60
+expect 0 . alerts "files stale for less than the delay"
+
+# Recorder tables of record-mexc.
+for t in mdx_book mdx_trades; do
+  reset; echo "$t" > "$T/stale"; poll; poll
+  expect 1 "CRITICAL record-mexc" notes "$t stale"
+  : > "$T/stale"; poll
+  expect 1 "INFO record-mexc" notes "$t rows back"
+done
+
+# Stopped on purpose: no alert from health, rows or files.
+reset; recorders; old "$T/perps/$today/a.jsonl.zst"
+: > "$T/down.8080"; : > "$T/down.8081"; : > "$T/down.8084"
+printf '%s\n' md_book pnl_snapshots scr_samples mdx_book mdx_trades > "$T/stale"
+two='eth|http://bot:8080|localhost:8080|ETH/USDT btc|http://bot-btc:8081|localhost:8081|BTC/USDT screener|http://screener:8084|localhost:8084|-'
+for p in 1 2; do
+  poll WATCHDOG_TARGETS="$two" WATCHDOG_FILES="$files" WATCHDOG_STOPPED="bot,bot-btc screener record-mexc perps"
+done
+expect 0 . alerts "stopped services"
+expect 0 . notes "stopped services"
+# Only the listed ones are silent.
+poll WATCHDOG_TARGETS="$two" WATCHDOG_FILES="$files" WATCHDOG_STOPPED="bot screener record-mexc"
+expect 1 "CRITICAL btc$" notes "bot-btc not listed"
+expect 1 "CRITICAL btc-book" notes "bot-btc rows not listed"
+expect 1 "CRITICAL perps" notes "recorder not listed"
+expect 0 "CRITICAL eth" notes "bot still listed"
+
 echo "watchdog_test: OK"

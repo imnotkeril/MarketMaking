@@ -23,8 +23,11 @@ use super::connector::{RestClient, WsEvent, WsIn};
 use super::paper::{PaperFill, PaperOrder, PaperQuotes};
 use super::rewards::{accrual, qmin, score_side, share, Sampler};
 use super::selector::{estimate, reject_reason, select, Candidate, SelectorConfig};
-use super::store::Row;
-use super::strategy::{targets, worst_loss, Guard, GuardTrigger, PullReason, StrategyConfig, Target, Targets};
+use super::store::{Position, Restored, Row};
+use super::strategy::{
+    cost_after_fill, targets_why, worst_loss, Blocks, Guard, GuardTrigger, InvState, PullReason, SideBlock, StrategyConfig, Target,
+    Targets,
+};
 use super::types::{to_yes, BookSide, PmMarket, YesTrade};
 
 /// Engine settings (`config/polymarket.yaml` sections `strategy`, `selector`).
@@ -70,6 +73,8 @@ pub struct MarketState {
     /// YES shares (> 0 long YES, < 0 long NO).
     pub inv: Decimal,
     pub cash: Decimal,
+    /// USD paid for the open position (PM-03 `cap_mode: cost`).
+    pub cost: Decimal,
     pub rewards_usd: f64,
     last_share: f64,
     share_sum: f64,
@@ -91,6 +96,7 @@ impl MarketState {
             sampler: Sampler::new(seed),
             inv: Decimal::ZERO,
             cash: Decimal::ZERO,
+            cost: Decimal::ZERO,
             rewards_usd: 0.0,
             last_share: 0.0,
             share_sum: 0.0,
@@ -107,9 +113,17 @@ impl MarketState {
         self.book.mid().or(self.last_mid)
     }
 
-    /// cash + inventory x mid (0 inventory -> cash).
+    /// The state a restart carries over (PM-04).
+    #[must_use]
+    pub fn position(&self) -> Position {
+        Position { inv: self.inv, cost: self.cost, cash: self.cash }
+    }
+
+    /// cash + inventory x mid (0 inventory -> cash). With no mid at all (a restart before the first
+    /// book, none recorded) the position counts at its cost: long = cost, short = cost + inv.
     pub fn trade_pnl(&self) -> f64 {
-        f(self.cash + self.inv * self.mark().unwrap_or(Decimal::ZERO))
+        let value = self.mark().map_or_else(|| self.cost + self.inv.min(Decimal::ZERO), |m| self.inv * m);
+        f(self.cash + value)
     }
 
     pub fn worst_loss(&self) -> f64 {
@@ -146,6 +160,11 @@ pub struct Engine {
     assets_tx: watch::Sender<Vec<String>>,
     last_book_ms: i64,
     last_pnl_ms: i64,
+    /// Recorded mids per condition id, taken when the market first appears (`seed_trend`).
+    trend_seeds: HashMap<String, Vec<(i64, f64)>>,
+    /// Carried positions per condition id whose market is not known yet (`await_listing`).
+    unlisted: HashMap<String, Position>,
+    reward_seeds: HashMap<String, f64>,
 }
 
 impl Engine {
@@ -173,7 +192,34 @@ impl Engine {
             assets_tx,
             last_book_ms: 0,
             last_pnl_ms: 0,
+            trend_seeds: HashMap::new(),
+            unlisted: HashMap::new(),
+            reward_seeds: HashMap::new(),
         }
+    }
+
+    /// Recorded mid history for the trend guard of markets still to come. Call
+    /// before [`Engine::restore`] and the first selection.
+    pub fn seed_trend(&mut self, seeds: HashMap<String, Vec<(i64, f64)>>) {
+        self.trend_seeds = seeds;
+    }
+
+    /// PM-06: rewards of the carried positions. Call before [`Engine::restore`] and the first selection.
+    pub fn seed_rewards(&mut self, rewards: HashMap<String, f64>) {
+        self.reward_seeds = rewards;
+    }
+
+    fn new_state(&mut self, m: PmMarket) -> MarketState {
+        let id = m.condition_id.clone();
+        let mut s = MarketState::new(m, seed_of(&id));
+        if let Some(samples) = self.trend_seeds.remove(&id) {
+            s.guard.seed_trend(&samples, &self.cfg.strategy);
+        }
+        // Once: a market let go and picked up again starts from nothing, like its cash.
+        if let Some(usd) = self.reward_seeds.remove(&id) {
+            s.rewards_usd = usd;
+        }
+        s
     }
 
     fn row(&self, r: Row) {
@@ -317,13 +363,16 @@ impl Engine {
             BookSide::Bid => (fill.size, -fill.size * fill.price),
             BookSide::Ask => (-fill.size, fill.size * fill.price),
         };
-        let (question, inv) = {
+        let (question, inv, position) = {
             let Some(s) = self.markets.get_mut(cond) else { return };
+            s.cost = cost_after_fill(s.inv, s.cost, fill.side, fill.price, fill.size);
             s.inv += dinv;
             s.cash += dcash;
             s.fills += 1;
-            (s.m.question.clone(), s.inv)
+            (s.m.question.clone(), s.inv, s.position())
         };
+        // PM-04: the carried state follows every fill (a restart reads it back).
+        self.row(Row::Position { ts: ts(fill.ts_ms), cond: cond.to_string(), position });
         info!(market = %question, side = fill.side.as_str(), price = %fill.price, size = %fill.size, through = fill.through, %inv, "pm paper fill");
         self.row(Row::Fill {
             ts: ts(fill.ts_ms),
@@ -358,12 +407,21 @@ impl Engine {
         let pull = s.guard.pull_reason(now, &s.book, mid, s.m.end_date, &cfg);
         let changed = pull != s.pull;
         let prev = std::mem::replace(&mut s.pull, pull.clone());
-        let t = if pull.is_some() { Targets::default() } else { targets(&s.m, &s.book, s.inv, &cfg) };
+        let (t, blocks) = if pull.is_some() {
+            (Targets::default(), Blocks::default())
+        } else {
+            let st = InvState {
+                inv: s.inv,
+                cost: f(s.cost),
+                trend_move_c: mid.map_or(0.0, |m| s.guard.trend_move_c(now, m, &cfg)),
+            };
+            targets_why(&s.m, &s.book, &st, &cfg)
+        };
         let mut rows = Vec::new();
         for side in [BookSide::Bid, BookSide::Ask] {
-            let want: Option<Target> = match side {
-                BookSide::Bid => t.bid,
-                BookSide::Ask => t.ask,
+            let (want, block): (Option<Target>, Option<SideBlock>) = match side {
+                BookSide::Bid => (t.bid, blocks.bid),
+                BookSide::Ask => (t.ask, blocks.ask),
             };
             let have = s.quotes.get(side).cloned();
             match (want, have) {
@@ -376,7 +434,8 @@ impl Engine {
                 }
                 (None, Some(_)) => {
                     s.quotes.cancel(side);
-                    let why = pull.as_ref().map_or("cap_or_band", PullReason::as_str);
+                    // A pulled market says why; otherwise the side's own rule (`trend`, else the cap / band).
+                    let why = pull.as_ref().map_or_else(|| block.map_or("cap_or_band", SideBlock::as_str), PullReason::as_str);
                     rows.push((side, None, None, Some(why.to_string())));
                 }
                 (None, None) => {}
@@ -399,12 +458,59 @@ impl Engine {
 
     // ---- selection --------------------------------------------------------
 
+    /// Rebuilds the token map and tells the WS task which assets to follow.
+    fn sync_tokens(&mut self) {
+        self.tokens = self
+            .markets
+            .iter()
+            .flat_map(|(id, s)| [(s.m.yes_token.clone(), (id.clone(), true)), (s.m.no_token.clone(), (id.clone(), false))])
+            .collect();
+        let mut assets: Vec<String> = self.tokens.keys().cloned().collect();
+        assets.sort();
+        if *self.assets_tx.borrow() != assets {
+            let _ = self.assets_tx.send(assets);
+        }
+    }
+
+    /// PM-04: puts back the markets that held a paper position when the
+    /// previous run ended (position, cost basis and cash as stored), so a
+    /// restart does not flatten them for free at the mark. Call once before
+    /// the first selection; the markets stay until the position is closed
+    /// (`apply_selection` keeps every market with inventory). A market the
+    /// engine already holds is left as it is.
+    pub fn restore(&mut self, held: Vec<Restored>) {
+        let now = Utc::now().timestamp_millis();
+        for r in held {
+            let id = r.market.condition_id.clone();
+            if self.markets.contains_key(&id) || r.position.inv.is_zero() {
+                continue;
+            }
+            let mut s = self.new_state(r.market);
+            s.last_mid = r.mid;
+            self.markets.insert(id.clone(), s);
+            self.carry(now, &id, r.position);
+        }
+        self.sync_tokens();
+    }
+
+    /// PM-05: positions whose market has no stored description. The selection keeps such a market as soon as the venue
+    /// lists it and it starts with the position; started flat, its first fill would overwrite the stored row.
+    pub fn await_listing(&mut self, unlisted: HashMap<String, Position>) {
+        self.unlisted = unlisted;
+    }
+
+    fn carry(&mut self, now: i64, id: &str, p: Position) {
+        let Some(s) = self.markets.get_mut(id) else { return };
+        (s.inv, s.cost, s.cash) = (p.inv, p.cost, p.cash);
+        self.event(now, id, "restored", format!("position {} shares, cost ${:.2}, cash ${:.2}", p.inv, p.cost, p.cash));
+    }
+
     /// Applies a selector result: keeps markets with inventory, adds new ones,
     /// drops the rest (pulling their quotes), resubscribes the WS.
     pub fn apply_selection(&mut self, mut cands: Vec<Candidate>) {
         let now = Utc::now().timestamp_millis();
-        let keep: Vec<String> =
-            self.markets.iter().filter(|(_, s)| !s.inv.is_zero()).map(|(k, _)| k.clone()).collect();
+        let held = self.markets.iter().filter(|(_, s)| !s.inv.is_zero()).map(|(k, _)| k);
+        let keep: Vec<String> = held.chain(self.unlisted.keys()).cloned().collect();
         select(&mut cands, &keep, &self.cfg.selector);
         let chosen: Vec<&Candidate> = cands.iter().filter(|c| c.selected).collect();
         let drop: Vec<String> = self
@@ -424,21 +530,16 @@ impl Engine {
             if let Some(s) = self.markets.get_mut(&id) {
                 s.m = c.market.clone();
             } else {
+                let state = self.new_state(c.market.clone());
                 let est = c.estimate.map_or(String::new(), |e| format!("est share {:.1} %, ${:.1}/day", e.share * 100.0, e.reward_day));
-                self.markets.insert(id.clone(), MarketState::new(c.market.clone(), seed_of(&id)));
+                self.markets.insert(id.clone(), state);
                 self.event(now, &id, "selected", format!("pool ${:.0}/day; {est}", c.market.rewards.rate_per_day));
+                if let Some(p) = self.unlisted.remove(&id) {
+                    self.carry(now, &id, p);
+                }
             }
         }
-        self.tokens = self
-            .markets
-            .iter()
-            .flat_map(|(id, s)| [(s.m.yes_token.clone(), (id.clone(), true)), (s.m.no_token.clone(), (id.clone(), false))])
-            .collect();
-        let mut assets: Vec<String> = self.tokens.keys().cloned().collect();
-        assets.sort();
-        if *self.assets_tx.borrow() != assets {
-            let _ = self.assets_tx.send(assets);
-        }
+        self.sync_tokens();
         self.candidates = cands
             .iter()
             .take(40)
@@ -483,6 +584,11 @@ impl Engine {
         }
         if now - self.last_pnl_ms >= 60_000 {
             self.last_pnl_ms = now;
+            // Re-sent every minute so a position dropped on a full store channel heals itself (the writer
+            // retries a failed write); markets that never traded and hold nothing are skipped.
+            for (id, s) in self.markets.iter().filter(|(_, s)| s.fills > 0 || !s.inv.is_zero()) {
+                self.row(Row::Position { ts: ts(now), cond: id.clone(), position: s.position() });
+            }
             for (id, s) in &self.markets {
                 self.row(Row::Pnl {
                     ts: ts(now),
@@ -679,6 +785,7 @@ mod tests {
     use rust_decimal_macros::dec;
 
     use super::*;
+    use crate::polymarket::strategy::CapMode;
     use crate::polymarket::types::{RewardParams, TakerSide};
 
     fn market() -> PmMarket {
@@ -723,9 +830,13 @@ mod tests {
     }
 
     fn engine() -> (Engine, mpsc::Receiver<Row>, watch::Receiver<Vec<String>>) {
+        engine_with(StrategyConfig { latency_ms: 0, ..StrategyConfig::default() })
+    }
+
+    fn engine_with(strategy: StrategyConfig) -> (Engine, mpsc::Receiver<Row>, watch::Receiver<Vec<String>>) {
         let (store_tx, store_rx) = mpsc::channel(10_000);
         let (assets_tx, assets_rx) = watch::channel(Vec::new());
-        let cfg = EngineConfig { strategy: StrategyConfig { latency_ms: 0, ..StrategyConfig::default() }, ..EngineConfig::default() };
+        let cfg = EngineConfig { strategy, ..EngineConfig::default() };
         let state_tx = watch::channel(Arc::new(empty_state())).0;
         let mut e = Engine::new(cfg, "t".into(), Some(store_tx), state_tx, broadcast::channel(64).0, assets_tx);
         e.apply_selection(vec![Candidate { market: market(), estimate: None, reject: None, selected: false }]);
@@ -752,13 +863,37 @@ mod tests {
     }
 
     fn engine_with_market() -> (Engine, mpsc::Receiver<Row>, watch::Receiver<Vec<String>>) {
-        let (mut e, rx, assets) = engine();
+        engine_with_market_cfg(StrategyConfig { latency_ms: 0, ..StrategyConfig::default() })
+    }
+
+    /// The selector picks the test market (it has an estimate).
+    fn select_market(e: &mut Engine) {
         let m = market();
         let mut book = YesBook::default();
         book.snapshot(&[(dec!(0.49), dec!(300))], &[(dec!(0.51), dec!(300))], 0);
         let est = estimate(&m, &book, &e.cfg.strategy);
         e.apply_selection(vec![Candidate { market: m, estimate: est, reject: None, selected: false }]);
+    }
+
+    fn engine_with_market_cfg(strategy: StrategyConfig) -> (Engine, mpsc::Receiver<Row>, watch::Receiver<Vec<String>>) {
+        let (mut e, rx, assets) = engine_with(strategy);
+        select_market(&mut e);
         (e, rx, assets)
+    }
+
+    /// Every row the engine has sent so far.
+    fn drain(rx: &mut mpsc::Receiver<Row>) -> Vec<Row> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    /// `(side, reason)` of every quote the engine cancelled.
+    fn cancels(rows: &[Row]) -> Vec<(&'static str, String)> {
+        rows.iter()
+            .filter_map(|r| match r {
+                Row::Quote { side, price: None, reason: Some(why), .. } => Some((*side, why.clone())),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
@@ -777,7 +912,253 @@ mod tests {
         let s = &e.markets["C"];
         assert_eq!(s.inv, dec!(-40));
         assert_eq!(s.cash, dec!(20.40));
+        // Selling 40 YES from flat = buying 40 NO at 0.49.
+        assert_eq!(s.cost, dec!(19.60));
         assert_eq!(s.fills, 1);
+    }
+
+    #[test]
+    fn the_trend_guard_pulls_the_adding_side_through_the_engine() {
+        // The jump guard is out of the way: the 10 c step below, after two quiet hours, would trip it too.
+        let strat = StrategyConfig { latency_ms: 0, trend_c: 5.0, trend_h: 6.0, jump_c: 100.0, ..StrategyConfig::default() };
+        let (mut e, mut rx, _) = engine_with_market_cfg(strat);
+        let t0 = Utc::now().timestamp_millis();
+        snapshot(&mut e, t0);
+        let s = &e.markets["C"];
+        assert!(s.quotes.bid.is_some() && s.quotes.ask.is_some());
+        assert!(cancels(&drain(&mut rx)).is_empty());
+        // Two hours later the mid is 0.60: a 10 c rise. Flat, selling YES adds against it.
+        e.on_ws(ev(
+            WsEvent::Book { asset_id: "Y".into(), bids: vec![(dec!(0.59), dec!(300))], asks: vec![(dec!(0.61), dec!(300))] },
+            t0 + 2 * 3_600_000,
+        ));
+        let s = &e.markets["C"];
+        assert_eq!(s.pull, None);
+        assert_eq!(s.quotes.bid.as_ref().map(|o| o.price), Some(dec!(0.59)));
+        assert!(s.quotes.ask.is_none());
+        // PM-04: the pulled ask is recorded as `trend`, not as the cap / band.
+        assert_eq!(cancels(&drain(&mut rx)), vec![("ask", "trend".to_string())]);
+    }
+
+    /// Which sides are quoted on a 0.49 / 0.51 book when the engine was given `seeds` before the market came.
+    fn sides_after_seeding(trend_c: f64, seeds: &[(i64, f64)], restored: bool) -> (bool, bool) {
+        let strat = StrategyConfig { latency_ms: 0, trend_c, trend_h: 6.0, ..StrategyConfig::default() };
+        let (mut e, _rx, _) = engine_with(strat);
+        let t0 = Utc::now().timestamp_millis();
+        e.seed_trend(HashMap::from([("C".to_string(), seeds.iter().map(|(ago, mid)| (t0 - ago, *mid)).collect())]));
+        if restored {
+            let flat_enough = Position { inv: dec!(-1), cost: dec!(0.5), cash: dec!(0.5) };
+            e.restore(vec![Restored { market: market(), position: flat_enough, mid: None }]);
+        } else {
+            select_market(&mut e);
+        }
+        snapshot(&mut e, t0);
+        let q = &e.markets["C"].quotes;
+        (q.bid.is_some(), q.ask.is_some())
+    }
+
+    #[test]
+    fn seeded_history_keeps_the_trend_guard_up_across_a_restart() {
+        const H: i64 = 3_600_000;
+        // The mid rose 10 c over the last two hours: selling YES would add against it.
+        let rise = [(2 * H, 0.40), (H, 0.45)];
+        assert_eq!(sides_after_seeding(5.0, &rise, false), (true, false));
+        assert_eq!(sides_after_seeding(5.0, &rise, true), (true, false), "a restored market is seeded too");
+        // No history, history older than the window, or the guard off: as without seeds.
+        assert_eq!(sides_after_seeding(5.0, &[], false), (true, true));
+        assert_eq!(sides_after_seeding(5.0, &[(7 * H, 0.40)], false), (true, true));
+        assert_eq!(sides_after_seeding(0.0, &rise, false), (true, true));
+    }
+
+    #[test]
+    fn an_inventory_cap_still_records_cap_or_band() {
+        let strat = StrategyConfig { latency_ms: 0, cap_mode: CapMode::Shares, cap_k: 1.0, ..StrategyConfig::default() };
+        let (mut e, mut rx, _) = engine_with_market_cfg(strat);
+        let t0 = Utc::now().timestamp_millis();
+        snapshot(&mut e, t0);
+        e.on_tick(t0 + 1);
+        drain(&mut rx);
+        // Short 40 YES: another 100 would pass 1 quote size -> the ask goes; no trend guard is on.
+        e.on_ws(ev(WsEvent::Trade { asset_id: "N".into(), price: dec!(0.48), size: dec!(40), taker: TakerSide::Sell, ts_ms: t0 + 2 }, t0 + 2));
+        assert_eq!(cancels(&drain(&mut rx)), vec![("ask", "cap_or_band".to_string())]);
+    }
+
+    /// Fills the test market's quotes twice: a NO taker lifts our whole ask (short 100), then a YES taker
+    /// sells 30 through our bid (short 70). Returns the time of the last event.
+    fn trade_twice(e: &mut Engine, t0: i64) -> i64 {
+        snapshot(e, t0);
+        e.on_tick(t0 + 1);
+        e.on_ws(ev(WsEvent::Trade { asset_id: "N".into(), price: dec!(0.48), size: dec!(100), taker: TakerSide::Sell, ts_ms: t0 + 2 }, t0 + 2));
+        e.on_ws(ev(WsEvent::Trade { asset_id: "Y".into(), price: dec!(0.48), size: dec!(30), taker: TakerSide::Sell, ts_ms: t0 + 3 }, t0 + 3));
+        t0 + 3
+    }
+
+    #[test]
+    fn every_fill_sends_the_carried_position() {
+        let (mut e, mut rx, _) = engine_with_market_cfg(StrategyConfig { latency_ms: 0, ..StrategyConfig::default() });
+        let t0 = Utc::now().timestamp_millis();
+        trade_twice(&mut e, t0);
+        let sent: Vec<Position> = drain(&mut rx)
+            .into_iter()
+            .filter_map(|r| match r {
+                Row::Position { cond, position, .. } if cond == "C" => Some(position),
+                _ => None,
+            })
+            .collect();
+        // short 100 for $49 of NO (cash +51), then 30 bought back at 0.49 (the cost basis is released pro rata).
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], Position { inv: dec!(-100), cost: dec!(49), cash: dec!(51) });
+        assert_eq!(sent[1], Position { inv: dec!(-70), cost: dec!(34.3), cash: dec!(36.3) });
+        assert_eq!(e.markets["C"].position(), sent[1]);
+        // The minute tick re-sends it (heals a row dropped on a full store channel).
+        e.on_tick(t0 + 60_004);
+        let again = drain(&mut rx).into_iter().filter(|r| matches!(r, Row::Position { .. })).count();
+        assert_eq!(again, 1);
+    }
+
+    #[test]
+    fn a_restart_restores_position_cost_and_the_next_quotes() {
+        // Cost cap $60: from flat a 100-share quote costs ~$50 (ok); short 70 with a $34.30 basis it costs ~$84 -> no ask,
+        // while the bid reduces the position and always quotes.
+        let strat = StrategyConfig { latency_ms: 0, cap_mode: CapMode::Cost, max_worst_loss_usd: 60.0, ..StrategyConfig::default() };
+        let (mut a, mut rx, _) = engine_with_market_cfg(strat.clone());
+        let t0 = Utc::now().timestamp_millis();
+        let t_last = trade_twice(&mut a, t0);
+        let rows = drain(&mut rx);
+        // What the store holds after the run: the last Position row per market, plus pm_markets.
+        let stored = rows
+            .into_iter()
+            .filter_map(|r| match r {
+                Row::Position { cond, position, .. } if cond == "C" => Some(position),
+                _ => None,
+            })
+            .next_back()
+            .expect("a position was stored");
+        assert_eq!(stored, a.markets["C"].position());
+
+        // Restart: a new engine, no markets, reads the position back before the first selection.
+        let (mut b, mut brx, bassets) = engine_with(strat.clone());
+        assert!(b.markets.is_empty());
+        b.restore(vec![Restored { market: market(), position: stored, mid: None }]);
+        assert_eq!(*bassets.borrow(), vec!["N".to_string(), "Y".to_string()], "the WS follows the restored market");
+        assert_eq!(b.markets["C"].position(), a.markets["C"].position());
+        // No book yet, no mark: the position counts at its cost, so trade P&L is what was realised (30 shares x 2 c),
+        // not the $36.30 of sale proceeds with the 70 shares owed for them left out.
+        assert!((b.markets["C"].trade_pnl() - 0.6).abs() < 1e-9, "{}", b.markets["C"].trade_pnl());
+        let ev_kinds: Vec<String> = drain(&mut brx)
+            .into_iter()
+            .filter_map(|r| match r {
+                Row::Event { kind, .. } => Some(kind),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ev_kinds, vec!["restored".to_string()]);
+        // The first selection keeps it (it holds inventory) and refreshes its listing data.
+        select_market(&mut b);
+        assert_eq!(b.markets["C"].position(), stored);
+
+        // The same book arrives at both: identical next quotes (bid reduces and quotes, ask is over the cost cap).
+        let t1 = t_last + 600_000;
+        snapshot(&mut a, t1);
+        snapshot(&mut b, t1);
+        let quote = |e: &Engine, side| e.markets["C"].quotes.get(side).map(|o| (o.price, o.size));
+        assert_eq!(quote(&a, BookSide::Bid), Some((dec!(0.49), dec!(100))));
+        assert_eq!(quote(&a, BookSide::Ask), None);
+        assert_eq!(quote(&b, BookSide::Bid), quote(&a, BookSide::Bid));
+        assert_eq!(quote(&b, BookSide::Ask), quote(&a, BookSide::Ask));
+        assert_eq!(b.markets["C"].position(), a.markets["C"].position());
+
+        // Without the cost basis the restart would quote the ask again: the test would notice.
+        let (mut c, _crx, _) = engine_with(strat);
+        c.restore(vec![Restored { market: market(), position: Position { cost: Decimal::ZERO, ..stored }, mid: None }]);
+        select_market(&mut c);
+        snapshot(&mut c, t1);
+        assert!(c.markets["C"].quotes.ask.is_some());
+    }
+
+    /// PM-05: the stored position had no market row. It waits, keeps its market in the selection without an estimate, and
+    /// is what the next fill adds to.
+    #[test]
+    fn a_position_without_a_stored_market_comes_back_when_the_market_is_listed() {
+        let (mut e, mut rx, assets) = engine();
+        let stored = Position { inv: dec!(-70), cost: dec!(34.30), cash: dec!(36.30) };
+        e.await_listing(HashMap::from([("C".to_string(), stored)]));
+        e.apply_selection(Vec::new());
+        assert!(e.markets.is_empty(), "the venue does not list it yet");
+        e.apply_selection(vec![Candidate { market: market(), estimate: None, reject: Some("ends soon"), selected: false }]);
+        assert_eq!(e.markets["C"].position(), stored);
+        assert_eq!(*assets.borrow(), vec!["N".to_string(), "Y".to_string()]);
+        let kinds: Vec<String> = drain(&mut rx).into_iter().filter_map(|r| if let Row::Event { kind, .. } = r { Some(kind) } else { None }).collect();
+        assert_eq!(kinds, ["selected", "restored"]);
+        // Applied once: closed later, the market is let go and comes back flat.
+        e.markets.get_mut("C").expect("market").inv = Decimal::ZERO;
+        e.apply_selection(Vec::new());
+        assert!(e.markets.is_empty());
+        select_market(&mut e);
+        assert_eq!(e.markets["C"].position(), Position::default());
+    }
+
+    #[test]
+    fn a_restored_position_is_marked_at_the_last_recorded_mid_until_the_book_arrives() {
+        let (mut e, mut rx, _) = engine_with(StrategyConfig { latency_ms: 0, ..StrategyConfig::default() });
+        let short = Position { inv: dec!(-70), cost: dec!(34.3), cash: dec!(36.3) };
+        e.restore(vec![Restored { market: market(), position: short, mid: Some(dec!(0.40)) }]);
+        drain(&mut rx);
+        e.on_tick(Utc::now().timestamp_millis() + 60_000);
+        let pnl: Vec<(Option<f64>, f64)> = drain(&mut rx)
+            .into_iter()
+            .filter_map(|r| match r {
+                Row::Pnl { mid, trade_pnl, .. } => Some((mid, trade_pnl)),
+                _ => None,
+            })
+            .collect();
+        // 36.3 received - 70 shares owed x 0.40.
+        assert_eq!(pnl.len(), 1);
+        assert_eq!(pnl[0].0, Some(0.40));
+        assert!((pnl[0].1 - 8.3).abs() < 1e-9, "{}", pnl[0].1);
+        // A long position with no mid at all counts at its cost.
+        let (mut l, _lrx, _) = engine_with(StrategyConfig::default());
+        let long = Position { inv: dec!(10), cost: dec!(4), cash: dec!(-4) };
+        l.restore(vec![Restored { market: market(), position: long, mid: None }]);
+        assert!(l.markets["C"].trade_pnl().abs() < 1e-9, "{}", l.markets["C"].trade_pnl());
+    }
+
+    /// PM-06: rewards are carried with the position, so `net` keeps one scope.
+    #[test]
+    fn rewards_come_back_with_a_carried_position() {
+        let held = Position { inv: dec!(10), cost: dec!(4), cash: dec!(-4) };
+        let (mut e, _rx, _) = engine();
+        e.seed_rewards(HashMap::from([("C".to_string(), 12.5)]));
+        e.restore(vec![Restored { market: market(), position: held, mid: Some(dec!(0.40)) }]);
+        // Trade P&L is 0 here (10 x 0.40 - 4), so net is the rewards alone.
+        let totals = e.state(0).totals;
+        assert!((totals.rewards_usd - 12.5).abs() < 1e-9 && (totals.net - 12.5).abs() < 1e-9, "{totals:?}");
+        // Closed, let go and picked up again: a fresh market starts from nothing.
+        e.markets.get_mut("C").expect("market").inv = Decimal::ZERO;
+        e.apply_selection(Vec::new());
+        select_market(&mut e);
+        assert!(e.state(0).totals.rewards_usd.abs() < 1e-9);
+
+        // The same for a position that waits for its market to be listed.
+        let (mut u, _urx, _) = engine();
+        u.seed_rewards(HashMap::from([("C".to_string(), 7.0)]));
+        u.await_listing(HashMap::from([("C".to_string(), held)]));
+        select_market(&mut u);
+        assert!((u.state(0).totals.rewards_usd - 7.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn restoring_skips_flat_positions_and_markets_already_held() {
+        let (mut e, _rx, _) = engine_with(StrategyConfig::default());
+        let flat = Position::default();
+        e.restore(vec![Restored { market: market(), position: flat, mid: None }]);
+        assert!(e.markets.is_empty(), "a flat position is not a market to hold");
+        let held = Position { inv: dec!(10), cost: dec!(4), cash: dec!(-4) };
+        e.restore(vec![Restored { market: market(), position: held, mid: None }]);
+        // A second restore of the same market leaves the live state alone.
+        let newer = Position { inv: dec!(99), cost: dec!(1), cash: dec!(1) };
+        e.restore(vec![Restored { market: market(), position: newer, mid: None }]);
+        assert_eq!(e.markets["C"].position(), held);
     }
 
     #[test]

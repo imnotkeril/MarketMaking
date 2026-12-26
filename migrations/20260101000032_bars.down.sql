@@ -1,0 +1,2 @@
+DROP TABLE IF EXISTS funding_hist;
+DROP TABLE IF EXISTS bars;

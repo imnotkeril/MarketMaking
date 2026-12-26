@@ -20,6 +20,13 @@
 //!   [`LabHypothesisDetailDto`] of one version (default: the latest): spec,
 //!   versions, result, OOS equity and sample trades (from `lab_results.metrics`),
 //!   folds and a page of runs (`limit` / `offset` page the runs, newest first)
+//! - `GET /api/lab/scans?limit=&offset=`: [`LabPageDto`] of
+//!   [`LabHypothesisDto`], the evaluated hypotheses of kind `scan`, newest
+//!   scan first (so `limit=1` is the latest one)
+//! - `GET /api/lab/scans/{id}?version=&interval=&limit=&offset=`:
+//!   [`LabScanDto`] of one scan (default: the latest evaluated version): family
+//!   size, window and a page of candidate pairs, lowest `q` first. A scan only
+//!   nominates pairs, its verdict is never `evidence`
 //!
 //! `limit` is clamped to 1..=[`MAX_LIMIT`], default [`DEFAULT_LIMIT`];
 //! `offset` below 0 counts as 0. Trial counts come from `lab_trial_counts` at
@@ -35,7 +42,7 @@
 //! |---|---|---|
 //! | 400 | `bad_request` | query not understood (`limit`, `offset`, `version` must be integers) |
 //! | 401 | `unauthorized` | no valid login token |
-//! | 404 | `unknown_hypothesis` | no such id, or no such version of it |
+//! | 404 | `unknown_hypothesis` | no such id, or no such version of it; for a scan also: not a scan, or not evaluated |
 //! | 503 | `database` | no database, or it did not answer; try again |
 //!
 //! Keys of `lab_results.metrics` that the API reads (written by `python -m lab
@@ -202,6 +209,48 @@ pub struct LabHypothesisDetailDto {
     pub runs: LabPageDto<LabRunDto>,
 }
 
+/// One candidate pair of a scan: the latest stored run of `{pair, interval}`
+/// (contract C7). The numbers are `null` for a pair that could not be computed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LabScanRowDto {
+    pub pair: String,
+    pub interval: String,
+    /// `ok` | `failed`; a failed pair still counts as a trial.
+    pub status: String,
+    pub p: Option<f64>,
+    /// Benjamini-Hochberg q over every pair of the interval.
+    pub q: Option<f64>,
+    pub beta: Option<f64>,
+    pub half_life_bars: Option<f64>,
+    pub hurst: Option<f64>,
+    pub net_edge_bps: Option<f64>,
+    pub n_bars: Option<i64>,
+    /// Why a failed pair was not computed.
+    pub error: Option<String>,
+}
+
+/// One scan: its header and a page of candidate pairs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LabScanDto {
+    pub id: String,
+    pub version: i32,
+    pub family: String,
+    pub statement: String,
+    pub evaluated_at: String,
+    pub verdict: Option<String>,
+    /// Pairs tested per interval, n (n - 1) / 2.
+    pub family_size: Option<i64>,
+    pub window_start: Option<String>,
+    pub window_end: Option<String>,
+    /// Bar intervals of the registered grid.
+    pub intervals: Vec<String>,
+    /// Stored candidates: pairs x intervals.
+    pub candidates: Option<i64>,
+    pub failed: Option<i64>,
+    /// Lowest `q` first, failed pairs last; filtered by `interval` when asked.
+    pub rows: LabPageDto<LabScanRowDto>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LabErrorDto {
     /// Stable code, see the table at the top.
@@ -274,6 +323,7 @@ struct LabQuery {
     offset: Option<i64>,
     family: Option<String>,
     version: Option<i32>,
+    interval: Option<String>,
 }
 
 impl LabQuery {
@@ -287,6 +337,10 @@ impl LabQuery {
 
     fn family(&self) -> Option<&str> {
         self.family.as_deref().map(str::trim).filter(|f| !f.is_empty())
+    }
+
+    fn interval(&self) -> Option<&str> {
+        self.interval.as_deref().map(str::trim).filter(|i| !i.is_empty())
     }
 }
 
@@ -562,6 +616,120 @@ async fn detail(pool: &PgPool, id: &str, q: &LabQuery) -> LabResult<LabHypothesi
     })
 }
 
+// ---------------------------------------------------------------- scans
+
+/// Only evaluated scans: a scan writes its header with its result row.
+const SCANS_WHERE: &str = "WHERE h.spec ->> 'kind' = 'scan' AND res.evaluated_at IS NOT NULL";
+
+async fn list_scans(pool: &PgPool, q: &LabQuery) -> LabResult<LabPageDto<LabHypothesisDto>> {
+    let (limit, offset) = (q.limit(), q.offset());
+    let mut tx = read_only(pool).await?;
+    let total: i64 = sqlx::query_scalar(&format!("SELECT count(*) {SUMMARY_FROM} {SCANS_WHERE}"))
+        .fetch_one(&mut *tx)
+        .await?;
+    let sql = format!(
+        "SELECT {SUMMARY_COLS} {SUMMARY_FROM} {SCANS_WHERE} \
+         ORDER BY res.evaluated_at DESC, h.id, h.version DESC LIMIT $1 OFFSET $2"
+    );
+    let rows = sqlx::query(&sql).bind(limit).bind(offset).fetch_all(&mut *tx).await?;
+    let items = rows.iter().map(hypothesis).collect::<Result<_, _>>()?;
+    Ok(LabPageDto { items, total, limit, offset })
+}
+
+/// The newest run of every `{pair, interval}` of the stored scan. `lab_runs` is
+/// append only, so a repeated scan adds rows; `$3` (the input digest of the
+/// result row) keeps the rows and the header of one scan together.
+const SCAN_RUNS: &str = "WITH latest AS (\
+     SELECT DISTINCT ON (params_hash) params, status, metrics FROM lab_runs \
+     WHERE hypothesis_id = $1 AND hypothesis_version = $2 AND ($3::text IS NULL OR digest = $3) \
+     ORDER BY params_hash, id DESC)";
+
+fn scan_row(r: &PgRow) -> Result<LabScanRowDto, sqlx::Error> {
+    let metrics = json(r.try_get("metrics")?);
+    let num = |key: &str| metrics.get(key).and_then(Value::as_f64);
+    Ok(LabScanRowDto {
+        pair: r.try_get::<Option<String>, _>("pair")?.unwrap_or_default(),
+        interval: r.try_get::<Option<String>, _>("interval")?.unwrap_or_default(),
+        status: r.try_get("status")?,
+        p: num("p"),
+        q: num("q"),
+        beta: num("beta"),
+        half_life_bars: num("half_life_bars"),
+        hurst: num("hurst"),
+        net_edge_bps: num("net_edge_bps"),
+        n_bars: metrics.get("n_bars").and_then(Value::as_i64),
+        error: metrics.get("error").and_then(Value::as_str).map(str::to_owned),
+    })
+}
+
+async fn scan(pool: &PgPool, id: &str, q: &LabQuery) -> LabResult<LabScanDto> {
+    let mut tx = read_only(pool).await?;
+    let head = sqlx::query(
+        "SELECT h.version, h.family, h.statement, (h.spec #> '{grid,axes,interval,values}')::text AS intervals, \
+                res.evaluated_at, res.verdict, res.metrics::text AS metrics \
+         FROM lab_hypotheses h \
+         JOIN lab_results res ON res.hypothesis_id = h.id AND res.hypothesis_version = h.version \
+         WHERE h.id = $1 AND h.spec ->> 'kind' = 'scan' AND ($2::int IS NULL OR h.version = $2) \
+         ORDER BY h.version DESC LIMIT 1",
+    )
+    .bind(id)
+    .bind(q.version)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(LabError::UnknownHypothesis)?;
+    let version: i32 = head.try_get("version")?;
+    let meta = json(head.try_get("metrics")?);
+    let int = |key: &str| meta.get(key).and_then(Value::as_i64);
+    let digest = meta.get("digest").and_then(Value::as_str);
+    let window = |i: usize| meta.get("window").and_then(|w| w.get(i)).and_then(Value::as_str).map(str::to_owned);
+    let intervals = serde_json::from_value(json(head.try_get("intervals")?)).unwrap_or_default();
+
+    let (limit, offset, interval) = (q.limit(), q.offset(), q.interval());
+    let filtered = "FROM latest WHERE ($4::text IS NULL OR params ->> 'interval' = $4)";
+    let total: i64 = sqlx::query_scalar(&format!("{SCAN_RUNS} SELECT count(*) {filtered}"))
+        .bind(id)
+        .bind(version)
+        .bind(digest)
+        .bind(interval)
+        .fetch_one(&mut *tx)
+        .await?;
+    let sql = format!(
+        "{SCAN_RUNS} SELECT params ->> 'pair' AS pair, params ->> 'interval' AS interval, status, \
+                metrics::text AS metrics {filtered} \
+         ORDER BY CASE WHEN jsonb_typeof(metrics -> 'q') = 'number' THEN (metrics ->> 'q')::float8 END ASC NULLS LAST, \
+                  CASE WHEN jsonb_typeof(metrics -> 'p') = 'number' THEN (metrics ->> 'p')::float8 END ASC NULLS LAST, \
+                  1, 2 \
+         LIMIT $5 OFFSET $6"
+    );
+    let items = sqlx::query(&sql)
+        .bind(id)
+        .bind(version)
+        .bind(digest)
+        .bind(interval)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&mut *tx)
+        .await?
+        .iter()
+        .map(scan_row)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(LabScanDto {
+        id: id.to_owned(),
+        version,
+        family: head.try_get("family")?,
+        statement: head.try_get("statement")?,
+        evaluated_at: ts(head.try_get("evaluated_at")?),
+        verdict: head.try_get("verdict")?,
+        family_size: int("family_size"),
+        window_start: window(0),
+        window_end: window(1),
+        intervals,
+        candidates: int("candidates"),
+        failed: int("failed"),
+        rows: LabPageDto { items, total, limit, offset },
+    })
+}
+
 // ---------------------------------------------------------------- handlers
 
 async fn hypotheses_handler(
@@ -602,12 +770,40 @@ async fn detail_handler(
     reply(result)
 }
 
+async fn scans_handler(
+    State(deps): State<Arc<ApiDeps>>,
+    headers: HeaderMap,
+    query: Result<Query<LabQuery>, QueryRejection>,
+) -> Response {
+    let result = match admit(&deps, &headers, query) {
+        Ok((q, pool)) => or_empty(list_scans(&pool, &q).await, q.limit(), q.offset()),
+        Err(refusal) => Err(refusal),
+    };
+    reply(result)
+}
+
+async fn scan_handler(
+    State(deps): State<Arc<ApiDeps>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    query: Result<Query<LabQuery>, QueryRejection>,
+) -> Response {
+    let result = match admit(&deps, &headers, query) {
+        Ok(_) if !valid_id(&id) => Err(LabError::UnknownHypothesis),
+        Ok((q, pool)) => scan(&pool, &id, &q).await,
+        Err(refusal) => Err(refusal),
+    };
+    reply(result)
+}
+
 /// The lab routes, merged into [`crate::router`] (GET only: read only).
 pub fn routes() -> Router<Arc<ApiDeps>> {
     Router::new()
         .route("/api/lab/hypotheses", get(hypotheses_handler))
         .route("/api/lab/hypotheses/{id}", get(detail_handler))
         .route("/api/lab/leaderboard", get(leaderboard_handler))
+        .route("/api/lab/scans", get(scans_handler))
+        .route("/api/lab/scans/{id}", get(scan_handler))
 }
 
 #[cfg(test)]

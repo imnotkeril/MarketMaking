@@ -8,7 +8,8 @@ Dispatched by `lab run` for `kind: plugin` (`RUNNERS['plugin'] = 'lab.engine.rep
 What it does, per call:
   1. instance files: the committed base config (`spec.plugin.base_config`, pinned by `base_config_git_blob`) with ONLY the
      grid keys of `params` changed under `params` (values as strings, as in the committed files) and `instruments` set to
-     one instrument of `data_spec.instruments`; a base with several instruments (pairs) stays one instance;
+     one instrument of `data_spec.instruments`; a base with several instruments (pairs) stays one instance; plus
+     `paper_cross_fill: true`, the default of new research (see `cross_fill`);
   2. windows: the fold window cut at the holes of the recording (`lab.data.pf.segments`, a gap > 16 s ends a segment), pieces
      under 1 h are dropped; each piece starts cold with a fresh deposit (F3-21). `plugin.warmup_mins` (pairs: 480) is spent
      INSIDE the piece with orders muted, so no order is placed before the window start and no data before it is read;
@@ -56,6 +57,9 @@ MARKOUTS_S = (5, 30, 300)
 MARKOUT_TOLERANCE = pd.Timedelta(seconds=5)
 MIN_PIECE = timedelta(hours=1)
 FEE_TIERS = ("retail",)
+RUST_SOURCES = ("crates", "migrations", "Cargo.toml", "Cargo.lock")
+# Registered before cross fills became the default (2026-12-23): these keep the fill model their stored runs used.
+WITHOUT_CROSS_FILL = frozenset({("H05", 1), ("H06", 1), ("H07", 1)})
 
 
 class ReplayError(RuntimeError):
@@ -109,10 +113,22 @@ def load_base(spec, repo=REPO):
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
+def cross_fill(spec):
+    """Do resting orders fill when the recorded opposite side crosses them (`paper_cross_fill`, SIM-01)? On, unless the spec says
+    `plugin.paper_cross_fill: false` or is one of `WITHOUT_CROSS_FILL`."""
+    said = _plugin(spec).get("paper_cross_fill")
+    if said is None:
+        return (spec.get("id"), spec.get("version")) not in WITHOUT_CROSS_FILL
+    if not isinstance(said, bool):
+        raise ReplayError(f"{spec.get('id')}: plugin.paper_cross_fill is {said!r}, not true or false")
+    return said
+
+
 def instance_specs(spec, base, params):
     """One instance (dict) per run unit: `[(label, instance_dict, symbols)]`.
 
-    Only the grid keys under `params` change (values as str). One instance per instrument of `data_spec.instruments`
+    Only the grid keys under `params` change (values as str), and `paper_cross_fill` is set as `cross_fill` says.
+    One instance per instrument of `data_spec.instruments`
     when the base trades one instrument; a base with several instruments (pairs) is one instance as committed.
     The id stays the base id for the base's own instrument (a replay digest contains it, so F3-21 digests stay
     comparable) and becomes `<base id>-<symbol>` for any other instrument.
@@ -129,8 +145,12 @@ def instance_specs(spec, base, params):
         kind = base_instr[0].split(":", 2)[2] if base_instr[0].count(":") >= 2 else "perp"
         targets = [[f"{venue}:{s}:{kind}"] for s in spec["data_spec"]["instruments"]]
     out = []
+    cross = cross_fill(spec)
     for instr in targets:
         inst = json.loads(json.dumps(base))
+        inst.pop("paper_cross_fill", None)  # off is left out, as the engine stores it
+        if cross:
+            inst["paper_cross_fill"] = True
         inst["params"] = {**inst.get("params", {}), **{k: str(v) for k, v in params.items()}}
         inst["instruments"] = list(instr)
         symbols = [i.split(":")[1] for i in instr]
@@ -191,21 +211,36 @@ def _in_rust(extra, command, repo=REPO):
     return ["run", "--rm", "-v", f"{_posix(repo)}:/src", "-v", f"{TARGET_VOLUME}:/src/target", "-w", "/src", *extra, IMAGE, *command]
 
 
+def source_key(repo=REPO, commit="HEAD"):
+    """Hash of what the replay binary is compiled from at `commit`: the same for commits that only differ elsewhere."""
+    return hashlib.sha256(_git("rev-parse", *(f"{commit}:{p}" for p in RUST_SOURCES), cwd=repo).encode()).hexdigest()[:16]
+
+
 def binary(repo=REPO, *, build=True):
-    """(name of the replay binary in the target volume, commit it was built from). Built once per commit of crates/."""
+    """(name of the replay binary in the target volume, commit it stands for). Built once per state of `RUST_SOURCES`.
+
+    The volume is shared by all checkouts, and cargo compares file times only: sources of an older checkout look fresh to it,
+    and it would hand out the binary of another branch; new migrations, compiled in, it does not see at all. So the workspace crates are always cleaned before a build (the
+    dependencies stay), one build at a time, and the result is kept as `replay_src_<source_key>`."""
     repo = Path(repo)
-    if _git("status", "--porcelain", "--", "crates", "Cargo.toml", "Cargo.lock", cwd=repo):
-        raise ReplayError("crates/ has uncommitted changes: the replay binary would not match a commit")
+    if _git("status", "--porcelain", "--", *RUST_SOURCES, cwd=repo):
+        raise ReplayError("the Rust sources have uncommitted changes: the replay binary would not match a commit")
     commit = _git("rev-parse", "HEAD", cwd=repo)
     name = f"replay_lab_{commit[:12]}"
-    have = _docker(_in_rust([], ["test", "-x", f"target/release/{name}"], repo))
+    kept = f"replay_src_{source_key(repo, commit)}"
+    # `name` may exist from before `kept` did, with other sources in it: it is always made equal to `kept`
+    link = (f"test -x {kept} || exit 3; cmp -s {kept} {name} || {{ cp {kept} {name}.$$; mv -f {name}.$$ {name}; }}")
+    have = _docker(_in_rust([], ["bash", "-c", f"cd target/release 2>/dev/null || exit 3; {link}"], repo))
     if have.returncode == 0:
         return name, commit
+    if have.returncode != 3:
+        raise ReplayError(f"looking for the replay binary failed: {have.stderr.strip()[-400:]}")
     if not build:
         raise ReplayError(f"{name} is not built")
     _docker(["volume", "create", TARGET_VOLUME])
-    cmd = ["bash", "-c", f"set -e; cargo build --offline --release --quiet -j 3 -p bot_core --bin replay;"
-                         f" cp target/release/replay target/release/{name}"]
+    cmd = ["bash", "-c", "set -e; exec 9>target/.lab_build.lock; flock 9; cargo clean --offline --release --quiet -p bot_core -p shared_core;"
+                         " cargo build --offline --release --quiet -j 3 -p bot_core --bin replay; cd target/release;"
+                         f" cp replay {kept}.$$; mv -f {kept}.$$ {kept}; {link}"]
     done = _docker(_in_rust(["--memory", "6g", "--cpus", "3", "-v", f"{REGISTRY_VOLUME}:/usr/local/cargo/registry",
                              "-e", "SQLX_OFFLINE=true", "-e", "CARGO_INCREMENTAL=0", "-e", "CARGO_PROFILE_DEV_DEBUG=0"], cmd, repo))
     if done.returncode:

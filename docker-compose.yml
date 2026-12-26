@@ -283,8 +283,8 @@ services:
     logging: *default-logging
 
   record-mexc:
-    # MM-V01 public market-data recorder for MEXC spot (maker fee 0): top-20 book + trades of BTCUSDT / ETHUSDT into
-    # mdx_book / mdx_trades. PUBLIC WEBSOCKET ONLY: no keys, no order endpoints. Profile `mexc`: a plain `docker compose up`
+    # MM-V01 public market-data recorder for MEXC spot (maker fee 0): top-20 book + trades of the symbols in
+    # config/mdx_symbols.txt (BTC, ETH + the LT-02 long-tail picks) into mdx_book / mdx_trades. PUBLIC WEBSOCKET ONLY: no keys, no order endpoints. Profile `mexc`: a plain `docker compose up`
     # does not start it, `docker compose up -d record-mexc` does.
     profiles: ["mexc"]
     build:
@@ -294,7 +294,9 @@ services:
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@timescaledb:5432/${POSTGRES_DB:-mm_bot}
       RUST_LOG: ${RUST_LOG:-info}
-      MDX_SYMBOLS: ${MDX_SYMBOLS:-BTCUSDT,ETHUSDT}
+      # Symbol list: config/mdx_symbols.txt (baked into the image) unless MDX_SYMBOLS is set in .env (it then wins).
+      MDX_SYMBOLS: ${MDX_SYMBOLS:-}
+      MDX_SYMBOLS_FILE: ${MDX_SYMBOLS_FILE:-config/mdx_symbols.txt}
       MDX_DEPTH: ${MDX_DEPTH:-20}
       MDX_SNAPSHOT_MS: ${MDX_SNAPSHOT_MS:-250}
     depends_on:
@@ -407,8 +409,9 @@ services:
     logging: *default-logging
 
   # Heartbeat watchdog (O-07, OPS-01, OPS-04): polls the database, /api/health of
-  # the bots, recorders, terminal and strategy-host and the age of their newest rows, writes ONE CRITICAL
-  # alerts row per outage. Notifier hook: WATCHDOG_NOTIFY_CMD. See
+  # the bots, recorders, terminal and strategy-host, the age of their newest rows and of the file
+  # recorders' data files (read-only mounts), writes ONE CRITICAL alerts row per outage.
+  # MM_WATCHDOG_STOPPED = services stopped on purpose. Notifier hook: WATCHDOG_NOTIFY_CMD. See
   # docs/RUNBOOK.md section 14.
   watchdog:
     image: timescale/timescaledb:latest-pg16
@@ -421,8 +424,13 @@ services:
       WATCHDOG_THRESHOLD_S: ${MM_WATCHDOG_THRESHOLD_S:-180}
       WATCHDOG_INTERVAL_S: ${MM_WATCHDOG_INTERVAL_S:-15}
       WATCHDOG_NOTIFY_CMD: ${MM_WATCHDOG_NOTIFY_CMD:-}
+      WATCHDOG_STOPPED: ${MM_WATCHDOG_STOPPED:-}
+      WATCHDOG_FILES: ${MM_WATCHDOG_FILES:-mm-record-perps|/records/perps|300 mm-record-recorder-1|/records/spot|300}
     volumes:
       - ./scripts/watchdog.sh:/scripts/watchdog.sh:ro
+      # Data folders of the two file recorders (their own compose projects).
+      - ${MM_RECORD_PERPS_DATA:-D:/mm-record-perps/data}:/records/perps:ro
+      - ${MM_RECORD_SPOT_DATA:-./research/latency/record/data}:/records/spot:ro
     depends_on:
       timescaledb:
         condition: service_healthy

@@ -1,0 +1,11 @@
+# MM-X01 windows, fixed 2026-12-22 02:45Z BEFORE any replay result was read. label from to (UTC).
+# Recorded usable data at that time: 2026-12-21 00:33:13-00:59:18 and 03:33:54-06:39:19 (see REPORT.md for gaps).
+# Warm-up 10 min inside each segment. dev (a1, d1-d3) = oldest 2/3 of the usable time, hold-out (h*) = the newest part.
+# dev
+a1 2026-12-21T00:43:30Z 2026-12-21T00:58:30Z
+d1 2026-12-21T03:45:00Z 2026-12-21T04:15:00Z
+d2 2026-12-21T04:15:00Z 2026-12-21T04:45:00Z
+d3 2026-12-21T04:45:00Z 2026-12-21T05:15:00Z
+# hold-out
+h1 2026-12-21T05:15:00Z 2026-12-21T05:55:00Z
+h2 2026-12-21T05:55:00Z 2026-12-21T06:35:00Z

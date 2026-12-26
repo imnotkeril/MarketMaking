@@ -9,11 +9,14 @@ Break-even maker fee = gross bps (every fill is maker): the fee, in bps, at whic
 Size where net = 0: linear interpolation of net bps between sizes; "none" when net < 0 at every size.
 """
 
-import json
-import math
 import statistics as st
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # research/: `common`
+
+from common import report, runs  # noqa: E402
+from common.metrics import bps, se  # noqa: E402
 
 OUT = Path(__file__).resolve().parents[1] / "out" / (sys.argv[1] if len(sys.argv) > 1 else "capacity")
 QUOTE_PCT = 0.05
@@ -21,13 +24,9 @@ QUOTE_PCT = 0.05
 
 def cell(d: Path) -> dict | None:
     rows = []
-    for w in sorted(p for p in d.iterdir() if p.is_dir()):
-        if not (w / "done").exists():
-            continue
-        s = json.loads((w / "summary.json").read_text())
-        net = float(s["equity"]) - float(s["deposit"])
-        fees = float(s["fees"])
-        rows.append({"net": net, "fees": fees, "notional": float(s["notional"]), "fills": int(s["fills"])})
+    for w in runs.done_windows(d):
+        s = runs.read_summary(w)
+        rows.append({"net": s.net, "fees": s.fees, "notional": s.notional, "fills": s.fills})
     if not rows:
         return None
     n = len(rows)
@@ -36,12 +35,11 @@ def cell(d: Path) -> dict | None:
     fees = sum(r["fees"] for r in rows)
     wb = [1e4 * r["net"] / r["notional"] for r in rows if r["notional"] > 0]
     day = [r["net"] * 4 for r in rows]
-    se = lambda xs: st.stdev(xs) / math.sqrt(len(xs)) if len(xs) > 1 else float("nan")
     return {
         "windows": n, "fills": sum(r["fills"] for r in rows), "notional": notional, "net": net, "fees": fees,
-        "net_bps": 1e4 * net / notional if notional else float("nan"), "net_bps_se": se(wb),
-        "gross_bps": 1e4 * (net + fees) / notional if notional else float("nan"),
-        "fees_bps": 1e4 * fees / notional if notional else float("nan"),
+        "net_bps": bps(net, notional), "net_bps_se": se(wb),
+        "gross_bps": bps(net + fees, notional),
+        "fees_bps": bps(fees, notional),
         "usd_day": st.mean(day), "usd_day_se": se(day), "notional_day": notional / n * 4,
     }
 
@@ -53,14 +51,17 @@ def zero(points: list[tuple[float, float]]) -> str:
     return "none (> 0 at every size)" if points and points[0][1] >= 0 else "none (< 0 at every size)"
 
 
-def main() -> int:
+def main(out: Path | None = None) -> int:
+    """Capacity table of the cell directories under `out` (default: the set named on the command line)."""
+    global OUT
+    OUT = out or OUT
     cells = {}
     for d in sorted(OUT.iterdir()):
         if d.is_dir() and (c := cell(d)):
             v, p, dep, imp = d.name.split("_")
             cells[(v, p, int(dep), imp)] = c
-    md = ["| venue | pair | deposit | quote $ | impact | windows | fills | notional/day | gross bps | fees bps | net bps (SE) | $/day (SE) | break-even maker fee bps |",
-          "|---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    md = report.md_head(["venue", "pair", "deposit", "quote $", "impact", "windows", "fills", "notional/day", "gross bps", "fees bps",
+                         "net bps (SE)", "$/day (SE)", "break-even maker fee bps"], "llrrlrrrrrrrr")
     zeros = []
     for (v, p, dep, imp), c in sorted(cells.items()):
         md.append(f"| {v} | {p} | {dep:,} | {dep * QUOTE_PCT:,.0f} | {imp} | {c['windows']} | {c['fills']} | ${c['notional_day']:,.0f} | "
@@ -73,9 +74,9 @@ def main() -> int:
                 gp = [(dep * QUOTE_PCT, c["gross_bps"]) for (vv, pp, dep, ii), c in sorted(cells.items()) if (vv, pp, ii) == (v, p, imp)]
                 if pts:
                     zeros.append(f"| {v} | {p} | {imp} | {zero(pts)} | {zero(gp)} |")
-    md += ["", "| venue | pair | impact | quote size where net = 0 (retail fee) | quote size where gross = 0 (fee 0) |", "|---|---|---|---|---|", *zeros]
-    (OUT / "capacity.md").write_text("\n".join(md) + "\n")
-    (OUT / "capacity.json").write_text(json.dumps({"|".join(map(str, k)): v for k, v in cells.items()}, indent=1))
+    md += ["", *report.md_head(["venue", "pair", "impact", "quote size where net = 0 (retail fee)", "quote size where gross = 0 (fee 0)"]), *zeros]
+    report.write_lines(OUT / "capacity.md", md)
+    report.write_json(OUT / "capacity.json", {"|".join(map(str, k)): v for k, v in cells.items()})
     print("\n".join(md))
     try:
         import matplotlib

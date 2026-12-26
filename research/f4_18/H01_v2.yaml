@@ -1,0 +1,214 @@
+# H01 v2 (F4-18p): pre-registered, frozen by the commit that adds it, BEFORE any run on the perps files.
+# Registered with `python -m lab new research/f4_18/H01_v2.yaml`. Any change after the first run = version 3.
+# `python -m f4_18 verify` checks research/f4_18/FROZEN.sha256 against this file.
+id: H01
+version: 2
+family: OF-2-density
+kind: event
+statement: |-
+  Density bounce on perps: limits in front of a big, old density on the Binance USD-M deep book
+  On Binance USD-M perpetuals SOLUSDT, XRPUSDT, DOGEUSDT, LINKUSDT and SUIUSDT, a limit entry 0.1 or 0.2 % in front of a resting order
+  that is at least 1.5-2 x the average 5-minute traded volume, has stood for 15 minutes or more and was touched at most 3 times, with
+  the stop 3 bps behind the order and one maker target 0.5-0.7 % from the entry, earns more than the retail fees (2 bps maker /
+  5 bps taker) per trade, on the hold-out days that no part of the design saw. Same rules and grid as H01 v1; only the market
+  (perps, 1000-level book, five alts) and the data (F4-14 recorder) differ.
+  Null: mean net bps per trade <= 0.
+sources:
+- docs/platform/inventory/archive.md D1
+- 'owner archive, всякие приколы для крипты/ТС Виктор Витальевич.xlsx, tab ''Отскок от плотности'': limits within 0.1-0.2 % of the density; risks dropped at 0.5-0.7 %; stop right behind
+  the density; exit if the tape spikes in front of it, it is eaten, or price presses under it'
+- 'owner archive, всякие приколы для крипты/Отскоки от плотностей.xmind: 2-3 limits (top of the pile, half, close to the density); targets ''by potential, usually 0.5-1 %'', ''0.5-0.7
+  max''; truth factors'
+- 'owner archive, Чужие ТС/Scalping ТС/торговая система.docx: density against the average 5-minute volume of the last 5-6 five-minute clusters; 1.5-2 x of it = a density a breakout must
+  wait for'
+- 'research/lab/hypotheses/H01.yaml (v1, spot BTC / ETH: 0 OOS trades, no evidence)'
+data_spec:
+  source: F4-14 recorder files, D:/mm-record-perps/data (PERPS_DATA), read through research/lab/data/perps_rec.py; no database
+  streams:
+  - depth@100ms diffs + hourly 1000-level REST snapshots (USD-M pu chain, F4-14 README)
+  - trade
+  venue: binance_usdm
+  instruments:
+  - SOLUSDT
+  - XRPUSDT
+  - DOGEUSDT
+  - LINKUSDT
+  - SUIUSDT
+  from: '2026-12-15T00:00:00Z'
+  to: 2026-12-30T00:00:00Z (exclusive; the run waits until UTC day 12-29 is complete)
+  usable: an instrument-day counts only with >= 20 hours that have both a depth and a trade file; a calendar day counts for readiness with >= 3 of the 5 instruments usable; unusable
+    instrument-days are not traded and are listed in the report; a depth pu break or a missing hour resets the trackers and ends every open order and position at the first print after
+    it (a hole is not traded)
+  known_holes:
+  - 2026-12-19 (Docker stopped, no files)
+  - 2026-12-21 hours 01-02 of some symbols (recorder restart)
+  bars: 5-minute bars of the trade stream, UTC aligned
+  forward_window: 'none: the fixed hold-out below is the out-of-sample part; data recorded after 2026-12-30 is a later, separate check'
+engine:
+  name: event (research/lab/engine/event.py, F4-04)
+  latency_ms:
+    value: 50
+    src: config/strategies/*.yaml latency order_ms / cancel_ms = 50, as in F3-21
+  passive_fill: 'plan F4 rule 1: a limit fills only when price trades through it; filled size <= the size printed beyond it'
+  taker_fill: 'plan F4 rule 2: worse of the book walk and the first prints of its side at or after signal + latency'
+  fees:
+    file: config/fees/binance_usdm.yaml
+    file_git_blob: 828fe9aefeb1c6784c4ce754c0fda4b47b165188
+    verdict_tier: retail
+    beside:
+    - vip3
+  funding:
+    value: left out
+    assumed: true
+    why: holds are <= 60 min after the fill (order life <= 60 min before it); funding settles every 8 h at |rate| ~ 1 bp typically, so at most one settlement of ~1 bp falls in a trade
+  short_side:
+    value: perp short, no borrow
+    assumed: true
+    why: the setup is symmetric in D1
+  notional_usd:
+    value: 16000
+    assumed: true
+    why: same as v1 (the owner's deposit, no leverage); size only matters for the print cap of rule 1 and for capacity
+  positions: one per instrument at a time; a signal during a position or while clips rest is skipped and counted as skipped
+rules:
+  side:
+    value: both
+    src: D1; long at a bid density below the price, short at an ask density above it (mirror image)
+  vol5m_bars:
+    value: 6
+    src: 'docx: the last 5-6 five-minute clusters give the average passing volume'
+  density_price:
+    value: one price level of the rebuilt book
+    assumed: true
+    why: D1 says 'a large resting order'; on a 100 ms book a level is the finest unit that can be seen
+  density_min_age_min:
+    value: 15
+    assumed: true
+    why: D1 'stands for a long time' with no number; 3 bars of the owner's M5 timeframe. Age = time since the level's size last rose from below to at or above the size threshold
+  max_touches:
+    value: 3
+    src: 'ТС sheet: ''already touched, but not more than 2-3 times'''
+  touch:
+    value: a print within 5 bps of the density after price was more than 20 bps away from it
+    assumed: true
+    why: D1 counts touches without defining one
+  distance_from_mid_bps:
+    value:
+      min: entry_offset_bps + 5
+      max: 100
+    assumed: true
+    why: beyond 100 bps from the mid a density is rarely reached within the hold time; nearer than the offset + 5 bps the outer clip would be marketable
+  clips:
+    value: 2 equal clips, at entry_offset_bps and at entry_offset_bps / 2 in front of the density
+    src: 'xmind: 2-3 limits from the top of the pile to close to the density; sheet: within 0.1-0.2 %. The third clip (only for a GIANT density) is left out'
+  stop_behind_bps:
+    value: 3
+    assumed: true
+    why: sheet says 'stop-loss right behind the density' with no number; 3 bps keeps one stray print through a pulled level from stopping the trade
+  eaten_exit_share:
+    value: 0.5
+    src: D2 / docx take the breakout when the density is 1/2-1/3 left; for the bounce that is the failure, so a density that lost half its size at the signal to prints at its price ends
+      the trade
+  pulled_rule:
+    value: 'the density''s size drops below half its size at the signal without prints that explain the drop: unfilled clips are cancelled, a position is closed at market'
+    assumed: true
+    why: D1 truth factor 'does not pull on touch'; no number given
+  tape_spike_exit:
+    value: 'before the fill only: 1-minute traded volume within 0.2 % of the density >= 3 x its average of the last 30 minutes cancels the clips'
+    assumed: true
+    why: sheet exit 'strong tape activity in front of the density' with no number
+  order_life_min:
+    value: 60
+    assumed: true
+    why: clips not filled within 60 min, or price more than 100 bps away, are cancelled; no number in D1
+  target:
+    value: one maker limit at the average entry +/- target_bps for the whole position
+    src: 'sheet: risks dropped at 0.5-0.7 %. The runner part (''take the rest after 1 % or pull it'') is left out'
+  time_exit_min:
+    value: 60
+    assumed: true
+    why: D1 'if the bounce does not come and price presses under the density, exit' with no time; 12 bars of M5 after the first fill, then exit at market
+  one_trade_per_density:
+    value: true
+    assumed: true
+    why: same as v1
+  v2_changes:
+    value: 'market and data only: perps instead of spot, 1000-level book (snapshots; a level deeper than the snapshot appears only once a diff touches it), five alts instead of BTC /
+      ETH, USD-M fee file. Entry, stop, target, exits, filters and the 8-set grid are those of v1'
+    src: plan F4-18
+trigger: |
+  At the 100 ms book update when a level (bid below / ask above the mid) first has size >= density_min_x_vol5m x the average 5-minute traded volume of the last vol5m_bars complete bars, age >= density_min_age_min, touches <= max_touches, and lies within distance_from_mid_bps.
+entry: two limit clips (rules.clips) sent at trigger + latency; each fills only by rule 1.
+exit:
+- target: maker limit (rules.target) after the first fill, re-sized when the second clip fills
+- stop: taker when a print reaches density price -/+ stop_behind_bps (rule 2 price)
+- eaten / pulled: rules.eaten_exit_share, rules.pulled_rule, at market
+- time: rules.time_exit_min after the first fill, at market
+horizon:
+  max_hold_min: 120
+  feature_window_min: 30
+  note: order life 60 + hold 60; average volume over 6 bars of 5 min
+grid:
+  sets: 8
+  axes:
+    entry_offset_bps:
+      values:
+      - 10
+      - 20
+      src: 'sheet: limits within 0.1-0.2 % of the density'
+    target_bps:
+      values:
+      - 50
+      - 70
+      src: 'sheet: risks dropped at 0.5-0.7 %; xmind: ''0.5-0.7 max'''
+    density_min_x_vol5m:
+      values:
+      - 1.5
+      - 2
+      src: 'docx: a density 1.5-2 x the average 5-minute volume is the large one'
+objective: |
+  On the train part of each fold, pick the set with the largest t-statistic of per-trade net bps at the retail tier (mean / standard deviation x sqrt(trades)), among sets with >= 10 train trades; ties go to the lower set index. If no set has 10 train trades the fold's test part is not traded and is reported as skipped.
+exposure:
+  rule1_queue:
+    exposed: true
+    effect: 'same as v1: no order ids, queue place unknown; a fill needs a trade-through, so fills at the density itself are rare and late (pessimistic, not optimistic)'
+  rule2_taker_price:
+    exposed: false
+    effect: stops and early exits are takers; the book is at most 100 ms old; rule 2 pricing is applied
+  rule3_far_density:
+    exposed: false
+    effect: 1000-level snapshots reach several percent on the alts (F4-14 check.py prints the depth in bps); densities 10-100 bps away are visible
+  rule4_subsecond:
+    exposed: true
+    effect: 'same as v1: eaten vs pulled is read from prints against 100 ms size changes; a level pulled and re-placed inside 100 ms looks like it stood; order age is the age of the
+      level''s size, not of the order'
+  rule5_quoting_latency:
+    exposed: false
+    effect: not quoting; 50 ms latency only
+kill:
+- 'verdict negative (hold-out CI entirely below 0): family OF-2 is retired on perps alts; no new version on the same data'
+- 'hold-out gross (before fees) mean <= 0: no fee tier saves it; no new version on the same data'
+- 'fewer than 30 hold-out trades: verdict ''no evidence, too few trades''; the filters are not loosened to make trades, the data grows instead (a later hold-out is a new version with
+  its own frozen split)'
+- 'fewer than 10 dev trades for every set: no set is chosen, the hold-out is NOT run (and stays unseen)'
+- 'engine parity (F4-13) failed: results void until F4-04 is fixed'
+prior_look: 'v1 on spot BTC / ETH 12-12..12-15: 0 OOS trades. This config was frozen (committed) before any run on the perps files. The dry run of the prepared harness (F4-18p) runs
+  the dev days only (up to 2026-12-22) with this frozen config and no change after it; no hold-out day (2026-12-26 and later) was read by any code path before the real run.'
+split:
+  dev_from: '2026-12-15'
+  dev_to: '2026-12-26'
+  holdout_from: '2026-12-26'
+  holdout_to: '2026-12-30'
+  note: dates are UTC, [from, to). Dev = 11 calendar days, hold-out = 4. Frozen before the data exists; the hold-out is read once, by the one parameter set the objective picks on dev
+  min_usable_hours: 20
+  min_symbols_per_day: 3
+  dry_run_min_hours: 4
+  min_dev_days: 8
+  min_holdout_days: 3
+  min_total_days: 14
+  min_dev_trades: 10
+  min_holdout_trades: 30
+  if_not_ready: the run refuses and says why; extending the hold-out is an amendment committed BEFORE any hold-out read, never after
+family_trials:
+  expected: 16
+  why: H01 v1 8 sets + H01 v2 8 sets; the deflated Sharpe uses the family count from the registry

@@ -1,0 +1,73 @@
+{
+ "answer": "no",
+ "versions": {
+  "P": {
+   "variant": "P vol units",
+   "answer": "no",
+   "G_train": -0.941979892212565,
+   "G_test": -0.05071189907000092,
+   "interval": [
+    -0.4240727416938658,
+    0.12282225545569918
+   ],
+   "coins_positive": 0.36363636363636365,
+   "checks": {
+    "G at least +1 cent": false,
+    "interval above 0": false,
+    "above 95 % of random days": true,
+    "above constant cash": true,
+    "positive on 2/3 of the coins": false
+   }
+  },
+  "N1": {
+   "variant": "N1 as written",
+   "answer": "no",
+   "G_train": -0.1879210582060061,
+   "G_test": -0.01664654169129953,
+   "interval": [
+    -0.23814280704816207,
+    0.012944699429078076
+   ],
+   "coins_positive": 0.18181818181818182,
+   "checks": {
+    "G at least +1 cent": false,
+    "interval above 0": false,
+    "above 95 % of random days": true,
+    "above constant cash": true,
+    "positive on 2/3 of the coins": false
+   }
+  },
+  "N2": {
+   "variant": "N2 as written",
+   "answer": "no",
+   "G_train": -0.005571182862894609,
+   "G_test": -0.0013744188046830308,
+   "interval": [
+    -0.007698663968873027,
+    0.0009823263014380511
+   ],
+   "coins_positive": 0.09090909090909091,
+   "checks": {
+    "G at least +1 cent": false,
+    "interval above 0": false,
+    "above 95 % of random days": true,
+    "above constant cash": false,
+    "positive on 2/3 of the coins": false
+   }
+  }
+ },
+ "resampled_coins": [
+  "BTCUSDT",
+  "ETHUSDT",
+  "BNBUSDT",
+  "XRPUSDT",
+  "ADAUSDT",
+  "LTCUSDT",
+  "IOTAUSDT",
+  "NEOUSDT",
+  "XLMUSDT",
+  "QTUMUSDT"
+ ],
+ "run_at": "2026-12-23T02:22:12+00:00",
+ "seconds": 185
+}

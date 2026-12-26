@@ -11,6 +11,11 @@ api:
   allowed_origins: ["http://localhost:3300", "http://127.0.0.1:3300", "http://localhost:3310", "http://127.0.0.1:3310"]
   allowed_hosts: ["localhost:8087", "127.0.0.1:8087", "[::1]:8087", "strategy-host:8087"]
 
+# Wire format of Binance spot market data: json (default) or sbe. sbe needs a build with `--features sbe` and an
+# Ed25519 API key in the environment variable BINANCE_SBE_API_KEY (never here); without either the host refuses to
+# start, it does not fall back to json.
+binance_spot_md: json
+
 instances_dir: config/strategies
 fees_dir: config/fees
 

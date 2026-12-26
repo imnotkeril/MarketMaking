@@ -137,6 +137,8 @@ The focused Order Flow views use a custom workspace layout. The market data and 
 
 ## Quickstart
 
+Try without Docker, database or network (Windows/Linux, Rust toolchain only): `cargo run --release -p bot_core --bin demo_replay -- --data crates/bot_core/tests/fixtures/f3/btcusdt_4min.jsonl` replays 4 minutes of recorded BTCUSDT data three times and shows that the same input gives the same decisions, fills and digest.
+
 Requires Docker with Compose v2 (Windows 11, macOS or Linux). Building the images compiles the Rust workspace and the dashboard (several minutes the first time). Running `hash_password` below also needs a Rust toolchain (`rust-toolchain.toml`).
 
 1. Copy `.env.example` to `.env`. Set a unique `JWT_SECRET`, `CONTROL_PIN` and the three service passwords.

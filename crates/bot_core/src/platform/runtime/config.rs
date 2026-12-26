@@ -120,6 +120,10 @@ pub struct InstanceCfg {
     /// the stored config, so older configs and their hashes stay the same.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub paper_impact: BTreeMap<VenueId, ImpactModel>,
+    /// Paper cross fills (SIM-01, `PaperExecution::with_cross_fill`). Off and
+    /// left out of the stored config by default, so older hashes stay the same.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paper_cross_fill: bool,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde `skip_serializing_if` passes a reference
@@ -271,7 +275,20 @@ limits: { max_order_usd: "500" }
         assert_eq!(c.paper_queue, QueueModel::ProRata);
         let json = serde_json::to_string(&c).unwrap();
         assert_eq!(serde_json::from_str::<InstanceCfg>(&json).unwrap(), c);
-        assert!(InstanceCfg::from_yaml(&format!("{GOOD}paper_queue: front\n")).is_err());
+        for (text, want) in [("front", QueueModel::Front), ("through_only", QueueModel::ThroughOnly)] {
+            assert_eq!(InstanceCfg::from_yaml(&format!("{GOOD}paper_queue: {text}\n")).unwrap().paper_queue, want);
+        }
+        assert!(InstanceCfg::from_yaml(&format!("{GOOD}paper_queue: all_ahead\n")).is_err());
+    }
+
+    #[test]
+    fn should_read_paper_cross_fill_and_store_it_only_when_on() {
+        let c = InstanceCfg::from_yaml(GOOD).unwrap();
+        assert!(!c.paper_cross_fill);
+        assert!(!serde_json::to_string(&c).unwrap().contains("paper_cross_fill"), "off leaves the stored config as it was");
+        let c = InstanceCfg::from_yaml(&format!("{GOOD}paper_cross_fill: true\n")).unwrap();
+        assert!(c.paper_cross_fill);
+        assert_eq!(serde_json::from_str::<InstanceCfg>(&serde_json::to_string(&c).unwrap()).unwrap(), c);
     }
 
     #[test]

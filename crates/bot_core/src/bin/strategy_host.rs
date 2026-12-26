@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use bot_core::config::{check_secrets, ExecutionMode};
 use bot_core::persistence::connect;
-use bot_core::platform::connectors::{self, ConnectorConfig};
+use bot_core::platform::connectors::{self, ConnectorConfig, SpotMdFormat};
 use bot_core::platform::fees;
 use bot_core::platform::runtime::capture::{Caps, Capture, Header};
 use bot_core::platform::runtime::control::{run_facts, Control, Part};
@@ -169,11 +169,11 @@ type Sources = BTreeMap<VenueId, Arc<dyn MarketData>>;
 
 /// Connects to nothing yet. A venue whose touch some instance wants gets the
 /// fast touch (F3-28, Binance `bookTicker`; F3-31); the others connect as before.
-fn build_sources(planned: &[Planned]) -> Result<Sources, String> {
+fn build_sources(planned: &[Planned], spot_md: SpotMdFormat) -> Result<Sources, String> {
     let ids: BTreeSet<&VenueId> = planned.iter().flat_map(|p| &p.cfg.instruments).map(|id| &id.venue).collect();
     let touch = |venue: &VenueId| planned.iter().flat_map(|p| &p.wants).any(|(id, streams)| id.venue == *venue && streams.contains(&Stream::Bbo));
     let build = |id: &VenueId| {
-        let cfg = ConnectorConfig { fast_bbo: touch(id), ..ConnectorConfig::default() };
+        let cfg = ConnectorConfig { fast_bbo: touch(id), spot_md, ..ConnectorConfig::default() };
         Ok((id.clone(), connectors::build(id, cfg).map_err(|e| e.to_string())?))
     };
     ids.into_iter().map(build).collect()
@@ -583,7 +583,7 @@ async fn run() -> Result<(), String> {
     let fees = fees::load_dir(Path::new(&cfg.fees_dir)).map_err(|e| e.to_string())?;
     let db_url = env("DATABASE_URL")?;
     let (pool, lock) = open_db(&db_url).await?;
-    let sources = build_sources(&planned)?;
+    let sources = build_sources(&planned, cfg.binance_spot_md)?;
     let mut venues = Venues::default();
     venues.load(&sources).await;
     let desk = open_desk(&cfg, &planned, &pool).await?;
@@ -966,6 +966,25 @@ mod tests {
         let cfg = HostCfg::from_yaml(&with_dir.replace("config/KILL", "KILL")).unwrap();
         assert!(!cfg.journal.expect("config/strategies.yaml has no journal block").fsync, "paper: fsync off");
         assert!(HostCfg::from_yaml(&without_journal(&yaml).replace("config/KILL", "KILL")).unwrap().journal.is_none());
+    }
+
+    /// `binance_spot_md`: json by default and as shipped; sbe starts only in a build with the feature (CODE-04).
+    #[test]
+    fn should_select_the_binance_spot_md_format_and_refuse_sbe_without_the_feature() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let yaml = std::fs::read_to_string(root.join("config/strategies.yaml")).unwrap().replace("config/KILL", "KILL");
+        let yaml = without_journal(&yaml);
+        assert!(yaml.contains("binance_spot_md: json"), "shipped default is json");
+        assert_eq!(HostCfg::from_yaml(&yaml).unwrap().binance_spot_md, SpotMdFormat::Json);
+        assert_eq!(HostCfg::from_yaml(&yaml.replace("binance_spot_md: json\n", "")).unwrap().binance_spot_md, SpotMdFormat::Json);
+        let sbe = HostCfg::from_yaml(&yaml.replace("binance_spot_md: json", "binance_spot_md: sbe"));
+        if cfg!(feature = "sbe") {
+            assert_eq!(sbe.unwrap().binance_spot_md, SpotMdFormat::Sbe);
+        } else {
+            let e = sbe.unwrap_err();
+            assert!(e.contains("binance_spot_md") && e.contains("--features sbe"), "{e}");
+        }
+        assert!(HostCfg::from_yaml(&yaml.replace("binance_spot_md: json", "binance_spot_md: xml")).is_err());
     }
 
     /// A host on the scratch database with these venues and instances.

@@ -7,7 +7,9 @@
  */
 "use client";
 
+import { ViewTabs } from "@/components/lab/LabParts";
 import { WidgetGrid, type WidgetDef } from "@/components/layout/WidgetGrid";
+import { PairsView } from "@/components/screener/PairsView";
 import { ScrCoinDrill, ScrListings, ScrRanking, ScrStatusPanel, ScrVenueSummary } from "@/components/screener/ScrPanels";
 import { useScrFeed } from "@/lib/scrApi";
 
@@ -19,11 +21,24 @@ const WIDGETS: WidgetDef[] = [
   { key: "scr-listings", title: "New listings", node: <ScrListings />, default: { i: "scr-listings", x: 8, y: 10, w: 4, h: 5, minW: 3, minH: 3 } },
 ];
 
-export default function ScreenerPage() {
+const TABS = [
+  { key: "mm", href: "/screener", text: "MM coins" },
+  { key: "pairs", href: "/screener?view=pairs", text: "Pairs" },
+];
+
+function MmCoins() {
   useScrFeed();
+  return <WidgetGrid gridId="screener-v1" widgets={WIDGETS} />;
+}
+
+export default function ScreenerPage({ searchParams }: { searchParams: { view?: string } }) {
+  const view = searchParams.view === "pairs" ? "pairs" : "mm";
   return (
     <div className="h-full overflow-auto">
-      <WidgetGrid gridId="screener-v1" widgets={WIDGETS} />
+      <div className="px-2 pt-2">
+        <ViewTabs label="Screener views" tabs={TABS} active={view} />
+      </div>
+      {view === "pairs" ? <PairsView /> : <MmCoins />}
     </div>
   );
 }

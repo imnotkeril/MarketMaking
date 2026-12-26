@@ -12,6 +12,8 @@ use serde::Deserialize;
 use shared_core::types::{BotError, Venue};
 use shared_core::venues::{FeeConfig, FillModel, LatencyConfig};
 
+use crate::signals::vol_acceleration::VolSampling;
+
 /// Default path to the YAML config file, relative to the process working
 /// directory (overridable via `CONFIG_PATH`).
 const DEFAULT_CONFIG_PATH: &str = "config/config.yaml";
@@ -68,9 +70,33 @@ pub struct SignalsConfig {
     pub momentum_window_trades: usize,
     pub vol_window_size: usize,
     pub vol_sample_interval_secs: f64,
+    /// What a volatility sample is: every book update (default) or one mid per
+    /// `vol_sample_interval_secs` and venue.
+    #[serde(default)]
+    pub vol_sampling: VolSampling,
     pub large_print_threshold_eth: Decimal,
     pub large_print_tail_window_secs: u64,
     pub large_print_tail_threshold: usize,
+}
+
+impl SignalsConfig {
+    /// Checks what only `vol_sampling: time` needs, so that every config that
+    /// loaded before still does.
+    fn validate(&self) -> Result<(), BotError> {
+        if self.vol_sampling == VolSampling::Time {
+            if !(0.001..=3600.0).contains(&self.vol_sample_interval_secs) {
+                return Err(BotError::ConfigError(
+                    "signals.vol_sample_interval_secs must be in 0.001..=3600 with vol_sampling: time".to_string(),
+                ));
+            }
+            if self.vol_window_size < 2 {
+                return Err(BotError::ConfigError(
+                    "signals.vol_window_size must be >= 2 with vol_sampling: time".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -882,6 +908,52 @@ pub struct HealthConfig {
     pub latency_pause_threshold_ms: f64,
 }
 
+/// Trading alert rules (ALERT-01, `crate::trading_alerts`). They only inform:
+/// no limit, order or risk decision reads them. `0` switches a rule off.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AlertsConfig {
+    /// Share of the position limit in use that is "near" it (`0.80` = 80%).
+    pub position_share: f64,
+    /// Share of the daily-loss kill limit already lost that is "near" it.
+    pub daily_loss_share: f64,
+    /// A venue's order latency (`latency_p50_ms`) above this many milliseconds
+    /// is slow. Off in paper mode, where the number is `paper.latency`.
+    pub venue_latency_ms: f64,
+    /// How long it must stay slow before the alert, in seconds.
+    pub venue_latency_secs: u64,
+    /// Minutes of quoting without any fill.
+    pub no_fill_mins: u64,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        Self {
+            position_share: 0.80,
+            daily_loss_share: 0.80,
+            venue_latency_ms: 200.0,
+            venue_latency_secs: 60,
+            no_fill_mins: 30,
+        }
+    }
+}
+
+impl AlertsConfig {
+    fn validate(&self) -> Result<(), BotError> {
+        let bad = |key: &str, range: &str| Err(BotError::ConfigError(format!("alerts.{key} must be {range}")));
+        if !(0.0..=1.0).contains(&self.position_share) {
+            return bad("position_share", "in 0..=1");
+        }
+        if !(0.0..=1.0).contains(&self.daily_loss_share) {
+            return bad("daily_loss_share", "in 0..=1");
+        }
+        if !(self.venue_latency_ms >= 0.0 && self.venue_latency_ms.is_finite()) {
+            return bad("venue_latency_ms", ">= 0");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReconcilerConfig {
     pub interval_secs: u64,
@@ -1022,6 +1094,8 @@ pub struct AppConfig {
     pub dashboard: DashboardConfig,
     pub health: HealthConfig,
     pub reconciler: ReconcilerConfig,
+    #[serde(default)]
+    pub alerts: AlertsConfig,
     #[serde(skip)]
     pub secrets: Option<SecretsConfig>,
 }
@@ -1464,6 +1538,7 @@ impl AppConfig {
 
     fn validate(&self) -> Result<(), BotError> {
         let in_unit = |v: Decimal| v > Decimal::ZERO && v <= Decimal::ONE;
+        self.alerts.validate()?;
         if self.risk.capital_usd <= Decimal::ZERO {
             return Err(BotError::ConfigError("risk.capital_usd must be > 0".to_string()));
         }
@@ -1533,6 +1608,7 @@ impl AppConfig {
                 "dashboard.port must be > 0".to_string(),
             ));
         }
+        self.signals.validate()?;
         self.recorder.validate()?;
         Ok(())
     }
@@ -1642,6 +1718,24 @@ reconciler:
 "#;
 
     #[test]
+    fn alert_thresholds_default_and_are_range_checked() {
+        let load = |yaml: &str| {
+            std::env::set_var("DATABASE_URL", "postgres://test");
+            std::env::set_var("REDIS_URL", "redis://test");
+            std::env::set_var("AUTH_PASSWORD_HASH", "hash");
+            std::env::set_var("JWT_SECRET", "qZ7mK2vX9pL4wR8nT1bY6cH3dF5gJ0sA");
+            std::env::set_var("CONTROL_PIN", "482916");
+            AppConfig::load_from(&TempFile::new(yaml).path)
+        };
+        assert_eq!(load(VALID_YAML).expect("no section").alerts, AlertsConfig::default());
+        let cfg = load(&format!("{VALID_YAML}alerts:\n  no_fill_mins: 5\n")).expect("one key");
+        assert_eq!(cfg.alerts, AlertsConfig { no_fill_mins: 5, ..AlertsConfig::default() });
+        for bad in ["position_share: 1.5", "daily_loss_share: -0.1", "venue_latency_ms: -1", "no_fil_mins: 5"] {
+            assert!(load(&format!("{VALID_YAML}alerts:\n  {bad}\n")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn loads_valid_config_with_env_secrets() {
         std::env::set_var("DATABASE_URL", "postgres://test");
         std::env::set_var("REDIS_URL", "redis://test");
@@ -1702,6 +1796,23 @@ reconciler:
         let cfg = AppConfig::load_from(&file.path).expect("load config");
         assert!((cfg.worst_case_quote_distance_bps() - 62.5).abs() < 1e-9);
         assert!(cfg.worst_case_quote_distance_bps() > 0.9 * 50.0);
+    }
+
+    #[test]
+    fn vol_sampling_defaults_to_update_and_time_needs_an_interval() {
+        set_env();
+        let load = |yaml: &str| AppConfig::load_from(&TempFile::new(yaml).path);
+        assert_eq!(load(VALID_YAML).expect("load").signals.vol_sampling, VolSampling::Update);
+
+        let interval = "vol_sample_interval_secs: 1.0";
+        let time = VALID_YAML.replace(interval, &format!("{interval}\n  vol_sampling: time"));
+        assert_eq!(load(&time).expect("load").signals.vol_sampling, VolSampling::Time);
+        for (from, to) in [(interval, "vol_sample_interval_secs: 0.0"), ("vol_window_size: 120", "vol_window_size: 1")] {
+            let err = load_err(&time.replace(from, to));
+            assert!(err.contains(from.split(':').next().unwrap()), "{to}: {err}");
+            assert!(load(&VALID_YAML.replace(from, to)).is_ok(), "{to}: the default mode never checked it");
+        }
+        assert!(load(&time.replace("vol_sampling: time", "vol_sampling: tick")).is_err());
     }
 
     #[test]

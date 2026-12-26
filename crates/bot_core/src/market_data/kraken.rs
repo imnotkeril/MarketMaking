@@ -9,24 +9,43 @@
 //! then `update` messages (deltas: `(price, qty)` pairs where `qty == 0`
 //! removes the level).
 
+use std::time::Duration;
+
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use shared_core::types::{Level, Orderbook, Side, Trade, Venue};
+use tokio::time::{timeout_at, Instant};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
-use super::{alert_on_reconnect_attempt, backoff_delay};
+use super::{alert_on_reconnect_attempt, backoff_delay, connect_ws, CONNECT_TIMEOUT};
 use crate::bus::Bus;
 use crate::config::ReconnectConfig;
 
+/// No book for this long ends the session. A quiet Kraken book sends nothing but `heartbeat`, and its books are the
+/// thinnest of the three venues, so it gets twice the time of the others.
+const STALE_AFTER: Duration = Duration::from_mins(1);
 const WS_URL: &str = "wss://ws.kraken.com/v2";
 
 /// Runs the Kraken market data feed task until `bus.is_shutdown()`.
 ///
 /// `symbol` is the Kraken-native symbol (e.g. `"ETH/USDC"`).
 pub async fn run(bus: Bus, symbol: String, depth: usize, reconnect_cfg: ReconnectConfig) {
+    run_at(bus, symbol, depth, reconnect_cfg, WS_URL, CONNECT_TIMEOUT, STALE_AFTER).await;
+}
+
+/// [`run`] against the given venue.
+async fn run_at(
+    bus: Bus,
+    symbol: String,
+    depth: usize,
+    reconnect_cfg: ReconnectConfig,
+    ws_url: &str,
+    connect_timeout: Duration,
+    stale_after: Duration,
+) {
     let mut attempt: u32 = 0;
 
     loop {
@@ -34,7 +53,19 @@ pub async fn run(bus: Bus, symbol: String, depth: usize, reconnect_cfg: Reconnec
             return;
         }
 
-        match run_once(&bus, &symbol, depth).await {
+        let mut book = Orderbook {
+            venue: Venue::Kraken,
+            bids: vec![],
+            asks: vec![],
+            timestamp: Utc::now(),
+            sequence: 0,
+        };
+        let outcome = run_once(&bus, ws_url, &symbol, depth, &mut book, connect_timeout, stale_after).await;
+        // Only disconnects in a row count towards "down": a delta on the snapshot was delivered.
+        if book.sequence >= 2 {
+            attempt = 0;
+        }
+        match outcome {
             Ok(()) => {
                 attempt = 0;
                 info!(venue = %Venue::Kraken, "stream ended, reconnecting");
@@ -54,10 +85,16 @@ pub async fn run(bus: Bus, symbol: String, depth: usize, reconnect_cfg: Reconnec
     }
 }
 
-async fn run_once(bus: &Bus, symbol: &str, depth: usize) -> Result<(), String> {
-    let (ws_stream, _) = tokio_tungstenite::connect_async(WS_URL)
-        .await
-        .map_err(|e| format!("connect: {e}"))?;
+async fn run_once(
+    bus: &Bus,
+    ws_url: &str,
+    symbol: &str,
+    depth: usize,
+    book: &mut Orderbook,
+    connect_timeout: Duration,
+    stale_after: Duration,
+) -> Result<(), String> {
+    let ws_stream = connect_ws(ws_url, connect_timeout).await?;
     info!(venue = %Venue::Kraken, %symbol, "connected");
 
     let (mut write, mut read) = ws_stream.split();
@@ -96,15 +133,13 @@ async fn run_once(bus: &Bus, symbol: &str, depth: usize) -> Result<(), String> {
         .await
         .map_err(|e| format!("ws send: {e}"))?;
 
-    let mut book = Orderbook {
-        venue: Venue::Kraken,
-        bids: vec![],
-        asks: vec![],
-        timestamp: Utc::now(),
-        sequence: 0,
-    };
+    // Only a book moves it: `heartbeat`, trades and pings leave a dead `book` channel unnoticed.
+    let mut stale_at = Instant::now() + stale_after;
 
-    while let Some(msg) = read.next().await {
+    while let Some(msg) = timeout_at(stale_at, read.next())
+        .await
+        .map_err(|_| format!("stale: no book data for {}s", stale_after.as_secs()))?
+    {
         if bus.is_shutdown() {
             return Ok(());
         }
@@ -112,7 +147,11 @@ async fn run_once(bus: &Bus, symbol: &str, depth: usize) -> Result<(), String> {
         let msg = msg.map_err(|e| format!("ws read: {e}"))?;
         match msg {
             Message::Text(text) => {
-                handle_message(bus, &text, &mut book, depth);
+                let sequence = book.sequence;
+                handle_message(bus, &text, book, depth);
+                if book.sequence != sequence {
+                    stale_at = Instant::now() + stale_after;
+                }
             }
             Message::Ping(_) | Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => {}
             Message::Close(frame) => {
@@ -308,6 +347,91 @@ mod tests {
     use rust_decimal_macros::dec;
 
     use super::*;
+    use crate::market_data::binance::tests::{
+        assert_goes_down, assert_goes_down_for, assert_stays_up, books_up_to, closing_venue, deaf_venue, flapping,
+        paced_venue, reconnect,
+    };
+
+    /// A `book` snapshot and, with `update`, one delta on it.
+    fn session_frames(update: bool) -> Vec<String> {
+        let frame = |kind: &str, bid_qty: &str| {
+            serde_json::json!({
+                "channel": "book", "type": kind,
+                "data": [{ "bids": [{"price": "100", "qty": bid_qty}], "asks": [{"price": "101", "qty": "1"}] }]
+            })
+            .to_string()
+        };
+        let mut frames = vec![frame("snapshot", "1")];
+        if update {
+            frames.push(frame("update", "2"));
+        }
+        frames
+    }
+
+    #[tokio::test]
+    async fn should_not_add_up_disconnects_of_sessions_that_delivered_a_book() {
+        let (ws, sessions) = closing_venue(session_frames(true)).await;
+        let (bus, _, _) = Bus::new();
+        let alerts = bus.alert_tx.subscribe();
+        let b = bus.clone();
+        let task = tokio::spawn(async move { run_at(b, "ETH/USDC".to_string(), 10, flapping(), &ws, CONNECT_TIMEOUT, STALE_AFTER).await });
+        assert_stays_up(&sessions, alerts).await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn should_go_down_when_no_session_gets_past_the_snapshot() {
+        let (ws, _) = closing_venue(session_frames(false)).await;
+        let (bus, _, _) = Bus::new();
+        let alerts = bus.alert_tx.subscribe();
+        let (b, cfg) = (bus.clone(), reconnect((0, 0), (5, 10)));
+        let task = tokio::spawn(async move { run_at(b, "ETH/USDC".to_string(), 10, cfg, &ws, CONNECT_TIMEOUT, STALE_AFTER).await });
+        assert_goes_down(alerts).await;
+        task.abort();
+    }
+
+    const STALE: Duration = Duration::from_millis(600);
+
+    fn feed(bus: &Bus, ws: String, cfg: ReconnectConfig) -> tokio::task::JoinHandle<()> {
+        let bus = bus.clone();
+        tokio::spawn(async move { run_at(bus, "ETH/USDC".to_string(), 10, cfg, &ws, STALE, STALE).await })
+    }
+
+    #[tokio::test]
+    async fn should_end_a_silent_session_and_go_down_when_it_repeats() {
+        // Nothing at all, and heartbeats without a single book.
+        for frames in [Vec::new(), vec![r#"{"channel":"heartbeat"}"#.to_string(); 100]] {
+            let (ws, sessions) = paced_venue(frames, Duration::from_millis(50)).await;
+            let (bus, _, _) = Bus::new();
+            let alerts = bus.alert_tx.subscribe();
+            let task = feed(&bus, ws, reconnect((0, 0), (2, 3)));
+            assert_goes_down_for(alerts, "stale").await;
+            assert!(sessions.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn should_not_cut_a_slow_but_living_stream() {
+        let mut frames = session_frames(false);
+        frames.extend(vec![session_frames(true).remove(1); 9]);
+        let (ws, sessions) = paced_venue(frames, Duration::from_millis(250)).await;
+        let (bus, _, _) = Bus::new();
+        let mut books = bus.subscribe_orderbook();
+        let task = feed(&bus, ws, flapping());
+        books_up_to(&mut books, 10).await;
+        assert_eq!(sessions.load(std::sync::atomic::Ordering::SeqCst), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn should_give_up_a_connect_that_never_completes() {
+        let (bus, _, _) = Bus::new();
+        let alerts = bus.alert_tx.subscribe();
+        let task = feed(&bus, deaf_venue().await, reconnect((0, 0), (2, 3)));
+        assert_goes_down_for(alerts, "connect").await;
+        task.abort();
+    }
 
     #[test]
     fn depth_mapping_rounds_up_to_supported_values() {

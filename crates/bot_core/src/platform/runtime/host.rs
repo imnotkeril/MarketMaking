@@ -62,6 +62,7 @@ use super::restore::{ClosingOnly, Held, Saved};
 use super::stats::{Stats, Totals};
 use super::store::{self, DesiredState, EquityPoint, EventRow, IntentError, Lifecycle, Markout, Snapshot};
 use crate::config::ExecutionMode;
+use crate::platform::connectors::SpotMdFormat;
 use crate::platform::strategies::registry;
 use crate::platform::terminal::{store as tm, RiskDay};
 
@@ -180,6 +181,10 @@ pub struct HostCfg {
     /// waits for its database write.
     #[serde(default)]
     pub journal: Option<JournalCfg>,
+    /// Wire format of Binance spot market data: `json` (default) or `sbe` (CODE-04; needs a build with the cargo
+    /// feature `sbe`, else the host refuses to start).
+    #[serde(default)]
+    pub binance_spot_md: SpotMdFormat,
 }
 
 impl HostCfg {
@@ -204,6 +209,7 @@ impl HostCfg {
             return Err("health.max_clock_offset_ms must be > 0".into());
         }
         cfg.risk.validate()?;
+        cfg.binance_spot_md.ensure_available().map_err(|e| format!("binance_spot_md: {e}"))?;
         if let Some(journal) = &cfg.journal {
             journal.validate()?;
         }
@@ -213,6 +219,29 @@ impl HostCfg {
 
 /// Streams wanted per instrument.
 pub type Wants = BTreeMap<InstrumentId, BTreeSet<Stream>>;
+
+/// Currencies worth one US dollar. Accounts and the portfolio add the `PnL` of all
+/// instruments up as one currency, so any other money would give wrong totals
+/// without a word. The same list as the catalog's private `USD_QUOTES`.
+const USD_UNITS: [&str; 5] = ["USDT", "USDC", "USD", "FDUSD", "USDE"];
+
+/// An instrument whose prices or margin are not in US dollars.
+#[derive(Debug, thiserror::Error)]
+#[error("instance {instance}: {instrument} has {role} currency {currency:?}, which is not a USD unit")]
+struct NotUsd {
+    instance: String,
+    instrument: InstrumentId,
+    role: &'static str,
+    currency: String,
+}
+
+fn in_usd(instance: &str, listed: &Instrument) -> Result<(), NotUsd> {
+    let money = [("quote", &listed.quote), ("settle", &listed.settle)];
+    let Some((role, currency)) = money.into_iter().find(|(_, c)| !USD_UNITS.contains(&c.as_str())) else {
+        return Ok(());
+    };
+    Err(NotUsd { instance: instance.into(), instrument: listed.id.clone(), role, currency: currency.clone() })
+}
 
 /// A configured instance and the market data its strategy asks for.
 #[derive(Debug, Clone)]
@@ -246,6 +275,10 @@ impl Planned {
             let Some(listed) = catalog.iter().find(|i| i.id == *id) else {
                 return Some(format!("{id} is not listed by its venue"));
             };
+            // Asked before trading only: a position held from before can still be closed.
+            if let Err(error) = in_usd(&self.cfg.id, listed) {
+                return Some(error.to_string());
+            }
             if let Some(trouble) = not_trading(listed.status) {
                 return Some(format!("{id}: {trouble}"));
             }
@@ -1872,6 +1905,51 @@ pub(super) mod tests {
         assert!(planned.refusal(&[instrument()], &books).unwrap().contains("trades"));
         let warm = Planned { cfg: InstanceCfg { warmup_mins: 5, ..planned.cfg.clone() }, ..planned };
         assert_eq!(warm.refusal(&[instrument()], &both), None);
+    }
+
+    #[test]
+    fn an_instrument_that_is_not_in_us_dollars_is_refused_by_name() {
+        let planned = Planned::new(testkit::cfg(50)).unwrap();
+        let streams = BTreeMap::from([(btc().venue, vec![Stream::Book, Stream::Trades])]);
+        let listed = |quote: &str, settle: &str| [Instrument { quote: quote.into(), settle: settle.into(), ..instrument() }];
+        // JPY-quoted, coin-settled, and a settle currency the venue left empty.
+        for (quote, settle, named) in [
+            ("JPY", "JPY", "quote currency \"JPY\""),
+            ("USD", "BTC", "settle currency \"BTC\""),
+            ("JPY", "USDT", "quote currency \"JPY\""),
+            ("USDT", "", "settle currency \"\""),
+        ] {
+            let reason = planned.refusal(&listed(quote, settle), &streams).expect("refused");
+            assert_eq!(reason, format!("instance probe: {} has {named}, which is not a USD unit", btc()));
+        }
+        for unit in ["USDT", "USDC", "USD", "FDUSD", "USDE"] {
+            assert_eq!(planned.refusal(&listed(unit, unit), &streams), None, "{unit}");
+        }
+    }
+
+    #[test]
+    fn every_shipped_instance_loads_and_passes_the_currency_guard() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/strategies");
+        let shipped = load_instances(&dir).unwrap();
+        assert!(!shipped.is_empty());
+        for planned in shipped {
+            let catalog: Vec<Instrument> = planned
+                .cfg
+                .instruments
+                .iter()
+                .map(|id| {
+                    // Offline: the currency is the one the symbol ends with.
+                    let unit = ["USDT", "USDC", "USD"].into_iter().find(|u| id.symbol.ends_with(u));
+                    let unit = unit.unwrap_or_else(|| panic!("{id}: no USD unit in the symbol"));
+                    Instrument { id: id.clone(), quote: unit.into(), settle: unit.into(), ..instrument() }
+                })
+                .collect();
+            let mut supported: BTreeMap<VenueId, Vec<Stream>> = BTreeMap::new();
+            for (id, streams) in &planned.wants {
+                supported.entry(id.venue.clone()).or_default().extend(streams.iter().copied());
+            }
+            assert_eq!(planned.refusal(&catalog, &supported), None, "{}", planned.cfg.id);
+        }
     }
 
     #[test]

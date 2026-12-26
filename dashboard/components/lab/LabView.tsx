@@ -8,8 +8,9 @@ import { StatusDot, type StatusKind } from "@/components/ui/StatusDot";
 import { useLabBoard, useLabRead } from "@/lib/labApi";
 import { STALE_DAYS, feedStatus, newestEvaluation, utcShort, type LabFeed } from "@/lib/labFormat";
 import type { LabHypothesis, LabPage } from "@/types/lab";
-import { Banner, BoardPowerNote, Disclaimer } from "./LabParts";
+import { Banner, BoardPowerNote, Disclaimer, ViewTabs } from "./LabParts";
 import { Leaderboard, detailHref, firstLine } from "./Leaderboard";
+import { SignalsView } from "./SignalsView";
 
 const FEED: Record<LabFeed, { dot: StatusKind; label: string }> = {
   loading: { dot: "neutral", label: "Loading" },
@@ -85,7 +86,27 @@ function Unevaluated({ items }: { items: LabHypothesis[] }) {
   );
 }
 
-export function LabView() {
+const TABS = [
+  { key: "board", href: "/lab", text: "Board" },
+  { key: "signals", href: "/lab?view=signals", text: "Signals" },
+];
+
+export function LabView({ view }: { view?: string }) {
+  if (view !== "signals") return <BoardView />;
+  return (
+    <div className="h-full overflow-auto p-2 flex flex-col gap-2">
+      <header className="flex flex-wrap items-center gap-x-3 gap-y-2 px-0.5">
+        <h1 className="font-ui text-lg font-semibold text-text-primary">Lab</h1>
+        <Badge variant="info">Research</Badge>
+        <ViewTabs label="Lab views" tabs={TABS} active="signals" />
+      </header>
+      <SignalsView />
+      <Disclaimer />
+    </div>
+  );
+}
+
+function BoardView() {
   const board = useLabBoard();
   const registered = useLabRead<LabPage<LabHypothesis>>("/api/lab/hypotheses?limit=200", 60_000);
   const now = useNow(30_000);
@@ -102,6 +123,7 @@ export function LabView() {
       <header className="flex flex-wrap items-center gap-x-3 gap-y-2 px-0.5">
         <h1 className="font-ui text-lg font-semibold text-text-primary">Lab</h1>
         <Badge variant="info">Research</Badge>
+        <ViewTabs label="Lab views" tabs={TABS} active="board" />
         <StatusDot status={FEED[feed].dot} label={FEED[feed].label} className="text-text-primary" />
         {board.data && <span className="font-data text-xs text-text-muted">{board.data.total} on the board{newest ? ` · newest evaluation ${utcShort(newest)} UTC` : ""}</span>}
       </header>

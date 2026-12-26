@@ -4,6 +4,6 @@
  */
 import { LabView } from "@/components/lab/LabView";
 
-export default function LabPage() {
-  return <LabView />;
+export default function LabPage({ searchParams }: { searchParams: { view?: string } }) {
+  return <LabView view={searchParams.view} />;
 }

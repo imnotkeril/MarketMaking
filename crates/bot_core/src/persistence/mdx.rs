@@ -429,6 +429,28 @@ struct Stats {
     reconnects: u64,
 }
 
+/// Symbols recorded when neither `MDX_SYMBOLS` nor `MDX_SYMBOLS_FILE` names any.
+pub const DEFAULT_SYMBOLS: &str = "BTCUSDT,ETHUSDT";
+
+/// Native symbols from a list: entries separated by commas, blanks or new
+/// lines, `#` starts a comment to the end of its line. Spellings `BTCUSDT`,
+/// `btcusdt`, `BTC/USDT`, `BTC_USDT` and `BTC-USDT` all give `BTCUSDT`. The
+/// order is kept and repeats are dropped.
+#[must_use]
+pub fn parse_symbols(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or_default();
+        for entry in line.split(|c: char| c == ',' || c.is_whitespace()).filter(|e| !e.is_empty()) {
+            let native: String = entry.chars().filter(|c| !matches!(c, '/' | '_' | '-')).collect::<String>().to_ascii_uppercase();
+            if !out.contains(&native) {
+                out.push(native);
+            }
+        }
+    }
+    out
+}
+
 /// Settings of [`run`].
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -440,6 +462,35 @@ pub struct Config {
 }
 
 impl Config {
+    /// Reads and validates the settings through `var` (an environment
+    /// lookup) and `read` (a file reader). Symbols: `MDX_SYMBOLS` when it is
+    /// set and not blank, otherwise the file named by `MDX_SYMBOLS_FILE` (one
+    /// list for the repo and the container, e.g. `config/mdx_symbols.txt`),
+    /// otherwise [`DEFAULT_SYMBOLS`]. `MDX_DEPTH` (default 20) and
+    /// `MDX_SNAPSHOT_MS` (default 250) as before.
+    ///
+    /// # Errors
+    /// An unreadable symbols file, a number that does not parse, or a
+    /// setting [`Config::validate`] refuses.
+    pub fn from_env(var: impl Fn(&str) -> Option<String>, read: impl Fn(&str) -> std::io::Result<String>) -> Result<Self, String> {
+        let set = |k: &str| var(k).filter(|v| !v.trim().is_empty());
+        let symbols = match (set("MDX_SYMBOLS"), set("MDX_SYMBOLS_FILE")) {
+            (Some(list), _) => parse_symbols(&list),
+            (None, Some(path)) => parse_symbols(&read(path.trim()).map_err(|e| format!("MDX_SYMBOLS_FILE {path}: {e}"))?),
+            (None, None) => parse_symbols(DEFAULT_SYMBOLS),
+        };
+        let number = |k: &str, default: u64| -> Result<u64, String> {
+            set(k).map_or(Ok(default), |v| v.trim().parse().map_err(|_| format!("{k} must be a number, got {v:?}")))
+        };
+        let cfg = Self {
+            symbols,
+            depth: usize::try_from(number("MDX_DEPTH", 20)?).map_err(|e| e.to_string())?,
+            snapshot_every: Duration::from_millis(number("MDX_SNAPSHOT_MS", 250)?),
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
     /// The channels of the one subscription message (2 per symbol, the limit is 30).
     #[must_use]
     pub fn channels(&self) -> Vec<String> {
@@ -459,6 +510,9 @@ impl Config {
         }
         if let Some(s) = self.symbols.iter().find(|s| s.is_empty() || !s.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())) {
             return Err(format!("symbol {s:?} must be upper case, e.g. BTCUSDT"));
+        }
+        if let Some((i, s)) = self.symbols.iter().enumerate().find(|(i, s)| self.symbols[..*i].contains(s)) {
+            return Err(format!("symbol {s} listed twice (entry {})", i + 1));
         }
         if ![5, 10, 20].contains(&self.depth) {
             return Err("depth must be 5, 10 or 20".into());
@@ -722,8 +776,61 @@ mod tests {
             Config { depth: 7, ..cfg.clone() },
             Config { snapshot_every: Duration::from_millis(1), ..cfg.clone() },
             Config { symbols: (0..16).map(|i| format!("A{i}USDT")).collect(), ..cfg.clone() },
+            Config { symbols: vec!["BTCUSDT".into(), "BTCUSDT".into()], ..cfg.clone() },
         ] {
             assert!(bad.validate().is_err(), "{bad:?}");
         }
+    }
+
+    /// The env of [`Config::from_env`] from `pairs`, and a reader that knows
+    /// one file, `list.txt`.
+    fn env_cfg(pairs: &[(&str, &str)], file: &str) -> Result<Config, String> {
+        let vars: HashMap<String, String> = pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        Config::from_env(
+            |k| vars.get(k).cloned(),
+            |p| if p == "list.txt" { Ok(file.to_owned()) } else { Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no such file")) },
+        )
+    }
+
+    #[test]
+    fn should_read_symbols_in_any_spelling_with_comments_and_repeats() {
+        let text = "# LT-02 list\nBTCUSDT, eth/usdt\n  kas_usdt   DEP-USDT # a comment, BSVUSDT\n\nBTC/USDT\n";
+        assert_eq!(parse_symbols(text), ["BTCUSDT", "ETHUSDT", "KASUSDT", "DEPUSDT"]);
+        assert!(parse_symbols(" # only a comment\n\n").is_empty());
+    }
+
+    #[test]
+    fn should_take_symbols_from_the_env_then_the_file_then_the_default() {
+        let file = "DEPUSDT\nKASUSDT\n";
+        let inline = env_cfg(&[("MDX_SYMBOLS", "SOLUSDT"), ("MDX_SYMBOLS_FILE", "list.txt")], file).unwrap();
+        assert_eq!(inline.symbols, ["SOLUSDT"], "MDX_SYMBOLS wins over the file");
+        let from_file = env_cfg(&[("MDX_SYMBOLS", "  "), ("MDX_SYMBOLS_FILE", "list.txt")], file).unwrap();
+        assert_eq!(from_file.symbols, ["DEPUSDT", "KASUSDT"], "a blank MDX_SYMBOLS falls through to the file");
+        let default = env_cfg(&[("MDX_SYMBOLS_FILE", "")], file).unwrap();
+        assert_eq!(default.symbols, ["BTCUSDT", "ETHUSDT"]);
+        assert_eq!((default.depth, default.snapshot_every), (20, Duration::from_millis(250)));
+        let tuned = env_cfg(&[("MDX_DEPTH", "10"), ("MDX_SNAPSHOT_MS", " 500 ")], file).unwrap();
+        assert_eq!((tuned.depth, tuned.snapshot_every), (10, Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn should_refuse_a_missing_file_a_bad_number_and_an_oversized_list() {
+        let err = env_cfg(&[("MDX_SYMBOLS_FILE", "gone.txt")], "").unwrap_err();
+        assert!(err.contains("MDX_SYMBOLS_FILE gone.txt"), "{err}");
+        assert!(env_cfg(&[("MDX_DEPTH", "twenty")], "").unwrap_err().contains("MDX_DEPTH"));
+        assert!(env_cfg(&[("MDX_SNAPSHOT_MS", "-1")], "").is_err());
+        assert!(env_cfg(&[("MDX_SYMBOLS_FILE", "list.txt")], "# nothing\n").is_err(), "an empty list");
+        let sixteen = (0..16).map(|i| format!("A{i}USDT")).collect::<Vec<_>>().join("\n");
+        assert!(env_cfg(&[("MDX_SYMBOLS_FILE", "list.txt")], &sixteen).is_err(), "more than one socket's 30 channels");
+    }
+
+    #[test]
+    fn should_accept_the_committed_symbol_list() {
+        let text = include_str!("../../../../config/mdx_symbols.txt");
+        let cfg = env_cfg(&[("MDX_SYMBOLS_FILE", "list.txt")], text).unwrap();
+        assert_eq!(cfg.symbols[..2], ["BTCUSDT", "ETHUSDT"], "the majors stay recorded");
+        assert!((10..=14).contains(&cfg.symbols.len()), "{:?}", cfg.symbols);
+        assert!(cfg.channels().len() <= 30);
+        assert!(cfg.symbols.iter().all(|s| pretty_symbol(s).ends_with("/USDT")), "{:?}", cfg.symbols);
     }
 }

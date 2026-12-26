@@ -12,6 +12,8 @@ pub mod klines;
 #[cfg(test)]
 pub(crate) mod mock_venue;
 pub mod rest_budget;
+#[cfg(test)]
+mod rest_shared_tests;
 pub mod store;
 
 pub use super::account::{self, risk, Account, AccountSnapshot, LockInfo, PositionSnap, RiskCfg, RiskDay, RiskGate, RiskView};
