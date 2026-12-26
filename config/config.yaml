@@ -320,11 +320,12 @@ alerts:
   # Share of the daily-loss kill limit (risk.daily_loss_pct) already lost.
   daily_loss_share: 0.80
   # A venue's order latency (`latency_p50_ms`) above this for venue_latency_secs.
-  # In paper mode it is the simulated one, send + market data of `paper.latency`
-  # (160 / 100 / 120 ms as set here), so this stays silent.
+  # Live only: the paper latency is `paper.latency`, not a measurement, so the
+  # rule is off in paper mode.
   venue_latency_ms: 200
   venue_latency_secs: 60
-  # Minutes without any fill on any venue, counted from the start or resume.
+  # Minutes of quoting without any fill on any venue; time without quotes does not
+  # count, and a pause or kill starts it over.
   no_fill_mins: 30
 
 reconciler:

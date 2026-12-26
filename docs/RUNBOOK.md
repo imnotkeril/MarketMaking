@@ -159,8 +159,8 @@ Recreating a bot is a graceful restart: it stays running afterwards unless a kil
 |---|---|---|---|
 | `position near limit` | WARNING, RiskWarning | net position uses this share of the position limit | `position_share` (0.80) |
 | `daily loss near limit` | WARNING, RiskWarning | this share of the daily-loss kill limit is lost | `daily_loss_share` (0.80) |
-| `venue latency high` | WARNING, VenueError | order latency above the limit for this long; in paper mode it is the simulated one (`paper.latency`, send + market data) | `venue_latency_ms` (200), `venue_latency_secs` (60) |
-| `no fills for` | WARNING, System | no fill on any venue | `no_fill_mins` (30) |
+| `venue latency high` | WARNING, VenueError | order latency above the limit for this long; live only, never raised in paper mode | `venue_latency_ms` (200), `venue_latency_secs` (60) |
+| `no fills for` | WARNING, System | no fill on any venue in this many minutes of quoting | `no_fill_mins` (30) |
 
 Database shell (read-only queries; the container knows the credentials):
 

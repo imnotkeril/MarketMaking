@@ -918,12 +918,11 @@ pub struct AlertsConfig {
     /// Share of the daily-loss kill limit already lost that is "near" it.
     pub daily_loss_share: f64,
     /// A venue's order latency (`latency_p50_ms`) above this many milliseconds
-    /// is slow. In paper mode it is the simulated latency of `paper.latency`
-    /// (send plus market data).
+    /// is slow. Off in paper mode, where the number is `paper.latency`.
     pub venue_latency_ms: f64,
     /// How long it must stay slow before the alert, in seconds.
     pub venue_latency_secs: u64,
-    /// Minutes without any fill.
+    /// Minutes of quoting without any fill.
     pub no_fill_mins: u64,
 }
 
