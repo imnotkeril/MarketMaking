@@ -201,13 +201,16 @@ impl Guard {
         fresh.then_some(GuardTrigger { reason, detail })
     }
 
-    /// Feeds a new mid; trips on a move > `jump_c` within the window.
+    /// Feeds a new mid; trips on a move > `jump_c` within the window. The mid in
+    /// force when the window starts counts too, however long ago it was set:
+    /// after a quiet spell it is what the new mid jumped away from.
     pub fn on_mid(&mut self, now_ms: i64, mid: f64, cfg: &StrategyConfig) -> Option<GuardTrigger> {
         if cfg.trend_c > 0.0 {
             self.push_trend(now_ms, mid, cfg);
         }
         let horizon = now_ms - cfg.jump_window_s * 1000;
-        while self.mids.front().is_some_and(|(t, _)| *t < horizon) {
+        // A mid is dropped once the one after it is already in force at the window start.
+        while self.mids.get(1).is_some_and(|(t, _)| *t <= horizon) {
             self.mids.pop_front();
         }
         self.mids.push_back((now_ms, mid));
@@ -633,6 +636,37 @@ mod tests {
         for i in 0..10 {
             // 1 c per 70 s: never more than 1 c inside a 60 s window.
             assert!(g.on_mid(i * 70_000, 0.40 + 0.01 * i as f64, &cfg).is_none());
+        }
+    }
+
+    #[test]
+    fn a_jump_across_a_quiet_spell_trips() {
+        let cfg = StrategyConfig::default();
+        let mut g = Guard::default();
+        assert!(g.on_mid(0, 0.50, &cfg).is_none());
+        let later = (cfg.jump_window_s + 1) * 1000;
+        assert_eq!(g.on_mid(later, 0.60, &cfg).expect("10 c since the last mid").reason, PullReason::Jump);
+        // The trip cleared the history: the mid before the jump is not compared again (long after the cooldown).
+        assert!(g.on_mid(later + 3_600_000, 0.60, &cfg).is_none());
+    }
+
+    #[test]
+    fn the_mid_in_force_at_the_start_of_the_window_counts() {
+        let cfg = StrategyConfig::default();
+        let mut g = Guard::default();
+        assert!(g.on_mid(0, 0.50, &cfg).is_none());
+        assert!(g.on_mid(100_000, 0.52, &cfg).is_none(), "2 c");
+        // The window starts at 70 s, when the mid was still 0.50.
+        assert!(g.on_mid(130_000, 0.54, &cfg).is_some(), "4 c in the window");
+    }
+
+    #[test]
+    fn a_drift_just_under_jump_c_per_window_does_not_trip() {
+        let cfg = StrategyConfig::default();
+        let mut g = Guard::default();
+        for i in 0..30 {
+            // 0.99 c every 20 s: 2.97 c in any 60 s. The mid older than the one set 60 s ago is not part of the window.
+            assert!(g.on_mid(i * 20_000, 0.40 + 0.0099 * i as f64, &cfg).is_none(), "sample {i}");
         }
     }
 

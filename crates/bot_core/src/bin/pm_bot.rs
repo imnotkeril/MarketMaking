@@ -114,6 +114,7 @@ async fn run() -> Result<(), String> {
     // Read by `store::prepare`: the start waits until they could be read.
     if let Some(carried) = db.prepared {
         info!(markets = carried.held.len(), waiting = carried.unlisted.len(), "pm positions restored from pm_positions");
+        engine.seed_rewards(carried.rewards);
         engine.restore(carried.held);
         engine.await_listing(carried.unlisted);
     }

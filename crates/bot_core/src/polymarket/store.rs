@@ -80,6 +80,8 @@ pub struct Carried {
     /// Positions by condition id whose `pm_markets` row is missing (its write failed): there are no tokens to subscribe
     /// to until a selection lists the market (`Engine::await_listing`).
     pub unlisted: HashMap<String, Position>,
+    /// Rewards that belong to those positions, by condition id (PM-06).
+    pub rewards: HashMap<String, f64>,
 }
 
 /// Reads every position that is still open, with the data needed to quote its
@@ -91,8 +93,20 @@ pub async fn load_positions(pool: &PgPool) -> Result<Carried, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT p.condition_id, p.inv, p.cost, p.cash,
                 m.condition_id AS m_cond, m.question, m.slug, m.yes_token, m.no_token, m.outcome_yes, m.outcome_no,
-                m.tick, m.min_order_size, m.rate_per_day, m.min_size, m.max_spread_c, m.end_date, b.mid
+                m.tick, m.min_order_size, m.rate_per_day, m.min_size, m.max_spread_c, m.end_date, b.mid, w.rewards_usd
            FROM pm_positions p LEFT JOIN pm_markets m ON m.condition_id = p.condition_id
+           -- PM-06: rewards of the same stretch as `cash`, which starts at 0 where the selection starts a market
+           -- afresh ('selected'). A carried position is 'restored'; both at one instant is the PM-05 wait for the
+           -- listing, which continues the stretch. pm_rewards has no retention.
+           LEFT JOIN LATERAL (
+                SELECT COALESCE(sum(usd), 0) AS rewards_usd FROM pm_rewards
+                 WHERE condition_id = p.condition_id AND ts >= COALESCE((
+                       SELECT max(s.ts) FROM pm_risk_events s
+                        WHERE s.condition_id = p.condition_id AND s.kind = 'selected' AND NOT EXISTS (
+                              SELECT 1 FROM pm_risk_events c
+                               WHERE c.condition_id = s.condition_id AND c.kind = 'restored' AND c.ts = s.ts)
+                 ), '-infinity')
+           ) w ON TRUE
            LEFT JOIN LATERAL (
                 SELECT (bid_px[1] + ask_px[1]) / 2 AS mid FROM pm_book
                  WHERE condition_id = p.condition_id AND cardinality(bid_px) > 0 AND cardinality(ask_px) > 0
@@ -105,10 +119,11 @@ pub async fn load_positions(pool: &PgPool) -> Result<Carried, sqlx::Error> {
     .await?;
     let mut out = Carried::default();
     for r in &rows {
+        let id: String = r.try_get("condition_id")?;
+        out.rewards.insert(id.clone(), r.try_get("rewards_usd")?);
         if let Some(x) = restored_from_row(r)? {
             out.held.push(x);
         } else {
-            let id: String = r.try_get("condition_id")?;
             warn!(condition_id = %id, "pm position has no pm_markets row; it waits until a selection lists the market");
             out.unlisted.insert(id, position_from_row(r)?);
         }
@@ -706,6 +721,43 @@ mod tests {
         flush(&pool, "test", b).await;
         let got = load_trend(&pool, at(-1800)).await.expect("trend");
         assert_eq!(got[&cond], vec![(at(-600).timestamp_millis(), 0.30), (at(-60).timestamp_millis(), 0.43)]);
+    }
+
+    /// PM-06: the rewards that belong to a stored position are those since the selection last started its market afresh
+    /// (`cash` starts at 0 there). A restart, also through the PM-05 wait for the listing, does not start it afresh.
+    #[tokio::test]
+    #[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
+    async fn the_rewards_of_a_position_are_read_since_its_market_was_last_started_afresh() {
+        let pool = scratch_pool().await;
+        let m = unique_market("rewards");
+        let cond = m.condition_id.clone();
+        let other = unique_market("rewards-other").condition_id;
+        let now = Utc::now();
+        let at = |min: i64| now - chrono::Duration::minutes(min);
+        let event = |min, cond: &str, kind: &str| Row::Event { ts: at(min), cond: cond.into(), kind: kind.into(), detail: String::new() };
+        let reward = |min, cond: &str, usd| Row::Reward { ts: at(min), cond: cond.into(), adj_mid: 0.5, our_q: 1.0, crowd_q: 1.0, share: 0.5, usd };
+        let position = Position { inv: Decimal::from(-70), cost: Decimal::new(343, 1), cash: Decimal::new(363, 1) };
+        let mut b = Batch::default();
+        b.push(Row::Market(Box::new(m)));
+        b.push(Row::Position { ts: now, cond: cond.clone(), position });
+        b.push(Row::Position { ts: now, cond: other.clone(), position });
+        // An earlier episode that ended flat: its cash is gone, so are its rewards.
+        b.push(event(60, &cond, "selected"));
+        b.push(reward(59, &cond, 1.0));
+        b.push(event(50, &cond, "selected"));
+        b.push(reward(49, &cond, 2.0));
+        b.push(event(40, &cond, "restored"));
+        b.push(reward(39, &cond, 4.0));
+        b.push(event(30, &cond, "selected"));
+        b.push(event(30, &cond, "restored"));
+        b.push(reward(29, &cond, 8.0));
+        // No selection on record: every reward of the market.
+        b.push(reward(20, &other, 16.0));
+        flush(&pool, "test", b).await;
+        let all = load_positions(&pool).await.expect("positions");
+        let got = |c: &str| all.rewards.get(c).copied().unwrap_or(f64::NAN);
+        assert!((got(&cond) - 14.0).abs() < 1e-9, "{}", got(&cond));
+        assert!((got(&other) - 16.0).abs() < 1e-9, "{}", got(&other));
     }
 
     #[test]
