@@ -5,8 +5,10 @@ Stages (all offline, public recorder files only, no database, no network):
   ready    is there enough recorded data (usable days per split part)?
   dev      all 8 parameter sets on the dev days; the frozen objective picks ONE set (`choice.json`)
   holdout  the chosen set, once, on the hold-out days; verdict; refuses to run twice
-  run      verify -> ready -> dev -> holdout, the one command for 2026-12-30
+  run      verify -> ready -> dev -> holdout, the one command
   dry-run  the dev stage on the days recorded so far, clamped inside dev, labelled DRY RUN; never writes a choice
+
+Closed 2026-12-26 (`CLOSED`): the command line refuses every stage that reads recorded data; `verify` and `ready` still work.
 
 The split, the thresholds and the grid come from research/f4_18/H01_v2.yaml (`split`), nothing is set on the command line
 except the data / output folders and the number of worker processes. The dev stage cannot read a hold-out day: every
@@ -40,6 +42,8 @@ from lab.setups import h01v2  # noqa: E402
 
 SPEC_PATH = HERE / "H01_v2.yaml"
 FROZEN_PATH = HERE / "FROZEN.sha256"
+CLOSED = ("H01 v2 is closed since 2026-12-26: insufficient data, no verdict, hold-out not read. "
+          "A new try is a new version with its own dates (README.md)")
 OUT = HERE / "out"
 FROZEN_FILES = (  # what decides the trades; a change after the freeze is a new version or a committed amendment
     "research/f4_18/H01_v2.yaml",

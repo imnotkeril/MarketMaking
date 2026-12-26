@@ -20,6 +20,8 @@ def main(argv=None):
     root = Path(a.root) if a.root else perps_rec.data_dir()
     cache = Path(a.cache) if a.cache else None
     try:
+        if a.cmd in ("dry-run", "dev", "holdout", "run"):
+            raise h.HarnessError(h.CLOSED)
         spec = h.load_spec()
         if a.cmd == "verify":
             bad = h.verify()
