@@ -613,6 +613,12 @@ pub trait Storage: Send {
         Ok(())
     }
 
+    /// Whether a file has every result `save` took that is not in the database:
+    /// the next start stores them from it.
+    fn keeps_unsaved(&self) -> bool {
+        false
+    }
+
     /// Makes the results `save` took since the last call durable (one write
     /// for all of them, LAT-09e); the runner calls it at the end of each flush.
     fn sync(&mut self) {}
@@ -1547,7 +1553,11 @@ impl Runner {
         // Results a background writer still holds (LAT-09d).
         let settled = tokio::time::timeout(SETTLE_WAIT, self.storage.settle()).await;
         if let Err(e) = settled.unwrap_or_else(|_| Err("timeout".into())) {
-            error!(instance = %self.cfg.id, error = %e, "results lost: the database did not take them before the stop");
+            if self.storage.keeps_unsaved() {
+                warn!(instance = %self.cfg.id, error = %e, "results not stored before the stop: the next start stores them from the journal");
+            } else {
+                error!(instance = %self.cfg.id, error = %e, "results lost: the database did not take them before the stop");
+            }
         }
         if !self.backlog.is_empty() {
             error!(instance = %self.cfg.id, lost = self.backlog.len(), "results lost: the database did not take them before the stop");
@@ -1691,6 +1701,8 @@ pub(super) mod tests {
         /// Commits, then reports an error, this many times.
         lose_answer: u32,
         tries: u32,
+        /// The end finds results not stored; `true`: a file has them.
+        unsettled: Option<bool>,
     }
 
     #[derive(Clone, Default)]
@@ -1755,6 +1767,14 @@ pub(super) mod tests {
                 return Err("connection lost".into());
             }
             Ok(())
+        }
+
+        async fn settle(&mut self) -> Result<(), String> {
+            self.db().unsettled.map_or(Ok(()), |_| Err("3 results not stored".into()))
+        }
+
+        fn keeps_unsaved(&self) -> bool {
+            self.db().unsettled == Some(true)
         }
     }
 
@@ -2379,6 +2399,44 @@ pub(super) mod tests {
         // The insert was tried and may have left a row: closed as well.
         assert_eq!(rig.db.rejects().len(), 1);
         assert_eq!(rig.stop().await.0.unsaved_writes, 0);
+    }
+
+    /// What the log says about the results at a stop.
+    async fn told_at_the_stop(prepare: impl FnOnce(&mut Db)) -> Vec<String> {
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let rig = rig(rests_then_cancels(), 64);
+        rig.feed(quotes(1)).await;
+        prepare(&mut rig.db.db());
+        rig.stop().await;
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let about = |l: &&str| l.contains("before the stop");
+        text.lines().filter(about).map(|l| l.split_whitespace().skip(1).collect::<Vec<_>>().join(" ")).collect()
+    }
+
+    /// F3-37: with a journal nothing is lost, the next start stores it.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_says_results_are_lost_only_when_no_file_has_them() {
+        assert!(told_at_the_stop(|_| ()).await.is_empty());
+        let kept = told_at_the_stop(|db| db.unsettled = Some(true)).await;
+        assert!(kept.len() == 1 && kept[0].starts_with("WARN") && kept[0].contains("the next start stores them from the journal"), "{kept:?}");
+        let lost = told_at_the_stop(|db| db.unsettled = Some(false)).await;
+        assert!(lost.len() == 1 && lost[0].starts_with("ERROR") && lost[0].contains("results lost"), "{lost:?}");
+        // Results the storage never took are in no file.
+        let refused = told_at_the_stop(|db| db.down = true).await;
+        assert!(refused.len() == 1 && refused[0].starts_with("ERROR") && refused[0].contains("results lost"), "{refused:?}");
     }
 
     #[tokio::test(start_paused = true)]

@@ -49,6 +49,9 @@ const SECRETS: [&str; 3] = ["DATABASE_URL", "JWT_SECRET", "CONTROL_PIN"];
 const CLOSE_RETRY_MS: i64 = 1_000;
 const CLOSE_RETRY_MAX_MS: i64 = 10_000;
 const MAX_REASON: usize = 200;
+/// First key of the advisory lock on the alarms of an instance ("f3al" in
+/// ASCII), the second is a hash of the instance; see `SAVE_LOCK` in `host`.
+const ALARM_LOCK: i32 = 0x6633_616c;
 
 // ---------------------------------------------------------------- state
 
@@ -492,9 +495,20 @@ pub trait Ledger: Send {
 pub struct PgLedger(pub PgPool);
 
 impl PgLedger {
-    async fn try_alarm(&self, a: &Alarm, retry: bool) -> Result<(), sqlx::Error> {
+    /// `false`: not stored, an earlier attempt may still commit.
+    ///
+    /// Every attempt holds a lock until it ends, so whoever gets it next sees
+    /// the rows of the one before (F3-37). It is only tried, never waited for:
+    /// the task that stores alarms stores the kills too.
+    async fn try_alarm(&self, a: &Alarm, retry: bool) -> Result<bool, sqlx::Error> {
         let generation = a.generation.map(i64::try_from).transpose().map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
+        let name = a.instance.as_deref().unwrap_or(HOST_SYMBOL);
         let mut tx = self.0.begin().await?;
+        let alone: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1, hashtext($2))").bind(ALARM_LOCK).bind(name).fetch_one(&mut *tx).await?;
+        if !alone {
+            return Ok(false);
+        }
         // Both rows are one transaction: the event proves the alert.
         if retry {
             let stored: bool = sqlx::query_scalar(
@@ -506,7 +520,9 @@ impl PgLedger {
             .fetch_one(&mut *tx)
             .await?;
             if stored {
-                return Ok(());
+                // Now, not some time after the drop: the next alarm needs the lock.
+                tx.rollback().await?;
+                return Ok(true);
             }
         }
         sqlx::query("INSERT INTO st_events (instance, generation, ts, kind, detail) VALUES ($1, $2, $3, $4, $5::jsonb)")
@@ -523,11 +539,11 @@ impl PgLedger {
                 .bind(kind)
                 .bind(format!("{}: {}", a.kind.as_str(), a.reason))
                 .bind(a.at)
-                .bind(a.instance.as_deref().unwrap_or(HOST_SYMBOL))
+                .bind(name)
                 .execute(&mut *tx)
                 .await?;
         }
-        tx.commit().await
+        tx.commit().await.map(|()| true)
     }
 }
 
@@ -543,7 +559,11 @@ impl Ledger for PgLedger {
     }
 
     async fn alarm(&mut self, alarm: &Alarm, retry: bool) -> Result<(), String> {
-        self.try_alarm(alarm, retry).await.map_err(|e| e.to_string())
+        match self.try_alarm(alarm, retry).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("an earlier attempt to store an alarm has not ended yet".into()),
+            Err(e) => Err(e.to_string()),
+        }
     }
 }
 
