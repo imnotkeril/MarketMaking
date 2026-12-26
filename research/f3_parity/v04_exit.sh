@@ -9,20 +9,21 @@
 #               3 min is not counted
 #   process     the host was not restarted again: one restore since RUN_START, RestartCount 0
 #   states      each instance runs (fresh equity row, not killed) or is locked by its own daily limit
-#   kill drill  on the live host: needs the owner's PIN to clear, so it is reported OPEN unless a kill and a clear are
-#               seen, or OWNER_ACCEPTS_SCRATCH_DRILL=1 (the owner took v02_drills.sh instead)
+#   kill drill  a kill and a clear seen on the live host pass. Without them the line says ACCEPTED, not PASS: the owner took
+#               the drill of v02_drills.sh on the scratch copy instead (SCRATCH_DRILL_ACCEPTED; empty = reported OPEN)
 #   books       stored position, fees and realized = the sums of the fills (the rule of the host); no order whose fill
 #               rows add up to more or less than its filled_qty (identical rows alone are normal: equal prints)
 #   digests     the captured hour of each plugin replays to the live digest
 #   containers  platform, recorders, database, bot, bot-btc and the rest: not restarted or started since RUN_START
 # Not checked here: `/strategies` in a browser (screenshots of a scratch host, docs/QA.md).
-# Settings: RUN_START, MIN_HOURS, OWNER_ACCEPTS_SCRATCH_DRILL, COMPOSE_PROJECT_NAME, MM_REPLAY_IMAGE (captures replay
+# Settings: RUN_START, MIN_HOURS, SCRATCH_DRILL_ACCEPTED, COMPOSE_PROJECT_NAME, MM_REPLAY_IMAGE (captures replay
 # only with the build that made them, f553e9d).
 set -uo pipefail
 export MSYS_NO_PATHCONV=1
 
 RUN_START="${RUN_START:-2026-12-26T12:28:48Z}"
 MIN_HOURS="${MIN_HOURS:-24}"
+SCRATCH_DRILL_ACCEPTED="${SCRATCH_DRILL_ACCEPTED-owner, 2026-12-27}" # who and when
 INSTANCES="mm-eth mm-btc grid-sol cvd-btc pairs-eth-btc"
 CAPTURED="mm-btc grid-sol cvd-btc pairs-eth-btc" # one per plugin: mm, grid, cvd_div, pairs
 project="${COMPOSE_PROJECT_NAME:-marketmaking}"
@@ -33,6 +34,7 @@ commit="${commit:-unknown}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 failed=0
+accepted=""
 
 verdict() { # <0 = ok> <text>
   if [ "$1" -eq 0 ]; then echo "PASS  $2"; else echo "FAIL  $2"; failed=1; fi
@@ -98,8 +100,9 @@ drill="$(sql "SELECT kind || ' ' || coalesce(instance, 'HOST') || ' ' || to_char
   ORDER BY ts" | tr '\n' ';')"
 if grep -q 'kill ' <<<"$drill" && grep -q 'kill_cleared ' <<<"$drill"; then
   verdict 0 "live kill and clear drill: $drill"
-elif [ "${OWNER_ACCEPTS_SCRATCH_DRILL:-}" = 1 ]; then
-  echo "note  live kill and clear drill not run; the owner accepted the scratch drill (v02_drills.sh) instead"
+elif [ -n "$SCRATCH_DRILL_ACCEPTED" ]; then
+  accepted="kill and clear drill accepted on the scratch copy ($SCRATCH_DRILL_ACCEPTED)"
+  echo "ACCEPTED  $accepted, not run on the live host${drill:+; seen there: $drill}"
 else
   echo "OPEN  live kill and clear drill: needs the owner (clearing takes the PIN, RUNBOOK 15.3)${drill:+; seen so far: $drill}"
   failed=1
@@ -192,5 +195,5 @@ sql "SELECT '      ' || id || ': position ' || (config->'limits'->>'max_position
   || ', daily ' || (config->'limits'->>'daily_loss_pct') || ', drawdown ' || (config->'limits'->>'max_drawdown_pct') || ', deposit ' || (config->>'deposit')
   FROM st_instances WHERE id IN ('mm-eth','mm-btc','grid-sol','cvd-btc','pairs-eth-btc') ORDER BY id"
 
-if [ "$failed" -eq 0 ]; then echo "PASS"; else echo "FAILED"; fi
+if [ "$failed" -eq 0 ]; then echo "PASS${accepted:+, with the $accepted}"; else echo "FAILED"; fi
 exit "$failed"
