@@ -44,6 +44,7 @@ use crate::bus::PlaceReject;
 use crate::config::{usd_to_base, QuotingConfig, VenueSpreadOffsets};
 
 use super::avellaneda::{AsModel, AsSettings};
+use super::episode_log::EpisodeLog;
 use super::event_requote::{EventRequoteSettings, OrderBudget, RequoteTrigger, EVENT_RESERVE_ORDERS};
 use super::fair_value::{FairValue, FairValueSettings};
 use super::inventory_age::InventoryAge;
@@ -323,6 +324,10 @@ pub struct QuotingCore {
     max_venue_divergence_bps: Decimal,
     /// Venues paused for divergence (alert sent once per episode).
     divergent: HashSet<Venue>,
+    /// What the log was told about stale books and divergent mids, indexed by
+    /// `venue as usize`.
+    stale_log: [EpisodeLog<u64>; Venue::ALL.len()],
+    divergence_log: [EpisodeLog<Decimal>; Venue::ALL.len()],
     /// Inventory age limit (T-09); inert unless configured.
     inventory_age: InventoryAge,
     /// The aged-inventory mode is on (logged once per episode).
@@ -379,6 +384,15 @@ fn note_inventory_age(flag: &mut bool, aged: Option<Side>, net: Decimal) {
         warn!(net = %net, "inventory held past the age limit, reducing side joins the touch");
     } else {
         info!(net = %net, "inventory age limit cleared");
+    }
+}
+
+/// Only a divergence episode the log was told about is told as over.
+fn note_back_in_line(log: &mut EpisodeLog<Decimal>, venue: Venue) {
+    if log.end() {
+        info!(venue = ?venue, "venue mid back in line with peers, quoting resumed");
+    } else {
+        debug!(venue = ?venue, "venue mid back in line with peers, quoting resumed");
     }
 }
 
@@ -468,6 +482,8 @@ impl QuotingCore {
             collar_clamp_logged: std::sync::atomic::AtomicBool::new(false),
             max_venue_divergence_bps: Decimal::ZERO,
             divergent: HashSet::new(),
+            stale_log: Default::default(),
+            divergence_log: Default::default(),
             inventory_age: InventoryAge::new(0, Decimal::ONE),
             inventory_aged: false,
             venue_spread_offsets: VenueSpreadOffsets::default(),
@@ -633,8 +649,16 @@ impl QuotingCore {
     /// Pulls a venue whose book diverges from every peer; alerts once.
     fn handle_divergent(&mut self, venue: Venue, bps: Decimal, now: DateTime<Utc>) {
         self.cancel_venue(venue);
-        if self.divergent.insert(venue) {
-            warn!(venue = ?venue, divergence_bps = %bps, "venue mid diverges from every peer, pausing quoting for venue");
+        let new = self.divergent.insert(venue);
+        if let Some(line) = self.divergence_log[venue as usize].observe(now, new, bps, 0) {
+            let message = if line.lasting {
+                "venue mid still diverges from every peer, quoting for venue stays paused"
+            } else {
+                "venue mid diverges from every peer, pausing quoting for venue"
+            };
+            warn!(venue = ?venue, divergence_bps = %bps, episodes = line.episodes, max_bps = %line.worst, "{message}");
+        }
+        if new {
             let alert = Alert {
                 severity: AlertSeverity::Warning,
                 kind: AlertKind::StaleData,
@@ -1091,12 +1115,13 @@ impl QuotingCore {
             return;
         }
 
+        self.stale_log[venue as usize].end();
         if let Some(bps) = self.divergence_bps(venue, mid, now) {
             self.handle_divergent(venue, bps, now);
             return;
         }
         if self.divergent.remove(&venue) {
-            info!(venue = ?venue, "venue mid back in line with peers, quoting resumed");
+            note_back_in_line(&mut self.divergence_log[venue as usize], venue);
         }
 
         // Fresh data: clear any prior stale-alert flag for this venue.
@@ -1274,12 +1299,25 @@ impl QuotingCore {
 
     /// Cancels all open orders on `venue` (stale data or non-running mode)
     /// and, on first transition into stale, emits a [`AlertKind::StaleData`]
-    /// alert.
+    /// alert. The log gets fewer lines than there are alerts (`EpisodeLog`).
     fn handle_stale(&mut self, venue: Venue, age_ms: u64, now: DateTime<Utc>) {
         self.cancel_venue(venue);
+        // No book yet: pulled, nothing to report.
+        if age_ms == u64::MAX {
+            return;
+        }
 
-        if age_ms != u64::MAX && self.stale_alerted.insert(venue) {
-            warn!(venue = ?venue, age_ms, "orderbook data stale, pausing quoting for venue");
+        let new = self.stale_alerted.insert(venue);
+        let known_ms = i64::try_from(age_ms).unwrap_or(i64::MAX);
+        if let Some(line) = self.stale_log[venue as usize].observe(now, new, age_ms, known_ms) {
+            let message = if line.lasting {
+                "orderbook data stale for over 5 s, quoting for venue stays paused"
+            } else {
+                "orderbook data stale, pausing quoting for venue"
+            };
+            warn!(venue = ?venue, age_ms, episodes = line.episodes, max_age_ms = line.worst, "{message}");
+        }
+        if new {
             let alert = Alert {
                 severity: AlertSeverity::Warning,
                 kind: AlertKind::StaleData,
