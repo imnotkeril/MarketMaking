@@ -17,6 +17,17 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
+  # RustSec advisories against the committed Cargo.lock. Accepted ones are listed, with reasons, in .cargo/audit.toml.
+  audit:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # The runner's rustup takes the toolchain from rust-toolchain.toml.
+      - run: cargo install cargo-audit --version 0.23.0 --locked
+      - run: cargo audit --file Cargo.lock
+
   dashboard:
     runs-on: ubuntu-latest
     defaults:

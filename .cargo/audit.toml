@@ -1,0 +1,28 @@
+# Read by `cargo audit` (the `audit` job in .github/workflows/ci.yml).
+#
+# The job fails on any vulnerability, unmaintained or unsound advisory that is not listed below.
+# A yanked crate is only printed as a warning: it has no advisory id to accept one by one.
+# Add an id only with a reason: is the affected code compiled here, and what removes the entry.
+
+[advisories]
+ignore = [
+    # rsa 0.9.10, Marvin timing attack (medium). Not compiled: only sqlx-mysql asks for it and
+    # this workspace enables only the postgres driver; Cargo.lock still lists the optional one.
+    # `cargo tree --workspace --all-features --target all -i rsa` prints nothing.
+    # Fix: sqlx 0.9 (rsa 0.10). Remove this entry if the mysql driver is ever enabled.
+    "RUSTSEC-2023-0071",
+
+    # libsqlite3-sys 0.30.1, bundled SQLite can leak memory from a crafted database (medium).
+    # Not compiled: only sqlx-sqlite asks for it; same check with `-i libsqlite3-sys`.
+    # Fix: libsqlite3-sys >=0.39.0, out of reach of sqlx 0.8. Remove this entry if the sqlite
+    # driver is ever enabled.
+    "RUSTSEC-2026-0459",
+
+    # chrono is unmaintained (no vulnerability). Compiled: used by all three crates and by sqlx.
+    # No patched version exists; removing the entry means moving to `time` or `jiff`.
+    "RUSTSEC-2026-0543",
+]
+
+[output]
+deny = ["unmaintained", "unsound"]
+quiet = false # cargo-audit 0.23.0 rejects an [output] table without it
