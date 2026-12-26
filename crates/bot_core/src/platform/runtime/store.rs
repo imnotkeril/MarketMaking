@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use shared_core::market::OrderRequest;
 use sqlx::postgres::PgRow;
-use sqlx::{PgPool, Row};
+use sqlx::{PgExecutor, PgPool, Row};
 
 use super::config::InstanceCfg;
 use crate::platform::terminal::{store as terminal_store, RiskDay};
@@ -485,14 +485,14 @@ pub struct EventRow {
 ///
 /// # Errors
 /// On any SQL or encode error.
-pub async fn log_event(pool: &PgPool, e: &EventRow) -> Result<(), sqlx::Error> {
+pub async fn log_event(db: impl PgExecutor<'_>, e: &EventRow) -> Result<(), sqlx::Error> {
     sqlx::query("INSERT INTO st_events (instance, generation, ts, kind, detail) VALUES ($1, $2, $3, $4, $5::jsonb)")
         .bind(&e.instance)
         .bind(e.generation.map(signed).transpose()?)
         .bind(e.ts)
         .bind(&e.kind)
         .bind(json_text(&e.detail)?)
-        .execute(pool)
+        .execute(db)
         .await
         .map(|_| ())
 }

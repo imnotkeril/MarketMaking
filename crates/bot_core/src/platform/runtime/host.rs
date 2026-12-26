@@ -43,7 +43,7 @@ use shared_core::market::{
     OrderView, Position, Stream, Subscription, VenueId,
 };
 use shared_core::math::decimal::to_f64;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{error, info, warn};
@@ -68,6 +68,10 @@ use crate::platform::terminal::{store as tm, RiskDay};
 
 /// Longest wait for one database call of a running instance.
 const DB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// First key of the advisory lock on an account ("f3sv" in ASCII), the second
+/// is a hash of the account. Two-key locks never meet the one-key ones, as that
+/// of the running host.
+const SAVE_LOCK: i32 = 0x6633_7376;
 /// A failed write is tried again at most this often.
 const RETRY_EVERY_MS: i64 = 1_000;
 /// How long a stopping instance waits for its cancels to land.
@@ -616,9 +620,9 @@ pub trait Storage: Send {
 
 /// [`Storage`] in `tm_*` (account `st:<instance>`) and `st_events`.
 ///
-/// Known limit: a commit that lands after our timeout AND after the check of
-/// the retry would store a fill twice. That needs a database that answers the
-/// check while it still sits on the older transaction for over a second.
+/// What must not be stored twice goes through [`Self::exclusive`]: an attempt
+/// given up on may still commit later (2026-12-17: two fills stored twice), so
+/// its retry waits for the end of it before looking for its rows (F3-36).
 #[derive(Debug, Clone)]
 pub struct PgStorage {
     pool: PgPool,
@@ -633,7 +637,19 @@ impl PgStorage {
         Self { pool, instance: instance.to_owned(), account: store::account_id(instance), generation }
     }
 
-    async fn stored(&self, client_id: &str, ts: DateTime<Utc>, detail: String) -> Result<bool, sqlx::Error> {
+    /// A transaction that holds the lock of the account until it ends. An
+    /// attempt whose COMMIT was sent has the lock, so whoever gets it next sees
+    /// its rows; one given up on earlier is rolled back.
+    ///
+    /// The lock is a statement of its own, not part of the BEGIN: sqlx rolls
+    /// back a transaction dropped while it waits only once the BEGIN is through.
+    async fn exclusive(&self) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))").bind(SAVE_LOCK).bind(&self.account).execute(&mut *tx).await?;
+        Ok(tx)
+    }
+
+    async fn stored(&self, tx: &mut PgConnection, client_id: &str, ts: DateTime<Utc>, detail: String) -> Result<bool, sqlx::Error> {
         sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM tm_events WHERE account = $1 AND client_id = $2 AND ts = $3 AND detail = $4::jsonb)",
         )
@@ -641,11 +657,11 @@ impl PgStorage {
         .bind(client_id)
         .bind(ts)
         .bind(detail)
-        .fetch_one(&self.pool)
+        .fetch_one(tx)
         .await
     }
 
-    async fn event_stored(&self, at: DateTime<Utc>, kind: &str, detail: &Value) -> Result<bool, sqlx::Error> {
+    async fn event_stored(&self, tx: &mut PgConnection, at: DateTime<Utc>, kind: &str, detail: &Value) -> Result<bool, sqlx::Error> {
         let generation = i64::try_from(self.generation).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
         let detail = serde_json::to_string(detail).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
         sqlx::query_scalar(
@@ -657,7 +673,7 @@ impl PgStorage {
         .bind(at)
         .bind(kind)
         .bind(detail)
-        .fetch_one(&self.pool)
+        .fetch_one(tx)
         .await
     }
 
@@ -669,21 +685,26 @@ impl PgStorage {
     pub(crate) async fn try_save(&self, write: &Write, retry: bool) -> Result<(), sqlx::Error> {
         match write {
             Write::Exec { events, orders, positions } => {
+                let Some(first) = events.first() else { return Ok(()) };
+                let mut tx = self.exclusive().await?;
                 // One transaction: one event stored means all of them are.
-                if let (true, Some(first)) = (retry, events.first()) {
+                if retry {
                     let detail = serde_json::to_string(first).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
-                    if self.stored(&first.client_id, first.ts, detail).await? {
+                    if self.stored(&mut tx, &first.client_id, first.ts, detail).await? {
                         return Ok(());
                     }
                 }
-                tm::record(&self.pool, &self.account, events, orders, positions).await
+                tm::record_on(&mut tx, &self.account, events, orders, positions).await?;
+                tx.commit().await
             }
             Write::Reject { client_id, reason, at } => {
-                // The event is written last, so it proves the update.
-                if retry && self.stored(client_id, *at, json!({ "reason": reason }).to_string()).await? {
+                let mut tx = self.exclusive().await?;
+                // One transaction: the event proves the update.
+                if retry && self.stored(&mut tx, client_id, *at, json!({ "reason": reason }).to_string()).await? {
                     return Ok(());
                 }
-                tm::record_reject(&self.pool, &self.account, client_id, reason, *at).await
+                tm::record_reject_on(&mut tx, &self.account, client_id, reason, *at).await?;
+                tx.commit().await
             }
             Write::RiskDay(day) => store::save_risk_day(&self.pool, &self.account, day).await,
             Write::Snapshot { at, data } => {
@@ -701,8 +722,9 @@ impl PgStorage {
                 Ok(())
             }
             Write::Event { at, kind, detail } => {
+                let mut tx = self.exclusive().await?;
                 // The same instance, run, time, kind and detail is the same event.
-                if retry && self.event_stored(*at, kind, detail).await? {
+                if retry && self.event_stored(&mut tx, *at, kind, detail).await? {
                     return Ok(());
                 }
                 let row = EventRow {
@@ -712,7 +734,8 @@ impl PgStorage {
                     kind: kind.clone(),
                     detail: detail.clone(),
                 };
-                store::log_event(&self.pool, &row).await
+                store::log_event(&mut *tx, &row).await?;
+                tx.commit().await
             }
         }
     }
