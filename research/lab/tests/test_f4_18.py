@@ -387,5 +387,8 @@ def test_cli_verify_ready_and_freeze_refusal(tmp_path, capsys):
     assert main(["freeze"]) == 2  # already frozen: a re-freeze is an amendment
     assert main(["ready", "--root", str(tmp_path)]) == 1
     assert '"ready": false' in capsys.readouterr().out
-    assert main(["holdout", "--root", str(tmp_path), "--out", str(tmp_path / "o")]) == 2
-    assert main(["dry-run", "--root", str(tmp_path), "--out", str(tmp_path / "o")]) == 2  # no data -> refusal, not a crash
+    capsys.readouterr()
+    for cmd in ("dry-run", "dev", "holdout", "run"):  # closed 2026-12-26: nothing may read the recorded days any more
+        assert main([cmd, "--root", str(tmp_path), "--out", str(tmp_path / "o")]) == 2
+        assert "H01 v2 is closed" in capsys.readouterr().err
+    assert not (tmp_path / "o").exists()
