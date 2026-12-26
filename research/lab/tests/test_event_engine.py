@@ -405,3 +405,99 @@ def test_r12_no_impulse_rule_is_resolved_by_the_engine():
     short = Signal(t=at(0.5), side=-1, entry="market", qty=1.0, impulse_s=5.0, impulse_min=0.2)  # 100.2 -> 99.9 = 0.3 down
     tr, _ = simulate(md, [short], cfg())
     assert tr.iloc[0]["exit_reason"] == "end"
+
+
+# -- worst and best open P&L (AL-08) -----------------------------------------------------------------------------------
+
+def _excursion_market(side):
+    first = "buy" if side > 0 else "sell"
+    return MarketData("binance_usdm", "BTCUSDT",
+                      tape([(1, 100, 1, first), (2, 100, 1000, first), (10, 97, 1, "sell"), (20, 106, 1, "buy"),
+                            (101, 102, 1, "buy"), (102, 102, 1000, "sell" if side > 0 else "buy"), (200, 150, 1, "buy")]),
+                      books([(0, 100, 100.0, 100.0, 50.0), (100, 210, 102.0, 102.0, 50.0)]))
+
+
+@pytest.mark.parametrize(("side", "worst", "best"), [(1, -300.0, 600.0), (-1, -600.0, 300.0)])
+def test_mae_and_mfe_of_a_taker_trade_by_hand(side, worst, best):
+    # in at 100, held 100 s over prints between 97 and 106, out near 102; the 150 print comes after the exit
+    tr, _ = simulate(_excursion_market(side), [Signal(at(0.5), side, time_exit_s=100)], cfg())
+    row = tr.iloc[0]
+    assert row["entry_px"] == pytest.approx(100.0) and row["exit_reason"] == "time"
+    assert (row["mae_bps"], row["mfe_bps"]) == pytest.approx((worst, best))
+
+
+def test_the_run_metrics_hold_the_excursions_and_their_distribution():
+    class Once(EventHypothesis):
+        def signals(self, data, params):
+            return [Signal(at(0.5), 1, time_exit_s=100)]
+
+    spec = {"id": "T", "data_spec": {"venue": "binance_usdm", "instruments": ["BTCUSDT"]}}
+    out = ev.run(spec, {}, window=(T0, T0 + pd.Timedelta(hours=1)), hypothesis=Once(),
+                 data={("binance_usdm", "BTCUSDT"): _excursion_market(1)})
+    m = out["metrics"]
+    assert m["per_trade_mae_bps"] == pytest.approx([-300.0]) and m["per_trade_mfe_bps"] == pytest.approx([600.0])
+    assert m["mae_bps"]["n"] == 1 and m["mae_bps"]["p50"] == pytest.approx(-300.0) and m["mfe_bps"]["max"] == pytest.approx(600.0)
+    assert m["instruments"]["binance_usdm:BTCUSDT"]["mfe_bps"]["mean"] == pytest.approx(600.0)
+
+
+def _after_fill(rows, sig, ask=100.0, qty_at_fill=1000):
+    """Prints `rows` (seconds, px[, qty]) after a taker fill at 2 s on a print of 100; the book stays at 100 / `ask`."""
+    s = sig.side
+    first, against = ("buy", "sell") if s > 0 else ("sell", "buy")
+    prints = [(1, 100, 1, first), (2, 100, qty_at_fill, first)]
+    prints += [(r[0], r[1], r[2] if len(r) > 2 else 1, against) for r in rows]
+    bid, ask = (100.0, ask) if s > 0 else (200.0 - ask, 100.0)
+    md = MarketData("binance_usdm", "BTCUSDT", tape(prints), books([(0, 210, bid, ask, 50.0)]))
+    tr, _ = simulate(md, [sig], cfg())
+    return tr.iloc[0]
+
+
+@pytest.mark.parametrize("side", [1, -1])
+def test_the_print_that_fills_the_target_is_not_credited_beyond_it(side):
+    target, beyond, dip = (101.0, 103.0, 99.0) if side > 0 else (99.0, 97.0, 101.0)
+    row = _after_fill([(10, dip), (20, beyond, 10)], Signal(at(0.5), side, target_px=target, qty=1.0))
+    assert row["exit_reason"] == "target"
+    assert (row["mae_bps"], row["mfe_bps"]) == pytest.approx((-100.0, 100.0))
+
+
+def test_a_print_beyond_the_target_counts_while_part_of_the_position_is_still_open():
+    row = _after_fill([(10, 103.0, 1), (20, 101.5, 5)], Signal(at(0.5), 1, target_px=101.0, qty=2.0))
+    assert row["exit_reason"] == "target" and row["mfe_bps"] == pytest.approx(300.0)
+
+
+def test_prints_seen_while_flat_between_two_entry_fills_are_not_held():
+    # 1 of 2 filled, the target takes it (flat, the entry order still rests), the second unit fills, the target takes that too
+    md = MarketData("binance_usdm", "BTCUSDT",
+                    tape([(1, 100.5, 1, "buy"), (2, 99.9, 1, "sell"), (3, 102, 5, "buy"), (4, 103, 1, "buy"),
+                          (5, 99, 1, "sell"), (6, 101.5, 5, "buy")]), books([(0, 10, 99.9, 100.1, 50.0)]))
+    tr, _ = simulate(md, [Signal(at(0.5), 1, entry="limit", limit_px=100.0, target_px=101.0, qty=2.0)], cfg())
+    row = tr.iloc[0]
+    assert row["exit_reason"] == "target" and row["qty"] == pytest.approx(2.0)
+    assert (row["mae_bps"], row["mfe_bps"]) == pytest.approx((-100.0, 100.0))
+
+
+@pytest.mark.parametrize("side", [1, -1])
+def test_a_trade_that_never_goes_against_or_never_in_favour(side):
+    up, far = (101.0, 104.0) if side > 0 else (99.0, 96.0)
+    down, low = (99.0, 96.0) if side > 0 else (101.0, 104.0)
+    good = _after_fill([(10, up), (20, far)], Signal(at(0.5), side, qty=1.0))
+    assert good["exit_reason"] == "end" and (good["mae_bps"], good["mfe_bps"]) == pytest.approx((0.0, 400.0))
+    bad = _after_fill([(10, down), (20, low)], Signal(at(0.5), side, qty=1.0))
+    assert (bad["mae_bps"], bad["mfe_bps"]) == pytest.approx((-400.0, 0.0))
+
+
+def test_a_one_print_trade_has_one_price_and_no_zero_is_added():
+    # filled from the book at 100.2 on the only print at 100 and marked there: never in favour, mfe below zero as in `bars`
+    row = _after_fill([], Signal(at(0.5), 1, qty=1.0), ask=100.2, qty_at_fill=1)
+    assert row["entry_px"] == pytest.approx(100.2) and row["exit_reason"] == "end"
+    assert (row["mae_bps"], row["mfe_bps"]) == pytest.approx((-0.2 / 100.2 * 1e4,) * 2)
+
+
+def test_mae_is_never_positive_as_in_bars():
+    # filled from the book at 100.2, every print after it higher: nothing ever went against the trade
+    md = MarketData("binance_usdm", "BTCUSDT", tape([(1, 100, 1, "buy"), (2, 101, 1, "sell"), (10, 102, 1, "sell")]),
+                    books([(0, 20, 100.0, 100.2, 50.0)]))
+    tr, _ = simulate(md, [Signal(at(0.5), 1, qty=1.0)], cfg())
+    row = tr.iloc[0]
+    assert row["entry_px"] == pytest.approx(100.2)
+    assert (row["mae_bps"], row["mfe_bps"]) == pytest.approx((0.0, 1.8 / 100.2 * 1e4))

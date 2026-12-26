@@ -16,6 +16,12 @@ Fill rules (plan F4, "What the 1 s top-20 books rule out"):
 - A trade still open at the end of the data is closed at the last print, `exit_reason = "end"` (marked, not traded): a
   longer tape can change it, every other trade it cannot (the truncation test).
 
+MAE / MFE (`mae_bps`, `mfe_bps`, information only): the worst and the best open P&L from the entry to the exit, side x
+(price - entry price) / entry price, over the prints with a position open and the exit fill prices; no fees or funding in it.
+As in `bars`: a print that fills the rest of the target is not credited beyond the target; MAE is never positive (0 when no
+price was worse than the entry), MFE is negative for a trade that was never in favour. A partial entry or exit does not weigh
+it: it is the price excursion, not dollars.
+
 Costs: maker / taker bps per tier from `config/fees/<venue>.yaml` (the first tier of `fee_tiers` is the verdict tier, the
 others are shown beside it); funding from `pf_funding` (settled rate x position value at each funding time held across, long
 pays a positive rate). Markouts 5 / 30 / 300 s: signed bps of the book mid at fill + h against the entry price.
@@ -354,6 +360,7 @@ def _one(tp, cfg, sig, ia, lat, cnt, arrive):
     entry_open = sig.entry == "limit" and pos < qty
     life_end = arrive + int(sig.order_life_s * NS) if (sig.entry == "limit" and sig.order_life_s) else None
     touch_extra = False
+    flat = []  # prints that are no part of the excursion: nothing open, or the print that closed what was open
     reason, trig_t = None, None
     j = i_fill
     imp_ref, imp_best, imp_open = float(tp.px[i_fill]), float(tp.px[i_fill]), sig.impulse_s is not None
@@ -371,6 +378,8 @@ def _one(tp, cfg, sig, ia, lat, cnt, arrive):
                     entry_open = pos < qty
                 elif (p - lim) * side == 0:
                     touch_extra = True
+        if exits and pos - sum(e[1] for e in exits) <= 1e-12:
+            flat.append(j)
         if sig.stop_px is not None and (p - float(sig.stop_px)) * side <= 0:
             reason, trig_t = "stop", tj
             break
@@ -395,6 +404,8 @@ def _one(tp, cfg, sig, ia, lat, cnt, arrive):
                 take = min(held, q)
                 if take > 0:
                     exits.append((int(tj), take, tgt, True))
+                    if held - take <= 1e-12:
+                        flat.append(j)
                 if held - take <= 1e-12 and not entry_open:
                     reason = "target"
                     break
@@ -420,10 +431,15 @@ def _one(tp, cfg, sig, ia, lat, cnt, arrive):
     q_out = sum(e[1] for e in exits)
     exit_px = sum(e[1] * e[2] for e in exits) / q_out
     exit_t = max(e[0] for e in exits)
+    # held through: from the first fill to the trigger print, on to the exit fill (latency); to the last print if marked there
+    last = tp.n if reason == "end" else max(j + 1, int(np.searchsorted(tp.t, exit_t, side="left")))
+    path = np.concatenate((np.delete(tp.px[i_fill:last], [k - i_fill for k in flat]), [e[2] for e in exits]))
     trade = {
         "signal_t": pd.Timestamp(sig.t), "tag": sig.tag, "side": side, "entry_kind": sig.entry,
         "entry_t": _ts(first_t), "entry_px": entry_px, "qty": q_in, "qty_wanted": qty,
         "exit_t": _ts(exit_t), "exit_px": exit_px, "exit_reason": reason,
+        "mae_bps": min(0.0, float(np.min(side * (path - entry_px)))) / entry_px * 1e4,
+        "mfe_bps": float(np.max(side * (path - entry_px))) / entry_px * 1e4,
         "stop_px": sig.stop_px, "target_px": sig.target_px, "flags": ",".join(flags),
         "_fills": fills, "_exits": exits,
     }
@@ -476,6 +492,13 @@ def hourly(trades, start, end, col="net_usd", notional=1.0):
     return s.reindex(idx, fill_value=0.0)
 
 
+def _excursions(trades):
+    """MAE and MFE distributions, the shape `bars` and `lab.eval` use."""
+    from lab.engine.bars import distribution  # noqa: PLC0415 - bars imports this module
+
+    return {c: distribution(trades[c] if len(trades) else []) for c in ("mae_bps", "mfe_bps")}
+
+
 def metrics(trades, cnt, cfg, start, end, hyp=None):
     m = dict(cnt)
     n = len(trades)
@@ -492,6 +515,7 @@ def metrics(trades, cnt, cfg, start, end, hyp=None):
     for h in MARKOUTS_S:
         c = f"markout_{h}s_bps"
         m[f"mean_{c}"] = float(trades[c].mean()) if n and trades[c].notna().any() else None
+    m.update(_excursions(trades))
     m["exit_reasons"] = {str(k): int(v) for k, v in trades["exit_reason"].value_counts().items()} if n else {}
     hr = hourly(trades, start, end, notional=cfg.deposit_usd)
     m["hours"] = len(hr)
@@ -570,12 +594,15 @@ def run(spec, params, *, window, conn=None, hypothesis=None, data=None, out_dir=
             frames.append(tr)
         per[f"{venue}:{symbol}"] = metrics(tr, cnt, cfg, start, end, hypothesis)
     trades = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["venue", "symbol", "net_bps",
-                                                                                         "net_usd", "exit_t"])
+                                                                                         "net_usd", "exit_t", "mae_bps",
+                                                                                         "mfe_bps"])
     cfg0 = cfgs[0]
     hr = hourly(trades, start, end, notional=cfg0.deposit_usd)
     m = {"instruments": per, "trades": len(trades),
          f"mean_net_bps_{cfg0.fee_tiers[0]}": float(trades["net_bps"].mean()) if len(trades) else None,
          "per_trade_net_bps": [round(float(x), 6) for x in trades["net_bps"]],
+         **{f"per_trade_{c}": [round(float(x), 6) for x in trades[c]] for c in ("mae_bps", "mfe_bps")},
+         **_excursions(trades),
          "per_hour_net_bps": [round(float(x), 6) for x in hr], "fee_tiers": list(cfg0.fee_tiers),
          "latency_ms": cfg0.latency_ms, "notional_usd": cfg0.notional_usd, "deposit_usd": cfg0.deposit_usd, "clock": cfg0.clock}
     m = _clean(m)
