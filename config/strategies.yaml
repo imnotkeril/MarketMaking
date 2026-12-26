@@ -37,7 +37,7 @@ risk:
 
 # Inputs of these instances, for a bit-exact replay (`replay` binary). One file per start, ends at either cap.
 capture:
-  instances: [probe-a, probe-b]
+  instances: [mm-btc, grid-sol, cvd-btc, pairs-eth-btc]
   dir: /captures
   max_mb: 1024
   max_mins: 65
