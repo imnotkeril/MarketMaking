@@ -19,8 +19,8 @@ SELECT create_hypertable('tm_orders_old', by_range('created_at', INTERVAL '1 day
 CREATE UNIQUE INDEX tm_orders_old_key ON tm_orders_old (account, created_at, client_id);
 ALTER TABLE tm_orders_old SET (timescaledb.compress, timescaledb.compress_segmentby = 'account',
                                timescaledb.compress_orderby = 'created_at DESC, client_id DESC');
--- A chunk is a day of `created_at` and is full 2 days after its end.
-SELECT add_compression_policy('tm_orders_old', INTERVAL '3 days');
+-- A chunk is a day of `created_at` and is full 2 days after its end. Hourly, so that the days moved first do not wait 12 hours.
+SELECT add_compression_policy('tm_orders_old', INTERVAL '3 days', schedule_interval => INTERVAL '1 hour');
 
 CREATE VIEW tm_orders_all AS
     SELECT account, client_id, instrument, side, request, status, filled_qty, avg_price, reason, created_at, updated_at FROM tm_orders
