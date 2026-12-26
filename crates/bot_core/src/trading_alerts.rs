@@ -3,12 +3,15 @@
 //!
 //! An alert only informs: it goes to `alert_tx` (dashboard and `alerts` table)
 //! and nothing here reads or changes risk, orders or limits. Each rule tells
-//! its cause once and again only after the cause has gone. A bot that does not
-//! trade (paused, killed, shutting down) raises none of them.
+//! its cause once and again only after the cause has gone: a level must fall
+//! clearly below its threshold ([`CLEAR_AT`]), the no-fills rule needs a fill.
+//! A bot that does not trade (paused, killed, shutting down) raises none of
+//! them.
 
-use std::time::Duration;
+use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
+use shared_core::math::to_f64;
 use shared_core::types::{
     Alert, AlertKind, AlertSeverity, HealthSnapshot, PnLState, PositionState, RunMode, Venue,
 };
@@ -29,24 +32,153 @@ pub enum Input<'a> {
     Quote,
 }
 
+/// A raised level rule may be told again once the value is below this share of
+/// its threshold, so a value hovering at the threshold is told once.
+const CLEAR_AT: f64 = 0.9;
+/// Longest pause between two quotes that still counts as quoting: the cycle
+/// quotes every `quoting.cycle_interval_ms` while a venue has fresh data.
+const QUOTE_GAP_SECS: i64 = 10;
+
+/// Latch of a threshold rule.
+#[derive(Debug, Default)]
+struct Level {
+    raised: bool,
+}
+
+impl Level {
+    /// `true` once per crossing of `raise_at`.
+    fn crossed(&mut self, value: f64, raise_at: f64) -> bool {
+        if value < raise_at * CLEAR_AT {
+            self.raised = false;
+        }
+        let new = !self.raised && value >= raise_at;
+        self.raised |= new;
+        new
+    }
+}
+
+/// One venue's latency: since when it has been above the threshold.
+#[derive(Debug, Default)]
+struct Slow {
+    since: Option<DateTime<Utc>>,
+    raised: bool,
+}
+
 /// State of the rules between two inputs.
 pub struct TradingAlerts {
     cfg: AlertsConfig,
     daily_loss_limit_usd: f64,
+    latency_is_measured: bool,
+    position: Level,
+    daily_loss: Level,
+    slow: HashMap<Venue, Slow>,
+    /// Time quoted since the last fill.
+    unfilled: TimeDelta,
+    last_quote: Option<DateTime<Utc>>,
+    no_fill_raised: bool,
 }
 
 impl TradingAlerts {
+    /// `latency_is_measured`: the venue clients measure their latency. The
+    /// paper ones repeat the configured model, which says nothing about a venue.
     #[must_use]
     pub fn new(cfg: AlertsConfig, daily_loss_limit_usd: f64, latency_is_measured: bool) -> Self {
-        let _ = latency_is_measured;
-        Self { cfg, daily_loss_limit_usd }
+        Self {
+            cfg,
+            daily_loss_limit_usd,
+            latency_is_measured,
+            position: Level::default(),
+            daily_loss: Level::default(),
+            slow: HashMap::new(),
+            unfilled: TimeDelta::zero(),
+            last_quote: None,
+            no_fill_raised: false,
+        }
     }
 
     /// The alert `input` gives rise to, if any. With `running` false the rules
     /// start over: whatever still holds after a resume is told again.
     pub fn observe(&mut self, running: bool, input: Input<'_>, now: DateTime<Utc>) -> Option<Alert> {
-        let _ = (running, input, now, &self.cfg, self.daily_loss_limit_usd);
-        None
+        if !running {
+            *self = Self::new(self.cfg, self.daily_loss_limit_usd, self.latency_is_measured);
+            return None;
+        }
+        let (kind, venue, message) = match input {
+            Input::Position(p) => (AlertKind::RiskWarning, None, self.position(p)?),
+            Input::PnL(p) => (AlertKind::RiskWarning, None, self.daily_loss(p)?),
+            Input::Health(h) => (AlertKind::VenueError, Some(h.venue), self.latency(h)?),
+            Input::Quote => (AlertKind::System, None, self.quoted(now)?),
+            Input::Fill => {
+                self.unfilled = TimeDelta::zero();
+                self.no_fill_raised = false;
+                return None;
+            }
+        };
+        Some(Alert { severity: AlertSeverity::Warning, kind, venue, message, timestamp: now })
+    }
+
+    fn position(&mut self, p: &PositionState) -> Option<String> {
+        let share = self.cfg.position_share;
+        // No limit until the first mid price has been seen.
+        if share <= 0.0 || p.max_allowed_eth.is_zero() {
+            return None;
+        }
+        self.position
+            .crossed(p.utilization_pct, share * 100.0)
+            .then(|| format!("position near limit: {:.0}% of it used (alert at {:.0}%)", p.utilization_pct, share * 100.0))
+    }
+
+    fn daily_loss(&mut self, p: &PnLState) -> Option<String> {
+        let (share, limit) = (self.cfg.daily_loss_share, self.daily_loss_limit_usd);
+        if share <= 0.0 || limit <= 0.0 {
+            return None;
+        }
+        let loss = -to_f64(p.daily_pnl?);
+        self.daily_loss.crossed(loss, share * limit).then(|| {
+            format!("daily loss near limit: {loss:.2} USD of {limit:.2} (alert at {:.0}%)", share * 100.0)
+        })
+    }
+
+    fn latency(&mut self, h: &HealthSnapshot) -> Option<String> {
+        let limit = self.cfg.venue_latency_ms;
+        if !self.latency_is_measured || limit <= 0.0 {
+            return None;
+        }
+        let slow = self.slow.entry(h.venue).or_default();
+        let Some(ms) = h.latency_ms else {
+            // Nobody knows what was in between: the hold starts over.
+            slow.since = None;
+            return None;
+        };
+        if ms <= limit {
+            slow.since = None;
+            slow.raised &= ms >= limit * CLEAR_AT;
+            return None;
+        }
+        let since = *slow.since.get_or_insert(h.timestamp);
+        let secs = (h.timestamp - since).num_seconds();
+        if slow.raised || u64::try_from(secs).unwrap_or(0) < self.cfg.venue_latency_secs {
+            return None;
+        }
+        slow.raised = true;
+        Some(format!("venue latency high: {} {ms:.0} ms, above {limit:.0} ms for {secs} s", h.venue))
+    }
+
+    /// Counts the time between quotes; a longer pause (stale data, no quotes)
+    /// does not count.
+    fn quoted(&mut self, now: DateTime<Utc>) -> Option<String> {
+        if let Some(last) = self.last_quote.replace(now) {
+            let gap = now - last;
+            if gap > TimeDelta::zero() && gap <= TimeDelta::seconds(QUOTE_GAP_SECS) {
+                self.unfilled += gap;
+            }
+        }
+        let mins = self.cfg.no_fill_mins;
+        if mins == 0 || self.no_fill_raised || u64::try_from(self.unfilled.num_minutes()).unwrap_or(0) < mins {
+            return None;
+        }
+        self.no_fill_raised = true;
+        Some(format!("no fills for {mins} min of quoting"))
     }
 }
 
@@ -70,7 +202,8 @@ pub fn spawn(bus: &Bus, cfg: AlertsConfig, daily_loss_limit_usd: f64, latency_is
                 Ok(h) = health_rx.recv() => { health = h; Input::Health(&health) }
                 Ok(_) = fill_rx.recv() => Input::Fill,
                 Ok(_) = quote_rx.recv() => Input::Quote,
-                else => break,
+                // Only if every channel lagged at once: `bus` keeps the senders.
+                else => continue,
             };
             let running = !bus.is_killed() && !bus.is_shutdown() && bus.run_mode().await == RunMode::Running;
             if let Some(alert) = rules.observe(running, input, now()) {
@@ -83,6 +216,7 @@ pub fn spawn(bus: &Bus, cfg: AlertsConfig, daily_loss_limit_usd: f64, latency_is
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicI64, Ordering};
+    use std::time::Duration;
 
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
