@@ -908,6 +908,53 @@ pub struct HealthConfig {
     pub latency_pause_threshold_ms: f64,
 }
 
+/// Trading alert rules (ALERT-01, `crate::trading_alerts`). They only inform:
+/// no limit, order or risk decision reads them. `0` switches a rule off.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AlertsConfig {
+    /// Share of the position limit in use that is "near" it (`0.80` = 80%).
+    pub position_share: f64,
+    /// Share of the daily-loss kill limit already lost that is "near" it.
+    pub daily_loss_share: f64,
+    /// A venue's order latency (`latency_p50_ms`) above this many milliseconds
+    /// is slow. In paper mode it is the simulated latency of `paper.latency`
+    /// (send plus market data).
+    pub venue_latency_ms: f64,
+    /// How long it must stay slow before the alert, in seconds.
+    pub venue_latency_secs: u64,
+    /// Minutes without any fill.
+    pub no_fill_mins: u64,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        Self {
+            position_share: 0.80,
+            daily_loss_share: 0.80,
+            venue_latency_ms: 200.0,
+            venue_latency_secs: 60,
+            no_fill_mins: 30,
+        }
+    }
+}
+
+impl AlertsConfig {
+    fn validate(&self) -> Result<(), BotError> {
+        let bad = |key: &str, range: &str| Err(BotError::ConfigError(format!("alerts.{key} must be {range}")));
+        if !(0.0..=1.0).contains(&self.position_share) {
+            return bad("position_share", "in 0..=1");
+        }
+        if !(0.0..=1.0).contains(&self.daily_loss_share) {
+            return bad("daily_loss_share", "in 0..=1");
+        }
+        if !(self.venue_latency_ms >= 0.0 && self.venue_latency_ms.is_finite()) {
+            return bad("venue_latency_ms", ">= 0");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReconcilerConfig {
     pub interval_secs: u64,
@@ -1048,6 +1095,8 @@ pub struct AppConfig {
     pub dashboard: DashboardConfig,
     pub health: HealthConfig,
     pub reconciler: ReconcilerConfig,
+    #[serde(default)]
+    pub alerts: AlertsConfig,
     #[serde(skip)]
     pub secrets: Option<SecretsConfig>,
 }
@@ -1490,6 +1539,7 @@ impl AppConfig {
 
     fn validate(&self) -> Result<(), BotError> {
         let in_unit = |v: Decimal| v > Decimal::ZERO && v <= Decimal::ONE;
+        self.alerts.validate()?;
         if self.risk.capital_usd <= Decimal::ZERO {
             return Err(BotError::ConfigError("risk.capital_usd must be > 0".to_string()));
         }
@@ -1667,6 +1717,24 @@ health:
 reconciler:
   interval_secs: 5
 "#;
+
+    #[test]
+    fn alert_thresholds_default_and_are_range_checked() {
+        let load = |yaml: &str| {
+            std::env::set_var("DATABASE_URL", "postgres://test");
+            std::env::set_var("REDIS_URL", "redis://test");
+            std::env::set_var("AUTH_PASSWORD_HASH", "hash");
+            std::env::set_var("JWT_SECRET", "qZ7mK2vX9pL4wR8nT1bY6cH3dF5gJ0sA");
+            std::env::set_var("CONTROL_PIN", "482916");
+            AppConfig::load_from(&TempFile::new(yaml).path)
+        };
+        assert_eq!(load(VALID_YAML).expect("no section").alerts, AlertsConfig::default());
+        let cfg = load(&format!("{VALID_YAML}alerts:\n  no_fill_mins: 5\n")).expect("one key");
+        assert_eq!(cfg.alerts, AlertsConfig { no_fill_mins: 5, ..AlertsConfig::default() });
+        for bad in ["position_share: 1.5", "daily_loss_share: -0.1", "venue_latency_ms: -1", "no_fil_mins: 5"] {
+            assert!(load(&format!("{VALID_YAML}alerts:\n  {bad}\n")).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn loads_valid_config_with_env_secrets() {

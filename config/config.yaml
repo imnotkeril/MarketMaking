@@ -310,6 +310,23 @@ health:
   # (§5.5).
   latency_pause_threshold_ms: 200
 
+# Trading alerts of the bot (ALERT-01): a row in `alerts` and on the dashboard,
+# nothing else; no limit or order reads these. Each is told once and again only
+# after its cause has gone; a paused or killed bot raises none. 0 = rule off.
+# Without this section the values below apply.
+alerts:
+  # Share of the position limit (risk.max_position_pct) in use.
+  position_share: 0.80
+  # Share of the daily-loss kill limit (risk.daily_loss_pct) already lost.
+  daily_loss_share: 0.80
+  # A venue's order latency (`latency_p50_ms`) above this for venue_latency_secs.
+  # In paper mode it is the simulated one, send + market data of `paper.latency`
+  # (160 / 100 / 120 ms as set here), so this stays silent.
+  venue_latency_ms: 200
+  venue_latency_secs: 60
+  # Minutes without any fill on any venue, counted from the start or resume.
+  no_fill_mins: 30
+
 reconciler:
   interval_secs: 5
   # An order the venue and the router disagree about on this many consecutive

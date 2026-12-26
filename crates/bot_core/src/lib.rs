@@ -25,3 +25,4 @@ pub mod screener;
 pub mod routing;
 pub mod signals;
 pub mod supervisor;
+pub mod trading_alerts;
