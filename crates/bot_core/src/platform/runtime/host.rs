@@ -1703,12 +1703,21 @@ pub(super) mod tests {
         tries: u32,
         /// The end finds results not stored; `true`: a file has them.
         unsettled: Option<bool>,
+        /// Every call takes this long.
+        slow: StdDuration,
     }
 
     #[derive(Clone, Default)]
     pub(crate) struct Fake(Arc<Mutex<Db>>);
 
     impl Fake {
+        async fn work(&self) {
+            let slow = self.db().slow;
+            if !slow.is_zero() {
+                tokio::time::sleep(slow).await;
+            }
+        }
+
         pub(crate) fn db(&self) -> std::sync::MutexGuard<'_, Db> {
             self.0.lock().unwrap()
         }
@@ -1735,6 +1744,7 @@ pub(super) mod tests {
     #[async_trait]
     impl Storage for Fake {
         async fn write_ahead(&mut self, orders: &[OrderRequest], _now: DateTime<Utc>) -> Result<(), IntentError> {
+            self.work().await;
             let mut db = self.db();
             if db.down {
                 return Err(IntentError::Db(sqlx::Error::PoolTimedOut));
@@ -1751,6 +1761,7 @@ pub(super) mod tests {
         }
 
         async fn save(&mut self, write: &Write, retry: bool) -> Result<(), String> {
+            self.work().await;
             let mut db = self.db();
             db.tries += 1;
             if db.down {
@@ -2158,6 +2169,40 @@ pub(super) mod tests {
         rig.handle.route.send(&old);
         settle().await;
         assert_eq!(rig.stop().await.0.orders, 0);
+    }
+
+    /// F3-40: a database that answers, but slowly, holds the runner up until the
+    /// rest of its queue is too old. That costs the queue, once, and not the
+    /// instance: it takes the next book and trades on.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_database_costs_the_queue_but_not_the_instance() {
+        let prints = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&prints);
+        let strategy = Scripted::new(move |ev, ctx: &mut Ctx<'_>| {
+            if is_book(ev) {
+                ctx.submit(limit(Side::Buy, dec!(0.1), dec!(99.5)));
+            } else if is_trade(ev) {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let rig = rig(strategy, 1_024);
+        let print = |ms| testkit::trade(ms, dec!(100), dec!(1), Side::Buy);
+        rig.db.db().slow = StdDuration::from_millis(300);
+        for ms in 1..=200 {
+            rig.push(quotes(ms));
+        }
+        rig.push(print(201));
+        assert!(!rig.handle.route.lagged.load(Ordering::SeqCst), "the queue has room for all of it");
+        tokio::time::sleep(StdDuration::from_mins(1)).await;
+        let before = rig.db.db().rows.len();
+        assert!((1..200).contains(&before), "{before} orders");
+        assert_eq!(prints.load(Ordering::SeqCst), 0, "the print was dropped with the queue");
+
+        rig.push(quotes(60_000));
+        rig.push(print(60_001));
+        tokio::time::sleep(StdDuration::from_secs(5)).await;
+        assert_eq!((rig.db.db().rows.len(), prints.load(Ordering::SeqCst)), (before + 1, 1), "it goes on");
+        assert_eq!(rig.stop().await.0.lags, 1);
     }
 
     #[tokio::test(start_paused = true)]
