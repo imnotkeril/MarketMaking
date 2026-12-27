@@ -362,19 +362,27 @@ drill_restart_open() {
 }
 
 drill_db_down() {
-  local d=db_down t0 t1 n during restarts health
+  local d=db_down t0 t1 n during health code
   prepare $d
   instance $d v-db 3 2 50
+  instance $d v-stop 3 2 50
   host_start $d || return
-  started $d v-db || return
+  started $d v-db v-stop || return
   wait_for 120 has_fills $d v-db
   t0="$(sql v02_$d 'SELECT now()')"
   docker stop -t 30 "$DB" >/dev/null
   sleep 25
-  health="$(api $d GET /api/health | cut -c1-120)"
-  echo "      health 25 s into the outage: $health"
-  echo "      host container 25 s into the outage: $(docker inspect -f '{{.State.Status}}, restarts {{.RestartCount}}' $P-h-$d)"
-  sleep 35
+  # F3-38: the host lives on, says that its storage is missing, and still takes a kill.
+  health="$(api $d GET /api/health | cut -c1-250)"
+  case "$health" in 503*'"storage":"missing"'*) code=0 ;; *) code=1 ;; esac
+  verdict $code $d "health 25 s into the outage says that storage is missing: $health"
+  running $d v-db
+  verdict $? $d "the API answers 25 s into the outage: $(state $d v-db)"
+  is $d "host container 25 s into the outage" "$(docker inspect -f '{{.State.Status}}, restarts {{.RestartCount}}' $P-h-$d)" "running, restarts 0"
+  is $d "kill by API during the outage, HTTP code" "$(api $d POST /api/st/instances/v-stop/kill '{"reason":"v02 outage"}' | cut -d' ' -f1)" 200
+  sleep 5
+  is $d "open orders of the killed instance 5 s later" "$(state $d v-stop | cut -d'|' -f2)" 0
+  sleep 30
   docker start "$DB" >/dev/null
   db_wait 60 || { verdict 1 $d "the scratch database did not come back"; return; }
   t1="$(sql v02_$d 'SELECT now()')"
@@ -386,13 +394,19 @@ drill_db_down() {
   verdict $? $d "running again after the database is back: $(state $d v-db)"
   wait_for 90 has_orders $d v-db "$n"
   verdict $? $d "sends orders again ($(orders $d v-db), was $n)"
-  restarts="$(docker inspect -f '{{.RestartCount}}' $P-h-$d)"
-  echo "      host process restarts by the restart policy: $restarts; log: $(docker logs $P-h-$d 2>&1 | grep -E 'host lock|a guard task|results not stored|orders not stored' | sed 's/\x1b\[[0-9;]*m//g' | cut -c29-200 | head -n 3 | tr '\n' ' ')"
+  is $d "restarts of the host by the restart policy" "$(docker inspect -f '{{.RestartCount}}' $P-h-$d)" 0
+  is $d "generation of the instance: never started again" "$(sql v02_$d "SELECT generation FROM st_instances WHERE id = 'v-db'")" 1
+  wait_for 30 is_killed $d v-stop
+  verdict $? $d "the kill of the outage is stored"
+  wait_for 60 flat $d v-stop
+  verdict $? $d "and its position closed: $(state $d v-stop)"
+  echo "      log: $(docker logs $P-h-$d 2>&1 | grep -E 'host lock|a guard task|results not stored|orders not stored' | sed 's/\x1b\[[0-9;]*m//g' | cut -c29-200 | head -n 3 | tr '\n' ' ')"
   is $d "killed after the outage" "$(killed $d v-db)" f
   docker logs $P-h-$d 2>&1 | grep -q 'not restored'
   verdict $(($? == 0)) $d "restore refused nothing"
   sleep 5
   books $d v-db
+  books $d v-stop
 }
 
 # ------------------------------------------------------------------ run
