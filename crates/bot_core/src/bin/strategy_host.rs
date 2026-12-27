@@ -83,7 +83,7 @@ async fn main() {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    if let Err(e) = run().await {
+    if let Err(e) = Box::pin(run()).await {
         error!(error = %e, "strategy_host failed");
         std::process::exit(1);
     }
