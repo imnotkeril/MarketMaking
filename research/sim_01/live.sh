@@ -20,9 +20,11 @@ q() { docker exec -i marketmaking-timescaledb-1 sh -c 'PGOPTIONS="-c default_tra
 case "${1:-}" in
   export)
     mkdir -p out/live
+    # With the archive of OPS-03 (scripts/ops/history) finished orders older than 2 days are not in tm_orders any more.
+    all_orders="$(echo "select case when to_regclass('tm_orders_all') is null then 'tm_orders' else 'tm_orders_all' end" | q)"
     while read -r w from to; do for p in eth btc; do
       echo "\\copy (select ts, client_id, instrument, side, price, qty, role, fee from tm_fills where account = 'st:mm-$p' and ts >= '$from' and ts < '$to' order by ts, id) to stdout csv header" | q >"out/live/${w}_$p.fills.csv"
-      echo "\\copy (select substr(instrument, 1, strpos(instrument, ':') - 1) as venue, count(*) from tm_orders where account = 'st:mm-$p' and created_at >= '$from' and created_at < '$to' group by 1 order by 1) to stdout csv header" | q >"out/live/${w}_$p.orders.csv"
+      echo "\\copy (select substr(instrument, 1, strpos(instrument, ':') - 1) as venue, count(*) from $all_orders where account = 'st:mm-$p' and created_at >= '$from' and created_at < '$to' group by 1 order by 1) to stdout csv header" | q >"out/live/${w}_$p.orders.csv"
       bash export.sh "live$w" "$(date -u -d "$from - 15 minutes" +%FT%TZ)" "$(date -u -d "$to + 1 minute" +%FT%TZ)" public "${p^^}"
     done; done <<<"$WINDOWS"
     wc -l out/live/*.csv

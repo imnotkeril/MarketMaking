@@ -90,7 +90,7 @@ impl Db {
 
     /// Runs a script of the runbook, without the lines that are for `psql`.
     async fn script(&self, text: &str) {
-        let sql: String = text.lines().filter(|l| !l.starts_with('\\')).map(|l| format!("{l}\n")).collect();
+        let sql = text.lines().filter(|l| !l.starts_with('\\')).collect::<Vec<_>>().join("\n");
         sqlx::raw_sql(&sql).execute(&self.pool).await.unwrap();
     }
 

@@ -24,9 +24,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "common"))
 from mmdb import connect  # noqa: E402
 
 LEVELS = (20, 100, 1000, 5000)
+# {orders}: tm_orders, or the view over it and the archive where OPS-03 was applied (scripts/ops/history).
+ORDERS = "select case when to_regclass('tm_orders_all') is null then 'tm_orders' else 'tm_orders_all' end"
 SQL = """
 select created_at, account, request->>'side', (request->'kind'->>'price')::float8
-from tm_orders
+from {orders}
 where account like 'st:mm-%%' and instrument like 'binance_spot:%%' and instrument like %s
   and created_at >= to_timestamp(%s) and created_at < to_timestamp(%s)
   and request->'kind'->>'type' = 'limit'
@@ -71,6 +73,9 @@ def main():
     args = ap.parse_args()
     conn = connect()
     conn.set_session(readonly=True)
+    with conn.cursor() as cur:
+        cur.execute(ORDERS)
+        query = SQL.format(orders=cur.fetchone()[0])
     out = defaultdict(Counter)
     for w in args.window:
         a, b = (parse_time(x) for x in w.split(","))
@@ -80,7 +85,7 @@ def main():
                 print(f"{w} {symbol}: no recorded book")
                 continue
             with conn.cursor() as cur:
-                cur.execute(SQL, (f"%:{symbol}:%", a / 1e9, b / 1e9))
+                cur.execute(query, (f"%:{symbol}:%", a / 1e9, b / 1e9))
                 orders = cur.fetchall()
             for created, acct, side, price in orders:
                 t = created.timestamp() * 1e9
