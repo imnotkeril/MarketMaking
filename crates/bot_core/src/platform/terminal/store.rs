@@ -36,12 +36,12 @@ fn json_text<T: Serialize>(v: &T) -> String {
 ///
 /// # Errors
 /// On any SQL error.
-pub async fn upsert_account(pool: &PgPool, id: &str, deposit: Decimal, fee_tier: &str) -> Result<(), sqlx::Error> {
+pub async fn upsert_account(db: impl PgExecutor<'_>, id: &str, deposit: Decimal, fee_tier: &str) -> Result<(), sqlx::Error> {
     sqlx::query("INSERT INTO tm_accounts (id, deposit, fee_tier) VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET fee_tier = $3")
         .bind(id)
         .bind(deposit)
         .bind(fee_tier)
-        .execute(pool)
+        .execute(db)
         .await
         .map(|_| ())
 }
@@ -299,7 +299,7 @@ pub async fn save_positions(pool: &PgPool, account: &str, positions: &[Position]
 ///
 /// # Errors
 /// On any SQL error.
-pub async fn upsert_risk_day(pool: &PgPool, account: &str, d: &RiskDay) -> Result<(), sqlx::Error> {
+pub async fn upsert_risk_day(db: impl PgExecutor<'_>, account: &str, d: &RiskDay) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO tm_risk_days (account, day, start_equity, locked_at, lock_reason) VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT (account, day) DO UPDATE SET locked_at = $4, lock_reason = $5",
@@ -309,7 +309,7 @@ pub async fn upsert_risk_day(pool: &PgPool, account: &str, d: &RiskDay) -> Resul
     .bind(d.start_equity)
     .bind(d.lock.as_ref().map(|l| l.at))
     .bind(d.lock.as_ref().map(|l| l.reason.clone()))
-    .execute(pool)
+    .execute(db)
     .await
     .map(|_| ())
 }

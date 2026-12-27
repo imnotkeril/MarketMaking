@@ -17,6 +17,7 @@ use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Row};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
+use super::fence::Db;
 use super::restore::Saved;
 use super::store::{self, account_id, DesiredState, Lifecycle};
 
@@ -60,11 +61,18 @@ pub trait Records: Send + Sync {
     async fn fills(&self, id: &str, page: StPage) -> Page<StFillDto>;
     async fn orders(&self, id: &str, page: StPage) -> Page<StOrderDto>;
     async fn events(&self, id: &str, page: StPage) -> Page<StEventDto>;
+
+    /// Whether what the host does is stored right now; must not block.
+    fn is_up(&self) -> bool {
+        true
+    }
 }
 
 /// [`Records`] in `st_*` and `tm_*`.
 #[derive(Debug)]
 pub struct PgRecords {
+    db: Db,
+    /// Of `db`, for the reads.
     pool: PgPool,
     reads: Semaphore,
 }
@@ -147,8 +155,9 @@ fn to_order(r: &PgRow) -> Result<StOrderDto, sqlx::Error> {
 
 impl PgRecords {
     #[must_use]
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool, reads: Semaphore::new(MAX_READS) }
+    pub fn new(db: impl Into<Db>) -> Self {
+        let db = db.into();
+        Self { pool: db.pool().clone(), db, reads: Semaphore::new(MAX_READS) }
     }
 
     async fn turn(&self) -> Result<SemaphorePermit<'_>, StError> {
@@ -201,16 +210,30 @@ impl PgRecords {
 
 #[async_trait]
 impl Records for PgRecords {
+    fn is_up(&self) -> bool {
+        self.db.is_open()
+    }
+
     async fn facts(&self, now: DateTime<Utc>) -> Result<BTreeMap<String, Facts>, String> {
         self.try_facts(now).await.map_err(|e| e.to_string())
     }
 
     async fn set_desired(&self, id: &str, desired: DesiredState, now: DateTime<Utc>) -> Result<(), String> {
-        store::set_desired(&self.pool, id, desired, now).await.map_err(|e| e.to_string())
+        let stored = async {
+            let mut tx = self.db.begin().await?;
+            store::set_desired(&mut *tx, id, desired, now).await?;
+            tx.commit().await
+        };
+        stored.await.map_err(|e: sqlx::Error| e.to_string())
     }
 
     async fn set_lifecycle(&self, id: &str, lifecycle: Lifecycle, now: DateTime<Utc>) -> Result<(), String> {
-        store::set_lifecycle(&self.pool, id, lifecycle, now).await.map_err(|e| e.to_string())
+        let stored = async {
+            let mut tx = self.db.begin().await?;
+            store::set_lifecycle(&mut *tx, id, lifecycle, now).await?;
+            tx.commit().await
+        };
+        stored.await.map_err(|e: sqlx::Error| e.to_string())
     }
 
     async fn stored(&self, id: &str) -> Result<Stored, StError> {

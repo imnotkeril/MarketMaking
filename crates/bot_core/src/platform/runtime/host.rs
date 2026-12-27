@@ -43,7 +43,7 @@ use shared_core::market::{
     OrderView, Position, Stream, Subscription, VenueId,
 };
 use shared_core::math::decimal::to_f64;
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, Postgres, Transaction};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{error, info, warn};
@@ -51,6 +51,7 @@ use tracing::{error, info, warn};
 use super::capture::{Capture, Frame};
 use super::config::InstanceCfg;
 use super::core::{Denial, Denials, Input, InputKind, InstanceCore, State, StepOut};
+use super::fence::Db;
 use super::health::{not_trading, FundingWatch, Health, HealthSection, Trouble};
 use super::journal::JournalCfg;
 use super::kill::{open_positions, Desk, Enforcer, Halts};
@@ -631,7 +632,7 @@ pub trait Storage: Send {
 /// its retry waits for the end of it before looking for its rows (F3-36).
 #[derive(Debug, Clone)]
 pub struct PgStorage {
-    pool: PgPool,
+    db: Db,
     instance: String,
     account: String,
     generation: u64,
@@ -639,8 +640,8 @@ pub struct PgStorage {
 
 impl PgStorage {
     #[must_use]
-    pub fn new(pool: PgPool, instance: &str, generation: u64) -> Self {
-        Self { pool, instance: instance.to_owned(), account: store::account_id(instance), generation }
+    pub fn new(db: impl Into<Db>, instance: &str, generation: u64) -> Self {
+        Self { db: db.into(), instance: instance.to_owned(), account: store::account_id(instance), generation }
     }
 
     /// A transaction that holds the lock of the account until it ends. An
@@ -650,7 +651,7 @@ impl PgStorage {
     /// The lock is a statement of its own, not part of the BEGIN: sqlx rolls
     /// back a transaction dropped while it waits only once the BEGIN is through.
     async fn exclusive(&self) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.db.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))").bind(SAVE_LOCK).bind(&self.account).execute(&mut *tx).await?;
         Ok(tx)
     }
@@ -712,20 +713,32 @@ impl PgStorage {
                 tm::record_reject_on(&mut tx, &self.account, client_id, reason, *at).await?;
                 tx.commit().await
             }
-            Write::RiskDay(day) => store::save_risk_day(&self.pool, &self.account, day).await,
+            Write::RiskDay(day) => {
+                let mut tx = self.db.begin().await?;
+                store::save_risk_day(&mut *tx, &self.account, day).await?;
+                tx.commit().await
+            }
             Write::Snapshot { at, data } => {
                 let snapshot = Snapshot { generation: self.generation, ts: *at, data: data.clone() };
-                if !store::save_snapshot(&self.pool, &self.instance, &snapshot).await? {
+                let mut tx = self.db.begin().await?;
+                let newest = store::save_snapshot(&mut *tx, &self.instance, &snapshot).await?;
+                tx.commit().await?;
+                if !newest {
                     error!(instance = %self.instance, generation = self.generation, "snapshot not stored: a newer run owns this instance");
                 }
                 Ok(())
             }
-            Write::Equity(point) => store::save_equity(&self.pool, &self.instance, point).await,
+            Write::Equity(point) => {
+                let mut tx = self.db.begin().await?;
+                store::save_equity(&mut *tx, &self.instance, point).await?;
+                tx.commit().await
+            }
             Write::Markouts(all) => {
+                let mut tx = self.db.begin().await?;
                 for m in all {
-                    store::save_markout(&self.pool, &self.instance, m).await?;
+                    store::save_markout(&mut *tx, &self.instance, m).await?;
                 }
-                Ok(())
+                tx.commit().await
             }
             Write::Event { at, kind, detail } => {
                 let mut tx = self.exclusive().await?;
@@ -750,7 +763,7 @@ impl PgStorage {
 #[async_trait]
 impl Storage for PgStorage {
     async fn write_ahead(&mut self, orders: &[OrderRequest], now: DateTime<Utc>) -> Result<(), IntentError> {
-        store::write_intents(&self.pool, &self.account, orders, now).await
+        store::write_intents(&self.db, &self.account, orders, now).await
     }
 
     async fn save(&mut self, write: &Write, retry: bool) -> Result<(), String> {
@@ -764,13 +777,17 @@ impl Storage for PgStorage {
 ///
 /// # Errors
 /// On any database error.
-pub async fn admit(pool: &PgPool, cfg: &InstanceCfg, now: DateTime<Utc>) -> Result<Option<String>, sqlx::Error> {
+pub async fn admit(db: impl Into<Db>, cfg: &InstanceCfg, now: DateTime<Utc>) -> Result<Option<String>, sqlx::Error> {
+    let db = db.into();
+    let pool = db.pool();
     let before = store::instance(pool, &cfg.id).await?;
-    store::register_instance(pool, cfg, now).await?;
+    store::register_instance(&db, cfg, now).await?;
     // A crash right after the registration leaves a candidate that never ran.
     if before.is_none_or(|r| r.lifecycle == Lifecycle::Candidate && r.generation == 0) {
-        store::set_lifecycle(pool, &cfg.id, Lifecycle::Paper, now).await?;
-        store::set_desired(pool, &cfg.id, DesiredState::Running, now).await?;
+        let mut tx = db.begin().await?;
+        store::set_lifecycle(&mut *tx, &cfg.id, Lifecycle::Paper, now).await?;
+        store::set_desired(&mut *tx, &cfg.id, DesiredState::Running, now).await?;
+        tx.commit().await?;
     }
     let row = store::instance(pool, &cfg.id).await?.ok_or(sqlx::Error::RowNotFound)?;
     if let Some(reason) = Halts::load(pool, now).await?.reason(&cfg.id) {
@@ -2910,7 +2927,7 @@ pub(super) mod tests {
     #[tokio::test]
     #[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
     async fn postgres_start_trade_and_retry() {
-        let pool = PgPool::connect(&std::env::var("ST_TEST_DATABASE_URL").expect("ST_TEST_DATABASE_URL")).await.unwrap();
+        let pool = sqlx::PgPool::connect(&std::env::var("ST_TEST_DATABASE_URL").expect("ST_TEST_DATABASE_URL")).await.unwrap();
         store::ensure_schema(&pool).await.unwrap();
         let now = Utc::now();
         let id = format!("host-{}", now.timestamp_micros());

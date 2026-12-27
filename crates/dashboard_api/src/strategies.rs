@@ -4,7 +4,8 @@
 //! anything else, and parameters are read-only (change = config file + restart).
 //!
 //! Open:
-//! - `GET /api/health`: 503 once a task stops reporting
+//! - `GET /api/health`: 503 once a task stops reporting, or while the host
+//!   stores nothing (`storage`, F3-38)
 //!
 //! JWT (`Authorization: Bearer`; the trade token of the terminal is refused):
 //! - `GET /api/st/strategies`: [`StStrategyDto`] list
@@ -165,6 +166,10 @@ pub trait StHost: Send + Sync {
     fn strategies(&self) -> Vec<StStrategyDto>;
     /// Must not block: called every second and for each request.
     fn state(&self) -> StStateDto;
+    /// Whether what the host does is stored right now. Must not block.
+    fn stores(&self) -> bool {
+        true
+    }
     async fn command(&self, command: StCommand) -> StResult<StCommandDto>;
     async fn detail(&self, id: &str) -> StResult<StInstanceDetailDto>;
     async fn equity(&self, id: &str, page: StPage) -> StResult<StPageDto<StEquityDto>>;
@@ -291,9 +296,11 @@ async fn health(State(deps): State<Arc<StApiDeps>>) -> (StatusCode, Json<serde_j
     // Without a task nothing reports any more: blocked, or stopped by the owner.
     let age_s = all.iter().filter(|i| i.alive).map(|i| (now - i.updated_at).num_seconds()).max();
     let stuck = age_s.is_some_and(|a| a > MAX_REPORT_AGE_S);
-    let code = if stuck { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
+    let stores = deps.host.stores();
+    let code = if stuck || !stores { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
+    let status = if stuck { "stuck" } else if stores { "ok" } else { "unhealthy" };
     let body = serde_json::json!({
-        "status": if stuck { "stuck" } else { "ok" }, "service": "strategy_host", "paper_only": true,
+        "status": status, "storage": if stores { "ok" } else { "missing" }, "service": "strategy_host", "paper_only": true,
         "instances": all.len(), "running": in_state("running"), "blocked": in_state("blocked"), "oldest_report_s": age_s,
     });
     (code, Json(body))

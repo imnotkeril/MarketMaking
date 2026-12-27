@@ -9,6 +9,7 @@ pub mod control;
 pub mod core;
 pub mod ctx;
 pub mod event;
+pub mod fence;
 pub mod health;
 pub mod host;
 pub mod journal;

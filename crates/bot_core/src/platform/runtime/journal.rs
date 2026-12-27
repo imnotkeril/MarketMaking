@@ -55,6 +55,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
+use super::fence::Db;
 use super::host::{PgStorage, Storage, Write};
 use super::store::{self, EventRow, IntentError};
 
@@ -484,10 +485,12 @@ fn marker(path: &Path, open: bool) -> Value {
     json!({ "path": path.to_string_lossy(), "open": open })
 }
 
-async fn mark(pool: &PgPool, instance: &str, path: &Path, open: bool) -> Result<(), sqlx::Error> {
+async fn mark(db: &Db, instance: &str, path: &Path, open: bool) -> Result<(), sqlx::Error> {
     let row =
         EventRow { instance: Some(instance.to_owned()), generation: None, ts: Utc::now(), kind: MARKER.into(), detail: marker(path, open) };
-    store::log_event(pool, &row).await
+    let mut tx = db.begin().await?;
+    store::log_event(&mut *tx, &row).await?;
+    tx.commit().await
 }
 
 /// Stores what a journal of `instance` holds and the database may lack: the
@@ -500,8 +503,9 @@ async fn mark(pool: &PgPool, instance: &str, path: &Path, open: bool) -> Result<
 ///
 /// # Errors
 /// On any database error.
-pub async fn recover(pool: &PgPool, configured: Option<&Path>, instance: &str) -> Result<Result<Vec<String>, String>, sqlx::Error> {
-    let last = last_marker(pool, instance).await?;
+pub async fn recover(db: impl Into<Db>, configured: Option<&Path>, instance: &str) -> Result<Result<Vec<String>, String>, sqlx::Error> {
+    let db = &db.into();
+    let last = last_marker(db.pool(), instance).await?;
     let mut added = Vec::new();
     if let Some((left, true)) = &last {
         if configured != Some(left.as_path()) {
@@ -511,7 +515,7 @@ pub async fn recover(pool: &PgPool, configured: Option<&Path>, instance: &str) -
                     left.display()
                 )));
             }
-            match replay(pool, left, instance).await? {
+            match replay(db, left, instance).await? {
                 Ok(ids) => added.extend(ids),
                 Err(why) => return Ok(Err(why)),
             }
@@ -521,23 +525,23 @@ pub async fn recover(pool: &PgPool, configured: Option<&Path>, instance: &str) -
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Ok(Err(format!("journal: {} not emptied: {e}", left.display()))),
             }
-            mark(pool, instance, left, false).await?;
+            mark(db, instance, left, false).await?;
         }
     }
     if let Some(path) = configured {
-        match replay(pool, path, instance).await? {
+        match replay(db, path, instance).await? {
             Ok(ids) => added.extend(ids),
             Err(why) => return Ok(Err(why)),
         }
         if last.as_ref().is_none_or(|(p, open)| !(*open && p == path)) {
-            mark(pool, instance, path, true).await?;
+            mark(db, instance, path, true).await?;
         }
     }
     Ok(Ok(added))
 }
 
 /// Stores the lines of one journal: the orders, then the results in order.
-async fn replay(pool: &PgPool, path: &Path, instance: &str) -> Result<Result<Vec<String>, String>, sqlx::Error> {
+async fn replay(db: &Db, path: &Path, instance: &str) -> Result<Result<Vec<String>, String>, sqlx::Error> {
     let contents = match read(path) {
         Ok(c) => c,
         Err(why) => return Ok(Err(format!("journal: {why}"))),
@@ -551,7 +555,7 @@ async fn replay(pool: &PgPool, path: &Path, instance: &str) -> Result<Result<Vec
         if entry.instance != instance {
             return Ok(Err(format!("journal: {} holds a line of {}", path.display(), entry.instance)));
         }
-        match store::write_intents_again(pool, &account, &entry.orders, entry.at).await {
+        match store::write_intents_again(db, &account, &entry.orders, entry.at).await {
             Ok(ids) => added.extend(ids),
             Err(IntentError::ReusedClientId(ids)) => {
                 return Ok(Err(format!("journal and database disagree on the request of {}", ids.join(", "))));
@@ -575,7 +579,7 @@ async fn replay(pool: &PgPool, path: &Path, instance: &str) -> Result<Result<Vec
             continue;
         }
         // Maybe stored right before the stop: `retry` never stores it twice.
-        PgStorage::new(pool.clone(), instance, outcome.generation).try_save(&outcome.write, true).await?;
+        PgStorage::new(db, instance, outcome.generation).try_save(&outcome.write, true).await?;
         stored += 1;
     }
     if stored > 0 {
@@ -591,19 +595,25 @@ async fn replay(pool: &PgPool, path: &Path, instance: &str) -> Result<Result<Vec
 pub trait IntentSink: Send + Sync {
     /// `retry`: an earlier attempt failed but may have been committed.
     async fn store(&self, orders: &[OrderRequest], at: DateTime<Utc>, retry: bool) -> Result<(), IntentError>;
+
+    /// Whether nothing can be stored right now, known without asking the
+    /// database: this process does not hold the host lock (F3-38).
+    fn is_shut(&self) -> bool {
+        false
+    }
 }
 
 /// [`IntentSink`] in `tm_orders` of `st:<instance>`.
 #[derive(Debug, Clone)]
 pub struct PgSink {
-    pool: PgPool,
+    db: Db,
     account: String,
 }
 
 impl PgSink {
     #[must_use]
-    pub fn new(pool: PgPool, instance: &str) -> Self {
-        Self { pool, account: store::account_id(instance) }
+    pub fn new(db: impl Into<Db>, instance: &str) -> Self {
+        Self { db: db.into(), account: store::account_id(instance) }
     }
 }
 
@@ -611,10 +621,14 @@ impl PgSink {
 impl IntentSink for PgSink {
     async fn store(&self, orders: &[OrderRequest], at: DateTime<Utc>, retry: bool) -> Result<(), IntentError> {
         if retry {
-            store::write_intents_again(&self.pool, &self.account, orders, at).await.map(|_| ())
+            store::write_intents_again(&self.db, &self.account, orders, at).await.map(|_| ())
         } else {
-            store::write_intents(&self.pool, &self.account, orders, at).await
+            store::write_intents(&self.db, &self.account, orders, at).await
         }
+    }
+
+    fn is_shut(&self) -> bool {
+        !self.db.is_open()
     }
 }
 
@@ -662,6 +676,7 @@ pub struct JournalStorage {
     /// an order not here is in a stored line (LAT-09c).
     lines: BTreeMap<String, u64>,
     tx: mpsc::UnboundedSender<Batch>,
+    sink: Arc<dyn IntentSink>,
     /// Lines stored by the background task.
     stored: watch::Receiver<u64>,
     fault: Fault,
@@ -689,7 +704,7 @@ impl JournalStorage {
         let (lines_done, stored) = watch::channel(0);
         let fault = Fault::default();
         let foreign = Foreign::default();
-        let task = tokio::spawn(intents(rx, sink, lines_done, Arc::clone(&fault), Arc::clone(&foreign), instance.to_owned()));
+        let task = tokio::spawn(intents(rx, Arc::clone(&sink), lines_done, Arc::clone(&fault), Arc::clone(&foreign), instance.to_owned()));
         let (results, jobs) = mpsc::unbounded_channel();
         let (results_done, done) = watch::channel(0);
         let outage = Fault::default();
@@ -713,6 +728,7 @@ impl JournalStorage {
             seq: 0,
             lines: BTreeMap::new(),
             tx,
+            sink,
             stored,
             fault,
             task,
@@ -903,6 +919,9 @@ impl Storage for JournalStorage {
         if let Some(why) = self.fault() {
             return Err(IntentError::Journal(why));
         }
+        if self.sink.is_shut() {
+            return Err(IntentError::Journal("the host lock is not held, nothing can be stored".into()));
+        }
         if let Some(why) = self.outage() {
             return Err(IntentError::Journal(format!("results not stored: {why}")));
         }
@@ -981,11 +1000,11 @@ impl Storage for JournalStorage {
 /// Storage of one instance of the strategy host: with `journal`, the file of
 /// the instance is started over (run [`recover`] first).
 #[must_use]
-pub fn storage(pool: &PgPool, journal: Option<&JournalCfg>, instance: &str, generation: u64) -> Box<dyn Storage> {
-    let pg = PgStorage::new(pool.clone(), instance, generation);
+pub fn storage(db: &Db, journal: Option<&JournalCfg>, instance: &str, generation: u64) -> Box<dyn Storage> {
+    let pg = PgStorage::new(db, instance, generation);
     let Some(cfg) = journal else { return Box::new(pg) };
     let file = Journal::create(&cfg.path(instance), cfg.max_mb.saturating_mul(1 << 20), cfg.fsync);
-    Box::new(JournalStorage::new(file, Box::new(pg), Arc::new(PgSink::new(pool.clone(), instance)), instance, generation))
+    Box::new(JournalStorage::new(file, Box::new(pg), Arc::new(PgSink::new(db, instance)), instance, generation))
 }
 
 #[cfg(test)]

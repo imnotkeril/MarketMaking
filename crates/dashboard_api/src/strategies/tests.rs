@@ -18,6 +18,7 @@ use crate::test_support::{cfg, PIN, SECRET};
 struct Mock {
     age_s: i64,
     fail: Option<StError>,
+    no_storage: bool,
     commands: Mutex<Vec<StCommand>>,
     pages: Mutex<Vec<(String, StPage)>>,
 }
@@ -55,6 +56,10 @@ impl StHost for Mock {
             one("probe-d", "closing", true, 0),
         ];
         StStateDto { instances, ..StStateDto::default() }
+    }
+
+    fn stores(&self) -> bool {
+        !self.no_storage
     }
 
     async fn command(&self, command: StCommand) -> StResult<StCommandDto> {
@@ -323,6 +328,18 @@ async fn health_is_open_and_fails_only_when_a_task_is_stuck() {
     assert_eq!((&body["running"], &body["blocked"], &body["paper_only"]), (&json!(1), &json!(1), &json!(true)));
     let (status, _) = call(&Arc::new(Mock { age_s: 60, ..Mock::default() }), "/api/health", None, None).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// F3-38: the host lives on without its database, and says so.
+#[tokio::test]
+async fn health_says_that_storage_is_missing_while_the_rest_answers() {
+    let ok = Arc::new(Mock { age_s: 1, ..Mock::default() });
+    assert_eq!(call(&ok, "/api/health", None, None).await.1["storage"], json!("ok"));
+    let host = Arc::new(Mock { age_s: 1, no_storage: true, ..Mock::default() });
+    let (status, body) = call(&host, "/api/health", None, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!((&body["status"], &body["storage"], &body["running"]), (&json!("unhealthy"), &json!("missing"), &json!(1)));
+    assert_eq!(read(&host, "/api/st/state").await.0, StatusCode::OK);
 }
 
 #[tokio::test]

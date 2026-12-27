@@ -29,6 +29,7 @@ use tracing::{error, info, warn};
 
 use super::config::KillPolicy;
 use super::core::{InputKind, InstanceCore, State};
+use super::fence::Db;
 use super::store::{self, Kill};
 use crate::platform::account::{Account, RiskDay};
 use crate::platform::terminal::store as tm;
@@ -492,9 +493,14 @@ pub trait Ledger: Send {
 /// [`Ledger`] in `st_instances`, `st_host`, `tm_risk_days`, `st_events` and
 /// `alerts`.
 #[derive(Debug, Clone)]
-pub struct PgLedger(pub PgPool);
+pub struct PgLedger(Db);
 
 impl PgLedger {
+    #[must_use]
+    pub fn new(db: impl Into<Db>) -> Self {
+        Self(db.into())
+    }
+
     /// `false`: not stored, an earlier attempt may still commit.
     ///
     /// Every attempt holds a lock until it ends, so whoever gets it next sees
@@ -550,12 +556,16 @@ impl PgLedger {
 #[async_trait]
 impl Ledger for PgLedger {
     async fn store(&mut self, change: &Change, now: DateTime<Utc>) -> Result<(), String> {
-        let stored = match change {
-            Change::All(kill) => store::set_host_kill(&self.0, kill.as_deref(), now).await,
-            Change::Day(day) => tm::upsert_risk_day(&self.0, HOST_ACCOUNT, day).await,
-            Change::One(id, kill) => store::set_kill(&self.0, id, kill.as_deref(), now).await,
+        let stored = async {
+            let mut tx = self.0.begin().await?;
+            match change {
+                Change::All(kill) => store::set_host_kill(&mut *tx, kill.as_deref(), now).await?,
+                Change::Day(day) => tm::upsert_risk_day(&mut *tx, HOST_ACCOUNT, day).await?,
+                Change::One(id, kill) => store::set_kill(&mut *tx, id, kill.as_deref(), now).await?,
+            }
+            tx.commit().await
         };
-        stored.map_err(|e| e.to_string())
+        stored.await.map_err(|e: sqlx::Error| e.to_string())
     }
 
     async fn alarm(&mut self, alarm: &Alarm, retry: bool) -> Result<(), String> {
@@ -1314,7 +1324,7 @@ mod tests {
         for cfg in &cfgs {
             assert_eq!(admit(&pool, cfg, now).await.unwrap(), None);
         }
-        let mut ledger = PgLedger(pool.clone());
+        let mut ledger = PgLedger::new(&pool);
         let new_desk = |halts| Desk::new(ids.iter().cloned().collect(), halts, Notifier::default(), Utc::now);
 
         let desk = new_desk(Halts::load(&pool, now).await.unwrap());

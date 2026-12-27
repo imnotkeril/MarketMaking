@@ -22,6 +22,7 @@ use sqlx::postgres::PgRow;
 use sqlx::{PgExecutor, PgPool, Row};
 
 use super::config::InstanceCfg;
+use super::fence::Db;
 use crate::platform::terminal::{store as terminal_store, RiskDay};
 
 /// Same file the sqlx migrator embeds for `mm_bot` (idempotent, see its header).
@@ -172,9 +173,10 @@ fn found(rows: u64) -> Result<(), sqlx::Error> {
 ///
 /// # Errors
 /// On any SQL or encode error.
-pub async fn register_instance(pool: &PgPool, cfg: &InstanceCfg, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+pub async fn register_instance(db: impl Into<Db>, cfg: &InstanceCfg, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+    let mut tx = db.into().begin().await?;
     let tiers: Vec<String> = cfg.fee_tier.iter().map(|(venue, tier)| format!("{venue}={tier}")).collect();
-    terminal_store::upsert_account(pool, &account_id(&cfg.id), cfg.deposit, &tiers.join(",")).await?;
+    terminal_store::upsert_account(&mut *tx, &account_id(&cfg.id), cfg.deposit, &tiers.join(",")).await?;
     sqlx::query(
         "INSERT INTO st_instances (id, strategy, config, params_hash, created_at, updated_at) \
          VALUES ($1, $2, $3::jsonb, $4, $5, $5) ON CONFLICT (id) DO UPDATE SET \
@@ -185,9 +187,9 @@ pub async fn register_instance(pool: &PgPool, cfg: &InstanceCfg, now: DateTime<U
     .bind(json_text(cfg)?)
     .bind(params_hash(&cfg.strategy, &cfg.params))
     .bind(now)
-    .execute(pool)
-    .await
-    .map(|_| ())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
 }
 
 const INSTANCE_COLS: &str =
@@ -231,24 +233,24 @@ pub async fn instances(pool: &PgPool) -> Result<Vec<InstanceRow>, sqlx::Error> {
 
 /// # Errors
 /// On any SQL error; `RowNotFound` for an unknown instance.
-pub async fn set_lifecycle(pool: &PgPool, id: &str, lifecycle: Lifecycle, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+pub async fn set_lifecycle(db: impl PgExecutor<'_>, id: &str, lifecycle: Lifecycle, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
     let r = sqlx::query("UPDATE st_instances SET lifecycle = $2, updated_at = $3 WHERE id = $1")
         .bind(id)
         .bind(enum_text(&lifecycle))
         .bind(now)
-        .execute(pool)
+        .execute(db)
         .await?;
     found(r.rows_affected())
 }
 
 /// # Errors
 /// On any SQL error; `RowNotFound` for an unknown instance.
-pub async fn set_desired(pool: &PgPool, id: &str, desired: DesiredState, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+pub async fn set_desired(db: impl PgExecutor<'_>, id: &str, desired: DesiredState, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
     let r = sqlx::query("UPDATE st_instances SET desired_state = $2, updated_at = $3 WHERE id = $1")
         .bind(id)
         .bind(enum_text(&desired))
         .bind(now)
-        .execute(pool)
+        .execute(db)
         .await?;
     found(r.rows_affected())
 }
@@ -257,13 +259,13 @@ pub async fn set_desired(pool: &PgPool, id: &str, desired: DesiredState, now: Da
 ///
 /// # Errors
 /// On any SQL error; `RowNotFound` for an unknown instance.
-pub async fn set_kill(pool: &PgPool, id: &str, kill: Option<&str>, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+pub async fn set_kill(db: impl PgExecutor<'_>, id: &str, kill: Option<&str>, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
     let r = sqlx::query("UPDATE st_instances SET killed = $2, kill_reason = $3, updated_at = $4 WHERE id = $1")
         .bind(id)
         .bind(kill.is_some())
         .bind(kill)
         .bind(now)
-        .execute(pool)
+        .execute(db)
         .await?;
     found(r.rows_affected())
 }
@@ -272,7 +274,7 @@ pub async fn set_kill(pool: &PgPool, id: &str, kill: Option<&str>, now: DateTime
 ///
 /// # Errors
 /// On any SQL error.
-pub async fn set_host_kill(pool: &PgPool, kill: Option<&str>, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+pub async fn set_host_kill(db: impl PgExecutor<'_>, kill: Option<&str>, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO st_host (killed, reason, updated_at) VALUES ($1, $2, $3) \
          ON CONFLICT (one) DO UPDATE SET killed = $1, reason = $2, updated_at = $3",
@@ -280,7 +282,7 @@ pub async fn set_host_kill(pool: &PgPool, kill: Option<&str>, now: DateTime<Utc>
     .bind(kill.is_some())
     .bind(kill)
     .bind(now)
-    .execute(pool)
+    .execute(db)
     .await
     .map(|_| ())
 }
@@ -298,11 +300,11 @@ pub async fn host_kill(pool: &PgPool) -> Result<Kill, sqlx::Error> {
 ///
 /// # Errors
 /// On any SQL error; `RowNotFound` for an unknown instance.
-pub async fn bump_generation(pool: &PgPool, id: &str, now: DateTime<Utc>) -> Result<u64, sqlx::Error> {
+pub async fn bump_generation(db: impl PgExecutor<'_>, id: &str, now: DateTime<Utc>) -> Result<u64, sqlx::Error> {
     let row = sqlx::query("UPDATE st_instances SET generation = generation + 1, updated_at = $2 WHERE id = $1 RETURNING generation")
         .bind(id)
         .bind(now)
-        .fetch_one(pool)
+        .fetch_one(db)
         .await?;
     unsigned(&row, "generation")
 }
@@ -342,7 +344,7 @@ impl From<sqlx::Error> for IntentError {
 /// # Errors
 /// [`IntentError`]; nothing is stored then. An error of the commit itself may
 /// leave the rows behind: they stay `pending` until reconciled.
-pub async fn write_intents(pool: &PgPool, account: &str, orders: &[OrderRequest], now: DateTime<Utc>) -> Result<(), IntentError> {
+pub async fn write_intents(db: impl Into<Db>, account: &str, orders: &[OrderRequest], now: DateTime<Utc>) -> Result<(), IntentError> {
     if orders.is_empty() {
         return Ok(());
     }
@@ -350,7 +352,7 @@ pub async fn write_intents(pool: &PgPool, account: &str, orders: &[OrderRequest]
     let instruments: Vec<String> = orders.iter().map(|o| o.instrument.to_string()).collect();
     let sides: Vec<String> = orders.iter().map(|o| enum_text(&o.side)).collect();
     let requests = orders.iter().map(json_text).collect::<Result<Vec<_>, _>>()?;
-    let mut tx = pool.begin().await?;
+    let mut tx = db.into().begin().await?;
     let inserted: Vec<String> = sqlx::query_scalar(
         "INSERT INTO tm_orders (account, client_id, instrument, side, request, status, created_at, updated_at) \
          SELECT $1, t.client_id, t.instrument, t.side, t.request::jsonb, 'pending', $6, $6 \
@@ -386,7 +388,7 @@ pub async fn write_intents(pool: &PgPool, account: &str, orders: &[OrderRequest]
 /// [`IntentError::ReusedClientId`] for ids whose stored request differs; the
 /// other rows are stored then. [`IntentError::Db`] on any SQL error.
 pub async fn write_intents_again(
-    pool: &PgPool,
+    db: impl Into<Db>,
     account: &str,
     orders: &[OrderRequest],
     now: DateTime<Utc>,
@@ -398,7 +400,7 @@ pub async fn write_intents_again(
     let instruments: Vec<String> = orders.iter().map(|o| o.instrument.to_string()).collect();
     let sides: Vec<String> = orders.iter().map(|o| enum_text(&o.side)).collect();
     let requests = orders.iter().map(json_text).collect::<Result<Vec<_>, _>>()?;
-    let mut tx = pool.begin().await?;
+    let mut tx = db.into().begin().await?;
     // No order is on its way to the archive while this looks into both tables.
     sqlx::query("SELECT pg_advisory_xact_lock_shared($1)").bind(MOVE_LOCK).execute(&mut *tx).await?;
     let archive = all_orders(&mut *tx).await? == "tm_orders_all";
@@ -453,7 +455,7 @@ pub async fn write_intents_again(
 ///
 /// # Errors
 /// On any SQL error.
-pub async fn save_risk_day(pool: &PgPool, account: &str, d: &RiskDay) -> Result<(), sqlx::Error> {
+pub async fn save_risk_day(db: impl PgExecutor<'_>, account: &str, d: &RiskDay) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO tm_risk_days (account, day, start_equity, locked_at, lock_reason) VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT (account, day) DO UPDATE SET start_equity = $3, locked_at = $4, lock_reason = $5",
@@ -463,7 +465,7 @@ pub async fn save_risk_day(pool: &PgPool, account: &str, d: &RiskDay) -> Result<
     .bind(d.start_equity)
     .bind(d.lock.as_ref().map(|l| l.at))
     .bind(d.lock.as_ref().map(|l| l.reason.as_str()))
-    .execute(pool)
+    .execute(db)
     .await
     .map(|_| ())
 }
@@ -481,7 +483,7 @@ pub struct Snapshot {
 ///
 /// # Errors
 /// On any SQL or encode error.
-pub async fn save_snapshot(pool: &PgPool, instance: &str, s: &Snapshot) -> Result<bool, sqlx::Error> {
+pub async fn save_snapshot(db: impl PgExecutor<'_>, instance: &str, s: &Snapshot) -> Result<bool, sqlx::Error> {
     let r = sqlx::query(
         "INSERT INTO st_snapshots (instance, generation, ts, data) VALUES ($1, $2, $3, $4::jsonb) \
          ON CONFLICT (instance) DO UPDATE SET generation = EXCLUDED.generation, ts = EXCLUDED.ts, data = EXCLUDED.data \
@@ -491,7 +493,7 @@ pub async fn save_snapshot(pool: &PgPool, instance: &str, s: &Snapshot) -> Resul
     .bind(signed(s.generation)?)
     .bind(s.ts)
     .bind(json_text(&s.data)?)
-    .execute(pool)
+    .execute(db)
     .await?;
     Ok(r.rows_affected() == 1)
 }
@@ -580,7 +582,7 @@ pub struct EquityPoint {
 ///
 /// # Errors
 /// On any SQL or encode error.
-pub async fn save_equity(pool: &PgPool, instance: &str, p: &EquityPoint) -> Result<(), sqlx::Error> {
+pub async fn save_equity(db: impl PgExecutor<'_>, instance: &str, p: &EquityPoint) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO st_equity (instance, ts, equity, realized, unrealized, fees, funding, equity_retail, detail) \
          VALUES ($1, date_trunc('minute', $2::timestamptz), $3, $4, $5, $6, $7, $8, $9::jsonb) \
@@ -596,7 +598,7 @@ pub async fn save_equity(pool: &PgPool, instance: &str, p: &EquityPoint) -> Resu
     .bind(p.funding)
     .bind(p.equity_retail)
     .bind(json_text(&p.detail)?)
-    .execute(pool)
+    .execute(db)
     .await
     .map(|_| ())
 }
@@ -652,7 +654,7 @@ pub struct Markout {
 ///
 /// # Errors
 /// On any SQL or range error.
-pub async fn save_markout(pool: &PgPool, instance: &str, m: &Markout) -> Result<(), sqlx::Error> {
+pub async fn save_markout(db: impl PgExecutor<'_>, instance: &str, m: &Markout) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO st_markouts (instance, client_id, fill_no, horizon_s, instrument, side, price, qty, mid, markout_bps, fill_ts) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (instance, client_id, fill_no, horizon_s) DO NOTHING",
@@ -668,7 +670,7 @@ pub async fn save_markout(pool: &PgPool, instance: &str, m: &Markout) -> Result<
     .bind(m.mid)
     .bind(m.markout_bps)
     .bind(m.fill_ts)
-    .execute(pool)
+    .execute(db)
     .await
     .map(|_| ())
 }

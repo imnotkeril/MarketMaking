@@ -250,7 +250,7 @@ async fn an_alarm_whose_first_commit_lands_during_the_retry_is_stored_once_and_h
     cfg.id.clone_from(&s.id);
     store::register_instance(&s.pool, &cfg, Utc::now()).await.unwrap();
     let desk = Desk::new([s.id.clone()].into(), Halts::default(), Notifier::default(), Utc::now);
-    let mut ledger = PgLedger(s.pool.clone());
+    let mut ledger = PgLedger::new(&s.pool);
     let killed = "SELECT kill_reason FROM st_instances WHERE id = $1";
 
     let gate = s.shut().await;
