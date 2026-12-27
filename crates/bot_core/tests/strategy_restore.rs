@@ -41,7 +41,9 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::time::timeout;
 
 const HOUR: i64 = 3_600_000;
-/// Every wait ends long before this, or the test fails (debug builds are several times slower).
+/// Every wait ends long before this, or the test fails (debug builds are several times slower). A wait is for one
+/// step or two, never for a long queue: the runner gives up on a database call after 2 s, so however slow the disk
+/// is, only a runner that hangs needs longer.
 const PATIENCE: Duration = Duration::from_secs(if cfg!(debug_assertions) { 60 } else { 10 });
 
 // ---------------------------------------------------------------- wall clock
@@ -252,7 +254,8 @@ impl Run {
         let (tx, rx) = oneshot::channel();
         hub(&self.hub).syncs.push_back(tx);
         self.print(dec!(100), Decimal::ZERO);
-        timeout(PATIENCE, rx).await.expect("the runner hangs").unwrap();
+        let answer = timeout(PATIENCE, rx).await;
+        answer.unwrap_or_else(|_| panic!("no answer, the runner hangs or dropped its queue: {:?}", self.handle.status.borrow())).unwrap();
     }
 
     async fn quote(&self, mid: Decimal) {
@@ -290,6 +293,7 @@ impl Run {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         timeout(PATIENCE, self.task).await.expect("does not stop").unwrap();
+        assert_eq!(self.handle.status.borrow().lags, 0, "the runner dropped its queue, so the test did not run as written");
     }
 
     /// What the strategy found when it started.
@@ -326,6 +330,10 @@ impl Lab {
         let mut cfg = testkit::cfg(50);
         cfg.id = format!("{name}-{unique}");
         cfg.instruments = vec![instrument.id.clone()];
+        // The runner drops its whole queue when a message waited longer than this (5 s by default), the print that
+        // answers `sync` included. Right on a live feed; here nothing would send it again (F3-40). Longer than any step
+        // on a slow disk, shorter than the break of 60 s that resting orders do not survive.
+        cfg.stale_ms = 30_000;
         cfg.validate().unwrap();
         Self { pool, url, cfg, instrument }
     }
@@ -789,18 +797,25 @@ async fn should_take_a_new_deposit_for_neither_profit_nor_loss() {
 async fn should_store_a_snapshot_every_ten_seconds() {
     let lab = Lab::new("every").await;
     let run = lab.boot().await;
-    run.trade(lab.market(Side::Buy, dec!(5)), MID).await;
+    // As `trade`; the fill, and with it the last snapshot, comes after `from`.
+    hub(&run.hub).orders.push_back(lab.market(Side::Buy, dec!(5)));
+    run.quote(MID).await;
+    let from = tokio::time::Instant::now();
+    run.quote(MID).await;
     run.quote(dec!(130.05)).await;
     let peak = equity_long_5(dec!(130.05));
     assert_ne!(lab.saved().await.peak_equity, peak, "a price alone does not store one");
-    for (secs, stored) in [(9, false), (2, true)] {
+    // What a slow disk took so far counts: at most 9 s since the snapshot, then more than 10.
+    let took = from.elapsed();
+    assert!(took < Duration::from_secs(9), "{took:?} for one fill");
+    for (secs, wait, stored) in [(9, Duration::from_secs(9) - took, false), (11, Duration::from_secs(2) + took, true)] {
         tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(secs)).await;
+        tokio::time::advance(wait).await;
         tokio::time::resume();
         run.sync().await;
         // The snapshot is stored after the print that answers.
         run.sync().await;
-        assert_eq!(lab.saved().await.peak_equity == peak, stored, "after {secs} s more");
+        assert_eq!(lab.saved().await.peak_equity == peak, stored, "after {secs} s");
     }
     run.crash().await;
     let run = lab.boot().await;
@@ -962,12 +977,21 @@ impl Lab {
 }
 
 impl Run {
-    /// The strategy is silent, so there is nobody to answer [`Run::sync`].
+    /// Returns when `n` books are handled and stored. The strategy is silent, so there is nobody to answer
+    /// [`Run::sync`]; the clock of the status tells. It is published once a second, by further books.
     async fn books(&self, n: usize, mid: Decimal) {
         for _ in 0..n {
             self.book(mid);
-            tokio::time::sleep(Duration::from_millis(60)).await;
         }
+        let last = wall();
+        let handled = async {
+            while self.handle.status.borrow().clock.is_none_or(|at| at < last) {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                self.book(mid);
+            }
+        };
+        let done = timeout(PATIENCE, handled).await;
+        done.unwrap_or_else(|_| panic!("the runner hangs: {:?}", self.handle.status.borrow()));
     }
 }
 
@@ -1004,7 +1028,10 @@ async fn should_not_close_twice_when_it_dies_while_closing() {
         let lab = Lab::killed(if trap == Trap::AfterFill { "twice-f" } else { "twice-w" }, KillPolicy::Flatten).await;
         let run = lab.boot().await;
         *run.trap.lock().unwrap() = Some(trap);
-        run.books(3, MID).await;
+        // It hangs in the trap, so these are never all handled.
+        for _ in 0..3 {
+            run.book(MID);
+        }
         timeout(PATIENCE, run.reached.notified()).await.expect("never got there");
         run.crash().await;
         let closed = trap == Trap::AfterFill;
@@ -1135,9 +1162,8 @@ async fn should_store_the_last_fill_of_an_order_older_than_the_retained_ones() {
     let gone = NewOrder { tif: Tif::Ioc, ..lab.limit(Side::Buy, dec!(0.1), dec!(99.5)) };
     hub(&run.hub).orders.extend(std::iter::repeat_n(gone, YOUNGER));
     for _ in 0..=YOUNGER {
-        run.book(MID);
+        run.quote(MID).await;
     }
-    run.sync().await;
     run.print(dec!(99.8), dec!(0.6));
     run.sync().await;
     let statuses = lab.statuses().await;
