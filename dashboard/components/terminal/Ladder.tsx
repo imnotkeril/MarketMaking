@@ -16,7 +16,8 @@
  *
  * Mouse: left click = buy limit at the row, right click = sell limit,
  * shift + click = stop market (buy above / sell below the last price),
- * click in the orders column = cancel the orders on that row.
+ * click in the orders column = cancel the orders on that row; the protecting
+ * stop of a position (SL) stays, the server says why (TERM-01).
  * Wheel scrolls; the ladder recenters when the mid leaves the middle half.
  */
 "use client";
@@ -288,12 +289,13 @@ export function Ladder() {
         if (os) {
           const qty = os.reduce((acc, o) => acc + (o.qty - o.filled), 0);
           const stop = os.some((o) => o.kind === "stop_market");
+          const guard = os.some((o) => o.protective);
           const buy = os[0].side === "BUY";
           g.fillStyle = stop ? C.warn : buy ? C.buy : C.sell;
           g.fillRect(2, y + 1, COL_ORDERS - 4, ROW_H - 2);
           g.fillStyle = C.bg;
           g.textAlign = "left";
-          g.fillText(`${stop ? "ST" : buy ? "B" : "S"} ${fmtSize(qty)}`, 5, y + ROW_H / 2);
+          g.fillText(`${guard ? "SL" : stop ? "ST" : buy ? "B" : "S"} ${fmtSize(qty)}`, 5, y + ROW_H / 2);
         }
         g.strokeStyle = C.grid;
         g.beginPath();

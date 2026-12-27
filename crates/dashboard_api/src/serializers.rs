@@ -1268,6 +1268,9 @@ pub struct TmInstrumentDto {
     pub min_notional: Option<f64>,
     pub contract_size: f64,
     pub max_leverage: f64,
+    /// Distance of the stop the server sets when an order brings none (0.003 =
+    /// 0.3 %); `None`: stops are not mandatory (TERM-01).
+    pub default_stop_pct: Option<f64>,
 }
 
 /// Top-N book frame (bids descending, asks ascending), `[price, size]` pairs.
@@ -1507,6 +1510,10 @@ pub struct TmOrderDto {
     pub reason: Option<String>,
     pub created: i64,
     pub updated: i64,
+    /// The stop that protects a position: it cannot be cancelled (TERM-01).
+    pub protective: bool,
+    /// Stop price the position gets once this order fills; `None`: the default.
+    pub stop: Option<f64>,
 }
 
 /// A position with its valuation.
@@ -1522,6 +1529,10 @@ pub struct TmPositionDto {
     pub fees: f64,
     pub funding: f64,
     pub notional: f64,
+    /// Trigger of the protecting stop.
+    pub stop: Option<f64>,
+    /// What the owner should know about the stop, e.g. that it was missing after a restart.
+    pub stop_note: Option<String>,
 }
 
 /// Daily lock.
@@ -1964,6 +1975,8 @@ impl From<&shared_core::market::OrderView> for TmOrderDto {
             reason: None,
             created: v.created_at.timestamp_millis(),
             updated: v.updated_at.timestamp_millis(),
+            protective: false,
+            stop: None,
         }
     }
 }

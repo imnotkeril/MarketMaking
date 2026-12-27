@@ -46,4 +46,13 @@ risk:
   collar_bps: "100"
   max_orders_per_sec: 10
 
+# Mandatory stop of every manual position (TERM-01). An order without a stop price gets one at the default distance;
+# the stop covers the whole position and cannot be cancelled, only moved. Values below are the defaults in the code
+# (owner rules, archive.md D2): 0.1 % for risk.majors, 0.3 % for the rest. Uncomment only after the terminal image is
+# rebuilt: images before TERM-01 refuse unknown keys and would not start.
+# stop:
+#   required: true
+#   default_major_pct: "0.001"
+#   default_alt_pct: "0.003"
+
 fees_dir: config/fees

@@ -5,11 +5,14 @@
 //! host owns persistence and I/O.
 
 pub mod risk;
+mod stops;
 
 #[cfg(test)]
 mod account_tests;
 #[cfg(test)]
 mod gate_tests;
+#[cfg(test)]
+mod stop_tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -23,6 +26,7 @@ use shared_core::market::{
 use shared_core::types::Side;
 
 pub use self::risk::{OpenOrders, OrderWindow, RiskCfg, RiskCode, RiskGate, RiskRefusal, RiskView};
+pub use self::stops::{StopCfg, STOP_PREFIX};
 use crate::platform::exec::{PaperExecution, ReplaceMode};
 
 /// Why trading is locked for the rest of the UTC day.
@@ -107,6 +111,8 @@ pub struct Account {
     funding: HashMap<InstrumentId, (Decimal, DateTime<Utc>)>,
     /// The daily window changed (roll or lock): persist it.
     day_dirty: bool,
+    /// Mandatory stops (TERM-01); `None` for strategy instances.
+    guard: Option<stops::Guard>,
 }
 
 impl Account {
@@ -124,6 +130,7 @@ impl Account {
             peak: deposit,
             funding: HashMap::new(),
             day_dirty: true,
+            guard: None,
         };
         a.day.start_equity = a.equity();
         a.peak = a.day.start_equity;
@@ -250,7 +257,9 @@ impl Account {
     pub fn set_killed(&mut self, on: bool, now: DateTime<Utc>) -> Vec<ExecEvent> {
         self.killed = on;
         if on {
-            return self.cancel_opening(now);
+            let mut out = self.cancel_opening(now);
+            self.guard_stops(now, &mut out);
+            return out;
         }
         if self.drawdown.take().is_some() {
             self.peak = self.equity();
@@ -321,12 +330,25 @@ impl Account {
     /// # Errors
     /// The limit that refuses the order; nothing reached the engine.
     pub fn place(&mut self, req: OrderRequest, now: DateTime<Utc>) -> Result<Vec<ExecEvent>, RiskRefusal> {
+        self.place_with_stop(req, None, now)
+    }
+
+    /// [`Self::place`] with the price of the stop the position gets once the
+    /// order fills; see [`Self::with_stops`].
+    ///
+    /// # Errors
+    /// The limit that refuses the order, or a stop price it may not have;
+    /// nothing reached the engine.
+    pub fn place_with_stop(&mut self, req: OrderRequest, stop: Option<Decimal>, now: DateTime<Utc>) -> Result<Vec<ExecEvent>, RiskRefusal> {
         self.roll_day(now);
         let (view, open) = self.risk_view(&req);
         self.gate.check(&req, &view, now)?;
         self.gate.check_open_orders(&req, &view, open)?;
+        let stop = self.stop_of_order(&req, stop)?;
+        self.ask_stop(&req.client_id, stop);
         let mut out = self.exec.submit(req, now);
         out.extend(self.check_limits(now));
+        self.guard_stops(now, &mut out);
         Ok(out)
     }
 
@@ -336,6 +358,14 @@ impl Account {
     /// The risk gate's reason; nothing reached the engine.
     pub fn submit(&mut self, req: OrderRequest, now: DateTime<Utc>) -> Submitted {
         self.place(req, now).map_err(|r| r.reason)
+    }
+
+    /// [`Self::place_with_stop`] for callers that only show the reason.
+    ///
+    /// # Errors
+    /// The reason of the refusal; nothing reached the engine.
+    pub fn submit_with_stop(&mut self, req: OrderRequest, stop: Option<Decimal>, now: DateTime<Utc>) -> Submitted {
+        self.place_with_stop(req, stop, now).map_err(|r| r.reason)
     }
 
     /// Cancel-replace (F3-29): the new order passes the same gate as
@@ -363,17 +393,37 @@ impl Account {
         }
         self.gate.check(&req, &view, now)?;
         self.gate.check_open_orders(&req, &view, open)?;
+        self.stop_of_order(&req, None)?;
+        if let Some(reason) = self.cancel_refusal(cancel) {
+            return Err(RiskRefusal { code: RiskCode::Stop, reason });
+        }
         let mut out = self.exec.cancel_replace(cancel, req, mode, now);
         out.extend(self.check_limits(now));
+        self.guard_stops(now, &mut out);
         Ok(out)
     }
 
+    /// Cancels one order. The protecting stop of an open position stays, see
+    /// [`Self::cancel_refusal`].
     pub fn cancel(&mut self, client_id: &str, now: DateTime<Utc>) -> Vec<ExecEvent> {
-        self.exec.cancel(client_id, now)
+        if self.cancel_refusal(client_id).is_some() {
+            return Vec::new();
+        }
+        let mut out = self.exec.cancel(client_id, now);
+        self.guard_stops(now, &mut out);
+        out
     }
 
+    /// Cancels every order but the protecting stops of open positions.
     pub fn cancel_all(&mut self, instrument: Option<&InstrumentId>, now: DateTime<Utc>) -> Vec<ExecEvent> {
-        self.exec.cancel_all(instrument, now)
+        if self.guard.is_none() {
+            return self.exec.cancel_all(instrument, now);
+        }
+        let orders = self.exec.open_orders().into_iter().filter(|o| instrument.is_none_or(|i| *i == o.req.instrument));
+        let ids: Vec<String> = orders.map(|o| o.req.client_id).filter(|id| !self.exec.is_protection(id)).collect();
+        let mut out: Vec<ExecEvent> = ids.iter().flat_map(|id| self.exec.cancel(id, now)).collect();
+        self.guard_stops(now, &mut out);
+        out
     }
 
     /// Closes the position by a reduce-only market order.
@@ -435,6 +485,7 @@ impl Account {
         }
         let mut out = self.exec.on_market(ev);
         out.extend(self.check_limits(ev.ts_local));
+        self.guard_stops(ev.ts_local, &mut out);
         out
     }
 
@@ -443,6 +494,7 @@ impl Account {
         self.roll_day(now);
         let mut out = self.exec.advance(now);
         out.extend(self.check_limits(now));
+        self.guard_stops(now, &mut out);
         out
     }
 

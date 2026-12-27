@@ -23,7 +23,7 @@ use bot_core::platform::fees;
 use bot_core::platform::terminal::engine::{Engine, EngineCfg, EngineIo};
 use bot_core::platform::terminal::flow::{self, FlowSource, PrintRing};
 use bot_core::platform::terminal::rest_budget::{self, RestBudget};
-use bot_core::platform::terminal::{backfill, klines, store, Account, RiskCfg};
+use bot_core::platform::terminal::{backfill, klines, store, Account, RiskCfg, StopCfg};
 use chrono::Utc;
 use config::{Config, File};
 use dashboard_api::serializers::{TmAccountDto, TmInstrumentDto};
@@ -106,6 +106,9 @@ struct TmConfig {
     rest: RestSection,
     #[serde(default)]
     risk: RiskCfg,
+    /// Mandatory stop of every manual position (TERM-01).
+    #[serde(default)]
+    stop: StopCfg,
     #[serde(default = "default_fees_dir")]
     fees_dir: String,
 }
@@ -146,6 +149,7 @@ fn parse<S: config::Source + Send + Sync + 'static>(source: S, path: &str) -> Re
     if !range.contains(&cfg.rest.history_weight_per_min) {
         return Err(format!("rest.history_weight_per_min must be {} .. {}", range.start(), range.end()));
     }
+    cfg.stop.check()?;
     Ok(cfg)
 }
 
@@ -168,7 +172,7 @@ async fn open_db(url: Option<&str>, api: (&str, u16)) -> Result<Opened, BotError
     db::open("terminal", url, api, |p| async move { store::ensure_schema(&p).await }).await
 }
 
-fn instrument_dto(i: &Instrument, risk: &RiskCfg) -> TmInstrumentDto {
+fn instrument_dto(i: &Instrument, risk: &RiskCfg, stop: &StopCfg) -> TmInstrumentDto {
     TmInstrumentDto {
         symbol: i.id.symbol.clone(),
         venue: i.id.venue.to_string(),
@@ -179,6 +183,7 @@ fn instrument_dto(i: &Instrument, risk: &RiskCfg) -> TmInstrumentDto {
         min_notional: i.min_notional.map(to_f64),
         contract_size: to_f64(i.contract_size),
         max_leverage: to_f64(risk.leverage_cap(&i.id.symbol)),
+        default_stop_pct: stop.required.then(|| to_f64(stop.default_pct(&i.id.symbol, &risk.majors))),
     }
 }
 
@@ -232,7 +237,7 @@ async fn run() -> Result<(), String> {
     let source = Arc::new(BinanceUsdm::new(ConnectorConfig::default()).map_err(|e| e.to_string())?);
     let instruments = load_instruments(&source).await?;
     info!(n = instruments.len(), "instruments loaded");
-    let inst_dtos: Vec<TmInstrumentDto> = instruments.iter().map(|i| instrument_dto(i, &cfg.risk)).collect();
+    let inst_dtos: Vec<TmInstrumentDto> = instruments.iter().map(|i| instrument_dto(i, &cfg.risk, &cfg.stop)).collect();
 
     let pool_ro = pool.clone();
     if let Some(p) = &pool {
@@ -245,7 +250,7 @@ async fn run() -> Result<(), String> {
         FeeBook::new(schedules, cfg.account.fee_tier.clone()),
     );
     let now = Utc::now();
-    let account = Account::new(cfg.account.id.clone(), cfg.account.deposit_usdt, exec, cfg.risk.clone(), now);
+    let account = Account::new(cfg.account.id.clone(), cfg.account.deposit_usdt, exec, cfg.risk.clone(), now).with_stops(cfg.stop.clone());
 
     let out_tx = broadcast::channel(4096).0;
     let (account_tx, account_rx) = watch::channel(Arc::new(TmAccountDto::default()));
@@ -387,6 +392,18 @@ account: { id: t, deposit_usdt: '1000', fee_tier: retail }
             assert!(with(&format!("rest: {{ history_weight_per_min: {bad} }}")).unwrap_err().contains("60 .. 1200"), "{bad}");
         }
         assert!(with("rest: { weight: 5 }").is_err());
+    }
+
+    #[test]
+    fn should_make_a_stop_mandatory_by_default() {
+        let d = with("").unwrap().stop;
+        assert!(d.required);
+        assert_eq!((d.default_major_pct.to_string(), d.default_alt_pct.to_string()), ("0.001".into(), "0.003".into()));
+        let s = with("stop: { default_alt_pct: '0.01' }").unwrap().stop;
+        assert!(s.required && s.default_alt_pct.to_string() == "0.01");
+        assert!(!with("stop: { required: false }").unwrap().stop.required);
+        assert!(with("stop: { default_major_pct: '0' }").unwrap_err().contains("between 0 and 1"));
+        assert!(with("stop: { default: '0.01' }").is_err());
     }
 
     /// OPS-02: the old code gave up after a few attempts and ran without persistence.

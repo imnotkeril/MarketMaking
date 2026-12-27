@@ -14,6 +14,7 @@ import { decode } from "@msgpack/msgpack";
 import { create } from "zustand";
 import { useAuthStore } from "@/stores/authStore";
 import { HistoryPacer, type HistoryState } from "@/lib/history";
+import { stopOfOrder, toTick, type CalcTicket } from "@/lib/tmStop";
 import { DEFAULT_HOTKEYS, sanitizeHotkeys, type HotkeyMap, type Layout } from "@/lib/workspace";
 import type {
   TmAccount,
@@ -192,8 +193,9 @@ interface TmStore {
   /** Ladder price step as a multiple of the tick. */
   stepMult: number;
   hotkeys: HotkeyMap;
-  /** Exact size from the position calculator (F2-13): used instead of the preset until a preset key is pressed. */
-  sizeOverride: { symbol: string; qty: string } | null;
+  /** Exact size from the position calculator (F2-13) with its side and stop (TERM-01): used instead of the preset
+   * until a preset key is pressed. */
+  sizeOverride: CalcTicket | null;
   /** Symbol whose saved settings are loaded (F2-12); edits save only after the load. */
   settingsFor: string | null;
   message: { text: string; tone: "ok" | "err" } | null;
@@ -425,7 +427,7 @@ export interface OrderInput {
 
 /** Sends a paper order for the selected symbol. */
 export async function placeOrder(o: OrderInput): Promise<boolean> {
-  const { trade, symbol, say, book, account } = useTmStore.getState();
+  const { trade, symbol, say, book, account, sizeOverride } = useTmStore.getState();
   const inst = currentInstrument();
   if (!inst) return false;
   // Day lock or kill (F2-14): only reduce-only orders pass (the server enforces the same).
@@ -454,6 +456,8 @@ export async function placeOrder(o: OrderInput): Promise<boolean> {
     trigger: o.trigger === undefined ? undefined : onGrid(o.trigger, inst.tick),
     tif: o.tif ?? "gtc",
     reduce_only: o.reduceOnly ?? false,
+    // Without one the server sets the default stop (TERM-01).
+    stop: o.reduceOnly ? undefined : stopOfOrder(sizeOverride, symbol, o.side),
   };
   const text = `${o.side} ${qty} ${o.kind}${body.price ? ` @ ${body.price}` : body.trigger ? ` stop ${body.trigger}` : ""}`;
   useTmStore.setState({ pending: { clientId: body.client_id, text } });
@@ -539,6 +543,21 @@ export async function cancelOrder(clientId: string): Promise<void> {
 export async function cancelAll(symbol?: string): Promise<void> {
   const r = await call<TmOrderResult>("POST", "/api/tm/cancel_all", symbol ? { symbol } : {});
   if (report(r, "Cancel all")) useTmStore.getState().say(`Cancelled ${r.data?.events.filter((e) => e.kind === "cancelled").length ?? 0}`, "ok");
+}
+
+/** Moves the protecting stop of the open position in the selected symbol (TERM-01). */
+export async function moveStop(price: number): Promise<boolean> {
+  const { symbol, trade, say } = useTmStore.getState();
+  const inst = currentInstrument();
+  if (!inst) return false;
+  if (!trade) {
+    say("Trading is locked: unlock with the PIN first", "err");
+    return false;
+  }
+  const p = toTick(price, inst.tick);
+  const ok = report(await call<TmOrderResult>("POST", "/api/tm/stop", { trade_token: trade.token, symbol, price: p }), "Stop");
+  if (ok) say(`Stop of ${symbol} moved to ${p}`, "ok");
+  return ok;
 }
 
 export async function closePosition(): Promise<void> {

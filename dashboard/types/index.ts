@@ -1016,6 +1016,8 @@ export interface TmInstrument {
   min_notional: number | null;
   contract_size: number;
   max_leverage: number;
+  /** Distance of the stop the server sets by default (0.003 = 0.3 %); null: stops are not mandatory. */
+  default_stop_pct: number | null;
 }
 
 export interface TmBook {
@@ -1205,6 +1207,10 @@ export interface TmOrder {
   reason: string | null;
   created: number;
   updated: number;
+  /** The stop that protects a position: it cannot be cancelled, only moved (TERM-01). */
+  protective: boolean;
+  /** Stop price the position gets once this order fills; null: the default. */
+  stop: number | null;
 }
 
 export interface TmPosition {
@@ -1218,6 +1224,10 @@ export interface TmPosition {
   fees: number;
   funding: number;
   notional: number;
+  /** Trigger of the protecting stop. */
+  stop: number | null;
+  /** What the owner should know about the stop, e.g. that it was missing after a restart. */
+  stop_note: string | null;
 }
 
 export interface TmLock {

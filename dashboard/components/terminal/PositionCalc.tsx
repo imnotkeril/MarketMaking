@@ -1,8 +1,9 @@
 /**
  * F2-13 position calculator (workspace widget `calc`): deposit, risk %, entry,
  * stop, target, taker fee -> size on the lot grid, loss at the stop and gain at
- * the target after fees, R:R, leverage. "Use size" makes the calculated size the
- * order size (ladder clicks and hotkeys) until a preset key is pressed. Levels
+ * the target after fees, R:R, leverage. "Use size and stop" makes the calculated
+ * size the order size (ladder clicks and hotkeys) until a preset key is pressed;
+ * orders on the side of the calculation carry its stop (TERM-01). Levels
  * are shared with the chart tool (`PositionTool`): drag the lines on any chart
  * of the same symbol, or "pick on chart" and click entry, stop, target.
  */
@@ -11,6 +12,7 @@
 import { create } from "zustand";
 import { currentInstrument, decimalsOf, useTmStore } from "@/lib/tmApi";
 import { sizePosition, type CalcError, type CalcResult } from "@/lib/positionMath";
+import { toTick, type CalcTicket } from "@/lib/tmStop";
 import { cn } from "@/lib/utils";
 
 const PREFS_KEY = "mm_tm_calc";
@@ -94,16 +96,24 @@ export function calcResult(): { r: CalcResult | CalcError; dp: number } | null {
   return { r, dp: decimalsOf(inst.tick) };
 }
 
-/** An applied size follows the levels (never a stale size above the risk budget); invalid levels drop it.
+/** The calculated size, side and stop as the ticket uses them; null when there is no valid result. */
+function ticket(symbol: string): CalcTicket | null {
+  const c = usePosCalc.getState();
+  const inst = useTmStore.getState().instruments.find((i) => i.symbol === symbol);
+  const r = c.symbol === symbol ? calcResult()?.r : null;
+  if (!inst || c.sl === null || !r || typeof r === "string") return null;
+  return { symbol, qty: r.qty, side: r.side, stop: toTick(c.sl, inst.tick) };
+}
+
+/** An applied size and stop follow the levels (never a stale size above the risk budget); invalid levels drop it.
  * Module level, so it holds with no calc widget mounted and while a chart line is dragged (R-08). */
 function followSize(): void {
   const st = useTmStore.getState();
   const o = st.sizeOverride;
   if (!o || o.symbol !== st.symbol) return;
-  const r = usePosCalc.getState().symbol === st.symbol ? calcResult()?.r : null;
-  const qty = r && typeof r !== "string" ? r.qty : null;
-  if (o.qty === qty) return;
-  useTmStore.setState({ sizeOverride: qty ? { symbol: o.symbol, qty } : null });
+  const t = ticket(o.symbol);
+  if (t && o.qty === t.qty && o.side === t.side && o.stop === t.stop) return;
+  useTmStore.setState({ sizeOverride: t });
 }
 if (typeof window !== "undefined") {
   usePosCalc.subscribe(followSize);
@@ -212,9 +222,9 @@ export function PositionCalc() {
           type="button"
           disabled={!ok}
           className="rounded border border-info px-3 py-1 text-info hover:bg-info/10 disabled:cursor-not-allowed disabled:opacity-40"
-          onClick={() => ok && useTmStore.setState({ sizeOverride: { symbol, qty: ok.qty } })}
+          onClick={() => ok && useTmStore.setState({ sizeOverride: ticket(symbol) })}
         >
-          Use size{ok ? ` ${ok.qty}` : ""}
+          Use size{ok ? ` ${ok.qty}` : ""} and stop
         </button>
       </div>
     </div>

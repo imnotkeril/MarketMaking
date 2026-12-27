@@ -12,24 +12,24 @@ use shared_core::market::{
 };
 use shared_core::types::{Level, Side};
 
-use super::{Account, LockInfo, OrderWindow, RiskCfg, RiskCode, RiskDay};
+use super::{Account, LockInfo, OrderWindow, RiskCfg, RiskCode, RiskDay, StopCfg, STOP_PREFIX};
 use crate::platform::exec::{FeeBook, PaperConfig, PaperExecution};
 
-fn t(ms: i64) -> DateTime<Utc> {
+pub(super) fn t(ms: i64) -> DateTime<Utc> {
     // 2027-01-15T08:00:00Z
     DateTime::from_timestamp_millis(1_800_000_000_000 + ms).unwrap()
 }
 
-fn btc() -> InstrumentId {
+pub(super) fn btc() -> InstrumentId {
     "binance_usdm:BTCUSDT:perp".parse().unwrap()
 }
 
 /// Same symbol on a second venue, half a coin per contract.
-fn bybit() -> InstrumentId {
+pub(super) fn bybit() -> InstrumentId {
     "bybit_linear:BTCUSDT:perp".parse().unwrap()
 }
 
-fn account(deposit: Decimal, risk: RiskCfg, latency_ms: i64) -> Account {
+pub(super) fn account(deposit: Decimal, risk: RiskCfg, latency_ms: i64) -> Account {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/fees");
     let fees = FeeBook::new(crate::platform::fees::load_dir(&dir).unwrap(), "retail".into());
     let latency = Duration::milliseconds(latency_ms);
@@ -52,25 +52,25 @@ fn account(deposit: Decimal, risk: RiskCfg, latency_ms: i64) -> Account {
     Account::new("test".into(), deposit, exec, risk, t(0))
 }
 
-fn md(id: &InstrumentId, ms: i64, payload: MdPayload) -> MdEvent {
+pub(super) fn md(id: &InstrumentId, ms: i64, payload: MdPayload) -> MdEvent {
     MdEvent { instrument: id.clone(), ts_exchange: t(ms), ts_local: t(ms), payload }
 }
 
-fn book(id: &InstrumentId, ms: i64, bid: Decimal, ask: Decimal, size: Decimal) -> MdEvent {
+pub(super) fn book(id: &InstrumentId, ms: i64, bid: Decimal, ask: Decimal, size: Decimal) -> MdEvent {
     let side = |price| vec![Level::new(price, size)];
     md(id, ms, MdPayload::Book(BookSnapshot { bids: side(bid), asks: side(ask), sequence: None }))
 }
 
 /// Book of BTC with this mid.
-fn mid(ms: i64, mid: Decimal) -> MdEvent {
+pub(super) fn mid(ms: i64, mid: Decimal) -> MdEvent {
     book(&btc(), ms, mid - dec!(0.05), mid + dec!(0.05), dec!(50))
 }
 
-fn order(id: &str, side: Side, qty: Decimal, kind: OrderKind) -> OrderRequest {
+pub(super) fn order(id: &str, side: Side, qty: Decimal, kind: OrderKind) -> OrderRequest {
     OrderRequest { client_id: id.into(), instrument: btc(), side, qty, kind, tif: Tif::Gtc, reduce_only: false }
 }
 
-fn limit(price: Decimal) -> OrderKind {
+pub(super) fn limit(price: Decimal) -> OrderKind {
     OrderKind::Limit { price }
 }
 
@@ -432,5 +432,91 @@ fn should_never_exceed_position_or_order_caps_in_a_random_session() {
             assert!(refused.get(code).is_some_and(|n| *n >= 20), "{code} hardly tested: {refused:?}");
         }
         assert!(fills > 500 && largest > dec!(900), "{fills} fills, largest position {largest}");
+    }
+}
+
+/// The rule of the manual account: an open position has one stop for all of it,
+/// a closed one has none.
+pub(super) fn assert_covered(a: &Account, id: &InstrumentId, at: &str) {
+    let qty = a.exec().position(id).qty;
+    let Some(stop) = a.protection(id) else {
+        let left = a.exec().open_orders().into_iter().any(|o| o.req.instrument == *id && o.req.client_id.starts_with(STOP_PREFIX));
+        assert!(qty.is_zero() && !left, "{at}: {id} position {qty} is bare, or a stop is left over: {left}");
+        return;
+    };
+    let side = if qty > Decimal::ZERO { Side::Sell } else { Side::Buy };
+    assert!(!qty.is_zero() && !stop.status.is_terminal(), "{at}: {stop:?} for {qty}");
+    assert!(stop.req.side == side && stop.req.reduce_only, "{at}: {stop:?} for {qty}");
+    assert!(matches!(stop.req.kind, OrderKind::StopMarket { .. }), "{at}: {stop:?}");
+    assert_eq!(stop.remaining(), qty.abs(), "{at}: the stop does not cover {id}");
+}
+
+#[test]
+fn should_never_leave_a_manual_position_without_a_stop_in_a_random_session() {
+    let risk = RiskCfg { daily_loss_pct: dec!(0.00005), max_position_usd: MAX_POSITION, max_open_orders: Some(6), ..RiskCfg::default() };
+    let stops = StopCfg { default_major_pct: dec!(0.004), ..StopCfg::default() };
+    for (seed, latency_ms) in [(1, 0), (2, 50), (3, 0), (4, 50)] {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
+        let mut a = account(dec!(1000000), risk.clone(), latency_ms).with_stops(stops.clone());
+        let ids = [btc(), bybit()];
+        let mut ms = 0;
+        let mut seen: BTreeMap<&str, u32> = BTreeMap::new();
+        for n in 0..10_000 {
+            // About a day in all, so that the daily lock comes and goes.
+            ms += i64::try_from(rng.below(if n % 500 == 0 { 20_000_000 } else { 400 })).unwrap();
+            let id = &ids[usize::from(rng.below(2) == 0)];
+            let at = format!("seed {seed}, step {n}");
+            let events = match rng.below(13) {
+                0..=2 => {
+                    let bid = rng.decimal(dec!(99), dec!(0.1), 20);
+                    a.on_market(&book(id, ms, bid, bid + dec!(0.1), rng.decimal(dec!(0.2), dec!(1), 20)))
+                }
+                3..=5 => {
+                    let aggressor = if rng.below(2) == 0 { Side::Buy } else { Side::Sell };
+                    let (price, qty) = (rng.decimal(dec!(98.9), dec!(0.1), 23), rng.decimal(dec!(0.5), dec!(0.5), 20));
+                    a.on_market(&md(id, ms, MdPayload::Trade(TradePrint { price, qty, aggressor, trade_id: n.to_string() })))
+                }
+                6 => {
+                    let stop = a.protection(id).map(|s| s.req.client_id);
+                    stop.map(|s| a.cancel(&s, t(ms))).unwrap_or_default()
+                }
+                7 => a.cancel_all((rng.below(2) == 0).then_some(id), t(ms)),
+                8 => match a.set_stop(id, rng.decimal(dec!(98.5), dec!(0.1), 30), t(ms)) {
+                    Ok(events) => {
+                        *seen.entry("moved").or_default() += 1;
+                        events
+                    }
+                    Err(_) => Vec::new(),
+                },
+                9 => a.close(id, format!("close{n}"), t(ms)).unwrap_or_default(),
+                10 => a.reverse(id, format!("reverse{n}"), t(ms)).unwrap_or_default(),
+                11 => a.cancel(&format!("o{}", u64::from(n).saturating_sub(rng.below(30))), t(ms)),
+                _ => a.tick(t(ms)),
+            };
+            for i in &ids {
+                assert_covered(&a, i, &at);
+            }
+            let before = a.exec().position(id).qty;
+            let stop = (rng.below(2) == 0).then(|| rng.decimal(dec!(97.5), dec!(0.1), 50));
+            let placed = a.place_with_stop(random_order(&mut rng, id, n), stop, t(ms));
+            for i in &ids {
+                assert_covered(&a, i, &at);
+            }
+            let after = a.exec().position(id).qty;
+            if (before * after).is_sign_negative() && !(before * after).is_zero() {
+                *seen.entry("flipped").or_default() += 1;
+            }
+            match placed {
+                Err(r) => *seen.entry(r.code.as_str()).or_default() += 1,
+                Ok(more) => {
+                    let fired = |e: &&ExecEvent| e.client_id.starts_with(STOP_PREFIX) && matches!(e.kind, ExecKind::Triggered { .. });
+                    *seen.entry("fired").or_default() += u32::try_from(events.iter().chain(&more).filter(fired).count()).unwrap();
+                }
+            }
+        }
+        for what in ["moved", "fired", "stop", "max_open_orders", "locked"] {
+            assert!(seen.get(what).is_some_and(|n| *n >= 20), "seed {seed}: {what} hardly tested: {seen:?}");
+        }
+        assert!(latency_ms > 0 || seen.get("flipped").is_some_and(|n| *n >= 20), "seed {seed}: {seen:?}");
     }
 }

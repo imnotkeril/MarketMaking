@@ -119,6 +119,8 @@ pub enum RiskCode {
     MaxOrder,
     MaxPosition,
     Leverage,
+    /// The stop of a manual position (TERM-01).
+    Stop,
 }
 
 impl RiskCode {
@@ -136,6 +138,7 @@ impl RiskCode {
             Self::MaxOrder => "max_order",
             Self::MaxPosition => "max_position",
             Self::Leverage => "leverage",
+            Self::Stop => "stop",
         }
     }
 }
