@@ -14,7 +14,7 @@ DO $$ BEGIN
      OR EXISTS (SELECT FROM timescaledb_information.hypertables WHERE hypertable_name = 'tm_events') THEN
     RAISE EXCEPTION 'tm_events is switched already';
   END IF;
-  -- HOST_LOCK of bin/strategy_host.rs ("mm-strat"): taken here too, so that no host can start meanwhile.
+  -- HOST_LOCK of platform/runtime/fence.rs ("mm-strat"): taken here too, so that no host can start meanwhile.
   IF NOT pg_try_advisory_xact_lock(x'6d6d2d7374726174'::bigint) THEN
     RAISE EXCEPTION 'strategy-host is running: stop it first';
   END IF;
