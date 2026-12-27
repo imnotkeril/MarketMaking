@@ -374,7 +374,7 @@ impl Lab {
         let configured = journaled.then_some(path.as_path());
         let begun =
             restore::begin_journaled(&self.pool, &self.cfg, self.account(), strategy, &desk, wall(), only_close, configured).await.unwrap();
-        assert!(desk.flush(&mut PgLedger(self.pool.clone())).await);
+        assert!(desk.flush(&mut PgLedger::new(&self.pool)).await);
         let Start { core, generation, state, closing } = begun?;
 
         let venue: Arc<dyn MarketData> = Arc::new(Venue(self.instrument.clone()));

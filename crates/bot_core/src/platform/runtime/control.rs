@@ -436,6 +436,10 @@ impl StHost for Control {
         StStateDto { host, instances: self.slots.iter().map(|s| self.instance(s, &halts, &known)).collect() }
     }
 
+    fn stores(&self) -> bool {
+        self.records.is_up()
+    }
+
     async fn command(&self, command: StCommand) -> StResult<StCommandDto> {
         let (id, action) = (command.instance().map(str::to_owned), command.action().to_owned());
         let Done { changed, effect, message } = match command {

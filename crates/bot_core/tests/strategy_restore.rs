@@ -363,7 +363,7 @@ impl Lab {
             strategy = warmup.finish(wall())?;
         }
         let begun = restore::begin(&self.pool, &self.cfg, self.account(), strategy, &desk, wall(), only_close).await.unwrap();
-        assert!(desk.flush(&mut PgLedger(self.pool.clone())).await);
+        assert!(desk.flush(&mut PgLedger::new(&self.pool)).await);
         let Start { core, generation, state, closing } = begun?;
 
         let venue: Arc<dyn MarketData> = Arc::new(Venue(self.instrument.clone()));
