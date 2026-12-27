@@ -34,6 +34,8 @@
 //! `market_data + order` after the event it reacted to (S4-H01). Whatever is due
 //! at one call happens in time order, also across venues.
 //!
+//! Protecting stops of the manual account (TERM-01) are in `paper/protect.rs`.
+//!
 //! Halted instrument (set with [`PaperExecution::register`]): new orders are
 //! refused, also those still in flight when the halt is registered. Cancels and
 //! reduce-only orders work; the latter fill against the last known book, which
@@ -75,6 +77,8 @@
 //! that fails its checks at the call is rejected at once; its cancel still goes.
 //! A request whose new order is on another instrument than the old one, or
 //! whose client id was used before, does nothing else.
+
+mod protect;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -318,6 +322,8 @@ struct Order {
     /// Displayed size of others at our price after the last book and trades
     /// (MM-Q1, [`QueueModel::ProRata`]); `None` until it rests.
     shown: Option<Decimal>,
+    /// A protecting stop that reached its trigger and is closing the position.
+    fired: bool,
 }
 
 /// `price` is at least as aggressive as `other` for an order of `side`.
@@ -347,6 +353,8 @@ pub struct PaperExecution {
     /// Keys of `orders` that are not terminal. Work per event loops over these,
     /// never over the retained terminal orders.
     open: BTreeSet<u64>,
+    /// The protecting stops among `open` (TERM-01).
+    protecting: BTreeSet<u64>,
     /// Keys of `orders` that are terminal, in the order they ended: the oldest
     /// to end is retired first. Never by submission order: an order resting
     /// while many younger ones end would be retired by the fill that closes it
@@ -373,6 +381,7 @@ impl PaperExecution {
             markets: HashMap::new(),
             orders: BTreeMap::new(),
             open: BTreeSet::new(),
+            protecting: BTreeSet::new(),
             closed: VecDeque::new(),
             by_client: HashMap::new(),
             seen: HashSet::new(),
@@ -505,6 +514,7 @@ impl PaperExecution {
                 notional,
                 replaces: None,
                 shown: None,
+                fired: false,
             },
         );
     }
@@ -616,12 +626,14 @@ impl PaperExecution {
         if remaining.is_zero() {
             self.close(seq);
         }
-        self.positions.entry(id.clone()).or_insert_with(|| Position::flat(id, cs)).apply_fill(side, qty, price, fee);
+        self.positions.entry(id.clone()).or_insert_with(|| Position::flat(id.clone(), cs)).apply_fill(side, qty, price, fee);
+        self.follow_position(&id);
         ev
     }
 
     /// Files an order under the terminal ones.
     fn close(&mut self, seq: u64) {
+        self.protecting.remove(&seq);
         if self.open.remove(&seq) {
             self.closed.push_back(seq);
         }
@@ -695,7 +707,15 @@ impl PaperExecution {
                 self.close_unfilled(seq, ts, "book exhausted", out);
             }
             OrderKind::StopMarket { trigger } => {
-                if market.last.is_some_and(|last| at_or_better(req.side.opposite(), trigger, last)) {
+                let passed = market.last.filter(|last| at_or_better(req.side.opposite(), trigger, *last));
+                if self.protecting.contains(&seq) {
+                    self.rest(seq, ts, None, out);
+                    if let Some(last) = passed {
+                        self.fire_protection(seq, last, ts, out);
+                    }
+                    return;
+                }
+                if passed.is_some() {
                     out.push(self.finish(seq, OrderStatus::Rejected, ts, ExecKind::Reject { reason: "stop would trigger immediately".into() }));
                     return;
                 }
@@ -834,7 +854,12 @@ impl PaperExecution {
             let (kind, side) = (self.orders[&seq].view.req.kind, self.orders[&seq].view.req.side);
             match kind {
                 OrderKind::StopMarket { trigger } => {
-                    if at_or_better(side.opposite(), trigger, price) {
+                    if !at_or_better(side.opposite(), trigger, price) {
+                        continue;
+                    }
+                    if self.protecting.contains(&seq) {
+                        self.fire_protection(seq, price, ts, &mut out);
+                    } else {
                         let o = self.orders.get_mut(&seq).expect("order exists");
                         o.view.updated_at = ts;
                         out.push(Self::ev(&o.view, ts, ExecKind::Triggered { price }));
@@ -920,7 +945,7 @@ impl PaperExecution {
         let activate_at = Some(now + self.order_delay(&view.req.instrument.venue));
         self.orders.insert(
             seq,
-            Order { view, activate_at, cancel_at: None, at_venue: false, notional: Decimal::ZERO, replaces, shown: None },
+            Order { view, activate_at, cancel_at: None, at_venue: false, notional: Decimal::ZERO, replaces, shown: None, fired: false },
         );
         self.open.insert(seq);
         if let Err(reason) = check {
@@ -964,6 +989,9 @@ impl PaperExecution {
     fn replace_cancel(&mut self, seq: u64, at: DateTime<Utc>, out: &mut Vec<ExecEvent>) -> Option<String> {
         let r = self.orders.get_mut(&seq).expect("order exists").replaces.take()?;
         let failed = match self.by_client.get(&r.client_id).copied() {
+            Some(old) if self.orders[&old].fired && self.open.contains(&old) => {
+                return Some(format!("stop {} has fired and is closing the position", r.client_id));
+            }
             Some(old) if self.open.contains(&old) => {
                 out.push(self.finish(old, OrderStatus::Cancelled, at, ExecKind::Cancelled { reason: "cancel-replace".into() }));
                 return None;
@@ -1036,6 +1064,7 @@ impl Execution for PaperExecution {
                 if self.cross_fill {
                     out.extend(self.on_cross(id, ev.ts_local));
                 }
+                out.extend(self.work_protection(id, ev.ts_local));
             }
             MdPayload::Bbo(b) => {
                 let m = self.markets.entry(id.clone()).or_default();
@@ -1050,6 +1079,7 @@ impl Execution for PaperExecution {
                 if self.cross_fill {
                     out.extend(self.on_cross(id, ev.ts_local));
                 }
+                out.extend(self.work_protection(id, ev.ts_local));
             }
             MdPayload::Trade(t) => {
                 self.markets.entry(id.clone()).or_default().last = Some(t.price);
