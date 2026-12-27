@@ -493,11 +493,15 @@ fn should_never_leave_a_manual_position_without_a_stop_in_a_random_session() {
                 11 => a.cancel(&format!("o{}", u64::from(n).saturating_sub(rng.below(30))), t(ms)),
                 _ => a.tick(t(ms)),
             };
-            ids.iter().for_each(|id| assert_covered(&a, id, &at));
+            for i in &ids {
+                assert_covered(&a, i, &at);
+            }
             let before = a.exec().position(id).qty;
             let stop = (rng.below(2) == 0).then(|| rng.decimal(dec!(97.5), dec!(0.1), 50));
             let placed = a.place_with_stop(random_order(&mut rng, id, n), stop, t(ms));
-            ids.iter().for_each(|id| assert_covered(&a, id, &at));
+            for i in &ids {
+                assert_covered(&a, i, &at);
+            }
             let after = a.exec().position(id).qty;
             if (before * after).is_sign_negative() && !(before * after).is_zero() {
                 *seen.entry("flipped").or_default() += 1;

@@ -533,17 +533,7 @@ impl Engine {
                 let _ = reply.send(r);
             }
             TmCommand::Cancel { client_id, reply } => {
-                if let Some(reason) = self.account.cancel_refusal(&client_id) {
-                    let order = self.order_dto(&client_id, None);
-                    let _ = reply.send(TmOrderResultDto { ok: false, reason: Some(reason), order, ..TmOrderResultDto::default() });
-                    return;
-                }
-                let events = self.account.cancel(&client_id, now);
-                self.emit(&events).await;
-                let mut r = self.result(&events, Some(&client_id));
-                if r.order.is_none() {
-                    r = TmOrderResultDto { ok: false, reason: Some("unknown order".into()), ..r };
-                }
+                let r = self.cancel(&client_id, now).await;
                 let _ = reply.send(r);
             }
             TmCommand::CancelAll { symbol, reply } => {
@@ -631,6 +621,19 @@ impl Engine {
                 });
             }
         }
+    }
+
+    async fn cancel(&mut self, client_id: &str, now: DateTime<Utc>) -> TmOrderResultDto {
+        if let Some(reason) = self.account.cancel_refusal(client_id) {
+            return TmOrderResultDto { ok: false, reason: Some(reason), order: self.order_dto(client_id, None), ..TmOrderResultDto::default() };
+        }
+        let events = self.account.cancel(client_id, now);
+        self.emit(&events).await;
+        let r = self.result(&events, Some(client_id));
+        if r.order.is_none() {
+            return TmOrderResultDto { ok: false, reason: Some("unknown order".into()), ..r };
+        }
+        r
     }
 
     /// Moves the protecting stop of a position (TERM-01).

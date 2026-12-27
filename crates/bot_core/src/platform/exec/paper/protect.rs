@@ -75,7 +75,7 @@ impl PaperExecution {
         let older = self.protection_seq(&instrument).map(|s| self.orders[&s].view.req.client_id.clone()).filter(|c| *c != client_id);
         self.restore_order(view, now);
         let Some(seq) = self.by_client.get(&client_id).copied().filter(|s| self.open.contains(s)) else { return };
-        let o = self.orders.get_mut(&seq).expect("open order exists");
+        let Some(o) = self.orders.get_mut(&seq) else { return };
         o.at_venue = true;
         o.replaces = older.map(|client_id| Replace { client_id, mode: ReplaceMode::AllowFailure });
         self.protecting.insert(seq);

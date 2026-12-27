@@ -1138,12 +1138,12 @@ mod tests {
         let j = jwt();
         let tt = issue_trade_token(SECRET, 60).expect("token").trade_token;
         let post = |uri: &str, body: serde_json::Value| req(Method::POST, uri, Some(&j), Some(body));
-        let mut b = order_body(&tt);
-        assert_eq!(call(&d, post("/api/tm/order", b.clone())).await.1["order"]["stop"], serde_json::Value::Null);
-        b["stop"] = "99900.5".into();
-        assert_eq!(call(&d, post("/api/tm/order", b.clone())).await.1["order"]["stop"], 99900.5);
-        b["stop"] = "near".into();
-        let (_, v) = call(&d, post("/api/tm/order", b)).await;
+        let mut body = order_body(&tt);
+        assert_eq!(call(&d, post("/api/tm/order", body.clone())).await.1["order"]["stop"], serde_json::Value::Null);
+        body["stop"] = "99900.5".into();
+        assert_eq!(call(&d, post("/api/tm/order", body.clone())).await.1["order"]["stop"], 99900.5);
+        body["stop"] = "near".into();
+        let (_, v) = call(&d, post("/api/tm/order", body)).await;
         assert_eq!((&v["ok"], &v["reason"]), (&false.into(), &"stop is not a number: \"near\"".into()));
 
         let stop = |token: &str, price: &str| serde_json::json!({ "trade_token": token, "symbol": "btcusdt", "price": price });
