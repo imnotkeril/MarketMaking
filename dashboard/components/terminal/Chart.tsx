@@ -4,6 +4,7 @@
  * through the terminal API; the live bar is built from the `tm_trades` feed.
  * Overlays: own paper fills as markers, position entry and open orders
  * (limit, stop = SL, reduce-only limit = TP) as price lines.
+ * TERM-02: liquidity heatmap behind the candles and drawings (ChartTools).
  */
 "use client";
 
@@ -23,6 +24,7 @@ import {
   type UTCTimestamp,
 } from "lightweight-charts";
 import { CHART_OPTIONS, COLORS } from "@/components/charts/chartTheme";
+import { useChartTools } from "@/components/terminal/ChartTools";
 import { usePositionTool } from "@/components/terminal/PositionTool";
 import { decimalsOf, loadKlines, onTrades, useTmStore } from "@/lib/tmApi";
 import type { TmKline } from "@/types";
@@ -137,6 +139,8 @@ export function CandleChart(props: ChartProps = {}) {
 
   // After the chart-lifetime effect: its effects must see the created series (R-09).
   usePositionTool(symbol, box, candles);
+  // After the position tool: its mouse handler goes first.
+  const tools = useChartTools({ symbol, live, box, chart: chartRef, candles, lastBar: last, stepMs: INTERVAL_MS[interval] });
 
   // Price format follows the instrument tick.
   useEffect(() => {
@@ -273,7 +277,10 @@ export function CandleChart(props: ChartProps = {}) {
           </button>
         ))}
       </div>
-      <div ref={box} className="flex-1 min-h-0" />
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <div ref={box} className="flex-1 min-h-0" />
+        {tools}
+      </div>
     </div>
   );
 }

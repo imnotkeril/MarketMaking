@@ -33,16 +33,17 @@ export function columnFrom(book: { bids: Side; asks: Side }, bucket: number, t: 
   let bestAsk = Infinity;
   let min = Infinity;
   let max = -Infinity;
-  for (const p of book.bids.keys()) {
+  // forEach: the app's TS target does not iterate maps with for-of
+  book.bids.forEach((_, p) => {
     if (p > bestBid) bestBid = p;
     if (p < min) min = p;
     if (p > max) max = p;
-  }
-  for (const p of book.asks.keys()) {
+  });
+  book.asks.forEach((_, p) => {
     if (p < bestAsk) bestAsk = p;
     if (p < min) min = p;
     if (p > max) max = p;
-  }
+  });
   if (min === Infinity) return null;
   const mid = bestBid === -Infinity ? bestAsk : bestAsk === Infinity ? bestBid : (bestBid + bestAsk) / 2;
   const half = MAX_BINS / 2;
@@ -51,12 +52,12 @@ export function columnFrom(book: { bids: Side; asks: Side }, bucket: number, t: 
   const hi = Math.min(Math.round(max / bucket), centre + half - 1);
   if (hi < lo) return null;
   const sizes = new Float32Array(hi - lo + 1);
-  for (const side of [book.bids, book.asks]) {
-    for (const [p, [q]] of side) {
-      const i = Math.round(p / bucket) - lo;
-      if (i >= 0 && i < sizes.length) sizes[i] += q;
-    }
-  }
+  const add = ([q]: [number, number], p: number) => {
+    const i = Math.round(p / bucket) - lo;
+    if (i >= 0 && i < sizes.length) sizes[i] += q;
+  };
+  book.bids.forEach(add);
+  book.asks.forEach(add);
   return { t, lo, bucket, sizes };
 }
 
