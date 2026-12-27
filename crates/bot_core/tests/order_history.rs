@@ -140,9 +140,19 @@ impl Db {
         sqlx::query_scalar("SELECT t::text FROM tm_events t ORDER BY id").fetch_all(&self.pool).await.unwrap()
     }
 
+    /// Every chunk, now. The policy starts in the background at the same time:
+    /// a chunk it has just compressed is an error (42710) here, so look again.
     async fn compress(&self, table: &str) {
         let q = format!("SELECT compress_chunk(c, if_not_compressed => true) FROM show_chunks('{table}') c");
-        sqlx::raw_sql(&q).execute(&self.pool).await.unwrap();
+        for _ in 0..50 {
+            match sqlx::raw_sql(&q).execute(&self.pool).await {
+                Ok(_) => return,
+                Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42710") => {}
+                Err(e) => panic!("{table}: {e}"),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("{table}: chunks still change");
     }
 }
 
