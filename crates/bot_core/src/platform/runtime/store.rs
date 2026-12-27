@@ -39,6 +39,21 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(ORDERS_BY_TIME).execute(pool).await.map(|_| ())
 }
 
+/// Advisory lock ("opsmove" in ASCII) of `tm_move_orders`, the job that moves
+/// finished orders to `tm_orders_old` (OPS-03, `scripts/ops/history`).
+const MOVE_LOCK: i64 = 0x006f_7073_6d6f_7665;
+
+/// Where every order of a strategy is found: `tm_orders`, or the view over it
+/// and the archive once OPS-03 was applied to this database. The archive holds
+/// finished orders only, so what wants open ones reads `tm_orders`.
+///
+/// # Errors
+/// On any SQL error.
+pub async fn all_orders(db: impl PgExecutor<'_>) -> Result<&'static str, sqlx::Error> {
+    let archive: bool = sqlx::query_scalar("SELECT to_regclass('tm_orders_all') IS NOT NULL").fetch_one(db).await?;
+    Ok(if archive { "tm_orders_all" } else { "tm_orders" })
+}
+
 /// The `tm_*` account of an instance (same as `core::build_account`).
 #[must_use]
 pub fn account_id(instance: &str) -> String {
@@ -362,49 +377,71 @@ pub async fn write_intents(pool: &PgPool, account: &str, orders: &[OrderRequest]
 /// [`write_intents`] once more, or from the journal (F3-30): a row that is
 /// there with the same request counts as stored, so an earlier attempt that did
 /// commit is no error. Rows are inserted one statement, not all or none.
+/// Returns the client ids this call added.
+///
+/// The journal of an instance that stood still for days holds orders that are
+/// in the archive by now, stored at the same `now`: they count as stored too.
 ///
 /// # Errors
 /// [`IntentError::ReusedClientId`] for ids whose stored request differs; the
 /// other rows are stored then. [`IntentError::Db`] on any SQL error.
-pub async fn write_intents_again(pool: &PgPool, account: &str, orders: &[OrderRequest], now: DateTime<Utc>) -> Result<(), IntentError> {
+pub async fn write_intents_again(
+    pool: &PgPool,
+    account: &str,
+    orders: &[OrderRequest],
+    now: DateTime<Utc>,
+) -> Result<Vec<String>, IntentError> {
     if orders.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let ids: Vec<String> = orders.iter().map(|o| o.client_id.clone()).collect();
     let instruments: Vec<String> = orders.iter().map(|o| o.instrument.to_string()).collect();
     let sides: Vec<String> = orders.iter().map(|o| enum_text(&o.side)).collect();
     let requests = orders.iter().map(json_text).collect::<Result<Vec<_>, _>>()?;
-    let inserted: Vec<String> = sqlx::query_scalar(
+    let mut tx = pool.begin().await?;
+    // No order is on its way to the archive while this looks into both tables.
+    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)").bind(MOVE_LOCK).execute(&mut *tx).await?;
+    let archive = all_orders(&mut *tx).await? == "tm_orders_all";
+    let moved =
+        if archive { "WHERE NOT EXISTS (SELECT FROM tm_orders_old o WHERE o.account = $1 AND o.created_at = $6 AND o.client_id = t.client_id)" } else { "" };
+    let insert = format!(
         "INSERT INTO tm_orders (account, client_id, instrument, side, request, status, created_at, updated_at) \
          SELECT $1, t.client_id, t.instrument, t.side, t.request::jsonb, 'pending', $6, $6 \
-         FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[]) AS t(client_id, instrument, side, request) \
-         ON CONFLICT (account, client_id) DO NOTHING RETURNING client_id",
-    )
-    .bind(account)
-    .bind(&ids)
-    .bind(&instruments)
-    .bind(&sides)
-    .bind(&requests)
-    .bind(now)
-    .fetch_all(pool)
-    .await?;
+         FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[]) AS t(client_id, instrument, side, request) {moved} \
+         ON CONFLICT (account, client_id) DO NOTHING RETURNING client_id"
+    );
+    let inserted: Vec<String> = sqlx::query_scalar(&insert)
+        .bind(account)
+        .bind(&ids)
+        .bind(&instruments)
+        .bind(&sides)
+        .bind(&requests)
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?;
     let there: Vec<&OrderRequest> = orders.iter().filter(|o| !inserted.contains(&o.client_id)).collect();
     if there.is_empty() {
-        return Ok(());
+        tx.commit().await?;
+        return Ok(inserted);
     }
     let ids: Vec<&str> = there.iter().map(|o| o.client_id.as_str()).collect();
-    let rows: Vec<(String, String)> =
+    let mut rows: Vec<(String, String)> =
         sqlx::query_as("SELECT client_id, request::text FROM tm_orders WHERE account = $1 AND client_id = ANY($2)")
             .bind(account)
             .bind(&ids)
-            .fetch_all(pool)
+            .fetch_all(&mut *tx)
             .await?;
+    if archive {
+        let old = "SELECT client_id, request::text FROM tm_orders_old WHERE account = $1 AND created_at = $3 AND client_id = ANY($2)";
+        rows.extend(sqlx::query_as::<_, (String, String)>(old).bind(account).bind(&ids).bind(now).fetch_all(&mut *tx).await?);
+    }
+    tx.commit().await?;
     let same = |o: &OrderRequest| {
         rows.iter().any(|(id, text)| *id == o.client_id && serde_json::from_str::<OrderRequest>(text).is_ok_and(|r| r == *o))
     };
     let reused: Vec<String> = there.into_iter().filter(|o| !same(o)).map(|o| o.client_id.clone()).collect();
     if reused.is_empty() {
-        Ok(())
+        Ok(inserted)
     } else {
         Err(IntentError::ReusedClientId(reused))
     }

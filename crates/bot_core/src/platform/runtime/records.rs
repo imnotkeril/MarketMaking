@@ -280,10 +280,14 @@ impl Records for PgRecords {
     async fn orders(&self, id: &str, page: StPage) -> Page<StOrderDto> {
         let (at, key) = below(&page, String::new())?;
         let _turn = self.turn().await?;
-        let rows = sqlx::query(
+        let table = store::all_orders(&self.pool).await.map_err(db)?;
+        // `created_at <= $2` says nothing new, but only that skips the days of the archive after the cursor.
+        let query = format!(
             "SELECT request::text AS request, status, filled_qty::float8 AS filled, avg_price::float8 AS avg_price, reason, created_at, updated_at \
-             FROM tm_orders WHERE account = $1 AND (created_at, client_id) < ($2, $3) ORDER BY created_at DESC, client_id DESC LIMIT $4",
-        )
+             FROM {table} WHERE account = $1 AND created_at <= $2 AND (created_at, client_id) < ($2, $3) \
+             ORDER BY created_at DESC, client_id DESC LIMIT $4"
+        );
+        let rows = sqlx::query(&query)
         .bind(account_id(id))
         .bind(at)
         .bind(key)

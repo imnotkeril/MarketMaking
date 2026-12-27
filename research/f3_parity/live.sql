@@ -1,4 +1,4 @@
--- F3-V03 / L4 live parity: one pair (old bot symbol vs strategy-host instance), READ ONLY (one SELECT).
+-- F3-V03 / L4 live parity: one pair (old bot symbol vs strategy-host instance), READ ONLY.
 -- psql -v sym=ETH/USDT -v inst=mm-eth -v t_from=... -v t_to=... -v thr=50 -v min_h=1 -v max_h=6 -v old_restarts='{...}'
 --
 -- Buckets of 5 minutes (UTC). A bucket is
@@ -10,6 +10,8 @@
 -- Edge (gated, both sides the same definition): side * (mean mid of the 3 venues at fill time, md_book, <= 10 s old
 -- - price) / notional, notional weighted. edge_native = the old bot's own mid_at_quote edge (info only).
 -- Markout 5 s: old fill_markouts.markout_usd, new st_markouts.markout_bps, notional weighted (definitions differ, info only).
+-- :orders = tm_orders, or the view over it and the archive where OPS-03 was applied (scripts/ops/history).
+SELECT CASE WHEN to_regclass('tm_orders_all') IS NULL THEN 'tm_orders' ELSE 'tm_orders_all' END AS orders \gset
 WITH p AS (
   SELECT date_bin('5 min', :'t_from'::timestamptz, '2000-01-01') AS f,
          date_bin('5 min', least(:'t_to'::timestamptz, now()), '2000-01-01') AS t
@@ -20,7 +22,7 @@ WITH p AS (
   FROM order_events e, p WHERE e.symbol = :'sym' AND e.event = 'CREATED' AND e.ts >= p.f AND e.ts < p.t + interval '5 min' GROUP BY 1
 ), onw AS (
   SELECT date_bin('5 min', o.created_at, '2000-01-01') AS b0, count(*) AS n
-  FROM tm_orders o, p WHERE o.account = 'st:' || :'inst' AND o.created_at >= p.f AND o.created_at < p.t + interval '5 min' GROUP BY 1
+  FROM :orders o, p WHERE o.account = 'st:' || :'inst' AND o.created_at >= p.f AND o.created_at < p.t + interval '5 min' GROUP BY 1
 ), ev AS (
   SELECT DISTINCT date_bin('5 min', e.ts, '2000-01-01') AS b0
   FROM st_events e, p WHERE e.instance = :'inst' AND e.ts >= p.f AND e.ts < p.t + interval '5 min'

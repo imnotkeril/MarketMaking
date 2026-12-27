@@ -46,6 +46,8 @@ sql() { # one read-only query; rows as a|b|c. A failed query fails the run.
 }
 
 sql 'SELECT 1' | grep -qx 1 || { echo "FAIL  no answer from the database"; exit 1; }
+# With the archive of OPS-03 (scripts/ops/history) finished orders older than 2 days are not in tm_orders any more.
+all_orders="$(sql "SELECT CASE WHEN to_regclass('tm_orders_all') IS NULL THEN 'tm_orders' ELSE 'tm_orders_all' END")"
 echo "run from $RUN_START, now $(date -u +%FT%TZ), image commit $commit"
 
 # ---------------------------------------------------------------- uptime, restarts
@@ -127,7 +129,7 @@ for i in $INSTANCES; do
   [ -z "$wrong" ]
   verdict $? "books $i: position, fees, realized = fills ($n fills since the start of the run)${wrong:+: WRONG $wrong}"
   off="$(sql "SELECT string_agg(o.client_id || ' fills ' || trim_scale(coalesce(f.q, 0)) || ' filled_qty ' || trim_scale(o.filled_qty), ', ')
-    FROM tm_orders o LEFT JOIN (SELECT client_id, sum(qty) AS q FROM tm_fills WHERE account = 'st:$i' GROUP BY 1) f USING (client_id)
+    FROM $all_orders o LEFT JOIN (SELECT client_id, sum(qty) AS q FROM tm_fills WHERE account = 'st:$i' GROUP BY 1) f USING (client_id)
     WHERE o.account = 'st:$i' AND o.created_at >= '$RUN_START' AND coalesce(f.q, 0) <> o.filled_qty")"
   [ -z "$off" ]
   verdict $? "books $i: every order of the run has fill rows that add up to its filled_qty${off:+: WRONG $off}"
@@ -188,7 +190,7 @@ done
 
 # ---------------------------------------------------------------- information
 echo "--- information"
-sql "SELECT '      orders ' || instance || ': ' || n FROM (SELECT substring(account from 4) AS instance, count(*) AS n FROM tm_orders
+sql "SELECT '      orders ' || instance || ': ' || n FROM (SELECT substring(account from 4) AS instance, count(*) AS n FROM $all_orders
   WHERE account LIKE 'st:%' AND created_at >= '$RUN_START' GROUP BY 1 ORDER BY 1) x"
 echo "      limits against the Q1 defaults (deposit 10000, position 5000, order 1000 [cvd, pairs: 5000], daily 3 %, drawdown 20 %; host gross 40000, daily loss 1500):"
 sql "SELECT '      ' || id || ': position ' || (config->'limits'->>'max_position_usd') || ', order ' || (config->'limits'->>'max_order_usd')

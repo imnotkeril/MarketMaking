@@ -56,6 +56,9 @@ sql() { # stdin: one query; unaligned rows, comma separated
     sh -c 'psql -X -q -At -F, -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' | tr -d '\r'
 }
 
+# With the archive of OPS-03 (scripts/ops/history) finished orders older than 2 days are not in tm_orders any more.
+all_orders="$(sql <<<"SELECT CASE WHEN to_regclass('tm_orders_all') IS NULL THEN 'tm_orders' ELSE 'tm_orders_all' END")"
+
 field() { # <summary file> <key>: a top-level text or number
   sed -n "s/^  \"$2\": \"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}\$/\1/p" "$1"
 }
@@ -105,7 +108,7 @@ check_generation() { # <generation>
              trim_scale(price), trim_scale(qty), lower(role), trim_scale(fee)
       FROM tm_fills WHERE account = 'st:$i' AND client_id ~ '^$i-$gen-[0-9]+\$' AND ts <= '$to' ORDER BY id"
     same_file "$name db = replay, fills" "$tmp/$name.db" "$tmp/$name.replay"
-    orders="$(sql <<<"SELECT count(*) FROM tm_orders
+    orders="$(sql <<<"SELECT count(*) FROM $all_orders
       WHERE account = 'st:$i' AND client_id ~ '^$i-$gen-[0-9]+\$' AND created_at <= '$to'")"
     equal "$name db = replay, orders" "$orders" "$(field "$tmp/$name.json" orders)"
   done
@@ -116,7 +119,7 @@ aa_rows() { # <instance> <table> <cut>
   local id="replace(client_id, '$1', 'probe')"
   case "$2" in
     orders) echo "SELECT $id, instrument, side, replace(request::text, '$1', 'probe'), created_at
-      FROM tm_orders WHERE account = 'st:$1' AND created_at < '$3' ORDER BY created_at, client_id" ;;
+      FROM $all_orders WHERE account = 'st:$1' AND created_at < '$3' ORDER BY created_at, client_id" ;;
     events) echo "SELECT $id, ts, kind, replace(detail::text, '$1', 'probe')
       FROM tm_events WHERE account = 'st:$1' AND ts < '$3' ORDER BY id" ;;
     fills) echo "SELECT $id, ts, instrument, side, price, qty, role, fee
@@ -145,7 +148,7 @@ check_write_ahead() {
     SELECT count(*), count(*) FILTER (WHERE o.client_id IS NULL), count(*) FILTER (WHERE o.created_at >= f.ts),
            count(*) FILTER (WHERE o.status = 'pending'),
            extract(epoch FROM min(f.ts - o.created_at)) * 1000
-    FROM first f LEFT JOIN tm_orders o USING (account, client_id)")
+    FROM first f LEFT JOIN $all_orders o USING (account, client_id)")
   verdict "$((${events:-0} == 0))" "write-ahead: ${events:-0} orders with events"
   equal "write-ahead: no row / row not older than the first event / row missed by it" "$no_row/$late/$pending" 0/0/0
   echo "      shortest time between row and first event: ${gap} ms (runtime clock)"
