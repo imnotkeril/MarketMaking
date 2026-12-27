@@ -18,7 +18,7 @@ import { DrawingLayer, type PaintedShape } from "@/components/terminal/drawingLa
 import { loadDrawings, useDrawingStore } from "@/components/terminal/drawingStore";
 import { HeatmapLayer, acquireHeat, useHeatStatus } from "@/components/terminal/heatmapLayer";
 import { moveDrawing, timeToX, topHit, xToTime, type Anchor, type Drawing, type DrawingKind } from "@/lib/drawings";
-import { useTmStore } from "@/lib/tmApi";
+import { decimalsOf, useTmStore } from "@/lib/tmApi";
 import { cn } from "@/lib/utils";
 
 const HEAT_KEY = "mm_tm_heat";
@@ -174,8 +174,8 @@ export function useChartTools(args: Args): ReactNode {
       return { x, y, inside };
     };
     const snap = (p: number) => {
-      const tick = Number(useTmStore.getState().instruments.find((i) => i.symbol === symbol)?.tick ?? 0);
-      return tick > 0 ? Number((Math.round(p / tick) * tick).toFixed(12)) : p;
+      const tick = useTmStore.getState().instruments.find((i) => i.symbol === symbol)?.tick;
+      return tick && Number(tick) > 0 ? Number((Math.round(p / Number(tick)) * Number(tick)).toFixed(decimalsOf(tick))) : p;
     };
     const anchorAt = (x: number, y: number): Anchor | null => {
       const ax = axis();
@@ -291,7 +291,8 @@ export function useChartTools(args: Args): ReactNode {
   return (
     // the buttons never take the focus: Space and the letters stay trading hotkeys
     <div
-      className="absolute left-1 top-1 z-10 flex max-w-[calc(100%-5rem)] flex-wrap items-center gap-0.5 rounded bg-bg-secondary/80 px-0.5 text-[11px] font-ui"
+      // one line at any width: a narrow chart clips the status first, then scrolls
+      className="absolute left-1 top-1 z-10 flex max-w-[calc(100%-5rem)] items-center gap-0.5 overflow-x-auto whitespace-nowrap rounded bg-bg-secondary/80 px-0.5 text-[11px] font-ui [scrollbar-width:none]"
       onMouseDown={(e) => e.preventDefault()}
     >
       <button
@@ -304,12 +305,6 @@ export function useChartTools(args: Args): ReactNode {
       >
         Heat
       </button>
-      {heatOn && live && (
-        <span data-testid="heat-status" className="px-1 font-data text-text-muted">
-          {heatSince === null ? "collecting…" : `since ${new Date(heatSince).toLocaleTimeString([], { hour12: false })}`}
-          {heatSince !== null && !heatLive && <span className="text-warn"> · gap</span>}
-        </span>
-      )}
       {TOOLS.map(([kind, glyph, label]) => (
         <button
           key={kind}
@@ -339,6 +334,13 @@ export function useChartTools(args: Args): ReactNode {
         >
           Clear
         </button>
+      )}
+      {heatOn && live && (
+        <span data-testid="heat-status" className="px-1 font-data text-text-muted">
+          {/* UTC, like the chart's time axis */}
+          {heatSince === null ? "collecting…" : `since ${new Date(heatSince).toISOString().slice(11, 16)}`}
+          {heatSince !== null && !heatLive && <span className="text-warn"> · gap</span>}
+        </span>
       )}
     </div>
   );
