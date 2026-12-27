@@ -321,7 +321,7 @@ function PositionStop({ stop, note, long, tick, d }: { stop: number | null; note
     <div className="mt-1 flex flex-col gap-1">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <span className="text-text-muted">Stop</span>
-        <span className={cn("font-data", stop === null ? "text-sell" : "text-warn")}>{stop === null ? "none yet" : stop.toFixed(d)}</span>
+        <span className={cn("font-data", stop == null ? "text-sell" : "text-warn")}>{stop == null ? "none yet" : stop.toFixed(d)}</span>
         <input
           type="number"
           step={tick ?? "any"}
@@ -398,7 +398,7 @@ export function OrdersPanel() {
                     <td className="px-1.5">{o.symbol}</td>
                     <td className="px-1.5">
                       {o.kind === "stop_market" ? `${o.protective ? "SL" : "stop"} ${o.trigger}` : o.kind === "limit" ? `@ ${o.price}` : "market"}
-                      {o.stop !== null && <span className="text-text-muted"> SL {o.stop}</span>}
+                      {o.stop != null && <span className="text-text-muted"> SL {o.stop}</span>}
                     </td>
                     <td className="px-1.5 text-right">
                       {o.filled}/{o.qty}
