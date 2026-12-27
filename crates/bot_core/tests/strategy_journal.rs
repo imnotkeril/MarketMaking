@@ -314,6 +314,7 @@ impl Run {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         timeout(PATIENCE, self.task).await.expect("does not stop").unwrap();
+        assert_eq!(self.handle.status.borrow().lags, 0, "the runner dropped its queue, so the test did not run as written");
     }
 }
 
@@ -338,6 +339,8 @@ impl Lab {
         let mut cfg = testkit::cfg(50);
         cfg.id = format!("{name}-{unique}");
         cfg.instruments = vec![instrument.id.clone()];
+        // A slow disk is not a stale book (F3-40).
+        cfg.stale_ms = 30_000;
         cfg.validate().unwrap();
         let dir = std::env::temp_dir().join(format!("f330-{}", cfg.id));
         std::fs::create_dir_all(&dir).unwrap();
