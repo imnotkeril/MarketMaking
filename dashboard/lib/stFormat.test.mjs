@@ -17,6 +17,7 @@ import {
   reasons,
   resultText,
   rowActions,
+  runningCount,
   sharePct,
   signedBps,
   signedMoney,
@@ -164,4 +165,9 @@ test("formats of the instance page (F3-24)", () => {
   assert.equal(utcShort("2026-12-15T10:00:01+09:00"), "12-15 01:00:01");
   assert.equal(utcShort(null), "–");
   assert.equal(utcShort("soon"), "soon");
+});
+
+test("a killed instance does not count as running", () => {
+  assert.equal(runningCount([inst(), inst({ killed: true }), inst({ alive: false }), inst({ alive: false, killed: true })]), 1);
+  assert.equal(runningCount([]), 0);
 });

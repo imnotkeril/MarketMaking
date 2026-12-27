@@ -676,6 +676,8 @@ pub struct JournalStorage {
     writer: JoinHandle<()>,
     /// The last result did not fit in the file (warned once).
     unjournaled: bool,
+    /// Newest result the file did not take (0: it has every one).
+    missing: u64,
 }
 
 impl JournalStorage {
@@ -720,6 +722,7 @@ impl JournalStorage {
             outage,
             writer,
             unjournaled: false,
+            missing: 0,
         }
     }
 
@@ -761,6 +764,7 @@ impl JournalStorage {
     /// crash-safe (as before LAT-09e): a journal that takes nothing must not
     /// stop the results too.
     fn not_journaled(&mut self, e: &str) {
+        self.missing = self.queued;
         if !std::mem::replace(&mut self.unjournaled, true) {
             warn!(instance = %self.instance, error = %e, "journal: results not journaled, a crash may lose the ones not stored yet");
         }
@@ -967,6 +971,10 @@ impl Storage for JournalStorage {
             return Err("the end of the journal not stored: its writer stopped".into());
         }
         self.journal.clear()
+    }
+
+    fn keeps_unsaved(&self) -> bool {
+        self.missing <= *self.done.borrow()
     }
 }
 
@@ -1238,6 +1246,28 @@ mod tests {
         rig.db.send_replace(true);
         tokio::time::timeout(PATIENCE, rig.js.settle()).await.unwrap().unwrap();
         rig.js.save(&event("x"), false).await.unwrap();
+    }
+
+    /// F3-37: what a stop without a database may say about the results.
+    #[tokio::test]
+    async fn should_know_whether_the_file_has_what_the_database_did_not_take() {
+        let mut rig = Rig::new("keeps", false, 0);
+        rig.js.save(&event("x"), false).await.unwrap();
+        assert!(tokio::time::timeout(SHORT, rig.js.settle()).await.is_err());
+        let path = rig.js.journal.path().to_owned();
+        assert_eq!((rig.js.keeps_unsaved(), read(&path).unwrap().results.len()), (true, 1));
+        // A file without room: this result is nowhere until the database has it,
+        // also when the file takes the next one.
+        rig.js.journal.max = 1;
+        rig.js.save(&event("y"), false).await.unwrap();
+        assert!(tokio::time::timeout(SHORT, rig.js.settle()).await.is_err());
+        rig.js.journal.max = 1 << 20;
+        rig.js.save(&event("z"), false).await.unwrap();
+        rig.js.sync();
+        assert_eq!((rig.js.keeps_unsaved(), read(&path).unwrap().results.len()), (false, 2));
+        rig.db.send_replace(true);
+        tokio::time::timeout(PATIENCE, rig.js.settle()).await.unwrap().unwrap();
+        assert!(rig.js.keeps_unsaved());
     }
 
     /// The database knows the client ids of the second line with another

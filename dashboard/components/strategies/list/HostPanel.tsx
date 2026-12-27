@@ -2,7 +2,7 @@
 "use client";
 
 import { ProgressBar } from "@/components/ui/ProgressBar";
-import { lossUsedPct, money, sharePct, signedMoney } from "@/lib/stFormat";
+import { lossUsedPct, money, runningCount, sharePct, signedMoney } from "@/lib/stFormat";
 import { fmtUtc } from "@/lib/format";
 import { cn, pnlColor } from "@/lib/utils";
 import type { StHost, StInstance } from "@/types";
@@ -21,7 +21,7 @@ function Figure({ label, children, note, pct }: { label: string; children: React
 export function HostPanel({ host, instances }: { host: StHost; instances: StInstance[] }) {
   const gross = sharePct(host.gross_usd, host.max_gross_usd);
   const loss = lossUsedPct(host.day_pnl, host.day_loss_limit);
-  const alive = instances.filter((i) => i.alive).length;
+  const running = runningCount(instances);
   const killed = instances.filter((i) => i.killed).length;
   return (
     <section className="panel h-auto" aria-label="All instances together">
@@ -49,8 +49,8 @@ export function HostPanel({ host, instances }: { host: StHost; instances: StInst
           {money(host.day_start_equity)}
         </Figure>
         <Figure label="Running instances" note={killed > 0 ? `${killed} killed` : "none killed"}>
-          <span className={cn(alive < instances.length && "text-warn")}>
-            {alive} of {instances.length}
+          <span className={cn(running < instances.length && "text-warn")}>
+            {running} of {instances.length}
           </span>
         </Figure>
       </div>

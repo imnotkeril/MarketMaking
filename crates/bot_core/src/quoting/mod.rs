@@ -5,6 +5,7 @@
 pub mod avellaneda;
 pub mod core;
 pub mod engine;
+mod episode_log;
 pub mod event_requote;
 pub mod fair_value;
 pub mod inventory_age;
