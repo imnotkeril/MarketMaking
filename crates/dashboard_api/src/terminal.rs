@@ -19,7 +19,9 @@
 //!   429 `{ok: false, reason}` above the `watch` limits of `config/terminal.yaml` (S-04)
 //! - `POST /api/tm/unlock {pin}`
 //! - `POST /api/tm/lock`: revokes every trade token issued so far (S-03)
-//! - `POST /api/tm/order {trade_token, client_id, symbol, side, qty, kind, price?, trigger?, tif?, reduce_only?}`
+//! - `POST /api/tm/order {trade_token, client_id, symbol, side, qty, kind, price?, trigger?, tif?, reduce_only?, stop?}`;
+//!   `stop`: price of the protecting stop, else the server sets it at the default distance (TERM-01)
+//! - `POST /api/tm/stop {trade_token, symbol, price}`: moves the protecting stop of a position (TERM-01)
 //! - `POST /api/tm/reverse {trade_token, symbol, client_id}`
 //! - `POST /api/tm/{cancel {client_id}, cancel_all {symbol?}, close {symbol, client_id}}`
 //! - `GET /api/tm/layouts`, `POST /api/tm/layouts {name, body}`, `POST /api/tm/layouts/delete {name}` (F2-12)
@@ -76,7 +78,10 @@ pub enum WatchError {
 /// A command for the engine task (`bot_core` binary `terminal`).
 #[derive(Debug)]
 pub enum TmCommand {
-    Submit { req: OrderRequest, reply: Reply<TmOrderResultDto> },
+    /// `stop`: price of the protecting stop (TERM-01), `None` for the default.
+    Submit { req: OrderRequest, stop: Option<Decimal>, reply: Reply<TmOrderResultDto> },
+    /// Moves the protecting stop of a position (TERM-01).
+    SetStop { symbol: String, price: Decimal, reply: Reply<TmOrderResultDto> },
     Cancel { client_id: String, reply: Reply<TmOrderResultDto> },
     CancelAll { symbol: Option<String>, reply: Reply<TmOrderResultDto> },
     Close { symbol: String, client_id: String, reply: Reply<TmOrderResultDto> },
@@ -734,6 +739,8 @@ pub struct OrderBody {
     pub tif: Option<String>,
     #[serde(default)]
     pub reduce_only: bool,
+    /// Price of the protecting stop (TERM-01).
+    pub stop: Option<String>,
 }
 
 fn valid_client_id(id: &str) -> bool {
@@ -779,11 +786,32 @@ async fn order(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b): 
     if !trade_ok(&deps, &b.trade_token) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let req = match parse_order(&deps.venue, &b) {
+    let stop = b.stop.as_deref().map(|s| dec("stop", Some(s))).transpose();
+    let (req, stop) = match parse_order(&deps.venue, &b).and_then(|r| Ok((r, stop?))) {
         Ok(r) => r,
         Err(e) => return Ok(refused(e)),
     };
-    Ok(Json(ask(&deps, |reply| TmCommand::Submit { req, reply }).await?))
+    Ok(Json(ask(&deps, |reply| TmCommand::Submit { req, stop, reply }).await?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StopBody {
+    pub trade_token: String,
+    pub symbol: String,
+    pub price: String,
+}
+
+async fn set_stop(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b): Json<StopBody>) -> Result<Json<TmOrderResultDto>, StatusCode> {
+    require_jwt(&deps, &headers)?;
+    if !trade_ok(&deps, &b.trade_token) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let price = match dec("price", Some(&b.price)) {
+        Ok(p) => p,
+        Err(e) => return Ok(refused(e)),
+    };
+    let symbol = b.symbol.to_ascii_uppercase();
+    Ok(Json(ask(&deps, |reply| TmCommand::SetStop { symbol, price, reply }).await?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -880,6 +908,7 @@ pub fn router(deps: Arc<TmApiDeps>) -> Router {
         .route("/api/tm/unlock", post(unlock))
         .route("/api/tm/lock", post(lock))
         .route("/api/tm/order", post(order))
+        .route("/api/tm/stop", post(set_stop))
         .route("/api/tm/reverse", post(reverse))
         .route("/api/tm/close", post(close))
         .route("/api/tm/cancel", post(cancel))
@@ -918,10 +947,19 @@ mod tests {
         tokio::spawn(async move {
             while let Some(c) = cmd_rx.recv().await {
                 match c {
-                    TmCommand::Submit { req, reply } => {
+                    TmCommand::SetStop { symbol, price, reply } => {
+                        let order = Some(TmOrderDto { symbol, trigger: price.try_into().ok(), ..TmOrderDto::default() });
+                        let _ = reply.send(TmOrderResultDto { ok: true, order, ..TmOrderResultDto::default() });
+                    }
+                    TmCommand::Submit { req, stop, reply } => {
                         let _ = reply.send(TmOrderResultDto {
                             ok: true,
-                            order: Some(TmOrderDto { client_id: req.client_id, symbol: req.instrument.symbol, ..TmOrderDto::default() }),
+                            order: Some(TmOrderDto {
+                                client_id: req.client_id,
+                                symbol: req.instrument.symbol,
+                                stop: stop.and_then(|s| s.try_into().ok()),
+                                ..TmOrderDto::default()
+                            }),
                             ..TmOrderResultDto::default()
                         });
                     }
@@ -1091,6 +1129,29 @@ mod tests {
         assert_eq!(call(&d, req(Method::POST, "/api/tm/close", Some(&j), Some(pos))).await.0, StatusCode::OK);
         let (s, _) = call(&d, req(Method::POST, "/api/tm/cancel_all", Some(&j), Some(serde_json::json!({})))).await;
         assert_eq!(s, StatusCode::OK);
+    }
+
+    /// TERM-01.
+    #[tokio::test]
+    async fn an_order_carries_its_stop_and_the_stop_can_be_moved() {
+        let d = deps();
+        let j = jwt();
+        let tt = issue_trade_token(SECRET, 60).expect("token").trade_token;
+        let post = |uri: &str, body: serde_json::Value| req(Method::POST, uri, Some(&j), Some(body));
+        let mut b = order_body(&tt);
+        assert_eq!(call(&d, post("/api/tm/order", b.clone())).await.1["order"]["stop"], serde_json::Value::Null);
+        b["stop"] = "99900.5".into();
+        assert_eq!(call(&d, post("/api/tm/order", b.clone())).await.1["order"]["stop"], 99900.5);
+        b["stop"] = "near".into();
+        let (_, v) = call(&d, post("/api/tm/order", b)).await;
+        assert_eq!((&v["ok"], &v["reason"]), (&false.into(), &"stop is not a number: \"near\"".into()));
+
+        let stop = |token: &str, price: &str| serde_json::json!({ "trade_token": token, "symbol": "btcusdt", "price": price });
+        assert_eq!(call(&d, req(Method::POST, "/api/tm/stop", None, Some(stop(&tt, "99000")))).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&d, post("/api/tm/stop", stop(&j, "99000"))).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&d, post("/api/tm/stop", stop(&tt, ""))).await.1["ok"], false);
+        let (s, v) = call(&d, post("/api/tm/stop", stop(&tt, "99000"))).await;
+        assert_eq!((s, &v["order"]["symbol"], &v["order"]["trigger"]), (StatusCode::OK, &"BTCUSDT".into(), &99000.0.into()));
     }
 
     /// S-03: locking the screen revokes the trade tokens issued so far, on the server.

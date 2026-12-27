@@ -360,6 +360,14 @@ impl Account {
         self.place(req, now).map_err(|r| r.reason)
     }
 
+    /// [`Self::place_with_stop`] for callers that only show the reason.
+    ///
+    /// # Errors
+    /// The reason of the refusal; nothing reached the engine.
+    pub fn submit_with_stop(&mut self, req: OrderRequest, stop: Option<Decimal>, now: DateTime<Utc>) -> Submitted {
+        self.place_with_stop(req, stop, now).map_err(|r| r.reason)
+    }
+
     /// Cancel-replace (F3-29): the new order passes the same gate as
     /// [`Self::place`] and costs one unit of the order budget; the cancel
     /// costs nothing. The position limit counts both orders until the request

@@ -5,6 +5,8 @@
 //! is a no-op and the caller returns the stored order (idempotent replay).
 //! JSON goes through text casts (the workspace sqlx has no `json` feature).
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -51,6 +53,25 @@ pub async fn upsert_account(pool: &PgPool, id: &str, deposit: Decimal, fee_tier:
 /// # Errors
 /// On any SQL error.
 pub async fn insert_order(pool: &PgPool, account: &str, req: &OrderRequest, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
+    insert_order_with_stop(pool, account, req, None, now).await
+}
+
+/// [`insert_order`] with the price of the stop the position gets once the order
+/// fills (TERM-01). It is kept next to the request, as key `stop`.
+///
+/// # Errors
+/// On any SQL error.
+pub async fn insert_order_with_stop(
+    pool: &PgPool,
+    account: &str,
+    req: &OrderRequest,
+    stop: Option<Decimal>,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let request = match stop {
+        None => json_text(req),
+        Some(stop) => json_text(&WithStop { req, stop }),
+    };
     let r = sqlx::query(
         "INSERT INTO tm_orders (account, client_id, instrument, side, request, status, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, $5::jsonb, 'pending', $6, $6) ON CONFLICT (account, client_id) DO NOTHING",
@@ -59,11 +80,23 @@ pub async fn insert_order(pool: &PgPool, account: &str, req: &OrderRequest, now:
     .bind(&req.client_id)
     .bind(req.instrument.to_string())
     .bind(enum_text(&req.side))
-    .bind(json_text(req))
+    .bind(request)
     .bind(now)
     .execute(pool)
     .await?;
     Ok(r.rows_affected() == 1)
+}
+
+#[derive(Serialize)]
+struct WithStop<'a> {
+    #[serde(flatten)]
+    req: &'a OrderRequest,
+    stop: Decimal,
+}
+
+#[derive(Deserialize)]
+struct StopKey {
+    stop: Option<Decimal>,
 }
 
 /// A stored order with the last reason (reject / cancel).
@@ -72,11 +105,15 @@ pub struct StoredOrder {
     #[serde(flatten)]
     pub view: OrderView,
     pub reason: Option<String>,
+    /// Stop price the order brought along (TERM-01).
+    #[serde(default)]
+    pub stop: Option<Decimal>,
 }
 
 fn row_to_order(row: &sqlx::postgres::PgRow) -> Result<StoredOrder, sqlx::Error> {
-    let req: String = row.try_get("request")?;
-    let req: OrderRequest = serde_json::from_str(&req).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+    let text: String = row.try_get("request")?;
+    let req: OrderRequest = serde_json::from_str(&text).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+    let stop = serde_json::from_str::<StopKey>(&text).map_err(|e| sqlx::Error::Decode(Box::new(e)))?.stop;
     let status: String = row.try_get("status")?;
     let status: OrderStatus =
         serde_json::from_value(serde_json::Value::String(status)).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
@@ -91,6 +128,7 @@ fn row_to_order(row: &sqlx::postgres::PgRow) -> Result<StoredOrder, sqlx::Error>
             updated_at: row.try_get("updated_at")?,
         },
         reason: row.try_get("reason")?,
+        stop,
     })
 }
 
@@ -182,6 +220,45 @@ pub async fn record(
         return Ok(());
     }
     let mut tx = pool.begin().await?;
+    record_on(&mut tx, account, events, orders, positions).await?;
+    tx.commit().await
+}
+
+/// [`record`] of the manual account: with the protecting stops that are new or
+/// changed (TERM-01), so that a fill and the stop of its position are stored
+/// together or not at all.
+///
+/// # Errors
+/// On any SQL error.
+pub async fn record_with_stops(
+    pool: &PgPool,
+    account: &str,
+    events: &[ExecEvent],
+    orders: &[OrderView],
+    positions: &[Position],
+    stops: &[OrderView],
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    for s in stops {
+        sqlx::query(
+            "INSERT INTO tm_orders (account, client_id, instrument, side, request, status, filled_qty, avg_price, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10) ON CONFLICT (account, client_id) DO UPDATE SET \
+             request = EXCLUDED.request, status = EXCLUDED.status, filled_qty = EXCLUDED.filled_qty, \
+             avg_price = EXCLUDED.avg_price, updated_at = EXCLUDED.updated_at",
+        )
+        .bind(account)
+        .bind(&s.req.client_id)
+        .bind(s.req.instrument.to_string())
+        .bind(enum_text(&s.req.side))
+        .bind(json_text(&s.req))
+        .bind(enum_text(&s.status))
+        .bind(s.filled_qty)
+        .bind(s.avg_price)
+        .bind(s.created_at)
+        .bind(s.updated_at)
+        .execute(&mut *tx)
+        .await?;
+    }
     record_on(&mut tx, account, events, orders, positions).await?;
     tx.commit().await
 }
@@ -320,6 +397,8 @@ pub struct Restored {
     pub positions: Vec<Position>,
     /// Orders that were resting or pending (market orders excluded by the engine).
     pub open_orders: Vec<OrderView>,
+    /// Stop prices the open orders brought along, by client id (TERM-01).
+    pub stops: BTreeMap<String, Decimal>,
     pub day: Option<RiskDay>,
 }
 
@@ -352,7 +431,11 @@ pub async fn load(pool: &PgPool, account: &str, today: NaiveDate) -> Result<Rest
         "SELECT {ORDER_COLS} FROM tm_orders WHERE account = $1 AND status IN ('pending', 'open', 'partially_filled') ORDER BY created_at"
     );
     for r in sqlx::query(&q).bind(account).fetch_all(pool).await? {
-        out.open_orders.push(row_to_order(&r)?.view);
+        let o = row_to_order(&r)?;
+        if let Some(stop) = o.stop {
+            out.stops.insert(o.view.req.client_id.clone(), stop);
+        }
+        out.open_orders.push(o.view);
     }
     let day = sqlx::query("SELECT start_equity, locked_at, lock_reason FROM tm_risk_days WHERE account = $1 AND day = $2")
         .bind(account)

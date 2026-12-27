@@ -16,4 +16,4 @@ pub mod rest_budget;
 mod rest_shared_tests;
 pub mod store;
 
-pub use super::account::{self, risk, Account, AccountSnapshot, LockInfo, PositionSnap, RiskCfg, RiskDay, RiskGate, RiskView};
+pub use super::account::{self, risk, Account, AccountSnapshot, LockInfo, PositionSnap, RiskCfg, RiskDay, RiskGate, RiskView, StopCfg};

@@ -2164,7 +2164,8 @@ export const TmInstrumentDto_full: Required<TmInstrument> = {
   "lot": "s",
   "min_notional": 1.5,
   "contract_size": 1.5,
-  "max_leverage": 1.5
+  "max_leverage": 1.5,
+  "default_stop_pct": 1.5
 };
 
 export const TmInstrumentDto_sparse: TmInstrument = {
@@ -2176,7 +2177,8 @@ export const TmInstrumentDto_sparse: TmInstrument = {
   "lot": "s",
   "min_notional": null,
   "contract_size": 1.5,
-  "max_leverage": 1.5
+  "max_leverage": 1.5,
+  "default_stop_pct": null
 };
 
 export const TmBookDto_full: Required<TmBook> = {
@@ -2585,7 +2587,9 @@ export const TmOrderDto_full: Required<TmOrder> = {
   "queue_ahead": 1.5,
   "reason": "s",
   "created": 1,
-  "updated": 1
+  "updated": 1,
+  "protective": true,
+  "stop": 1.5
 };
 
 export const TmOrderDto_sparse: TmOrder = {
@@ -2604,7 +2608,9 @@ export const TmOrderDto_sparse: TmOrder = {
   "queue_ahead": null,
   "reason": null,
   "created": 1,
-  "updated": 1
+  "updated": 1,
+  "protective": true,
+  "stop": null
 };
 
 export const TmPositionDto_full: Required<TmPosition> = {
@@ -2616,7 +2622,9 @@ export const TmPositionDto_full: Required<TmPosition> = {
   "realized": 1.5,
   "fees": 1.5,
   "funding": 1.5,
-  "notional": 1.5
+  "notional": 1.5,
+  "stop": 1.5,
+  "stop_note": "s"
 };
 
 export const TmPositionDto_sparse: TmPosition = {
@@ -2628,7 +2636,9 @@ export const TmPositionDto_sparse: TmPosition = {
   "realized": 1.5,
   "fees": 1.5,
   "funding": 1.5,
-  "notional": 1.5
+  "notional": 1.5,
+  "stop": null,
+  "stop_note": null
 };
 
 export const TmLockDto_full: Required<TmLock> = {
@@ -2671,7 +2681,9 @@ export const TmAccountDto_full: Required<TmAccount> = {
       "realized": 1.5,
       "fees": 1.5,
       "funding": 1.5,
-      "notional": 1.5
+      "notional": 1.5,
+      "stop": 1.5,
+      "stop_note": "s"
     }
   ],
   "open_orders": [
@@ -2691,7 +2703,9 @@ export const TmAccountDto_full: Required<TmAccount> = {
       "queue_ahead": 1.5,
       "reason": "s",
       "created": 1,
-      "updated": 1
+      "updated": 1,
+      "protective": true,
+      "stop": 1.5
     }
   ],
   "watched": [
@@ -2788,7 +2802,9 @@ export const TmOrderResultDto_full: Required<TmOrderResult> = {
     "queue_ahead": 1.5,
     "reason": "s",
     "created": 1,
-    "updated": 1
+    "updated": 1,
+    "protective": true,
+    "stop": 1.5
   },
   "events": [
     {
@@ -4685,7 +4701,9 @@ export const TmWsOut_TmAccount: TmWsMessage = {
         "realized": 1.5,
         "fees": 1.5,
         "funding": 1.5,
-        "notional": 1.5
+        "notional": 1.5,
+        "stop": 1.5,
+        "stop_note": "s"
       }
     ],
     "open_orders": [
@@ -4705,7 +4723,9 @@ export const TmWsOut_TmAccount: TmWsMessage = {
         "queue_ahead": 1.5,
         "reason": "s",
         "created": 1,
-        "updated": 1
+        "updated": 1,
+        "protective": true,
+        "stop": 1.5
       }
     ],
     "watched": [

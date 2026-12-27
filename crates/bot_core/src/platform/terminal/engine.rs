@@ -27,7 +27,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
-use super::account::Account;
+use super::account::{Account, STOP_PREFIX};
 use super::flow::PrintRing;
 use super::{book, store};
 use crate::platform::indicators::density::DensityMode;
@@ -115,6 +115,10 @@ fn ms(t: DateTime<Utc>) -> i64 {
     t.timestamp_millis()
 }
 
+fn with_stop(v: &OrderView, stop: Option<Decimal>) -> TmOrderDto {
+    TmOrderDto { protective: v.req.client_id.starts_with(STOP_PREFIX), stop: stop.map(to_f64), ..TmOrderDto::from(v) }
+}
+
 impl Engine {
     /// Builds the engine; registers every instrument in the paper engine.
     #[must_use]
@@ -170,14 +174,14 @@ impl Engine {
     /// On a DB error.
     pub async fn restore(&mut self, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
         let Some(pool) = self.pool.clone() else { return Ok(()) };
-        let r = store::load(&pool, self.account.id(), now.date_naive()).await?;
+        let mut r = store::load(&pool, self.account.id(), now.date_naive()).await?;
         info!(positions = r.positions.len(), open_orders = r.open_orders.len(), "terminal state restored");
-        for p in r.positions {
-            self.account.exec_mut().restore_position(p);
-        }
-        for o in r.open_orders {
-            self.account.exec_mut().restore_order(o, now);
-        }
+        let orders = r.open_orders.into_iter().map(|o| {
+            let stop = r.stops.remove(&o.req.client_id);
+            (o, stop)
+        });
+        self.account.restore_with_stops(r.positions, orders.collect(), now);
+        self.persist(&[], now).await;
         if let Some(d) = r.day {
             self.account.restore_day(d);
         }
@@ -352,9 +356,11 @@ impl Engine {
                     fees: to_f64(p.position.fees),
                     funding: to_f64(p.position.funding),
                     notional: to_f64(p.notional),
+                    stop: self.account.protection(&p.position.instrument).and_then(|s| TmOrderDto::from(&s).trigger),
+                    stop_note: self.account.stop_note(&p.position.instrument).map(str::to_owned),
                 })
                 .collect(),
-            open_orders: s.open_orders.iter().map(TmOrderDto::from).collect(),
+            open_orders: s.open_orders.iter().map(|o| self.view_dto(o)).collect(),
             watched: {
                 let mut w: Vec<String> = self.feeds.keys().cloned().collect();
                 w.sort();
@@ -371,7 +377,27 @@ impl Engine {
 
     /// Persists and publishes engine events.
     async fn emit(&mut self, events: &[ExecEvent]) {
-        if events.is_empty() {
+        let Some(last) = events.last() else { return };
+        self.persist(events, last.ts).await;
+        for e in events {
+            self.publish(&TmWsOut::TmExec(TmExecDto::from(e)));
+        }
+        self.publish_account();
+        self.persist_day().await;
+    }
+
+    /// Stores events, the orders and positions they touched and the protecting
+    /// stops that changed (TERM-01); stops whose write failed come again.
+    async fn persist(&mut self, events: &[ExecEvent], now: DateTime<Utc>) {
+        for (id, text) in self.account.take_stop_alerts() {
+            warn!(instrument = %id, "terminal: {text}");
+            if let Some(pool) = &self.pool {
+                let detail = serde_json::json!({ "instrument": id.to_string(), "text": text });
+                store::log_event(pool, self.account.id(), now, "stop_alert", None, &detail).await.ok();
+            }
+        }
+        let stops = self.account.take_changed_stops();
+        if events.is_empty() && stops.is_empty() {
             return;
         }
         if let Some(pool) = &self.pool {
@@ -381,15 +407,11 @@ impl Engine {
             let insts: BTreeSet<&InstrumentId> =
                 events.iter().filter(|e| matches!(e.kind, ExecKind::Fill(_))).map(|e| &e.instrument).collect();
             let positions: Vec<_> = insts.into_iter().map(|i| exec.position(i)).collect();
-            if let Err(e) = store::record(pool, self.account.id(), events, &orders, &positions).await {
+            if let Err(e) = store::record_with_stops(pool, self.account.id(), events, &orders, &positions, &stops).await {
                 error!(error = %e, "terminal: persisting executions failed");
+                self.account.stops_not_stored(&stops);
             }
         }
-        for e in events {
-            self.publish(&TmWsOut::TmExec(TmExecDto::from(e)));
-        }
-        self.publish_account();
-        self.persist_day().await;
     }
 
     async fn persist_day(&mut self) {
@@ -408,8 +430,13 @@ impl Engine {
         }
     }
 
+    /// An order with what the page shows about stops (TERM-01).
+    fn view_dto(&self, v: &OrderView) -> TmOrderDto {
+        with_stop(v, self.account.asked_stop(&v.req.client_id))
+    }
+
     fn order_dto(&self, client_id: &str, reason: Option<String>) -> Option<TmOrderDto> {
-        self.account.exec().order(client_id).map(|v| TmOrderDto { reason, ..TmOrderDto::from(&v) })
+        self.account.exec().order(client_id).map(|v| TmOrderDto { reason, ..self.view_dto(&v) })
     }
 
     fn result(&self, events: &[ExecEvent], client_id: Option<&str>) -> TmOrderResultDto {
@@ -431,7 +458,7 @@ impl Engine {
         if order.is_none() {
             if let Some(pool) = &self.pool {
                 if let Ok(Some(s)) = store::get_order(pool, self.account.id(), client_id).await {
-                    order = Some(TmOrderDto { reason: s.reason, ..TmOrderDto::from(&s.view) });
+                    order = Some(TmOrderDto { reason: s.reason, ..with_stop(&s.view, s.stop) });
                 }
             }
         }
@@ -465,12 +492,12 @@ impl Engine {
     }
 
     /// Write-ahead row, risk gate, engine, persistence.
-    async fn submit(&mut self, req: OrderRequest, now: DateTime<Utc>) -> TmOrderResultDto {
+    async fn submit(&mut self, req: OrderRequest, stop: Option<Decimal>, now: DateTime<Utc>) -> TmOrderResultDto {
         if self.instruments.get(&req.instrument.symbol).is_none_or(|i| i.id != req.instrument) {
             return TmOrderResultDto { ok: false, reason: Some(format!("unknown instrument {}", req.instrument)), ..TmOrderResultDto::default() };
         }
         let fresh = match &self.pool {
-            Some(pool) => match store::insert_order(pool, self.account.id(), &req, now).await {
+            Some(pool) => match store::insert_order_with_stop(pool, self.account.id(), &req, stop, now).await {
                 Ok(f) => f,
                 Err(e) => {
                     error!(error = %e, "terminal: write-ahead insert failed; order refused");
@@ -482,7 +509,7 @@ impl Engine {
         if !fresh {
             return self.replay(&req.client_id).await;
         }
-        let r = match self.account.submit(req.clone(), now) {
+        let r = match self.account.submit_with_stop(req.clone(), stop, now) {
             Ok(events) => {
                 self.emit(&events).await;
                 self.result(&events, Some(&req.client_id))
@@ -497,11 +524,20 @@ impl Engine {
     /// Handles one API command.
     pub async fn on_command(&mut self, cmd: TmCommand, now: DateTime<Utc>) {
         match cmd {
-            TmCommand::Submit { req, reply } => {
-                let r = self.submit(req, now).await;
+            TmCommand::Submit { req, stop, reply } => {
+                let r = self.submit(req, stop, now).await;
+                let _ = reply.send(r);
+            }
+            TmCommand::SetStop { symbol, price, reply } => {
+                let r = self.set_stop(&symbol, price, now).await;
                 let _ = reply.send(r);
             }
             TmCommand::Cancel { client_id, reply } => {
+                if let Some(reason) = self.account.cancel_refusal(&client_id) {
+                    let order = self.order_dto(&client_id, None);
+                    let _ = reply.send(TmOrderResultDto { ok: false, reason: Some(reason), order, ..TmOrderResultDto::default() });
+                    return;
+                }
                 let events = self.account.cancel(&client_id, now);
                 self.emit(&events).await;
                 let mut r = self.result(&events, Some(&client_id));
@@ -548,9 +584,9 @@ impl Engine {
                             warn!(error = %e, "terminal: orders query failed");
                             Vec::new()
                         },
-                        |v| v.iter().map(|s| TmOrderDto { reason: s.reason.clone(), ..TmOrderDto::from(&s.view) }).collect(),
+                        |v| v.iter().map(|s| TmOrderDto { reason: s.reason.clone(), ..with_stop(&s.view, s.stop) }).collect(),
                     ),
-                    None => self.account.exec().open_orders().iter().map(TmOrderDto::from).collect(),
+                    None => self.account.exec().open_orders().iter().map(|o| self.view_dto(o)).collect(),
                 };
                 let _ = reply.send(list);
             }
@@ -597,6 +633,24 @@ impl Engine {
         }
     }
 
+    /// Moves the protecting stop of a position (TERM-01).
+    async fn set_stop(&mut self, symbol: &str, price: Decimal, now: DateTime<Utc>) -> TmOrderResultDto {
+        let Some(id) = self.id_of(symbol) else {
+            return TmOrderResultDto { ok: false, reason: Some(format!("unknown symbol {symbol}")), ..TmOrderResultDto::default() };
+        };
+        match self.account.set_stop(&id, price, now) {
+            Ok(events) => {
+                self.emit(&events).await;
+                // With latency the new stop has no event yet.
+                self.persist(&[], now).await;
+                self.publish_account();
+                let stop = self.account.protection(&id).map(|s| s.req.client_id);
+                self.result(&events, stop.as_deref())
+            }
+            Err(r) => TmOrderResultDto { ok: false, reason: Some(r.reason), ..TmOrderResultDto::default() },
+        }
+    }
+
     async fn position_cmd(&mut self, symbol: &str, client_id: String, now: DateTime<Utc>, reverse: bool) -> TmOrderResultDto {
         let Some(id) = self.id_of(symbol) else {
             return TmOrderResultDto { ok: false, reason: Some(format!("unknown symbol {symbol}")), ..TmOrderResultDto::default() };
@@ -617,7 +671,7 @@ impl Engine {
             tif: shared_core::market::Tif::Ioc,
             reduce_only: !reverse,
         };
-        self.submit(req, now).await
+        self.submit(req, None, now).await
     }
 
     /// Handles one market event.
@@ -695,6 +749,7 @@ impl Engine {
     pub async fn on_second(&mut self, now: DateTime<Utc>, save_positions: bool) {
         let events = self.account.tick(now);
         self.emit(&events).await;
+        self.persist(&[], now).await;
         self.persist_day().await;
         for (symbol, c) in &self.market {
             self.publish(&TmWsOut::TmMarket(TmMarketDto {
@@ -747,7 +802,7 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::platform::exec::{FeeBook, PaperConfig, PaperExecution};
-    use crate::platform::terminal::RiskCfg;
+    use crate::platform::terminal::{RiskCfg, StopCfg};
     use rust_decimal_macros::dec;
     use shared_core::market::{BookSnapshot, InstrumentStatus, Kind, OrderKind, Tif, TradePrint};
     use shared_core::types::{Level, Side};
@@ -766,13 +821,17 @@ mod tests {
     }
 
     fn engine_with(cfg: EngineCfg, symbols: &[&str], source: Source) -> (Engine, broadcast::Receiver<Arc<Vec<u8>>>) {
+        engine_of("t", cfg, symbols, source)
+    }
+
+    fn engine_of(account: &str, cfg: EngineCfg, symbols: &[&str], source: Source) -> (Engine, broadcast::Receiver<Arc<Vec<u8>>>) {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/fees");
         let fees = FeeBook::new(crate::platform::fees::load_dir(&dir).unwrap(), "retail".into());
         let exec = PaperExecution::new(
             PaperConfig { order_latency: chrono::Duration::zero(), cancel_latency: chrono::Duration::zero(), retain_terminal: 100 },
             fees,
         );
-        let account = Account::new("t".into(), dec!(10000), exec, RiskCfg::default(), Utc::now());
+        let account = Account::new(account.into(), dec!(10000), exec, RiskCfg::default(), Utc::now());
         let inst = |symbol: &&str| Instrument {
             id: id(symbol),
             base: symbol.trim_end_matches("USDT").into(),
@@ -805,7 +864,7 @@ mod tests {
 
     async fn submit_at(e: &mut Engine, req: OrderRequest, now: DateTime<Utc>) -> TmOrderResultDto {
         let (tx, rx) = oneshot::channel();
-        e.on_command(TmCommand::Submit { req, reply: tx }, now).await;
+        e.on_command(TmCommand::Submit { req, stop: None, reply: tx }, now).await;
         rx.await.unwrap()
     }
 
@@ -1056,6 +1115,160 @@ mod tests {
         limit_reason(watch_cmd(&mut e, "BTCUSDT", at(1)).await);
         assert_eq!(venue.1.load(Ordering::Relaxed), 2, "the venue is not asked again");
         assert!(watched(&e).is_empty());
+    }
+
+    // --- TERM-01: mandatory stops ---
+
+    /// The engine as the binary runs it, with 1 % default stops and a book.
+    async fn guarded() -> Engine {
+        let (mut e, _rx) = engine();
+        e.account = e.account.with_stops(StopCfg { default_major_pct: dec!(0.01), ..StopCfg::default() });
+        quote(&mut e, dec!(1000)).await;
+        e
+    }
+
+    async fn quote(e: &mut Engine, bid: Decimal) {
+        let (bids, asks) = (vec![Level::new(bid, dec!(5))], vec![Level::new(bid + dec!(0.1), dec!(5))]);
+        e.on_md(&md(MdPayload::Book(BookSnapshot { bids, asks, sequence: None }))).await;
+    }
+
+    async fn submit_stop(e: &mut Engine, req: OrderRequest, stop: Decimal) -> TmOrderResultDto {
+        let (reply, rx) = oneshot::channel();
+        e.on_command(TmCommand::Submit { req, stop: Some(stop), reply }, Utc::now()).await;
+        rx.await.unwrap()
+    }
+
+    async fn set_stop(e: &mut Engine, price: Decimal) -> TmOrderResultDto {
+        let (reply, rx) = oneshot::channel();
+        e.on_command(TmCommand::SetStop { symbol: "BTCUSDT".into(), price, reply }, Utc::now()).await;
+        rx.await.unwrap()
+    }
+
+    async fn cancel(e: &mut Engine, client_id: &str) -> TmOrderResultDto {
+        let (reply, rx) = oneshot::channel();
+        e.on_command(TmCommand::Cancel { client_id: client_id.into(), reply }, Utc::now()).await;
+        rx.await.unwrap()
+    }
+
+    fn protective(e: &Engine) -> TmOrderDto {
+        e.account_dto().open_orders.into_iter().find(|o| o.protective).expect("a protecting stop")
+    }
+
+    #[tokio::test]
+    async fn should_show_the_stop_and_say_why_it_cannot_be_cancelled() {
+        let mut e = guarded().await;
+        assert!(submit(&mut e, req("long", Side::Buy, dec!(1), OrderKind::Market)).await.ok);
+        let bid = submit_stop(&mut e, req("bid", Side::Buy, dec!(1), OrderKind::Limit { price: dec!(995) }), dec!(980)).await;
+        assert_eq!(bid.order.unwrap().stop, Some(980.0));
+        let dto = e.account_dto();
+        assert_eq!((dto.positions[0].stop, &dto.positions[0].stop_note), (Some(990.0), &None));
+        let bid = dto.open_orders.iter().find(|o| o.client_id == "bid").unwrap();
+        assert_eq!((bid.protective, bid.stop), (false, Some(980.0)));
+        let id = protective(&e).client_id;
+
+        let r = cancel(&mut e, &id).await;
+        assert!(!r.ok && r.reason.unwrap().contains("cannot be cancelled"));
+        let (reply, rx) = oneshot::channel();
+        e.on_command(TmCommand::CancelAll { symbol: None, reply }, Utc::now()).await;
+        assert!(rx.await.unwrap().ok);
+        assert_eq!(e.account_dto().open_orders.len(), 1);
+        assert_eq!(protective(&e).client_id, id);
+
+        let r = set_stop(&mut e, dec!(1200)).await;
+        assert!(!r.ok && r.reason.unwrap().contains("wrong side"));
+        let r = set_stop(&mut e, dec!(970)).await;
+        assert!(r.ok && r.order.unwrap().trigger == Some(970.0));
+        assert_eq!(e.account_dto().positions[0].stop, Some(970.0));
+        let r = submit_stop(&mut e, req("bad", Side::Buy, dec!(1), OrderKind::Market), dec!(1200)).await;
+        assert!(!r.ok && r.reason.unwrap().contains("wrong side"));
+        assert_eq!(e.account().exec().position(&btc()).qty, dec!(1), "nothing was sent");
+    }
+
+    async fn scratch_pool() -> PgPool {
+        let pool = PgPool::connect(&std::env::var("TM_TEST_DATABASE_URL").expect("TM_TEST_DATABASE_URL")).await.unwrap();
+        store::ensure_schema(&pool).await.unwrap();
+        pool
+    }
+
+    /// A new process on the same database.
+    async fn restarted(pool: &PgPool, account: &str) -> Engine {
+        let (mut e, _rx) = engine_of(account, EngineCfg::default(), &["BTCUSDT"], None);
+        e.account = e.account.with_stops(StopCfg { default_major_pct: dec!(0.01), ..StopCfg::default() });
+        e.pool = Some(pool.clone());
+        e.restore(Utc::now()).await.unwrap();
+        e
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a scratch Postgres (TM_TEST_DATABASE_URL)"]
+    async fn should_have_the_stops_again_after_a_restart() {
+        let pool = scratch_pool().await;
+        let acct = format!("test-{}", uuid::Uuid::new_v4());
+        let mut e = restarted(&pool, &acct).await;
+        quote(&mut e, dec!(1000)).await;
+        submit_stop(&mut e, req("bid", Side::Buy, dec!(1), OrderKind::Limit { price: dec!(995) }), dec!(980)).await;
+        assert!(submit(&mut e, req("long", Side::Buy, dec!(1), OrderKind::Market)).await.ok);
+        set_stop(&mut e, dec!(985)).await;
+        submit(&mut e, req("add", Side::Buy, dec!(0.5), OrderKind::Market)).await;
+
+        let mut b = restarted(&pool, &acct).await;
+        let stop = protective(&b);
+        assert_eq!((stop.trigger, stop.qty, stop.side.as_str()), (Some(985.0), 1.5, "SELL"));
+        let open = b.account_dto().open_orders;
+        assert_eq!(open.len(), 2, "the replaced stop is gone: {open:?}");
+        assert_eq!(open.iter().find(|o| o.client_id == "bid").unwrap().stop, Some(980.0));
+        // The stop fires; its fill and its end are stored.
+        assert!(cancel(&mut b, "bid").await.ok);
+        quote(&mut b, dec!(984)).await;
+        b.on_md(&md(MdPayload::Trade(TradePrint { price: dec!(984.9), qty: dec!(0.001), aggressor: Side::Sell, trade_id: "1".into() }))).await;
+        let c = restarted(&pool, &acct).await;
+        assert!(c.account_dto().open_orders.is_empty() && c.account_dto().positions.is_empty(), "a stop fires once");
+        let row = store::get_order(&pool, &acct, &stop.client_id).await.unwrap().unwrap();
+        assert_eq!((row.view.status, row.view.filled_qty), (OrderStatus::Filled, dec!(1.5)));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a scratch Postgres (TM_TEST_DATABASE_URL)"]
+    async fn should_alert_about_a_stored_position_without_a_stop() {
+        let pool = scratch_pool().await;
+        let acct = format!("test-{}", uuid::Uuid::new_v4());
+        let mut e = restarted(&pool, &acct).await;
+        quote(&mut e, dec!(1000)).await;
+        submit(&mut e, req("long", Side::Buy, dec!(1), OrderKind::Market)).await;
+        // As a version without the rule left it.
+        sqlx::query("DELETE FROM tm_orders WHERE account = $1 AND client_id LIKE 'tmstop-%'").bind(&acct).execute(&pool).await.unwrap();
+        let mut b = restarted(&pool, &acct).await;
+        let p = b.account_dto().positions.remove(0);
+        assert!(p.stop.is_none() && p.stop_note.unwrap().contains("without a stop"));
+        quote(&mut b, dec!(1000)).await;
+        let p = b.account_dto().positions.remove(0);
+        assert!(p.stop == Some(990.0) && p.stop_note.unwrap().contains("default stop set"));
+        let alerts: i64 = sqlx::query_scalar("SELECT count(*) FROM tm_events WHERE account = $1 AND kind = 'stop_alert'")
+            .bind(&acct)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(alerts, 2);
+        assert_eq!(protective(&restarted(&pool, &acct).await).trigger, Some(990.0), "stored");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a scratch Postgres (TM_TEST_DATABASE_URL)"]
+    async fn should_store_a_stop_later_when_the_write_failed() {
+        let pool = scratch_pool().await;
+        let acct = format!("test-{}", uuid::Uuid::new_v4());
+        let mut e = restarted(&pool, &acct).await;
+        quote(&mut e, dec!(1000)).await;
+        submit(&mut e, req("long", Side::Buy, dec!(1), OrderKind::Market)).await;
+        let dead = PgPool::connect(&std::env::var("TM_TEST_DATABASE_URL").unwrap()).await.unwrap();
+        dead.close().await;
+        e.pool = Some(dead);
+        assert!(set_stop(&mut e, dec!(985)).await.ok);
+        e.pool = Some(pool.clone());
+        e.on_second(Utc::now(), false).await;
+        let b = restarted(&pool, &acct).await;
+        assert_eq!(protective(&b).trigger, Some(985.0));
+        assert_eq!(b.account_dto().open_orders.len(), 1);
     }
 
     /// R-04: a slow day-stats read must not stop the engine loop.
