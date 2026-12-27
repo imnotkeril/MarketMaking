@@ -36,16 +36,18 @@ db -c "SELECT pg_size_pretty(pg_total_relation_size('tm_events')), pg_size_prett
 ## Step 1: `tm_events` (a stop of some minutes)
 
 ```bash
-docker compose stop strategy-host terminal
+running="$(docker compose ps --status running --services strategy-host terminal)"; echo "$running"   # start only these again
+docker compose stop -t 30 strategy-host terminal
 db -At < $H/counts.sql > before.txt
 db < $H/events_up.sql
 db -At < $H/counts.sql > after.txt; diff before.txt after.txt && echo equal
-docker compose start strategy-host terminal
+[ -z "$running" ] || docker compose start $running   # never without a name: that starts every service, the bots too
 ```
 
 - Time, 6.2 M events on 2 CPUs: 2 min on a quiet machine, 3 min 24 s with builds and tests beside it, so 20 to 35 s per million events, and
   `counts.sql` about 20 s each time. Plan 5 minutes of stop for 6 M events, 10 for 12 M.
 - `docker compose stop` of strategy-host is not a kill: resting orders are cancelled, positions stay. `start`, not `up`: nothing is rebuilt.
+  A service that was stopped before (the terminal usually is) stays stopped: `start` names only what ran.
 - The script refuses while strategy-host runs (its advisory lock) and when it ran before. The terminal has no such lock: stop it by hand.
 - Compression starts by itself in the background (11 days: 68 s). Look at it with
   `SELECT count(*), count(*) FILTER (WHERE is_compressed) FROM timescaledb_information.chunks WHERE hypertable_name = 'tm_events'`.
