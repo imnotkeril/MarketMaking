@@ -807,8 +807,8 @@ async fn should_store_a_snapshot_every_ten_seconds() {
     assert_ne!(lab.saved().await.peak_equity, peak, "a price alone does not store one");
     // What a slow disk took so far counts: at most 9 s since the snapshot, then more than 10.
     let took = from.elapsed();
-    assert!(took < Duration::from_secs(9), "{took:?} for one fill");
-    for (secs, wait, stored) in [(9, Duration::from_secs(9) - took, false), (11, Duration::from_secs(2) + took, true)] {
+    let left = Duration::from_secs(9).checked_sub(took).expect("one fill took more than 9 s");
+    for (secs, wait, stored) in [(9, left, false), (11, Duration::from_secs(2) + took, true)] {
         tokio::time::pause();
         tokio::time::advance(wait).await;
         tokio::time::resume();

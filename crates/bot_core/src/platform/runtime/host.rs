@@ -2193,7 +2193,7 @@ pub(super) mod tests {
         }
         rig.push(print(201));
         assert!(!rig.handle.route.lagged.load(Ordering::SeqCst), "the queue has room for all of it");
-        tokio::time::sleep(StdDuration::from_secs(60)).await;
+        tokio::time::sleep(StdDuration::from_mins(1)).await;
         let before = rig.db.db().rows.len();
         assert!((1..200).contains(&before), "{before} orders");
         assert_eq!(prints.load(Ordering::SeqCst), 0, "the print was dropped with the queue");
