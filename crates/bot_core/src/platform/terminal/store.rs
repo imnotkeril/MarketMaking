@@ -26,6 +26,14 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(SCHEMA).execute(pool).await.map(|_| ())
 }
 
+/// The schema for database tests, applied once: `CREATE TABLE IF NOT EXISTS`
+/// from two connections at a time fails on an empty database.
+#[cfg(test)]
+pub(super) async fn test_schema(pool: &PgPool) {
+    static APPLIED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    APPLIED.get_or_init(|| async { ensure_schema(pool).await.unwrap() }).await;
+}
+
 fn enum_text<T: Serialize>(v: &T) -> String {
     serde_json::to_value(v).ok().and_then(|j| j.as_str().map(str::to_owned)).unwrap_or_default()
 }
@@ -648,7 +656,7 @@ mod tests {
     async fn should_write_ahead_record_and_restore_without_duplicates() {
         let url = std::env::var("TM_TEST_DATABASE_URL").expect("TM_TEST_DATABASE_URL");
         let pool = PgPool::connect(&url).await.unwrap();
-        ensure_schema(&pool).await.unwrap();
+        test_schema(&pool).await;
         ensure_schema(&pool).await.unwrap();
         let acct = format!("test-{}", uuid::Uuid::new_v4());
         upsert_account(&pool, &acct, dec!(10000), "retail").await.unwrap();

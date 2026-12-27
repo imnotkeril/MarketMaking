@@ -536,7 +536,7 @@ mod tests {
     async fn scratch() -> PgPool {
         let url = std::env::var("TM_TEST_DATABASE_URL").expect("TM_TEST_DATABASE_URL");
         let pool = PgPool::connect(&url).await.unwrap();
-        super::super::store::ensure_schema(&pool).await.unwrap();
+        super::super::store::test_schema(&pool).await;
         pool
     }
 

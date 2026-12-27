@@ -1189,7 +1189,7 @@ mod tests {
 
     async fn scratch_pool() -> PgPool {
         let pool = PgPool::connect(&std::env::var("TM_TEST_DATABASE_URL").expect("TM_TEST_DATABASE_URL")).await.unwrap();
-        store::ensure_schema(&pool).await.unwrap();
+        store::test_schema(&pool).await;
         pool
     }
 
@@ -1280,7 +1280,7 @@ mod tests {
     async fn a_slow_day_stats_read_does_not_hold_the_engine() {
         let url = std::env::var("TM_TEST_DATABASE_URL").expect("TM_TEST_DATABASE_URL");
         let pool = PgPool::connect(&url).await.unwrap();
-        store::ensure_schema(&pool).await.unwrap();
+        store::test_schema(&pool).await;
         let (mut e, _rx) = engine();
         e.pool = Some(pool.clone());
         // another session holds tm_fills: the read waits until it ends
