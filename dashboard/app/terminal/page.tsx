@@ -8,6 +8,7 @@
 "use client";
 
 import { useEffect } from "react";
+import { AlertBanner } from "@/components/terminal/Alerts";
 import { DayStats } from "@/components/terminal/DayStats";
 import { LockScreen } from "@/components/terminal/LockScreen";
 import { ladderCursor, recenterLadder } from "@/components/terminal/Ladder";
@@ -60,6 +61,7 @@ export default function TerminalPage() {
   useHotkeys();
   return (
     <div className="flex h-full flex-col overflow-clip bg-bg-primary">
+      <AlertBanner />
       <ControlStrip />
       <DayStats />
       <div className="relative flex min-h-0 flex-1 flex-col">

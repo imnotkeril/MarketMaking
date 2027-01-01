@@ -142,8 +142,8 @@ export function CandleChart(props: ChartProps = {}) {
 
   // After the chart-lifetime effect: its effects must see the created series (R-09).
   usePositionTool(symbol, box, candles);
-  // After the position tool: its mouse handler goes first. The alert tool comes before the drawings for the same reason.
   const alertTool = useAlertTool(symbol, box, chartRef, candles);
+  // After the position tool: its mouse handler goes first.
   const tools = useChartTools({ symbol, live, box, chart: chartRef, candles, lastBar: last, stepMs: INTERVAL_MS[interval] });
 
   // Price format follows the instrument tick.

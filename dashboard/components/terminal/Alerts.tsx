@@ -1,13 +1,12 @@
 /**
  * TERM-04 alerts of the terminal: the list with a form (workspace widget
  * `alerts`) and the chart tool (lines of the armed alerts, add one with a click).
- * The server keeps them and fires them with the page closed; the message and the
- * sound are made in `tmApi`, so they work without this widget. An alert never
- * sends an order.
+ * The server keeps them and fires them with the page closed; the banner and the
+ * sound work without this widget. An alert never sends an order.
  */
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from "react";
 import { LineStyle, type IChartApi, type IPriceLine, type ISeriesApi } from "lightweight-charts";
 import { COLORS } from "@/components/charts/chartTheme";
 import { addAlert, alertCommand, currentInstrument, decimalsOf, setAlertSound, useTmStore } from "@/lib/tmApi";
@@ -25,6 +24,8 @@ const EMPTY: AlertForm = { kind: "price", price: "", near: "10", unit: "ticks", 
 const time = (ms: number) => new Date(ms).toISOString().slice(5, 19).replace("T", " ");
 
 const field = "min-w-0 rounded border border-bg-border bg-bg-primary px-1.5 py-0.5 font-data text-text-primary";
+/** Buttons never take the focus: Space and the letters stay trading hotkeys. */
+const noFocus = (e: MouseEvent) => e.preventDefault();
 const chip = "rounded border border-bg-border px-2 py-0.5 text-text-secondary hover:text-text-primary disabled:opacity-40";
 
 function Row({ a }: { a: TmAlert }) {
@@ -34,7 +35,7 @@ function Row({ a }: { a: TmAlert }) {
     <li className="flex items-start gap-2 border-b border-bg-border px-2 py-1" data-alert={a.armed ? "armed" : "fired"}>
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-baseline gap-x-2">
-          <button type="button" title={`Open ${a.symbol}`} className="font-data text-text-primary hover:underline" onClick={() => a.symbol !== current && setSymbol(a.symbol)}>
+          <button type="button" onMouseDown={noFocus} title={`Open ${a.symbol}`} className="font-data text-text-primary hover:underline" onClick={() => a.symbol !== current && setSymbol(a.symbol)}>
             {a.symbol}
           </button>
           <span className="text-text-secondary">{alertText(a)}</span>
@@ -53,14 +54,36 @@ function Row({ a }: { a: TmAlert }) {
         {a.note && <div className="truncate text-text-muted">{a.note}</div>}
       </div>
       {!a.armed && (
-        <button type="button" className={chip} title="Wait for it again, from the price now" onClick={() => void alertCommand("arm", a.id)}>
+        <button type="button" onMouseDown={noFocus} className={chip} title="Wait for it again, from the price now" onClick={() => void alertCommand("arm", a.id)}>
           Arm
         </button>
       )}
-      <button type="button" aria-label="Delete alert" title="Delete" className={chip} onClick={() => void alertCommand("delete", a.id)}>
+      <button type="button" onMouseDown={noFocus} aria-label="Delete alert" title="Delete" className={chip} onClick={() => void alertCommand("delete", a.id)}>
         ✕
       </button>
     </li>
+  );
+}
+
+/**
+ * What has fired, over the page until it is closed. Outside the page flow: an
+ * alert comes unasked, and the ladder must not move under the mouse.
+ */
+export function AlertBanner() {
+  const news = useTmStore((s) => s.alertNews);
+  if (news.length === 0) return null;
+  return (
+    <div role="alert" className="fixed left-1/2 top-1 z-50 flex w-max max-w-[60vw] -translate-x-1/2 items-start gap-2 rounded border border-warn bg-bg-secondary px-2 py-1 font-data text-xs text-warn">
+      <div className="min-w-0 break-words">
+        {news.slice(-3).map((t, i) => (
+          <div key={i}>{t}</div>
+        ))}
+        {news.length > 3 && <div className="text-text-muted">and {news.length - 3} earlier</div>}
+      </div>
+      <button type="button" aria-label="Close" onMouseDown={noFocus} className={chip} onClick={() => useTmStore.setState({ alertNews: [] })}>
+        ✕
+      </button>
+    </div>
   );
 }
 
@@ -76,6 +99,7 @@ export function Alerts() {
   const [error, setError] = useState<string | null>(null);
   const set = (p: Partial<AlertForm>) => setF((x) => ({ ...x, ...p }));
   const tick = currentInstrument()?.tick;
+  useEffect(() => setError(null), [symbol]);
 
   const submit = async () => {
     const body = alertBody(f, { step: stepMult, density: { mode: dens.mode, big: dens.big, huge: dens.huge } });
@@ -183,9 +207,8 @@ export function useAlertTool(symbol: string, box: RefObject<HTMLDivElement | nul
   useEffect(() => {
     const el = box.current;
     if (!picking || !el) return;
-    const down = (e: MouseEvent) => {
-      // the position tool is asked first (same element): what it took is not ours
-      if (e.button !== 0 || e.defaultPrevented) return;
+    const down = (e: globalThis.MouseEvent) => {
+      if (e.button !== 0 || !el.contains(e.target as Node)) return;
       const c = chart.current;
       const r = el.getBoundingClientRect();
       const [x, y] = [e.clientX - r.left, e.clientY - r.top];
@@ -203,11 +226,12 @@ export function useAlertTool(symbol: string, box: RefObject<HTMLDivElement | nul
     const move = () => {
       el.style.cursor = "crosshair";
     };
-    el.addEventListener("mousedown", down, true);
+    // On the window: before the drawings and the position tool, which listen on the chart. This click is the price, whatever lies under it.
+    window.addEventListener("mousedown", down, true);
     window.addEventListener("mousemove", move);
     window.addEventListener("keydown", key);
     return () => {
-      el.removeEventListener("mousedown", down, true);
+      window.removeEventListener("mousedown", down, true);
       window.removeEventListener("mousemove", move);
       window.removeEventListener("keydown", key);
       el.style.cursor = "";
@@ -220,8 +244,7 @@ export function useAlertTool(symbol: string, box: RefObject<HTMLDivElement | nul
       type="button"
       aria-pressed={picking}
       title="Add a price alert: click its price on the chart (Esc: cancel)"
-      // never takes the focus: Space and the letters stay trading hotkeys
-      onMouseDown={(e) => e.preventDefault()}
+      onMouseDown={noFocus}
       onClick={() => setPicking(!picking)}
       className={cn("absolute left-1 top-7 z-10 rounded bg-bg-secondary/80 px-1.5 text-[11px] font-ui leading-5 text-text-muted hover:text-text-primary", picking && "bg-bg-tertiary text-text-primary")}
     >

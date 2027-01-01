@@ -208,6 +208,8 @@ interface TmStore {
   /** Alerts kept by the server (TERM-04); null: not read, or the server has none. */
   alerts: TmAlert[] | null;
   alertSound: boolean;
+  /** What has fired, until the owner closes the banner. */
+  alertNews: string[];
   /** Last submitted order: its status line follows `tm_exec` for this client id. */
   pending: { clientId: string; text: string } | null;
   setSymbol: (s: string) => void;
@@ -245,6 +247,7 @@ export const useTmStore = create<TmStore>((set) => ({
   message: null,
   alerts: null,
   alertSound: false,
+  alertNews: [],
   pending: null,
   setSymbol: (s) => {
     try {
@@ -607,7 +610,7 @@ function takeAlerts(list: TmAlert[]): void {
     /* this page only */
   }
   if (news.length === 0) return;
-  useTmStore.getState().say(`ALERT ${news.map((a) => `${a.text}${a.note ? ` (${a.note})` : ""}`).join(" · ")}`, "ok");
+  useTmStore.setState((s) => ({ alertNews: [...s.alertNews, ...news.map((a) => `${a.text}${a.note ? ` (${a.note})` : ""}`)] }));
   if (useTmStore.getState().alertSound) beep(1320);
 }
 
