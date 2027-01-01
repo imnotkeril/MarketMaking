@@ -18,7 +18,7 @@ const COLUMNS: [ScanSort | null, string, string][] = [
   ["symbol", "Symbol", "Click a row to open its symbol"],
   [null, "Price", "Green: bid, red: ask"],
   ["dist_pct", "Dist", "Distance to the mid, %"],
-  ["usd", "Size $", "Resting size in USD"],
+  ["usd", "Size $", "Resting size in USD; of an eaten or pulled row: how much went"],
   ["ratio", "× row", "Size over the median row of the same book"],
   ["age_s", "Stands", "Since the screener first saw it; the order itself may be older"],
   ["touches", "Touch", "Times the price traded into it"],

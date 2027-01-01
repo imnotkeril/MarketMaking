@@ -267,9 +267,10 @@ impl Sym {
     fn rows<'a>(&'a self, symbol: &'a str, now: i64) -> impl Iterator<Item = TmScanRowDto> + 'a {
         let stale = self.stale(now);
         self.walls.iter().filter_map(move |(&(bid, price), w)| {
-            let (state, until) = match w.state {
-                State::Stands => ("stands", if stale { self.at } else { now }),
-                State::Gone(at) if !stale && now - at <= GONE_MS => (if w.eaten >= w.pulled { "eaten" } else { "pulled" }, at),
+            // Of a wall that went the size is what went, not the leftover that fell under the limits.
+            let (state, until, size) = match w.state {
+                State::Stands => ("stands", if stale { self.at } else { now }, w.size),
+                State::Gone(at) if !stale && now - at <= GONE_MS => (if w.eaten >= w.pulled { "eaten" } else { "pulled" }, at, w.eaten + w.pulled),
                 _ => return None,
             };
             Some(TmScanRowDto {
@@ -277,8 +278,8 @@ impl Sym {
                 bid,
                 price: to_f64(price),
                 dist_pct: to_f64((price - self.mid).abs() / self.mid * dec!(100)),
-                usd: to_f64(price * w.size),
-                ratio: to_f64(w.ratio),
+                usd: to_f64(price * size),
+                ratio: to_f64((w.ratio * size).checked_div(w.size).unwrap_or(w.ratio)),
                 age_s: (until - w.since).max(0) / 1000,
                 touches: w.touches,
                 state: state.into(),
@@ -636,6 +637,22 @@ mod tests {
         assert_eq!(s.table(16_000).rows.len(), 1);
         feed(&s, &[(wall, dec!(0))], 21_001);
         assert_eq!(s.table(21_001).rows, vec![], "told for 10 s");
+    }
+
+    #[test]
+    fn should_tell_the_size_that_went_not_what_was_left_of_it() {
+        let s = scan();
+        let wall = dec!(999);
+        feed(&s, &[(wall, dec!(100))], 1_000);
+        feed(&s, &[(wall, dec!(100))], 6_000);
+        sell(&s, wall, dec!(40), 10_900);
+        feed(&s, &[(wall, dec!(60))], 11_000);
+        sell(&s, wall, dec!(35), 11_900);
+        feed(&s, &[(wall, dec!(25))], 12_000);
+        sell(&s, wall, dec!(25), 12_900);
+        feed(&s, &[(wall, dec!(0))], 13_000);
+        let r = &s.table(13_000).rows[0];
+        assert_eq!((r.state.as_str(), r.usd, r.ratio), ("eaten", 99_900.0, 100.0));
     }
 
     #[test]

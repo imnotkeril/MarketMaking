@@ -160,7 +160,8 @@ export function freeSpot(layout: Layout, w: number, h: number): { x: number; y: 
 /** Adds a widget of `kind` (charts capped at [`MAX_CHARTS`]). */
 export function addWidget(layout: Layout, kind: WidgetKind, symbol: string): Layout {
   if (kind === "chart" && layout.widgets.filter((w) => w.kind === "chart").length >= MAX_CHARTS) return layout;
-  const size = { w: 6, h: 8 };
+  // The screener is a table of 8 columns: at 6 the state, which says whether a row may be trusted, is cut off.
+  const size = { w: kind === "screener" ? 9 : 6, h: 8 };
   const at = freeSpot(layout, size.w, size.h);
   const id = `${kind}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
   const wdg: Widget = { id, kind, group: kind === "account" || kind === "hotkeys" || kind === "calc" || kind === "alerts" || kind === "screener" ? null : "red", ...at, ...size, ...(kind === "chart" ? { symbol, interval: "1m" } : {}) };
