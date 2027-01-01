@@ -18,7 +18,7 @@
 //! stale is decided when the table is asked for, so a dead task gives stale rows
 //! and never current ones.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -424,7 +424,7 @@ struct Ticker {
 }
 
 /// The `n` symbols of `known` with the largest 24 h volume, from a `ticker/24hr` body.
-fn top_symbols(body: &str, known: &HashSet<String>, n: usize) -> Result<Vec<String>, String> {
+fn top_symbols(body: &str, known: &BTreeSet<String>, n: usize) -> Result<Vec<String>, String> {
     let mut all: Vec<Ticker> = serde_json::from_str(body).map_err(|e| format!("ticker/24hr: {e}"))?;
     all.retain(|t| known.contains(&t.symbol));
     all.sort_by(|a, b| b.quote_volume.cmp(&a.quote_volume).then_with(|| a.symbol.cmp(&b.symbol)));
@@ -450,7 +450,7 @@ impl Host {
     }
 }
 
-async fn choose(host: &Host, http: &reqwest::Client, known: &HashSet<String>, n: usize) -> Result<Vec<String>, String> {
+async fn choose(host: &Host, http: &reqwest::Client, known: &BTreeSet<String>, n: usize) -> Result<Vec<String>, String> {
     host.budget.poll(weight::TICKER_24H_ALL).map_err(|e| e.to_string())?;
     let resp = http.get(format!("{}/fapi/v1/ticker/24hr", host.rest)).send().await.map_err(|e| format!("ticker/24hr: {e}"))?;
     let status = resp.status();
@@ -462,11 +462,11 @@ async fn choose(host: &Host, http: &reqwest::Client, known: &HashSet<String>, n:
 }
 
 /// Runs the scan over the best of `known` until the process ends.
-pub async fn run(scan: Arc<DensityScan>, known: HashSet<String>, http: reqwest::Client) {
+pub async fn run(scan: Arc<DensityScan>, known: BTreeSet<String>, http: reqwest::Client) {
     run_at(&Host::live(), &scan, &known, &http).await;
 }
 
-async fn run_at(host: &Host, scan: &DensityScan, known: &HashSet<String>, http: &reqwest::Client) {
+async fn run_at(host: &Host, scan: &DensityScan, known: &BTreeSet<String>, http: &reqwest::Client) {
     let mut next = Instant::now();
     let mut attempt = 0_u32;
     loop {
@@ -507,7 +507,8 @@ async fn run_at(host: &Host, scan: &DensityScan, known: &HashSet<String>, http: 
 async fn session(host: &Host, scan: &DensityScan, symbols: &[String]) -> (String, bool) {
     let url = |base: &str, stream: &str| format!("{base}{}", symbols.iter().map(|s| s.to_ascii_lowercase() + stream).collect::<Vec<_>>().join("/"));
     let (books, trades) = (url(&host.public, "@depth20@500ms"), url(&host.market, "@aggTrade"));
-    let connect = async { tokio::try_join!(tokio_tungstenite::connect_async(books), tokio_tungstenite::connect_async(trades)) };
+    // Boxed: the two handshakes are 20 KB of future.
+    let connect = Box::pin(async { tokio::try_join!(tokio_tungstenite::connect_async(books), tokio_tungstenite::connect_async(trades)) });
     let (books, trades) = match tokio::time::timeout(Duration::from_secs(10), connect).await {
         Ok(Ok(((b, _), (t, _)))) => (b, t),
         Ok(Err(e)) => return (format!("connect: {e}"), false),
@@ -526,12 +527,11 @@ async fn session(host: &Host, scan: &DensityScan, symbols: &[String]) -> (String
             return ("no data".into(), had_data);
         }
         let text = match msg {
-            Err(_) => continue,
             Ok(None | Some(None)) => return ("stream ended".into(), had_data),
             Ok(Some(Some(Err(e)))) => return (format!("read: {e}"), had_data),
             Ok(Some(Some(Ok(Message::Text(t))))) => t,
             Ok(Some(Some(Ok(Message::Close(f))))) => return (format!("closed: {f:?}"), had_data),
-            Ok(Some(Some(Ok(_)))) => continue,
+            Err(_) | Ok(Some(Some(Ok(_)))) => continue,
         };
         let Ok(Envelope { data }) = serde_json::from_str(text.as_str()) else { continue };
         let now = Utc::now().timestamp_millis();
@@ -606,7 +606,7 @@ mod tests {
         assert_eq!(s.table(9_500).rows[0].age_s, 7);
         // 9 times the normal row, or 10 times one worth less than the limit, is none.
         feed(&s, &[(dec!(1005), dec!(9.9))], 10_000);
-        assert!(s.table(10_000).rows.iter().all(|r| r.price != 1005.0));
+        assert!(s.table(10_000).rows.iter().all(|r| (r.price - 1005.0).abs() > 0.5));
     }
 
     #[test]
@@ -734,23 +734,23 @@ mod tests {
 
     #[test]
     fn should_not_report_what_goes_while_the_trades_are_down() {
-        let (a, b, c, d) = (dec!(999), dec!(998), dec!(1001), dec!(1002));
+        let (bid1, bid2, ask1, ask2) = (dec!(999), dec!(998), dec!(1001), dec!(1002));
         let s = scan();
         for t in [1_000, 6_000, 11_000] {
-            full(&s, &[(a, dec!(40)), (b, dec!(100)), (c, dec!(40)), (d, dec!(40))], t);
+            full(&s, &[(bid1, dec!(40)), (bid2, dec!(100)), (ask1, dec!(40)), (ask2, dec!(40))], t);
         }
         s.on_lost();
         // The full book goes on without the sockets of the scan, the trades do not.
-        full(&s, &[(a, dec!(0)), (b, dec!(40)), (c, dec!(40)), (d, dec!(40))], 12_000);
+        full(&s, &[(bid1, dec!(0)), (bid2, dec!(40)), (ask1, dec!(40)), (ask2, dec!(40))], 12_000);
         assert_eq!(states(&s, 12_000), rows(&[(998.0, "stands"), (1001.0, "stands"), (1002.0, "stands")]));
-        full(&s, &[(a, dec!(0)), (b, dec!(40)), (c, dec!(0)), (d, dec!(40))], 13_000);
+        full(&s, &[(bid1, dec!(0)), (bid2, dec!(40)), (ask1, dec!(0)), (ask2, dec!(40))], 13_000);
         assert_eq!(states(&s, 13_000), rows(&[(998.0, "stands"), (1002.0, "stands")]));
         // The trades are back, but the time since the last book still has a hole.
-        sell(&s, b, dec!(1), 13_500);
-        full(&s, &[(a, dec!(0)), (b, dec!(40)), (c, dec!(0)), (d, dec!(0))], 14_000);
+        sell(&s, bid2, dec!(1), 13_500);
+        full(&s, &[(bid1, dec!(0)), (bid2, dec!(40)), (ask1, dec!(0)), (ask2, dec!(0))], 14_000);
         assert_eq!(states(&s, 14_000), rows(&[(998.0, "stands")]));
-        sell(&s, b, dec!(39), 14_500);
-        full(&s, &[(a, dec!(0)), (b, dec!(0)), (c, dec!(0)), (d, dec!(0))], 15_000);
+        sell(&s, bid2, dec!(39), 14_500);
+        full(&s, &[(bid1, dec!(0)), (bid2, dec!(0)), (ask1, dec!(0)), (ask2, dec!(0))], 15_000);
         assert_eq!(states(&s, 15_000), rows(&[(998.0, "eaten")]), "what shrank unwatched counts as neither");
     }
 
@@ -843,7 +843,9 @@ mod tests {
         s.set_symbols(&more);
         assert_eq!(s.table(11_500).rows.len(), 1);
         let (b, a) = book(&(1..=4).map(|i| (dec!(1000) + Decimal::from(i), dec!(100))).collect::<Vec<_>>());
-        more.iter().for_each(|x| s.on_book(x, &b, &a, false, 12_000));
+        for x in &more {
+            s.on_book(x, &b, &a, false, 12_000);
+        }
         let t = s.table(12_000);
         assert_eq!((t.symbols, t.rows.len(), t.hidden), (100, 300, 101), "990 was pulled and counts");
         assert!(t.rows.iter().all(|r| r.state == "stands"), "a row that went never pushes out one that stands");
@@ -858,7 +860,7 @@ mod tests {
     #[test]
     fn should_choose_the_known_symbols_with_the_largest_volume() {
         let body = r#"[{"symbol":"AUSDT","quoteVolume":"5.5","count":1},{"symbol":"BUSDC","quoteVolume":"99"},{"symbol":"CUSDT","quoteVolume":"70"},{"symbol":"DUSDT","quoteVolume":"6"}]"#;
-        let known: HashSet<String> = ["AUSDT", "CUSDT", "DUSDT"].map(String::from).into();
+        let known: BTreeSet<String> = ["AUSDT", "CUSDT", "DUSDT"].map(String::from).into();
         assert_eq!(top_symbols(body, &known, 2).unwrap(), vec!["CUSDT", "DUSDT"]);
         assert!(top_symbols("{}", &known, 2).is_err());
     }
@@ -923,9 +925,9 @@ mod tests {
         let host = Host { public: String::new(), market: String::new(), rest: v.base.clone(), budget: VenueBudget::isolated() };
         let http = reqwest::Client::new();
         v.refuse_after(0, 429, Some("60"));
-        assert!(choose(&host, &http, &HashSet::new(), 5).await.unwrap_err().contains("429"));
+        assert!(choose(&host, &http, &BTreeSet::new(), 5).await.unwrap_err().contains("429"));
         assert_eq!((v.requests(), v.weight(), host.budget.spent()), (1, 40, 40));
-        assert!(choose(&host, &http, &HashSet::new(), 5).await.unwrap_err().contains("hold"));
+        assert!(choose(&host, &http, &BTreeSet::new(), 5).await.unwrap_err().contains("hold"));
         assert_eq!(v.requests(), 1, "nothing is sent while the venue has us on hold");
     }
 }

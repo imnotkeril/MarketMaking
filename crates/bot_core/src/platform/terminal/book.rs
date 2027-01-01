@@ -850,7 +850,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(2_500)).await;
         // The socket says nothing more: the row is as old as the last change, whatever the task does every second.
         let t = scan.table(chrono::Utc::now().timestamp_millis());
-        assert!(t.rows.len() == 1 && t.rows[0].deep && t.rows[0].price == 102.0, "{t:?}");
+        assert_eq!(t.rows.iter().map(|r| (r.price, r.deep)).collect::<Vec<_>>(), vec![(102.0, true)], "{t:?}");
         assert!(t.rows[0].book_age_s >= 1, "{t:?}");
         task.abort();
     }
