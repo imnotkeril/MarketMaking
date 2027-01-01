@@ -10,7 +10,8 @@ Columns:
 - **Form**: `bot` (autonomous plugin), `assist` (signal/alert in the terminal, human decides), `monitor` (data only),
   `lab` (research study first).
 - **Phase**: first phase where it can run (BLUEPRINT section 5).
-- Evidence filled in F3-27 only from reports in the repository; plug-in rows say "pending F3-V04" where the 24 h paper run of the host would add its result. One week, one parameter set and no out-of-sample window cannot show an edge: read the standard errors given.
+- Evidence filled in F3-27 from the reports in the repository, the lab board and the exit run of the strategy host (F3-V04). One week, one parameter set and no out-of-sample window cannot show an edge: read the standard errors given.
+- The F3-V04 figures are the equity of a paper instance at its last start on 2027-01-01, out of a deposit of 10,000 USD. They have accumulated since mid-December over several builds, with breaks while the PC was off (never 24 h in one piece, longest 19.4 h): they are not one controlled measurement and say nothing about an edge.
 - Validation always includes: retail-tier and chosen-tier fees, fills <= printed volume, signal at t acts at t+1,
   trial count logged (DSR), markout for every passive fill.
 
@@ -18,7 +19,7 @@ Columns:
 
 | ID | Strategy | Core idea | Data | Venue needs | Evidence | Form | Phase | Source |
 |---|---|---|---|---|---|---|---|---|
-| MM-1 | Spot MM on majors (current engine) | skewed two-sided quotes, inventory and vol-driven spread, signals for skew | L2, trades, own fills | CEX, maker fee <= 0 for a chance | `-` at retail 10 bps (S4); untested with rebates. Ported as plug-in `mm` (F3): same decisions as the old engine on the golden windows (99.9981 % of 3.2 M commands equal, L2 passed); closed loop 8 windows x 2 pairs: net -11.9 bps (BTC) / -11.8 bps (ETH) at retail, order count outside tolerance (L3 not passed). `research/f3_parity/REPORT.md`; 24 h run pending F3-V04 | bot | F3 (port) | running bot |
+| MM-1 | Spot MM on majors (current engine) | skewed two-sided quotes, inventory and vol-driven spread, signals for skew | L2, trades, own fills | CEX, maker fee <= 0 for a chance | `-` at retail 10 bps (S4); untested with rebates. Ported as plug-in `mm` (F3): same decisions as the old engine on the golden windows (99.9981 % of 3.2 M commands equal, L2 passed); closed loop 8 windows x 2 pairs: net -11.9 bps (BTC) / -11.8 bps (ETH) at retail, order count outside tolerance (L3 not passed). `research/f3_parity/REPORT.md`. F3-V04: `mm-btc` 8,138.71 USD; `mm-eth`, `mm-eth-fast` and `mm-btc-fast` were stopped by their 20 % drawdown guard. After fees the market maker loses money. | bot | F3 (port) | running bot |
 | MM-2 | MM fee-tier matrix | where does MM-1 pay if fee = VIP / MM-program rebate, by liquidity class | recorded books/trades, FEES.md | Binance, Bybit, OKX, Gate, MEXC | `~` zero-fee cross > 0 on 0.1-0.3 % of ticks (S6-ARB) | lab | F1 | ROADMAP quick win |
 | MM-3 | Long-tail spot MM | wide spreads on thin coins, coin picked by measured edge + markout - fee | screener windows | Gate, MEXC (0 maker pairs) | `~` 1 of 3 coins positive (S4-L01); screener live | bot | F3 | S4-L01, S6 screener |
 | MM-4 | Perp MM with funding skew | MM-1 on perps, skew by funding and OI, funding in PnL | L2, trades, funding, mark | Binance/Bybit/OKX perps | `0` | bot | F3 | new |
@@ -31,14 +32,14 @@ Columns:
 
 | ID | Strategy | Core idea | Data | Venue needs | Evidence | Form | Phase | Source |
 |---|---|---|---|---|---|---|---|---|
-| GR-1 | Grid (uniform/log) | ladder of resting orders, sell above buy | trades, L2 | spot or perp, low maker fee | `~` plug-in `grid` on SOL, 65.7 h of 6 segments, one parameter set: +41.89 USD (0.36 standard errors from zero), fees 44 % of gross, 547 maker fills (550 in all) with 5 s markout -0.79 bps; buy-and-hold of the same inventory -24 USD. No evidence of an edge or of its absence (`research/f3_plugins/REPORT.md`); live paper run pending F3-V04; Lab H05 (grid, wider spacing, 2026-12-17 board): no evidence, 25 OOS trades, -1.85 bps. | bot | F3 | GridBot `core/grid.py` |
+| GR-1 | Grid (uniform/log) | ladder of resting orders, sell above buy | trades, L2 | spot or perp, low maker fee | `~` plug-in `grid` on SOL, 65.7 h of 6 segments, one parameter set: +41.89 USD (0.36 standard errors from zero), fees 44 % of gross, 547 maker fills (550 in all) with 5 s markout -0.79 bps; buy-and-hold of the same inventory -24 USD. No evidence of an edge or of its absence (`research/f3_plugins/REPORT.md`); F3-V04: `grid-sol` 10,050.97 USD (funding that settled while the host was down is not booked); Lab H05 (grid, wider spacing, 2026-12-17 board): no evidence, 25 OOS trades, -1.85 bps. | bot | F3 | GridBot `core/grid.py` |
 | GR-2 | Pivot / directional grid | grid centred on VWAP/MA pivot, rebuild on range exit, trend stop | OHLC, vol | same | `0` | bot | F3 | GridBot `strategies/*` |
 
 ## 3. Order flow and owner setups (knowledge/order-flow.md)
 
 | ID | Strategy | Core idea | Data | Venue needs | Evidence | Form | Phase | Source |
 |---|---|---|---|---|---|---|---|---|
-| OF-1 | CVD divergence ("balance skew") | price retests old extreme while CVD is far beyond its old extreme -> fade; stop beyond extreme, BE after fees, TP in thirds | aggressor trades, range bars | Binance USD-M BTC | `-` plug-in `cvd_div` on BTC, 65.7 h, one parameter set: -22.73 USD (1.8 standard errors below zero, about -41 USD with taker fills repriced to the trades), 132 fills, fees 2.2 x gross. Leans negative, not a measured loss rate (`research/f3_plugins/REPORT.md`); live paper run pending F3-V04; Lab H06 (larger moves only, 2026-12-17 board): negative, 17 OOS trades, -1.57 bps, CI [-2.72, -0.54]. | bot + assist | F3 | archive D8 |
+| OF-1 | CVD divergence ("balance skew") | price retests old extreme while CVD is far beyond its old extreme -> fade; stop beyond extreme, BE after fees, TP in thirds | aggressor trades, range bars | Binance USD-M BTC | `-` plug-in `cvd_div` on BTC, 65.7 h, one parameter set: -22.73 USD (1.8 standard errors below zero, about -41 USD with taker fills repriced to the trades), 132 fills, fees 2.2 x gross. Leans negative, not a measured loss rate (`research/f3_plugins/REPORT.md`); F3-V04: `cvd-btc` 9,917.40 USD; Lab H06 (larger moves only, 2026-12-17 board): negative, 17 OOS trades, -1.57 bps, CI [-2.72, -0.54]. | bot + assist | F3 | archive D8 |
 | OF-2 | Density bounce | limit entries just before a large long-standing resting order; stop behind it; exit if it gets eaten | L2 with order age, tape, avg 5 min volume | Binance perps alts | `0`; Lab H01 (2026-12-17 board): no evidence, 0 OOS trades. | assist -> bot | F3/F4 | archive D1 |
 | OF-3 | Level breakout after consolidation | 1-3 h consolidation at a cascaded level, enter on density eaten / tape acceleration | L2, trades, klines, NATR | Binance perps, >= $200M vol coins | `0`; fees vs 0.5-1 % move is the question; Lab H02 (2026-12-17 board): no evidence, 11 OOS trades, -5.28 bps, CI [-11.10, 5.22], DSR 0.209, parity pending. | assist -> bot | F4 | archive D2 |
 | OF-4 | False breakout ("закол") | stab beyond level on high cluster volume, close back inside -> fade to range opposite side | footprint, tape | perps | `0`; Lab H04 (2026-12-17 board): no evidence, 30 OOS trades, -11.93 bps, CI [-36.77, 15.01], parity passed. | assist -> bot | F4 | archive D4 |
@@ -61,7 +62,7 @@ Columns:
 
 | ID | Strategy | Core idea | Data | Venue needs | Evidence | Form | Phase | Source |
 |---|---|---|---|---|---|---|---|---|
-| SA-1 | Cointegrated pairs | z of spread, half-life filter, entry/exit/stop state machine | perp closes, funding | 2-leg perps | `0` in platform; SAP screener works on Binance. Plug-in `pairs` ETH/BTC, 30.7 h, one parameter set: -4.30 USD (0.55 standard errors from zero), 28 fills, fees 1.6 x gross (`research/f3_plugins/REPORT.md`); live paper run pending F3-V04; Lab H07 (exit level, 2026-12-17 board): no evidence, 3 OOS trades, +0.27 bps. | lab -> bot | F3/F4 | SAP screener |
+| SA-1 | Cointegrated pairs | z of spread, half-life filter, entry/exit/stop state machine | perp closes, funding | 2-leg perps | `0` in platform; SAP screener works on Binance. Plug-in `pairs` ETH/BTC, 30.7 h, one parameter set: -4.30 USD (0.55 standard errors from zero), 28 fills, fees 1.6 x gross (`research/f3_plugins/REPORT.md`); F3-V04: `pairs-eth-btc` 9,969.71 USD; Lab H07 (exit level, 2026-12-17 board): no evidence, 3 OOS trades, +0.27 bps. Lab H08 (pairs picked walk-forward, 2026-12-23 board): no evidence, 12 OOS trades. Lab S01 (pair scan over 49 perps, in-sample): only nominates candidates. | lab -> bot | F3/F4 | SAP screener |
 | SA-2 | Kalman dynamic hedge | live beta, innovation z (scale fix R-03) | 5 m bars | same | `0` | bot | F4 | SAP `kalman.py` |
 | SA-3 | Basket / PCA residual | residual vs BTC/ETH/SOL factor | perp panel | perps | `0` | lab | F4 | QP, ARB V2 |
 | SA-4 | Rotation BTC/ETH | relative-strength phases | daily | spot | `0` | lab | F4 | archive D13 |
@@ -70,11 +71,13 @@ Columns:
 
 | ID | Strategy | Core idea | Data | Venue needs | Evidence | Form | Phase | Source |
 |---|---|---|---|---|---|---|---|---|
-| DI-1 | Trend / TSMOM | breakout or MA, vol-scaled size, trailing stop | 1 h / 1 d bars | perps | `0` | lab | F4 | GQ strategies 3, Nikkei TSMOM |
-| DI-2 | Cross-sectional momentum | rank coins by 12-1 or 7-1 momentum, L/S | perp panel | perps | `0`; survivorship risk | lab | F4 | AL 7.1 |
+| DI-1 | Trend / TSMOM | breakout or MA, vol-scaled size, trailing stop | 1 h / 1 d bars | perps | `~` Lab, 2026-12-23 board, retail fees, out of sample: H12 (weekly time-series momentum) no evidence, 6557 trades, +30 bps, CI [-83, +153], PBO 0.97; H13 (channel break) no evidence, 1150 trades, +444 bps, CI [-124, +1194]. The coin list holds surviving coins, which pushes H13 up. | lab | F4 | GQ strategies 3, Nikkei TSMOM |
+| DI-2 | Cross-sectional momentum | rank coins by 12-1 or 7-1 momentum, L/S | perp panel | perps | `~` Lab H14 (weekly, 2026-12-23 board): no evidence, 106 weeks, +35 bps, CI [-34, +103]; survivorship risk | lab | F4 | AL 7.1 |
 | DI-3 | Knife catcher (Keltner MR) | scale-in at 3/4/5 ATR below EMA20 | bars | spot/perps | `0`; martingale-like tail (F12) | lab | F4 | KC |
 | DI-4 | SMC/ICT detectors | FVG, liquidity sweep, session highs/lows as overlays | 1-15 m bars | any | `0`; vocabulary undefined (F11) | indicator | F2 | archive D9, SMC |
 | DI-5 | Hour-of-day seasonality | intraday return/vol by UTC hour | bars | any | `0` | lab | F4 | Quant School, archive D12 |
+
+Lab hypotheses without a row in this catalog (2026-12-23 board): H09 (return to the week open) negative, H10 (Fibonacci retracement) negative, both retired by their kill rules; H11 (drift after US releases) no evidence.
 
 ## 7. Volatility and options (knowledge/options-vol.md) - later layer
 
