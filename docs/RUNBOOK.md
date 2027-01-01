@@ -1,6 +1,6 @@
 # Runbook - MM Bot (paper)
 
-Operator guide for the Docker Compose stack. **Paper only**: `execution.mode: "paper"`, no exchange keys, no live venue calls. The project is paper-ready, not live-ready (see "Paper limits" below). Written from the code at `develop`; the read-only procedures were walked on the running stack (evidence in section 13); state-changing ones are covered by the QA drills in `docs/QA.md`.
+Operator guide for the Docker Compose stack. **Paper only**: `execution.mode: "paper"`, no exchange keys, no live venue calls. The project is paper-ready, not live-ready (see "Paper limits" below). Written from the code at `develop`; the read-only procedures were walked on the running stack (evidence in section 13); the state-changing ones of the bots were drilled on paper (section 13, last row).
 
 Two bot processes, one per pair: `bot` = ETH/USDT on `127.0.0.1:8080`, `bot-btc` = BTC/USDT on `127.0.0.1:8081`. Everything below applies to each independently: a kill on one does not touch the other (kill state is stored per symbol).
 
@@ -181,7 +181,7 @@ Daily backup (S1-O08): the `backup` compose service runs `scripts/backup.sh loop
 
 Data lifecycle (migration `20260101000014_lifecycle`): Timescale compresses chunks older than 1 day for `signals`, `alerts`, `quotes_sent`, `venue_health`, `pnl_snapshots`, `fill_markouts`. Retention drops: `signals` 30 d, `fill_markouts` 30 d, `alerts` 90 d, `pnl_snapshots` 90 d. `order_events` is a plain table (unique index on `client_order_id`), so a daily user job `mm_prune_order_events` (03:30 UTC) deletes rows older than `keep_days` (7 since migration `20260101000016_review_s1`) in batches of 50 000 rows with a COMMIT between batches, using the new `idx_order_events_ts` index. Why 7 d: the table grows about 136 000 rows/h (3.3 M rows/day, about 270 B/row), so 30 d would be about 98 M rows / 26 GB against a database of under 1 GB today, and one big delete would spike WAL and bloat. 7 d is about 6 GB. `fills` are kept forever and are not compressed. Inspect: `SELECT job_id, proc_name, hypertable_name, schedule_interval, next_start FROM timescaledb_information.jobs WHERE job_id >= 1000;`. Backfills: a compressed chunk rejects UPDATE/DELETE, so run any backfill (like `scripts/backfill_fill_pnl.sql`) on the affected tables before they age past 1 day, or decompress first: `SELECT decompress_chunk(c, if_compressed => true) FROM show_chunks('<table>') c;` (the policy recompresses later). Change the order_events retention with `SELECT alter_job(<job_id>, config => '{"keep_days": 14, "batch_rows": 50000}');` (size it against the rate above and the free disk, remembering that the 7 daily dumps live on the same disk). Run the job once now: `SELECT run_job(<job_id>);`. `fills.seq` (same migration) is the arrival order of fills; the bot restore and `scripts/backfill_fill_pnl.sql` order by it, so a re-run of the backfill after a restart gives the same P&L the live tracker stamped.
 
-Order history of the strategies (OPS-03): `tm_events` and `tm_orders` grow by about 1.55 GB a day while `strategy-host` runs. Scripts that compress them without deleting a row, with stop times, checks and the way back, are in `scripts/ops/history/README.md`. They are run by hand, only after the owner's yes. Where they were applied, finished strategy orders older than 2 days are in `tm_orders_old`: read `tm_orders_all` (both tables). No tables with these names: not applied.
+Order history of the strategies (OPS-03): `tm_events` and `tm_orders` grow by about 1.55 GB a day while `strategy-host` runs. Scripts that compress them without deleting a row, with stop times, checks and the way back, are in `scripts/ops/history/README.md`. **They are not applied** to the running database; they are run by hand, only after the owner's yes. Where they were applied, finished strategy orders older than 2 days are in `tm_orders_old`: read `tm_orders_all` (both tables). No tables with these names: not applied.
 
 Restore (drilled 2026-11-23 into a throwaway container). Never restore over the live database; test into a scratch one:
 1. `docker run -d --name mm-restore-test -e POSTGRES_USER=mm_bot -e POSTGRES_PASSWORD=<throwaway> -e POSTGRES_DB=mm_bot timescale/timescaledb:latest-pg16` (same image as compose, no volume, no published port); wait for `docker exec mm-restore-test pg_isready -U mm_bot`.
@@ -273,11 +273,13 @@ Two layers notice a dead bot or a service without storage. A killed or halted bo
 
 **No service records without its database (OPS-01).** `bot`, `bot-btc`, `platform`, `terminal`, `screener`, `arb-bot` and `pm-bot` wait for the database at startup for as long as it takes (one attempt every ~4 s, one ERROR log line a minute) and start by themselves when it answers. While they wait, and whenever a running service loses its database, `/api/health` answers **503** with `"storage":"missing"`. A run without a database needs the explicit setting `MM_NO_DATABASE=1` (tests, local runs; compose does not pass it on): `"storage":"disabled"`, nothing is stored, the bot stays halted. For the bots the wait includes loading their fills (OPS-02): if that query fails they retry and never start from zero position; the ERROR line names the cause (`loading the fills: ...`).
 
-**Only a rebuilt image waits (OPS-08, 2026-12-22).** Compose builds one image per service (`marketmaking-bot`, `marketmaking-bot-btc`, ...); `docker compose build bot` does not touch `bot-btc`. A container on a pre-OPS-01 image (built before 2026-12-14) gives up after 4 connect attempts, logs `TimescaleDB unreachable - running WITHOUT persistence` and then stores nothing (no `md_book`, `md_trades`, fills, `pnl_snapshots`) while `/api/health` stays 200. That is how `bot-btc` lost BTC/USDT from 2026-12-16 09:34Z: after a host outage Docker restarted it before the database accepted connections, and it was never rebuilt. After rebuilding one bot, rebuild its sibling too (or note the debt in STATE). Check: `docker image ls --format '{{.Repository}} {{.CreatedAt}}' | grep marketmaking-` and the start-up log, which must show `market-data recorder started` and, minute by minute, `recorder last minute`. Writers are `bot` / `bot-btc` for `md_*` (symbol = `MM_SYMBOL`) and `platform` for `pf_*`: a `platform` restart does not bring `md_book` back.
+**Only a rebuilt image waits (OPS-08, 2026-12-22).** Compose builds one image per service (`marketmaking-bot`, `marketmaking-bot-btc`, ...); `docker compose build bot` does not touch `bot-btc`. A container on a pre-OPS-01 image (built before 2026-12-14) gives up after 4 connect attempts, logs `TimescaleDB unreachable - running WITHOUT persistence` and then stores nothing (no `md_book`, `md_trades`, fills, `pnl_snapshots`) while `/api/health` stays 200. That is how `bot-btc` lost BTC/USDT from 2026-12-16 09:34Z: after a host outage Docker restarted it before the database accepted connections, and it was never rebuilt. After rebuilding one bot, rebuild its sibling too. Check: `docker image ls --format '{{.Repository}} {{.CreatedAt}}' | grep marketmaking-` and the start-up log, which must show `market-data recorder started` and, minute by minute, `recorder last minute`. Writers are `bot` / `bot-btc` for `md_*` (symbol = `MM_SYMBOL`) and `platform` for `pf_*`: a `platform` restart does not bring `md_book` back.
 
 **Image age (OPS-09).** `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\ops\image-age.ps1` (read only) flags an image or container older than its sources or its siblings; `-Brief` shows only those.
 
 **Kill switch.** Nothing is quoted while the bot waits. A stored kill always wins. With no stored kill, a database that was unreachable (or fills that could not be loaded) for more than 10 s at start still means halted (`kill store or fills were unreachable at start`); this halt is stored like any other and needs clear-kill with the PIN. Data is recorded meanwhile.
+
+The list above does not include `strategy-host`: it needs the database to start, and once running it goes on without it in a reduced state (section 15.7).
 
 | Layer | What | Where |
 |---|---|---|
@@ -313,7 +315,7 @@ Limits: outage state is in memory (`/tmp`), so restarting the watchdog during an
 
 ## 15. Strategy host (port 8087)
 
-Paper strategy instances (`strategy-host`, binary `strategy_host`). Limits over all of them are in `config/strategies.yaml`, one instance per file in `config/strategies/`. Plugins registered in the code: `probe`, `mm`, `grid`, `cvd_div`, `pairs`, `mm_pro`. Instances configured today: `probe-a`, `probe-b`, `mm-btc`, `mm-btc-fast`, `mm-eth`, `mm-eth-fast`, `grid-sol`, `cvd-btc`, `pairs-eth-btc` (`mm_pro` has no instance file). The 24 h exit run of the host is pending F3-V04: until it is done, treat the numbers of section 15 and `docs/QA.md` as drills, not as a long-run record.
+Paper strategy instances (`strategy-host`, binary `strategy_host`). Limits over all of them are in `config/strategies.yaml`, one instance per file in `config/strategies/`. Plugins registered in the code: `probe`, `mm`, `grid`, `cvd_div`, `pairs`, `mm_pro`, `fbo`, `brk`, `absorb`. Instances configured today: `probe-a`, `probe-b`, `mm-btc`, `mm-btc-fast`, `mm-eth`, `mm-eth-fast`, `grid-sol`, `cvd-btc`, `pairs-eth-btc` (`mm_pro`, `fbo`, `brk` and `absorb` have no instance file). The 24 h exit run of the host (F3-V04) did not reach 24 h in one piece: the longest piece was 19.42 h, and the owner accepted 56.6 h in sum over nine starts on 2027-01-01 (details in `docs/ARCHITECTURE.md` section 13.3). Nothing here has been observed for longer than that in one process.
 
 ### 15.1 Start and stop
 
@@ -328,7 +330,7 @@ Paper strategy instances (`strategy-host`, binary `strategy_host`). Limits over 
 | Stop one instance | `POST /api/st/instances/{id}/stop` (login token, no PIN) | Ends its task, keeps the position (unvalued until the next start). Refused with `closing` while a kill is still closing the position |
 | Start one instance | `POST /api/st/instances/{id}/start {"pin":"..."}` | Records the wish of the owner. There is no start inside the running process: the instance trades after the next `docker compose restart strategy-host`. Refused with `killed` or `not_paper` |
 
-One host per database: it takes the Postgres advisory lock `"mm-strat"` at the start and tries for 10 s. A second `strategy_host` on the same database exits with `another strategy_host is running on this database`. If the connection that holds the lock is lost (database restart) the host ends and compose restarts it.
+One host per database: it takes the Postgres advisory lock `"mm-strat"` at the start and tries for 10 s. A second `strategy_host` on the same database exits with `another strategy_host is running on this database`. If the connection that holds the lock is lost (database restart) the host does **not** end: it writes nothing and refuses new orders until it holds the lock again (section 15.7).
 
 The host refuses to start in any mode other than `execution.mode: paper`. It has no exchange key and no venue order call. A bad instance file blocks that instance only (reason in the API state and the log); the other instances run.
 
@@ -336,7 +338,7 @@ A **new instance file** in `config/strategies/` becomes a running paper instance
 
 ### 15.2 The kill paths
 
-"Killed" = the instance cancels its opening orders and, by its `on_kill`, closes the position at market (`flatten`, default) or holds it (`hold`). The kill is stored in `st_instances` / `st_host`, survives restarts, and is told once per episode in `st_events` and the `alerts` table (CRITICAL, plus the optional `ST_NOTIFY_CMD <SEVERITY> <name> <message>` hook). The kill state in memory decides; the database never delays a kill.
+"Killed" = the instance cancels its opening orders and, by its `on_kill`, closes the position at market (`flatten`, default) or holds it (`hold`). The kill is stored in `st_instances` / `st_host`, survives restarts, and is told once per episode in `st_events` and the `alerts` table (CRITICAL, plus the optional `ST_NOTIFY_CMD <SEVERITY> <name> <message>` hook). The kill state in memory decides; the database never delays a kill. While the host is without its database, a kill still cancels at once but its closing orders wait (section 15.7).
 
 | # | Path | Scope | Needs | Reason shown |
 |---|---|---|---|---|
@@ -407,7 +409,7 @@ Once flat it stays killed: nothing in this path clears a kill. The position coun
 
 **`late` alarm.** Market data whose venue time is more than `stale_ms` (5 s) behind our clock, or ahead of it, is dropped at once; a book next to a late print is dropped too. The alarm (WARNING) waits until the lateness has lasted `stale_ms` by the venue times of the late events, with no event of the same kind in time in between, and comes once per episode (an episode ends after a minute without late data). A single old print, as Coinbase sends several a day, is dropped without an alarm. With the alarm: the socket has fallen behind (2026-12-14: all data 34 s late for hours); the instrument goes stale and its orders are cancelled until data is in time again. A restart of `strategy-host` opens new sockets.
 
-**Refused orders.** Most refusals leave no order row (`host_gross`, `killed`, `halted`, `clock`, `not_ready`, `warmup`, `stopped`). Counts by code are in `report.refused_by` of `GET /api/st/instances/{id}` and in `detail` of `st_equity`, since F3-33; before that only in `st_snapshots.data->'stats'->'refused'`. `host_gross`: positions plus resting orders of all instances would pass `max_gross_usd` (20000), so only orders that reduce pass; the position caps of the instances add up to more (52500), and two mm instances near their venue caps fill it alone.
+**Refused orders.** Most refusals leave no order row (`host_gross`, `killed`, `halted`, `clock`, `not_ready`, `warmup`, `stopped`). Counts by code are in `report.refused_by` of `GET /api/st/instances/{id}` and in `detail` of `st_equity`, since F3-33; before that only in `st_snapshots.data->'stats'->'refused'`. `host_gross`: positions plus resting orders of all instances would pass `risk.max_gross_usd`, so only orders that reduce pass. It is set to 1000000 in `config/strategies.yaml`, far above what the position caps of the instances add up to, so that paper instances can be tested side by side; each instance keeps its own position cap.
 
 **Daily loss lock.** The loss limit over all instances ends by itself at the next UTC midnight.
 
@@ -427,6 +429,27 @@ A plugin is a compiled-in Rust module: a synchronous, deterministic event handle
 
 Nothing in these steps touches `platform`, `bot` or `bot-btc`; the plugin needs no key and has no live path.
 
+### 15.7 The host without its database
+
+The database must be reachable when the host **starts**: otherwise the start fails and compose tries again. A host that is already running does not end when it loses the database.
+
+**How it looks.**
+- `curl -s localhost:8087/api/health` answers **503** with `"status":"unhealthy"` and `"storage":"missing"`; `docker compose ps` shows `strategy-host` as `unhealthy` (Docker does not restart a container for that).
+- Log (`docker compose logs strategy-host`): ERROR `the host lock is lost: nothing is written and new orders are refused until it is held again`, then at most about once a minute `the host lock is not held yet`.
+- The watchdog raises its alert for `strategy-host` after its usual delay (section 14); if the database itself is down, the row in `alerts` is written when it is back.
+
+**What goes on.** Market data, fills of resting paper orders, the stale-data watchdog, cancels, and every kill path: the kill file, the API (`kill`, `kill_all`), drawdown and panic.
+
+**What waits or is refused.**
+- Every new order is refused, also one that reduces a position.
+- A kill therefore cancels at once but **closes the position only after the database is back**: the closing order is tried again (after 1 s, slowing to once in 10 s). Until then the position stays open.
+- Results (fills, order status) wait and are stored afterwards. If the host stops first, the next start stores what the journal holds (`journal:` in `config/strategies.yaml`). The journal is written without `fsync`: a power loss or a hard stop of the Docker VM can lose the last lines.
+- History pages, start and lifecycle changes answer an error. A stop still stops the instance but answers an error, because the wish is not stored: send it again when the database is back.
+
+**Coming back.** Bring the database back (`docker compose up -d timescaledb`). The host tries every second to take the lock and logs `the host lock is held again and no other host ran in between: results are stored again`. Nothing else is needed.
+
+**When the host ends instead.** It ends without writing anything more, and compose restarts it, if another `strategy_host` holds the lock, another one started in the meantime, or an instance generation in the database is not the one this process gave it. The log says `the host lock cannot be taken again: this host ends and writes nothing`. Check that only one host runs on this database.
+
 ## 16. Research lab: add a hypothesis in five steps
 
 Lab code is `research/lab` (see its `DATA.md` and `hypotheses/README.md`); the board is `/lab` in the dashboard. Setup once: `python -m venv .venv-lab`, `pip install -r research/lab/requirements.txt`, then run from `research/` (`PYTHONPATH=research`, `python -m lab <cmd>`). The lab reads the recorder database read-only and writes only `lab_*` tables. Paper only; nothing here touches a running container.
@@ -438,3 +461,33 @@ Lab code is `research/lab` (see its `DATA.md` and `hypotheses/README.md`); the b
 5. **Read the board**: `python -m lab board`, or `/lab` and `/lab/H<nn>` in the dashboard (`GET /api/lab/*`). Verdict is `evidence` only if retail CI > 0, DSR >= 0.95, PBO <= 0.2, q <= 0.10, >= 30 OOS trades and parity / repricing hold; `negative` if the CI is below 0; else `no evidence`. Rules: `docs/platform/knowledge/validation.md`.
 
 Do not edit a registered spec, delete `lab_runs`, or point `eval` at scratch results.
+
+## 17. Manual paper terminal (port 8086)
+
+The owner's paper account on Binance USD-M (`terminal` service, page `/terminal` of the dashboard, settings in `config/terminal.yaml`). It has no exchange key and sends nothing to a venue.
+
+| Action | Command |
+|---|---|
+| Start or rebuild | `docker compose up -d --build --no-deps terminal` |
+| Logs | `docker compose logs --tail 100 terminal` |
+| Health | `curl -s localhost:8086/api/health` |
+
+Trading needs the login and then the PIN (`POST /api/tm/unlock`), which gives a trade token for `trade_token_hours` (4). `POST /api/tm/lock` ends every token issued so far.
+
+### 17.1 The protecting stop
+
+- Unless `stop.required` is `false`, **every position has one stop**. An order may name its price; it becomes the stop of the whole position at the first fill that opens or adds to it.
+- Without a named price, and with no stop yet, the default is used: 0.1 % for the symbols in `risk.majors` (BTCUSDT, ETHUSDT), 0.3 % for the others, measured from the average entry or from the price now, whichever is further from a loss, so it never fires at once. An existing stop stays.
+- A stop on the wrong side, or one that would fire at once, refuses the order before it is sent (an order that only reduces is not refused; its stop is ignored).
+- **Move it** on the page (the stop field of the position) or with `POST /api/tm/stop {"trade_token":"..","symbol":"..","price":".."}`. It **cannot be cancelled**: `this stop protects the open <symbol> position and cannot be cancelled: move it, or close the position`. "Cancel all" keeps it.
+- The stop only reduces, always has the size of the position, ends with it, and the risk gate, the locks and the halt never refuse or delay it. Client order ids starting with `tmstop-` are reserved.
+- **Restart.** The stop is stored with the account and comes back. A position found without a stored stop gets the default at the first price, with a warning.
+
+The `stop:` section of `config/terminal.yaml` is commented out, so the defaults above apply. Uncomment it only after the terminal image is rebuilt: an older image refuses unknown keys and does not start.
+
+### 17.2 Fill-or-kill and stop-limit
+
+- **Fill-or-kill** (limit orders): filled in full at once or cancelled without any fill (`fok: not enough size within the price`). The size is counted from the book levels within the limit.
+- **Stop-limit** (a trigger and a limit price): it waits for the last trade price to reach the trigger and then is a limit order: it takes what the price reaches and rests the remainder at the back of the queue. An order whose trigger is already passed when it arrives is rejected (`stop would trigger immediately`); one restored after a restart keeps waiting. A limit order can still be left unfilled after the trigger.
+
+**Older images cannot read these orders.** An image from before the two types (TERM-03) does not start while an open fill-or-kill or stop-limit order is stored, and its order list fails while one is among the orders it reads. Do not roll the terminal back to such an image once one of these orders was stored.
