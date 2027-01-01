@@ -14,7 +14,7 @@ Inspect order flow, simulate fills, and replay the events behind each trade.</p>
 
 <p align="center">
   <a href="https://github.com/imnotkeril/MarketMaking/actions/workflows/ci.yml"><img src="https://github.com/imnotkeril/MarketMaking/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/tests-1514%20passing-brightgreen" alt="1514 Rust tests passing locally">
+  <img src="https://img.shields.io/badge/tests-1722%20passing-brightgreen" alt="1722 Rust tests passing locally">
   <img src="https://img.shields.io/badge/License-MIT-yellow" alt="License: MIT">
   <img src="https://img.shields.io/badge/Rust-stable-orange?logo=rust&logoColor=white" alt="Rust">
   <img src="https://img.shields.io/badge/Next.js-14-black?logo=nextdotjs&logoColor=white" alt="Next.js 14">
@@ -35,7 +35,7 @@ Start with the [local quickstart](#quickstart), then open [the terminal](http://
 
 - **Market data through execution.** Public WebSockets from Binance, Coinbase and Kraken drive market-making engines for ETH/USDT and BTC/USDT.
 - **Strategy platform.** One host runs several paper strategies side by side: market making, grid, pairs and CVD divergence, each with its own account, limits and statistics.
-- **Order-flow workspace.** Depth ladder, trade tape, footprint, volume profile and cumulative delta alongside linked charts.
+- **Order-flow workspace.** Depth ladder, trade tape, footprint, volume profile and cumulative delta alongside linked charts, with a liquidity heatmap and drawings on the candle chart.
 - **Playback and attribution.** Inspect simulated fills, post-fill markouts, and P&L components such as spread, fees and adverse selection.
 - **Live and replay share one core.** A strategy runs the same code on live data and on recorded days. A captured live run can be replayed and checked against the original decisions.
 - **Research lab.** A registry of trading hypotheses with frozen parameters, replayed over recorded data with fees, latency and queue rules, and scored out of sample. The result is a strict verdict, and "no evidence" is the usual honest one.
@@ -74,10 +74,11 @@ One bot process per pair (`bot` for ETH/USDT, `bot-btc` for BTC/USDT) serves its
 | `pairs` | `pairs-eth-btc` | Two-leg mean reversion of ETH against BTC perpetuals |
 | `cvd_div` | `cvd-btc` | Fades a second price extreme when cumulative volume delta diverges |
 | `probe` | `probe-a`, `probe-b` | Test instances: small orders that exercise the runtime and lose the spread by design |
+| `fbo`, `brk`, `absorb` | none configured | Order-flow setups (false breakout, breakout of a level, absorption), Rust twins of lab hypotheses H04, H02 and H03 |
 
 Every instance has position, order-size, order-rate, daily-loss and drawdown limits. The host adds a gross limit and a daily loss limit over all of them. A kill comes from a breach or from the kill file `config/KILL`, and it survives restarts.
 
-**Status.** The platform runs in paper (`strategy-host` on port 8087, pages `/strategies` and `/strategies/<id>` in the dashboard). These are research implementations, and none of them is shown to be profitable. On recorded days (65.7 h, one week, one parameter set each) `grid` ended +41.89 USD, `cvd_div` -22.73 USD and `pairs` -4.30 USD at retail fees, all within noise of zero ([report](research/f3_plugins/REPORT.md)). The new `mm` takes the same decisions as the old engine on the golden windows (99.998 % of 3.2 M commands equal) but the closed-loop comparison did not meet its tolerance on the number of orders; the result and the cause are in the [parity report](research/f3_parity/REPORT.md). The 24 h exit run of the host is pending F3-V04. Operating it, including every kill path and adding a plugin in five steps: [`docs/RUNBOOK.md`](docs/RUNBOOK.md) section 15; how it is built: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) section 13.
+**Status.** The platform runs in paper (`strategy-host` on port 8087, pages `/strategies` and `/strategies/<id>` in the dashboard). These are research implementations, and none of them is shown to be profitable. On recorded days (65.7 h, one week, one parameter set each) `grid` ended +41.89 USD, `cvd_div` -22.73 USD and `pairs` -4.30 USD at retail fees, all within noise of zero ([report](research/f3_plugins/REPORT.md)). The new `mm` takes the same decisions as the old engine on the golden windows (99.998 % of 3.2 M commands equal) but the closed-loop comparison did not meet its tolerance on the number of orders; the result and the cause are in the [parity report](research/f3_parity/REPORT.md). The 24 h exit run of the host (F3-V04) did not reach 24 h in one piece: the longest piece was 19.4 h, and on 2027-01-01 the owner accepted 56.6 h in sum over nine starts, with reservations ([architecture](docs/ARCHITECTURE.md), section 13.3). Three of the market maker instances were stopped by their 20 % drawdown guard during the run: after fees the market maker loses money. If the host loses its database it keeps running: cancels and kills work as before, and no new order is accepted until the database is back. Operating it, including every kill path and adding a plugin in five steps: [`docs/RUNBOOK.md`](docs/RUNBOOK.md) section 15; how it is built: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) section 13.
 
 | | |
 |---|---|
@@ -97,11 +98,11 @@ python -m lab run ...   # replay it over recorded data
 python -m pytest lab/tests
 ```
 
-The lab reads the recorder's TimescaleDB read-only (connection from `LAB_DATA_DSN` or the `POSTGRES_*` variables of `.env`); the data comes from the recorder's TimescaleDB, see [`research/lab/DATA.md`](research/lab/DATA.md) for what it holds and how long. Seven hypotheses (H01-H07) are registered and evaluated; the first board has no `evidence` verdict (H03 and H06 negative, the rest no evidence). The dashboard shows the board at `/lab` and a hypothesis at `/lab/<id>`; the read API is `GET /api/lab/*`.
+The lab reads the recorder's TimescaleDB read-only (connection from `LAB_DATA_DSN` or the `POSTGRES_*` variables of `.env`); the data comes from the recorder's TimescaleDB, see [`research/lab/DATA.md`](research/lab/DATA.md) for what it holds and how long. Fifteen rows are registered: hypotheses H01-H14 and the pair scan S01. None has an `evidence` verdict: H03, H06, H09 and H10 are `negative`, the rest `no evidence` (a scan only nominates candidates). H09 and H10 are retired by their own kill rules. The dashboard shows the board at `/lab` and a hypothesis at `/lab/<id>`; the read API is `GET /api/lab/*`.
 
 ![Lab: seven registered hypotheses, none evaluated yet, with the three steps of new, run and eval.](docs/img/lab.png)
 
-**Lab.** The board before the first evaluation: seven registered hypotheses, no results, and the rule of what a verdict needs.
+**Lab.** The board before the first evaluation (an older shot than the results above): seven registered hypotheses, no results, and the rule of what a verdict needs.
 
 ## Screenshots
 
@@ -200,7 +201,7 @@ docker compose up -d --build --no-deps dashboard
 
 ## Testing
 
-On December 21, 2026, `cargo test --workspace` passed 1514 tests locally with 0 failures; 72 more are ignored by default. The Python lab has its own suite (`research/lab/tests`); some of its tests need Docker or a database and are skipped without one. See the [CI workflow](.github/workflows/ci.yml) for automated checks.
+On January 1, 2027, `cargo test --workspace` passed 1722 tests locally (in a Linux container) with 0 failures; 101 more are ignored by default. The Python lab has its own suite (`research/lab/tests`); some of its tests need Docker or a database and are skipped without one. See the [CI workflow](.github/workflows/ci.yml) for automated checks.
 
 ```bash
 # Rust workspace
@@ -269,8 +270,8 @@ The bots' fill model assumes front-of-queue execution. The model of the terminal
 | Workflow | Capabilities |
 |---|---|
 | **Configure the workspace** | Drag and resize widgets, save layouts, link chart symbols, and remap paper-order hotkeys. |
-| **Read order flow** | DOM ladder, depth density and iceberg indications, trade tape with aggregation and size filters, footprint, volume profile, cumulative volume delta, open interest and historical cluster search. |
-| **Plan and manage paper orders** | Position sizing from entry, stop and target, order presets, positions, order log and fills, daily loss and profit locks. |
+| **Read order flow** | DOM ladder, depth density and iceberg indications, trade tape with aggregation and size filters, footprint, volume profile, cumulative volume delta, open interest, historical cluster search, and a liquidity heatmap and drawings on the candle chart. |
+| **Plan and manage paper orders** | Position sizing from entry, stop and target, order presets, positions, order log and fills, daily loss and profit locks. Limit, fill-or-kill, stop and stop-limit orders, and a protecting stop on every position that can be moved but not cancelled. |
 | **Inspect market making** | ETH/USDT and BTC/USDT engines, simulated fills, session replay, P&L attribution, inventory and post-fill markouts. |
 | **Run strategies in paper** | Several instances in one host, limits per instance and over all, kill switch, restore after a restart, P&L split, markouts, replay over recorded data. |
 | **Review trades** | Round trips, fees, maximum favorable and adverse excursions, tags and notes, grouped results by setup and time, CSV export. |
@@ -281,7 +282,7 @@ The bots' fill model assumes front-of-queue execution. The model of the terminal
 
 - `docs/ARCHITECTURE.md` — components, channels, ADRs, schema
 - `docs/platform/BLUEPRINT.md` — design of the strategy platform
-- `docs/RUNBOOK.md` — operator guide: start/stop, kill paths, clear-kill, restart, rotation, strategy host (section 15)
+- `docs/RUNBOOK.md` — operator guide: start/stop, kill paths, clear-kill, restart, rotation, strategy host (section 15), manual paper terminal (section 17)
 - `docs/platform/STRATEGIES.md` — strategy catalog with the evidence measured so far
 - `research/lab/DATA.md` — what the lab can read: tables, rows, holes, retention
 - `CHANGELOG.md` — what changed
