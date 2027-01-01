@@ -110,7 +110,12 @@ pub struct Engine {
     /// Live prints for the order-flow API (F2-08).
     prints: Option<Arc<PrintRing>>,
     alerts: Alerts,
+    /// After a failed write: no alert is stored before this.
+    alerts_wait: Option<DateTime<Utc>>,
 }
+
+/// Pause after an alert could not be stored, seconds: without a database every try holds the engine (fills, stops) for the acquire timeout.
+const ALERT_RETRY_S: i64 = 10;
 
 fn ms(t: DateTime<Utc>) -> i64 {
     t.timestamp_millis()
@@ -156,6 +161,7 @@ impl Engine {
             io,
             prints: None,
             alerts: Alerts::default(),
+            alerts_wait: None,
         }
     }
 
@@ -750,10 +756,15 @@ impl Engine {
         if fired {
             self.publish_alerts();
         }
+        if self.alerts_wait.is_some_and(|t| now < t) {
+            return;
+        }
+        self.alerts_wait = None;
         for a in self.alerts.unsaved() {
             if let Some(pool) = &self.pool {
                 if let Err(e) = store::save_alert(pool, self.account.id(), &a).await {
-                    warn!(error = %e, "terminal: alert not stored, again in a second");
+                    warn!(error = %e, "terminal: alert not stored, again in {ALERT_RETRY_S} s");
+                    self.alerts_wait = Some(now + chrono::Duration::seconds(ALERT_RETRY_S));
                     break;
                 }
             }
@@ -1667,10 +1678,16 @@ mod tests {
         let r = add_alert(&mut e, "b", "BTCUSDT", at_price(dec!(1)), Utc::now()).await;
         assert!(!r.ok && r.reason.as_deref() == Some("storage unavailable"));
         assert!(!delete_alert(&mut e, "a", Utc::now()).await.ok);
-        trade(&mut e, "BTCUSDT", dec!(1010), Utc::now()).await;
-        e.on_second(Utc::now(), false).await;
+        let t0 = Utc::now();
+        let later = |s: i64| t0 + chrono::Duration::seconds(s);
+        trade(&mut e, "BTCUSDT", dec!(1010), t0).await;
+        e.on_second(t0, false).await;
+        // Every try may hold the engine for the whole acquire timeout: the next one waits 10 s.
         e.pool = Some(pool.clone());
-        e.on_second(Utc::now(), false).await;
+        e.on_second(later(9), false).await;
+        let list = restarted(&pool, &acct).await.alert_dtos();
+        assert!(list[0].armed, "too early: {list:?}");
+        e.on_second(later(10), false).await;
         let list = restarted(&pool, &acct).await.alert_dtos();
         assert!(list.len() == 1 && !list[0].armed, "{list:?}");
     }

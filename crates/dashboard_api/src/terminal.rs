@@ -1301,7 +1301,6 @@ mod tests {
         assert_eq!((s, &v["order"]["symbol"], &v["order"]["trigger"]), (StatusCode::OK, &"BTCUSDT".into(), &99000.0.into()));
     }
 
-    /// S-03: locking the screen revokes the trade tokens issued so far, on the server.
     /// TERM-04: the login is enough, because an alert never sends an order.
     #[tokio::test]
     async fn alerts_need_the_login_and_no_trade_token() {
@@ -1365,6 +1364,7 @@ mod tests {
         }
     }
 
+    /// S-03: locking the screen revokes the trade tokens issued so far, on the server.
     #[tokio::test]
     async fn lock_revokes_the_trade_tokens_issued_before() {
         let d = deps();
