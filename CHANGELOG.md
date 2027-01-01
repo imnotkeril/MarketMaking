@@ -18,28 +18,42 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 - Write-ahead journal of the orders of a step (optional, `journal:` in `config/strategies.yaml`), latency report of the order path (queue, decide, send, total) and closing-only restart of a killed instance that still holds a position.
 - Strategy pages in the dashboard (`/strategies`, `/strategies/<id>`) and a control API on port 8087: stop, kill and kill-all with the login token, start, clear-kill and lifecycle with the PIN.
 - Paper terminal (`terminal`, port 8086) with its own paper engine, and the market-data recorder (`platform`, port 8085).
-- Lab (research, paper only; `research/lab/`, run as `python -m lab <cmd>`): hypothesis registry with frozen versions (migration 025), data layer over the recorded tables with a day-copy archive (`lab_archive`), event engine (rule 1 and 2 fills, fees per tier, funding, markouts, digest), setup features for order-flow ideas, and a replay runner for strategy plug-ins. Seven hypotheses H01-H07 are registered; none has been evaluated yet.
+- Lab (research, paper only; `research/lab/`, run as `python -m lab <cmd>`): hypothesis registry with frozen versions (migration 025), data layer over the recorded tables with a day-copy archive (`lab_archive`), event engine (rule 1 and 2 fills, fees per tier, funding, markouts, digest), setup features for order-flow ideas, and a replay runner for strategy plug-ins. Hypotheses H01-H14 and the pair scan S01 are registered and evaluated; none has an `evidence` verdict (H03, H06, H09 and H10 `negative`, the rest `no evidence`).
 - Lab read API (`GET /api/lab/hypotheses`, `/api/lab/leaderboard`, `/api/lab/hypotheses/{id}`, login token, read-only) and the dashboard pages `/lab` and `/lab/<id>` with states for empty, stale, down and no API.
+- Lab: hypotheses on hourly and daily bars with a calendar of US releases (migration 032), pair, signal and bar views, results by market regime, a status per hypothesis version with a forward check (migration 033), and drawdown, in-sample beside out-of-sample and excursion (MAE, MFE) views on `/lab/<id>`.
+- Paper terminal: every manual position has a protecting stop on the server, with a default distance, that can be moved but not cancelled and comes back after a restart (`stop:` in `config/terminal.yaml`).
+- Paper terminal: fill-or-kill and stop-limit orders, in the ticket, the API and the paper engine. An older terminal image cannot read stored orders of these two kinds.
+- Paper terminal: liquidity heatmap and drawings on the candle chart.
+- Scripts that compress the order history of the strategy host without deleting a row, and code that reads both layouts (`scripts/ops/history/`). They are not applied to the running database.
+- A `cargo audit` job in CI, and the drill and acceptance scripts of the strategy host (`research/f3_parity/`).
 
 ### Changed
 - Services wait for the database and answer 503 on `/api/health` meanwhile. A run without one needs `MM_NO_DATABASE=1`.
 - The top bar shows UNKNOWN when the bot does not report its state, instead of assuming RUNNING.
 - The terminal asks again for a partial trade history.
+- The strategy host no longer ends when it loses its database. It keeps running, cancels and kills as before, writes nothing without the host lock, refuses new orders and answers 503 on `/api/health` until the database is back.
+- New plugin hypotheses in the lab use cross fills by default.
 
 ### Fixed
 - The bot never starts from a zero position when its fills cannot be loaded.
 - Depth snapshots, open-interest polls and the instrument catalog share one pause after a 429 or 418 from Binance.
-- F3 review fixes: a panic of an instance task now stores its kill, the host lock is watched and released with its connection, the purity test of plugins also scans the code they import, serde_json 1.0.157 (RustSec: audit 5 -> 2; running images keep the old build until rebuilt). The golden-window rerun of the `mm` port stays at 99.9981 % identical commands (`docs/reviews/F3-review.md`, `docs/reviews/F3-security.md`).
+- F3 review fixes: a panic of an instance task now stores its kill, the host lock is watched and released with its connection, the purity test of plugins also scans the code they import, serde_json 1.0.157 (RustSec: audit 5 -> 2; running images keep the old build until rebuilt). The golden-window rerun of the `mm` port stays at 99.9981 % identical commands.
 - Spot catalogs load compressed; the Binance one took longer than its timeout and kept the strategy host from starting.
+- A retried database write no longer stores a fill, a refusal or an event of a strategy instance twice.
+- A database call given up on no longer leaves a connection inside a transaction, where later writes returned success without being committed. Alarms are stored once, and a stop reports lost results only when no journal holds them.
+- The warnings about stale books and divergent mids are limited to about one line per venue and minute. A killed instance no longer counts as running on the host panel.
+- The spot feeds of Binance, Coinbase and Kraken count only disconnects in a row, end a silent socket and time out a connect or a depth snapshot that never completes.
+- `pm_bot` (paper): a stored position whose market is not listed yet is kept, the jump guard sees across a quiet spell, rewards survive a restart, and a position in a resolved market is settled.
 
 ### Repository
 - Superseded status notes removed from the repository. README now shows the `/strategies`, `/strategies/<id>` and `/lab` pages (`docs/img/`), the lab, and test counts from the current workspace; `CODE_OF_CONDUCT.md` added.
 - Live database, not part of a migration: the `pf_book` retention window was raised from 30 to 180 days on 2026-12-16 (TimescaleDB job 1028) so the lab keeps enough recorded book data; `pf_bbo` stays at 30 days.
 
 ### Documentation
-- README, architecture (section 13: runtime map, tables, clock rule), runbook (section 15: start and stop, every kill path, clearing a kill, reconcile mismatch, adding a plugin in five steps) and API index describe the strategy platform. The 24 h exit run (F3-V04) is pending; its result is not in these documents yet.
+- README, architecture (section 13: runtime map, tables, clock rule), runbook (section 15: start and stop, every kill path, clearing a kill, reconcile mismatch, adding a plugin in five steps) and API index describe the strategy platform. The result of the 24 h exit run (F3-V04) is recorded: 24 h in one piece were not reached (longest 19.42 h); the owner accepted 56.6 h in sum over nine starts on 2027-01-01, with reservations (`docs/ARCHITECTURE.md` section 13.3). Three market maker instances were stopped by their 20 % drawdown guard.
 - Strategy catalog: evidence column filled for the plugins built (`research/f3_plugins/REPORT.md`, `research/f3_parity/REPORT.md`). BLUEPRINT addenda of F3-00 stay PROPOSED until the owner's agreement is recorded.
 - Updated the README, added a local API index and refreshed the social preview and screenshot gallery from the running paper stack.
+- Runbook and architecture: the strategy host without its database (section 15.7 and 13.1), the protecting stop and the new order types of the paper terminal (section 17 and 13).
 
 ## [0.3.0] - 2026-11-23
 
