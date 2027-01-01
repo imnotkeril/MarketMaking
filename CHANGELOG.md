@@ -5,6 +5,7 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 ## [Unreleased]
 
 ### Added
+- Density screener of the paper terminal, off by default (`scan` of `config/terminal.yaml`): large resting orders over up to 100 Binance USD-M symbols, with age, touches and eaten or pulled. It sees the nearest 20 levels of a book, and the full book of an open symbol. `GET /api/tm/scan`, widget "Density screener".
 - Trading alerts of the `bot`: position near its limit, daily loss near the kill limit, a venue slow for a while, no fills for long (config section `alerts`). They only inform.
 - `pm_bot` (paper) carries its positions across restarts: per-market `inv`, cost basis and `cash` in the new table `pm_positions` (migration 031, written on every fill, restored on start), and the quote cancel reason `trend` for a side stopped by the trend guard (was `cap_or_band`).
 - `demo_replay` binary: self-contained paper replay of 4 minutes of recorded BTCUSDT data (no database, network or Docker); runs the same input twice and a changed parameter once, and fails if the digests do not behave as expected.

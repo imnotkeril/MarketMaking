@@ -510,3 +510,21 @@ Add them in the "Alerts" widget, or with "+ Alert" on a chart and a click on the
 - If the database does not answer, a new alert is refused. One that has fired still shows, and the terminal tries to store it again every 10 s.
 
 The table is `tm_alerts` (migration 034). The terminal creates it itself at its start. An older image ignores it.
+
+### 17.4 Density screener
+
+**Off by default.** To switch it on, uncomment `scan:` in `config/terminal.yaml` (`max_symbols`, 50 suggested, at most 100) **after** the terminal image is rebuilt, then restart the terminal. An older image does not start with this key. Then add the "Density screener" widget.
+
+| State | Meaning |
+|---|---|
+| stands | the order was in the last book |
+| eaten | trades took most of what went |
+| pulled | it went mostly without trades |
+| stale | no book for over 10 s, or the sockets are lost: the row is old, not current |
+| no answer | the page gets nothing from the terminal: all rows are old |
+
+- A row is an order of at least `min_ratio` times the median row and `min_usd` (it stays one down to half of both). The page filters further: by default 50 000 USD, within 1 %, standing 10 s.
+- **It sees the nearest 20 levels** (0.007 % of the price on BTC, 0.013 % on ETH, a few tenths of a percent on most alts). The full book is used only for a symbol that is open in the terminal. An order that leaves the view is hidden, not called pulled.
+- "Stands" counts from when the screener **first saw** the order. It may be much older. After a gap of over 10 s in the books the count starts again.
+- Eaten and pulled rows stay 10 s, and exist only for an order that stood 10 s. Size is how much went.
+- Measured for 50 symbols (public data, 30 s): about 14 % of one CPU core in a debug build, 180 KiB/s in, 3 MB of memory, 40 REST weight an hour.
