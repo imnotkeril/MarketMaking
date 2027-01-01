@@ -482,7 +482,7 @@ The decisions are in [`docs/platform/BLUEPRINT.md`](platform/BLUEPRINT.md) (ADR-
 **Manual terminal.** `terminal/` is the order engine of the owner's paper account, the API is `crates/dashboard_api/src/terminal.rs`.
 - Order types: limit, market, stop (market) and stop-limit; time in force GTC, IOC, fill-or-kill, post-only. A stop-limit triggers on the last trade price and then is a limit order. Fill-or-kill is cancelled without any fill unless the book within its limit holds all of it (`exec/paper.rs`).
 - Unless `stop.required` is set to `false`, every position has one protecting stop (`account/stops.rs`, `exec/paper/protect.rs`). An order may name its price; without one the default distance is used (0.1 % for the symbols in `risk.majors`, 0.3 % for others). The stop only reduces, follows the size of the position, ends with it, and can be moved but not cancelled. The risk gate never refuses or delays it. The settings are the `stop:` section of `config/terminal.yaml`; strategy instances do not have it.
-- An order is stored as its request. An image from before these two order types cannot read stored fill-or-kill or stop-limit orders (`docs/RUNBOOK.md` section 16).
+- An order is stored as its request. An image from before these two order types cannot read stored fill-or-kill or stop-limit orders (`docs/RUNBOOK.md` section 17).
 
 **Strategy host.**
 - `runtime/core.rs` is a synchronous core per instance. It takes every input with an explicit time and does no I/O, so live and replay run the same code.
