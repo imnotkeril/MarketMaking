@@ -10,6 +10,10 @@
 //! alts. A wall that leaves this view is not shown: nobody knows whether it still
 //! stands. The age counts from the first time the row was seen as a wall.
 //!
+//! Eaten and pulled are told only of a wall that stood [`GONE_MIN_AGE_MS`] and
+//! went while both its book and the trades were coming: what happened unwatched
+//! is not guessed.
+//!
 //! The scan has its own task, away from the engine, which handles fills. What is
 //! stale is decided when the table is asked for, so a dead task gives stale rows
 //! and never current ones.
@@ -43,6 +47,9 @@ const DEEP_KEEP_MS: i64 = 3_000;
 const UNSEEN_KEEP_MS: i64 = 60_000;
 /// A wall that was eaten or pulled stays in the table this long.
 const GONE_MS: i64 = 10_000;
+/// A wall that went sooner than this after it was first seen gets no row: the queue at the touch comes and goes
+/// within a second, and such rows were 3 of 4 in a live run.
+const GONE_MIN_AGE_MS: i64 = 10_000;
 /// Trades may come this much later than the book they changed.
 const LATE_TRADE_MS: i64 = 1_000;
 /// Rows a side that make the median, as on the ladder.
@@ -134,6 +141,12 @@ impl Wall {
         lost > Decimal::ZERO && lost >= size
     }
 
+    /// It went from view. Returns whether it stood long enough to be told.
+    const fn go(&mut self, now: i64) -> bool {
+        self.state = State::Gone(now);
+        now - self.since >= GONE_MIN_AGE_MS
+    }
+
     fn on_trade(&mut self, qty: Decimal, now: i64) {
         match self.state {
             State::Stands => {
@@ -158,8 +171,10 @@ struct Sym {
     /// Time of the last book, 0 = none yet.
     at: i64,
     deep: bool,
-    /// The sockets were down since the last book: what happened to the walls is unknown.
+    /// The sockets were down since the last book: a partial book is stale.
     lost: bool,
+    /// The trades were down during a part of the time since the last book: how a wall went then is unknown.
+    blind: bool,
     mid: Decimal,
     walls: BTreeMap<(bool, Decimal), Wall>,
 }
@@ -169,7 +184,7 @@ impl Sym {
         self.lost || now - self.at > STALE_MS
     }
 
-    fn on_book(&mut self, cfg: &ScanCfg, sides: [&[(Decimal, Decimal)]; 2], deep: bool, now: i64) {
+    fn on_book(&mut self, cfg: &ScanCfg, sides: [&[(Decimal, Decimal)]; 2], deep: bool, no_trades: bool, now: i64) {
         let [bids, asks] = sides;
         let (Some(bid), Some(ask)) = (bids.first(), asks.first()) else { return };
         if !deep && self.deep && now - self.at < DEEP_KEEP_MS {
@@ -178,9 +193,10 @@ impl Sym {
         if now - self.at > STALE_MS {
             self.walls.clear();
         }
-        // Across a lost socket or a change of the source nobody saw what happened to a missing wall.
-        let known = !self.lost && self.deep == deep;
-        (self.at, self.deep, self.lost) = (now, deep, false);
+        // Across a time without trades or a change of the source nobody saw what happened to a missing wall.
+        let watched = !self.blind;
+        let known = watched && self.deep == deep;
+        (self.at, self.deep, self.lost, self.blind) = (now, deep, false, no_trades);
         self.mid = (bid.0 + ask.0) / dec!(2);
         let sizes: Vec<Decimal> = bids.iter().take(NEAR).chain(asks.iter().take(NEAR)).map(|l| l.1).collect();
         let normal = median(&sizes);
@@ -199,13 +215,17 @@ impl Sym {
                 let keep = match self.walls.get_mut(&key) {
                     Some(w) if !matches!(w.state, State::Gone(_)) => {
                         left.remove(&price);
+                        // A size that changed unwatched counts neither as eaten nor as pulled.
+                        let watched = watched && w.state == State::Stands;
+                        if !watched {
+                            (w.size, w.hits) = (size, (Decimal::ZERO, Decimal::ZERO));
+                        }
                         let gone = w.resize(size);
                         if big(price, size, half) {
                             (w.size, w.ratio, w.seen, w.state) = (size, ratio, now, State::Stands);
                             true
-                        } else if known && gone {
-                            w.state = State::Gone(now);
-                            true
+                        } else if known && watched && gone {
+                            w.go(now)
                         } else {
                             false // the normal row has grown, or nobody saw it shrink
                         }
@@ -234,8 +254,7 @@ impl Sym {
                     State::Unseen => false,
                     State::Stands => {
                         w.resize(Decimal::ZERO);
-                        w.state = State::Gone(now);
-                        known
+                        w.go(now) && known
                     }
                 };
                 if !keep {
@@ -274,6 +293,8 @@ impl Sym {
 #[derive(Debug, Default)]
 struct Inner {
     syms: HashMap<String, Sym>,
+    /// The sockets were lost and no trade has come since.
+    no_trades: bool,
     /// Why there is no scan, or an old choice of symbols.
     error: Option<String>,
 }
@@ -316,23 +337,30 @@ impl DensityScan {
 
     /// A book of `symbol`, best levels first, received at `now` (ms); `deep` = the full one of an open symbol.
     pub fn on_book(&self, symbol: &str, bids: &[(Decimal, Decimal)], asks: &[(Decimal, Decimal)], deep: bool, now: i64) {
-        if let Some(s) = self.inner().syms.get_mut(symbol) {
-            s.on_book(&self.cfg, [bids, asks], deep, now);
+        let mut g = self.inner();
+        let no_trades = g.no_trades;
+        if let Some(s) = g.syms.get_mut(symbol) {
+            s.on_book(&self.cfg, [bids, asks], deep, no_trades, now);
         }
     }
 
     /// A trade of `symbol`, received at `now` (ms).
     pub fn on_trade(&self, symbol: &str, p: &Print, now: i64) {
+        let mut g = self.inner();
+        g.no_trades = false;
         // A sell aggressor trades into bids, a buy aggressor into asks.
-        if let Some(w) = self.inner().syms.get_mut(symbol).and_then(|s| s.walls.get_mut(&(!p.buy, p.price))) {
+        if let Some(w) = g.syms.get_mut(symbol).and_then(|s| s.walls.get_mut(&(!p.buy, p.price))) {
             w.on_trade(p.qty, now);
         }
     }
 
-    /// The sockets are down: every row without a full book is stale at once.
+    /// The sockets are down: every row without a full book is stale at once, and no symbol has trades.
     fn on_lost(&self) {
-        for s in self.inner().syms.values_mut().filter(|s| !s.deep) {
-            s.lost = true;
+        let mut g = self.inner();
+        g.no_trades = true;
+        for s in g.syms.values_mut() {
+            s.blind = true;
+            s.lost |= !s.deep;
         }
     }
 
@@ -340,15 +368,19 @@ impl DensityScan {
         self.inner().error = error;
     }
 
-    /// The table at `now` (ms): largest rows first, stale ones last.
+    /// The table at `now` (ms): largest rows first, stale ones last. A full answer leaves out the walls that went first.
     #[must_use]
     pub fn table(&self, now: i64) -> TmScanDto {
         let g = self.inner();
         let mut rows: Vec<TmScanRowDto> = g.syms.iter().flat_map(|(s, v)| v.rows(s, now)).collect();
-        rows.sort_by(|a, b| a.stale.cmp(&b.stale).then(b.usd.total_cmp(&a.usd)));
+        let order = |a: &TmScanRowDto, b: &TmScanRowDto| a.stale.cmp(&b.stale).then(b.usd.total_cmp(&a.usd));
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         let hidden = count(rows.len().saturating_sub(MAX_ROWS));
-        rows.truncate(MAX_ROWS);
+        if hidden > 0 {
+            rows.sort_by(|a, b| (a.state != "stands").cmp(&(b.state != "stands")).then_with(|| order(a, b)));
+            rows.truncate(MAX_ROWS);
+        }
+        rows.sort_by(order);
         TmScanDto {
             enabled: true,
             symbols: count(g.syms.len()),
@@ -595,12 +627,15 @@ mod tests {
         feed(&s, &[(wall, dec!(20))], 1_500);
         let r = &s.table(1_500).rows[0];
         assert_eq!((r.state.as_str(), r.usd, r.touches), ("stands", 19_980.0, 1), "half of it is left, one touch within a second");
-        sell(&s, wall, dec!(20), 2_900);
-        feed(&s, &[(wall, dec!(0))], 3_000);
-        let r = &s.table(3_500).rows[0];
-        assert_eq!((r.state.as_str(), r.age_s, r.touches, r.stale), ("eaten", 2, 2, false));
-        feed(&s, &[(wall, dec!(0))], 13_001);
-        assert_eq!(s.table(13_001).rows, vec![], "told for 10 s");
+        feed(&s, &[(wall, dec!(20))], 6_000);
+        sell(&s, wall, dec!(20), 10_900);
+        feed(&s, &[(wall, dec!(0))], 11_000);
+        let r = &s.table(11_500).rows[0];
+        assert_eq!((r.state.as_str(), r.age_s, r.touches, r.stale), ("eaten", 10, 2, false));
+        feed(&s, &[(wall, dec!(0))], 16_000);
+        assert_eq!(s.table(16_000).rows.len(), 1);
+        feed(&s, &[(wall, dec!(0))], 21_001);
+        assert_eq!(s.table(21_001).rows, vec![], "told for 10 s");
     }
 
     #[test]
@@ -608,14 +643,15 @@ mod tests {
         let s = scan();
         let wall = dec!(999);
         feed(&s, &[(wall, dec!(40))], 1_000);
-        sell(&s, wall, dec!(3), 1_200);
-        sell(&s, dec!(998), dec!(40), 1_200); // another price
-        s.on_trade(S, &Print { ts: 1, price: wall, qty: dec!(40), buy: true }, 1_300); // another side
-        feed(&s, &[(wall, dec!(0))], 1_500);
-        assert_eq!(s.table(1_500).rows[0].state, "pulled");
+        feed(&s, &[(wall, dec!(40))], 6_000);
+        sell(&s, wall, dec!(3), 10_200);
+        sell(&s, dec!(998), dec!(40), 10_200); // another price
+        s.on_trade(S, &Print { ts: 1, price: wall, qty: dec!(40), buy: true }, 10_300); // another side
+        feed(&s, &[(wall, dec!(0))], 11_000);
+        assert_eq!(s.table(11_000).rows[0].state, "pulled");
         // The same price again is a new wall with a new age.
-        feed(&s, &[(wall, dec!(40))], 4_000);
-        let r = &s.table(5_000).rows[0];
+        feed(&s, &[(wall, dec!(40))], 13_000);
+        let r = &s.table(14_000).rows[0];
         assert_eq!((r.state.as_str(), r.age_s, r.touches), ("stands", 1, 0));
     }
 
@@ -623,10 +659,11 @@ mod tests {
     fn should_count_a_trade_that_comes_after_its_book() {
         let s = scan();
         feed(&s, &[(dec!(999), dec!(40))], 1_000);
-        feed(&s, &[(dec!(999), dec!(0))], 1_500);
-        assert_eq!(s.table(1_500).rows[0].state, "pulled");
-        sell(&s, dec!(999), dec!(40), 1_600);
-        assert_eq!(s.table(1_600).rows[0].state, "eaten");
+        feed(&s, &[(dec!(999), dec!(40))], 6_000);
+        feed(&s, &[(dec!(999), dec!(0))], 11_000);
+        assert_eq!(s.table(11_000).rows[0].state, "pulled");
+        sell(&s, dec!(999), dec!(40), 11_100);
+        assert_eq!(s.table(11_100).rows[0].state, "eaten");
     }
 
     #[test]
@@ -637,9 +674,84 @@ mod tests {
             sell(&s, dec!(999), dec!(30), i * 1_000 + 100); // refilled before the next book
         }
         feed(&s, &[(dec!(999), dec!(40))], 6_000);
-        feed(&s, &[(dec!(999), dec!(40))], 7_000);
-        feed(&s, &[(dec!(999), dec!(0))], 8_000);
-        assert_eq!(s.table(8_000).rows[0].state, "pulled");
+        feed(&s, &[(dec!(999), dec!(40))], 11_000);
+        feed(&s, &[(dec!(999), dec!(0))], 12_000);
+        assert_eq!(s.table(12_000).rows[0].state, "pulled");
+    }
+
+    /// The full book of an open symbol.
+    fn full(s: &DensityScan, big: &[(Decimal, Decimal)], now: i64) {
+        let (b, a) = book(big);
+        s.on_book(S, &b, &a, true, now);
+    }
+
+    fn states(s: &DensityScan, now: i64) -> Vec<(f64, String)> {
+        let mut v: Vec<(f64, String)> = s.table(now).rows.into_iter().map(|r| (r.price, r.state)).collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        v
+    }
+
+    fn rows(v: &[(f64, &str)]) -> Vec<(f64, String)> {
+        v.iter().map(|&(p, s)| (p, s.to_string())).collect()
+    }
+
+    #[test]
+    fn should_drop_a_wall_that_stood_a_moment_without_a_row() {
+        let s = scan();
+        feed(&s, &[(dec!(999), dec!(40)), (dec!(1001), dec!(40))], 1_000);
+        sell(&s, dec!(999), dec!(40), 8_900);
+        feed(&s, &[(dec!(999), dec!(0)), (dec!(1001), dec!(40))], 9_000); // gone from its row
+        assert_eq!(states(&s, 9_000), rows(&[(1001.0, "stands")]));
+        feed(&s, &[(dec!(1001), dec!(3))], 10_999); // shrunk in its row
+        assert_eq!(states(&s, 10_999), rows(&[]));
+    }
+
+    #[test]
+    fn should_not_guess_what_happened_to_a_wall_out_of_sight() {
+        let (mut away, asks) = book(&[]);
+        away.insert(0, (dec!(999.5), dec!(1)));
+        away.truncate(20);
+        let wall = dec!(980); // the last of 20 levels
+        let s = scan();
+        for t in [1_000, 6_000, 11_000] {
+            feed(&s, &[(wall, dec!(40))], t);
+        }
+        s.on_book(S, &away, &asks, false, 12_000);
+        feed(&s, &[], 13_000);
+        assert_eq!(states(&s, 13_000), rows(&[]), "back and no wall: nobody saw it go");
+        // Back smaller but still a wall: only what is seen from then on is eaten or pulled.
+        let s = scan();
+        for t in [1_000, 6_000, 11_000] {
+            feed(&s, &[(wall, dec!(100))], t);
+        }
+        s.on_book(S, &away, &asks, false, 12_000);
+        feed(&s, &[(wall, dec!(40))], 13_000);
+        assert_eq!(states(&s, 13_000), rows(&[(980.0, "stands")]));
+        sell(&s, wall, dec!(40), 13_100);
+        feed(&s, &[], 14_000);
+        assert_eq!(states(&s, 14_000), rows(&[(980.0, "eaten")]));
+    }
+
+    #[test]
+    fn should_not_report_what_goes_while_the_trades_are_down() {
+        let (a, b, c, d) = (dec!(999), dec!(998), dec!(1001), dec!(1002));
+        let s = scan();
+        for t in [1_000, 6_000, 11_000] {
+            full(&s, &[(a, dec!(40)), (b, dec!(100)), (c, dec!(40)), (d, dec!(40))], t);
+        }
+        s.on_lost();
+        // The full book goes on without the sockets of the scan, the trades do not.
+        full(&s, &[(a, dec!(0)), (b, dec!(40)), (c, dec!(40)), (d, dec!(40))], 12_000);
+        assert_eq!(states(&s, 12_000), rows(&[(998.0, "stands"), (1001.0, "stands"), (1002.0, "stands")]));
+        full(&s, &[(a, dec!(0)), (b, dec!(40)), (c, dec!(0)), (d, dec!(40))], 13_000);
+        assert_eq!(states(&s, 13_000), rows(&[(998.0, "stands"), (1002.0, "stands")]));
+        // The trades are back, but the time since the last book still has a hole.
+        sell(&s, b, dec!(1), 13_500);
+        full(&s, &[(a, dec!(0)), (b, dec!(40)), (c, dec!(0)), (d, dec!(0))], 14_000);
+        assert_eq!(states(&s, 14_000), rows(&[(998.0, "stands")]));
+        sell(&s, b, dec!(39), 14_500);
+        full(&s, &[(a, dec!(0)), (b, dec!(0)), (c, dec!(0)), (d, dec!(0))], 15_000);
+        assert_eq!(states(&s, 15_000), rows(&[(998.0, "eaten")]), "what shrank unwatched counts as neither");
     }
 
     #[test]
@@ -724,16 +836,23 @@ mod tests {
     #[test]
     fn should_keep_the_walls_of_symbols_that_stay_and_cap_the_answer() {
         let s = scan();
-        feed(&s, &[(dec!(990), dec!(40))], 1_000);
+        for t in [1_000, 6_000, 11_000] {
+            feed(&s, &[(dec!(990), dec!(1000))], t); // the largest row of all
+        }
         let more: Vec<String> = (0..99).map(|i| format!("Y{i}USDT")).chain([S.to_string()]).collect();
         s.set_symbols(&more);
-        assert_eq!(s.table(1_500).rows.len(), 1);
+        assert_eq!(s.table(11_500).rows.len(), 1);
         let (b, a) = book(&(1..=4).map(|i| (dec!(1000) + Decimal::from(i), dec!(100))).collect::<Vec<_>>());
-        more.iter().for_each(|x| s.on_book(x, &b, &a, false, 2_000));
-        let t = s.table(2_000);
+        more.iter().for_each(|x| s.on_book(x, &b, &a, false, 12_000));
+        let t = s.table(12_000);
         assert_eq!((t.symbols, t.rows.len(), t.hidden), (100, 300, 101), "990 was pulled and counts");
+        assert!(t.rows.iter().all(|r| r.state == "stands"), "a row that went never pushes out one that stands");
+        // With room it is there, in its place by size.
+        s.set_symbols(&[S.to_string()]);
+        let t = s.table(12_000);
+        assert_eq!((t.rows.len(), t.rows[0].state.as_str(), t.rows[0].price), (5, "pulled", 990.0));
         s.set_symbols(&[]);
-        assert_eq!(s.table(2_000).rows, vec![]);
+        assert_eq!(s.table(12_000).rows, vec![]);
     }
 
     #[test]

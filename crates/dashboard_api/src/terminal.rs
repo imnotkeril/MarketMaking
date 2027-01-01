@@ -1314,7 +1314,6 @@ mod tests {
         assert_eq!((s, &v["order"]["symbol"], &v["order"]["trigger"]), (StatusCode::OK, &"BTCUSDT".into(), &99000.0.into()));
     }
 
-    /// TERM-04: the login is enough, because an alert never sends an order.
     #[tokio::test]
     async fn the_screener_needs_the_login_and_says_when_it_is_off() {
         let d = deps();
@@ -1323,6 +1322,7 @@ mod tests {
         assert!(s == StatusCode::OK && r["enabled"] == false && r["rows"] == serde_json::json!([]), "{r}");
     }
 
+    /// TERM-04: the login is enough, because an alert never sends an order.
     #[tokio::test]
     async fn alerts_need_the_login_and_no_trade_token() {
         let d = deps();
