@@ -1682,6 +1682,52 @@ pub struct TmDayStatsDto {
     pub worst: f64,
 }
 
+/// An alert of the terminal (TERM-04). It fires once, then it is off until the owner arms it again.
+#[allow(clippy::struct_excessive_bools)] // independent wire flags
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TmAlertDto {
+    pub id: String,
+    pub symbol: String,
+    /// `price` (the last trade reaches it) | `level` (the price comes near it) | `density` (a wall stands near the price)
+    pub kind: String,
+    /// `price` and `level`.
+    pub price: Option<f64>,
+    /// `level`: distance in ticks; `None`: `pct` counts.
+    pub ticks: Option<u32>,
+    /// `level` and `density`: distance in percent.
+    pub pct: Option<f64>,
+    /// `density`: only huge ones count.
+    pub huge_only: bool,
+    /// `density`: how long it has to stand.
+    pub secs: Option<u32>,
+    /// `density`: ladder step in ticks and thresholds, as they were when the alert was made.
+    pub step: Option<u32>,
+    pub mode: Option<String>,
+    pub big: Option<f64>,
+    pub huge: Option<f64>,
+    pub note: String,
+    pub armed: bool,
+    pub armed_at: i64,
+    /// The server has a feed of the symbol now; without one an armed alert cannot fire.
+    pub watched: bool,
+    pub fired_at: Option<i64>,
+    /// The trade that fired it, or the price of the wall.
+    pub fired_price: Option<f64>,
+    /// What happened, in words.
+    pub text: Option<String>,
+    /// The price got there while the terminal was not running.
+    pub while_down: bool,
+    pub created: i64,
+}
+
+/// Reply to an alert command; `ok = false` with `reason` when refused.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TmAlertResultDto {
+    pub ok: bool,
+    pub reason: Option<String>,
+    pub alert: Option<TmAlertDto>,
+}
+
 /// Reply to `POST /api/tm/unlock`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmUnlockDto {
@@ -1712,6 +1758,8 @@ pub enum TmWsOut {
     TmMarket(TmMarketDto),
     TmAccount(TmAccountDto),
     TmExec(TmExecDto),
+    /// The whole list, on every change (TERM-04).
+    TmAlerts(Vec<TmAlertDto>),
 }
 
 // ---------------------------------------------------------------- strategy host (F3-22, :8087)

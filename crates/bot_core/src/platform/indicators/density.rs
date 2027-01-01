@@ -96,7 +96,8 @@ pub struct DensityTracker {
 
 /// Prints within this time on the same density count as one touch.
 pub const TOUCH_GAP_MS: i64 = 1_000;
-const VOL_WINDOW_MS: i64 = 300_000;
+/// Traded volume is averaged over this window.
+pub const VOL_WINDOW_MS: i64 = 300_000;
 
 impl DensityTracker {
     /// Average traded volume per minute over the window.

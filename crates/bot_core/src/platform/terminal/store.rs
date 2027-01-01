@@ -14,16 +14,23 @@ use shared_core::market::{ExecEvent, ExecKind, InstrumentId, OrderRequest, Order
 use sqlx::{PgConnection, PgExecutor, PgPool, Row};
 
 use super::account::{LockInfo, RiskDay};
+use super::alerts::{Alert, Fired};
 
-/// Same file the sqlx migrator embeds for `mm_bot` (idempotent, see its header).
-const SCHEMA: &str = include_str!("../../../../../migrations/20260101000022_terminal.up.sql");
+/// Same files the sqlx migrator embeds for `mm_bot` (idempotent, see their headers).
+const SCHEMA: [&str; 2] = [
+    include_str!("../../../../../migrations/20260101000022_terminal.up.sql"),
+    include_str!("../../../../../migrations/20260101000034_terminal_alerts.up.sql"),
+];
 
 /// Applies the terminal schema (idempotent).
 ///
 /// # Errors
 /// On any SQL error.
 pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
-    sqlx::raw_sql(SCHEMA).execute(pool).await.map(|_| ())
+    for sql in SCHEMA {
+        sqlx::raw_sql(sql).execute(pool).await?;
+    }
+    Ok(())
 }
 
 /// The schema for database tests, applied once: `CREATE TABLE IF NOT EXISTS`
@@ -545,6 +552,81 @@ pub async fn fills_before(pool: &PgPool, account: &str, instruments: &[String], 
     .fetch_all(pool)
     .await?;
     rows.iter().map(fill_row).collect()
+}
+
+/// Stores an alert (TERM-04), new or changed.
+///
+/// # Errors
+/// On any SQL error.
+pub async fn save_alert(pool: &PgPool, account: &str, a: &Alert) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO tm_alerts (account, id, symbol, rule, note, seen, created_at, armed_at, fired_at, fired_price, fired_text, while_down) \
+         VALUES ($1, $2, $3, $4::jsonb, $5, $6::jsonb, $7, $8, $9, $10, $11, $12) ON CONFLICT (account, id) DO UPDATE SET \
+         seen = EXCLUDED.seen, armed_at = EXCLUDED.armed_at, fired_at = EXCLUDED.fired_at, fired_price = EXCLUDED.fired_price, \
+         fired_text = EXCLUDED.fired_text, while_down = EXCLUDED.while_down",
+    )
+    .bind(account)
+    .bind(&a.id)
+    .bind(&a.symbol)
+    .bind(json_text(&a.rule))
+    .bind(&a.note)
+    .bind(json_text(&a.seen))
+    .bind(a.created_at)
+    .bind(a.armed_at)
+    .bind(a.fired.as_ref().map(|f| f.at))
+    .bind(a.fired.as_ref().map(|f| f.price))
+    .bind(a.fired.as_ref().map(|f| f.text.as_str()))
+    .bind(a.fired.as_ref().is_some_and(|f| f.while_down))
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+/// Deletes an alert.
+///
+/// # Errors
+/// On any SQL error.
+pub async fn delete_alert(pool: &PgPool, account: &str, id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM tm_alerts WHERE account = $1 AND id = $2").bind(account).bind(id).execute(pool).await.map(|_| ())
+}
+
+fn alert_row(r: &sqlx::postgres::PgRow) -> Result<Alert, sqlx::Error> {
+    let json = |e: serde_json::Error| sqlx::Error::Decode(Box::new(e));
+    let (rule, seen): (String, String) = (r.try_get("rule")?, r.try_get("seen")?);
+    let fired = match r.try_get::<Option<DateTime<Utc>>, _>("fired_at")? {
+        None => None,
+        Some(at) => Some(Fired {
+            at,
+            price: r.try_get::<Option<Decimal>, _>("fired_price")?.unwrap_or_default(),
+            text: r.try_get::<Option<String>, _>("fired_text")?.unwrap_or_default(),
+            while_down: r.try_get("while_down")?,
+        }),
+    };
+    let rule = serde_json::from_str(&rule).map_err(json)?;
+    let created: DateTime<Utc> = r.try_get("created_at")?;
+    Ok(Alert {
+        armed_at: r.try_get("armed_at")?,
+        seen: serde_json::from_str(&seen).map_err(json)?,
+        fired,
+        restored: true,
+        ..Alert::new(r.try_get("id")?, r.try_get("symbol")?, rule, r.try_get("note")?, None, created)
+    })
+}
+
+/// The stored alerts, oldest first. One that cannot be read is left out with a warning: it must not stop the terminal.
+///
+/// # Errors
+/// On any SQL error.
+pub async fn load_alerts(pool: &PgPool, account: &str) -> Result<Vec<Alert>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT id, symbol, rule::text AS rule, note, seen::text AS seen, created_at, armed_at, fired_at, fired_price, fired_text, while_down \
+         FROM tm_alerts WHERE account = $1 ORDER BY created_at, id",
+    )
+    .bind(account)
+    .fetch_all(pool)
+    .await?;
+    let read = |r| alert_row(r).inspect_err(|e| tracing::warn!(error = %e, "terminal: a stored alert cannot be read")).ok();
+    Ok(rows.iter().filter_map(read).collect())
 }
 
 /// Most named layouts per account.

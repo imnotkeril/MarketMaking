@@ -3,6 +3,7 @@
 //! Paper only: orders never leave the process. Account and gate are the ones of
 //! every strategy instance ([`crate::platform::account`]), re-exported here.
 
+pub mod alerts;
 pub mod backfill;
 pub mod book;
 pub mod engine;

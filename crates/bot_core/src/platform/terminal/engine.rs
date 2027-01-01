@@ -12,10 +12,10 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use dashboard_api::serializers::{
-    TmAccountDto, TmBookDto, TmDayStatsDto, TmExecDto, TmFillDto, TmLockDto, TmMarketDto, TmOrderDto, TmOrderResultDto, TmPositionDto,
+    TmAccountDto, TmAlertDto, TmAlertResultDto, TmBookDto, TmDayStatsDto, TmExecDto, TmFillDto, TmLockDto, TmMarketDto, TmOrderDto, TmOrderResultDto, TmPositionDto,
     TmTradeDto, TmTradesDto, TmWsOut,
 };
-use dashboard_api::terminal::{encode_ws, DensityParams, TmCommand, WatchError};
+use dashboard_api::terminal::{encode_ws, AlertRule, DensityParams, TmCommand, WatchError};
 use rust_decimal::Decimal;
 use shared_core::market::{
     ExecEvent, ExecKind, Execution, Instrument, InstrumentId, MarketData, MdEvent, MdPayload, OrderRequest, OrderStatus,
@@ -28,9 +28,9 @@ use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use super::account::{Account, STOP_PREFIX};
+use super::alerts::{Alert, Alerts, MAX_ALERTS};
 use super::flow::PrintRing;
 use super::{book, store};
-use crate::platform::indicators::density::DensityMode;
 use crate::platform::indicators::iceberg::IcebergCfg;
 use crate::platform::indicators::Print;
 use book::FlowCfg;
@@ -109,6 +109,7 @@ pub struct Engine {
     io: EngineIo,
     /// Live prints for the order-flow API (F2-08).
     prints: Option<Arc<PrintRing>>,
+    alerts: Alerts,
 }
 
 fn ms(t: DateTime<Utc>) -> i64 {
@@ -154,6 +155,7 @@ impl Engine {
                 .unwrap_or_default(),
             io,
             prints: None,
+            alerts: Alerts::default(),
         }
     }
 
@@ -188,6 +190,8 @@ impl Engine {
         for s in self.exposed_symbols() {
             self.watch(&s, now).await.ok();
         }
+        // Their feeds come one by one with the timer, within the limits of new feeds.
+        self.alerts = Alerts::restored(store::load_alerts(&pool, self.account.id()).await?);
         Ok(())
     }
 
@@ -212,7 +216,9 @@ impl Engine {
         let (cap, rate) = (self.cfg.max_watched, self.cfg.max_new_per_min);
         if self.feeds.len() >= cap {
             let mins = self.cfg.idle_drop.num_minutes();
-            return Err(WatchError::Limit(format!("{} symbols are watched (limit {cap}), an unused one is freed after {mins} min", self.feeds.len())));
+            let held = self.alerts.symbols().into_iter().filter(|s| self.feeds.contains_key(*s)).count();
+            let held = if held > 0 { format!("; {held} of them have an armed alert and stay") } else { String::new() };
+            return Err(WatchError::Limit(format!("{} symbols are watched (limit {cap}), an unused one is freed after {mins} min{held}", self.feeds.len())));
         }
         let minute = chrono::Duration::minutes(1);
         while self.new_feeds.front().is_some_and(|t| *t <= now - minute) {
@@ -278,11 +284,7 @@ impl Engine {
     pub fn set_density(&self, symbol: &str, p: &DensityParams) {
         let Some(h) = self.depth.get(symbol) else { return };
         let d = |x: f64| Decimal::try_from(x).unwrap_or_default().max(Decimal::ZERO);
-        let density = match p.mode.as_str() {
-            "volume" => DensityMode::Volume { k_big: d(p.big), k_huge: d(p.huge) },
-            "manual" => DensityMode::Manual { big: d(p.big), huge: d(p.huge) },
-            _ => DensityMode::Median { k_big: d(p.big), k_huge: d(p.huge) },
-        };
+        let density = book::density_mode(&p.mode, d(p.big), d(p.huge));
         let base = IcebergCfg::default();
         let iceberg = IcebergCfg {
             mult: p.ice_mult.map_or(base.mult, |m| d(m).max(Decimal::ONE)),
@@ -295,7 +297,8 @@ impl Engine {
     }
 
     fn drop_idle(&mut self, now: DateTime<Utc>) {
-        let keep = self.exposed_symbols();
+        let mut keep = self.exposed_symbols();
+        keep.extend(self.alerts.symbols().into_iter().map(str::to_owned));
         let idle: Vec<String> = self
             .feeds
             .iter()
@@ -621,6 +624,140 @@ impl Engine {
                     let _ = reply.send(dto);
                 });
             }
+            cmd @ (TmCommand::Alerts { .. } | TmCommand::AddAlert { .. } | TmCommand::ArmAlert { .. } | TmCommand::DeleteAlert { .. }) => self.on_alert_command(cmd, now).await,
+        }
+    }
+
+    async fn on_alert_command(&mut self, cmd: TmCommand, now: DateTime<Utc>) {
+        match cmd {
+            TmCommand::Alerts { reply } => {
+                let _ = reply.send(self.alert_dtos());
+            }
+            TmCommand::AddAlert { id, symbol, rule, note, reply } => {
+                let r = self.add_alert(id, symbol, rule, note, now).await;
+                let _ = reply.send(r);
+            }
+            TmCommand::ArmAlert { id, reply } => {
+                let r = self.arm_alert(&id, now).await;
+                let _ = reply.send(r);
+            }
+            TmCommand::DeleteAlert { id, reply } => {
+                let r = self.delete_alert(&id).await;
+                let _ = reply.send(r);
+            }
+            _ => {}
+        }
+    }
+
+    fn alert_dtos(&self) -> Vec<TmAlertDto> {
+        self.alerts.all().iter().map(|a| a.dto(self.feeds.contains_key(&a.symbol))).collect()
+    }
+
+    fn publish_alerts(&self) {
+        self.publish(&TmWsOut::TmAlerts(self.alert_dtos()));
+    }
+
+    fn alert_result(&self, id: &str) -> TmAlertResultDto {
+        let alert = self.alerts.get(id).map(|a| a.dto(self.feeds.contains_key(&a.symbol)));
+        TmAlertResultDto { ok: true, reason: None, alert }
+    }
+
+    /// Opens the feed, stores the alert and arms it; nothing is armed that is not watched and stored.
+    async fn arm(&mut self, mut a: Alert, now: DateTime<Utc>) -> TmAlertResultDto {
+        let no = |reason: String| TmAlertResultDto { ok: false, reason: Some(reason), alert: None };
+        if let Err(WatchError::Limit(r) | WatchError::Other(r)) = self.watch(&a.symbol, now).await {
+            return no(format!("{} cannot be watched: {r}", a.symbol));
+        }
+        // After the watch, which may have dropped an idle feed with its last price.
+        a.seen.price = self.market.get(&a.symbol).and_then(|m| m.last);
+        if let Some(pool) = &self.pool {
+            if let Err(e) = store::save_alert(pool, self.account.id(), &a).await {
+                error!(error = %e, "terminal: alert not stored; refused");
+                return no("storage unavailable".into());
+            }
+        }
+        let id = a.id.clone();
+        self.alerts.put(a);
+        self.publish_alerts();
+        self.alert_result(&id)
+    }
+
+    async fn add_alert(&mut self, id: String, symbol: String, rule: AlertRule, note: String, now: DateTime<Utc>) -> TmAlertResultDto {
+        if self.alerts.get(&id).is_some() {
+            return self.alert_result(&id);
+        }
+        if self.alerts.all().len() >= MAX_ALERTS {
+            let reason = Some(format!("at most {MAX_ALERTS} alerts: delete one first"));
+            return TmAlertResultDto { ok: false, reason, alert: None };
+        }
+        self.arm(Alert::new(id, symbol, rule, note, None, now), now).await
+    }
+
+    async fn arm_alert(&mut self, id: &str, now: DateTime<Utc>) -> TmAlertResultDto {
+        let Some(old) = self.alerts.get(id).cloned() else {
+            return TmAlertResultDto { ok: false, reason: Some("unknown alert".into()), alert: None };
+        };
+        let fresh = Alert { created_at: old.created_at, ..Alert::new(old.id, old.symbol, old.rule, old.note, None, now) };
+        self.arm(fresh, now).await
+    }
+
+    async fn delete_alert(&mut self, id: &str) -> TmAlertResultDto {
+        let no = |reason: &str| TmAlertResultDto { ok: false, reason: Some(reason.into()), alert: None };
+        if self.alerts.get(id).is_none() {
+            return no("unknown alert");
+        }
+        if let Some(pool) = &self.pool {
+            if let Err(e) = store::delete_alert(pool, self.account.id(), id).await {
+                error!(error = %e, "terminal: alert not deleted");
+                return no("storage unavailable");
+            }
+        }
+        self.alerts.remove(id);
+        self.publish_alerts();
+        TmAlertResultDto { ok: true, ..TmAlertResultDto::default() }
+    }
+
+    /// Once a second: a missing feed of an alert, the walls of the books, and the alerts that changed are stored.
+    async fn tick_alerts(&mut self, now: DateTime<Utc>) {
+        // After a restart. One at a time, and never more than half of the new feeds a minute: the rest is the owner's.
+        let missing = self.alerts.symbols().into_iter().find(|s| !self.feeds.contains_key(*s) && self.instruments.contains_key(*s)).map(str::to_owned);
+        if let Some(symbol) = missing {
+            let recent = self.new_feeds.iter().filter(|t| **t > now - chrono::Duration::minutes(1)).count();
+            if recent < (self.cfg.max_new_per_min / 2).max(1) {
+                match self.watch(&symbol, now).await {
+                    Ok(()) => self.publish_alerts(),
+                    Err(WatchError::Limit(_)) => {} // the page shows that it is not watched
+                    Err(WatchError::Other(e)) => warn!(symbol, error = %e, "terminal: no feed for an alert"),
+                }
+            }
+        }
+        let mut fired = false;
+        for (symbol, h) in &self.depth {
+            let want = self.alerts.walls_wanted(symbol);
+            let seen = match h.shared.walls.lock() {
+                Ok(g) if g.want == want => g.seen.clone(),
+                Ok(mut g) => {
+                    *g = book::WallBoard { want, seen: Vec::new() };
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            let Some(price) = self.market.get(symbol).and_then(|m| m.last) else { continue };
+            for w in seen {
+                fired |= self.alerts.on_walls(symbol, &w.cfg, &w.rows, price, w.ts, now);
+            }
+        }
+        if fired {
+            self.publish_alerts();
+        }
+        for a in self.alerts.unsaved() {
+            if let Some(pool) = &self.pool {
+                if let Err(e) = store::save_alert(pool, self.account.id(), &a).await {
+                    warn!(error = %e, "terminal: alert not stored, again in a second");
+                    break;
+                }
+            }
+            self.alerts.saved(&a.id);
         }
     }
 
@@ -689,6 +826,10 @@ impl Engine {
             }
             MdPayload::Trade(t) => {
                 self.market.entry(symbol.clone()).or_default().last = Some(t.price);
+                let tick = self.instruments.get(&symbol).map_or(Decimal::ZERO, |i| i.tick_size);
+                if self.alerts.on_price(&symbol, t.price, tick, ev.ts_local) {
+                    self.publish_alerts();
+                }
                 if let Some(r) = &self.prints {
                     let buy = t.aggressor == shared_core::types::Side::Buy;
                     r.push(&symbol, Print { ts: ms(ev.ts_exchange), price: t.price, qty: t.qty, buy });
@@ -767,6 +908,7 @@ impl Engine {
                 last: c.last.map(to_f64),
             }));
         }
+        self.tick_alerts(now).await;
         self.publish_account();
         self.drop_idle(now);
         if save_positions {
@@ -1312,6 +1454,225 @@ mod tests {
         let b = restarted(&pool, &acct).await;
         assert_eq!(protective(&b).trigger, Some(985.0));
         assert_eq!(b.account_dto().open_orders.len(), 1);
+    }
+
+    // --- TERM-04: alerts ---
+
+    async fn alert_cmd(e: &mut Engine, now: DateTime<Utc>, make: impl FnOnce(oneshot::Sender<TmAlertResultDto>) -> TmCommand) -> TmAlertResultDto {
+        let (reply, rx) = oneshot::channel();
+        e.on_command(make(reply), now).await;
+        rx.await.unwrap()
+    }
+
+    async fn add_alert(e: &mut Engine, id: &str, symbol: &str, rule: AlertRule, now: DateTime<Utc>) -> TmAlertResultDto {
+        alert_cmd(e, now, |reply| TmCommand::AddAlert { id: id.into(), symbol: symbol.into(), rule, note: "n".into(), reply }).await
+    }
+
+    async fn arm_alert(e: &mut Engine, id: &str, now: DateTime<Utc>) -> TmAlertResultDto {
+        alert_cmd(e, now, |reply| TmCommand::ArmAlert { id: id.into(), reply }).await
+    }
+
+    async fn delete_alert(e: &mut Engine, id: &str, now: DateTime<Utc>) -> TmAlertResultDto {
+        alert_cmd(e, now, |reply| TmCommand::DeleteAlert { id: id.into(), reply }).await
+    }
+
+    fn at_price(price: Decimal) -> AlertRule {
+        AlertRule::Price { price }
+    }
+
+    async fn trade(e: &mut Engine, symbol: &str, price: Decimal, now: DateTime<Utc>) {
+        let payload = MdPayload::Trade(TradePrint { price, qty: dec!(1), aggressor: Side::Buy, trade_id: "1".into() });
+        e.on_md(&MdEvent { instrument: id(symbol), ts_exchange: now, ts_local: now, payload }).await;
+    }
+
+    /// Ids of the alerts that are off, in every `tm_alerts` frame so far.
+    fn fired_frames(rx: &mut broadcast::Receiver<Arc<Vec<u8>>>) -> Vec<Vec<String>> {
+        let mut out = Vec::new();
+        while let Ok(b) = rx.try_recv() {
+            let v: serde_json::Value = rmp_serde::from_slice(&b).unwrap();
+            if v["type"] == "tm_alerts" {
+                let list = v["data"].as_array().unwrap().iter().filter(|a| a["armed"] == false);
+                out.push(list.map(|a| a["id"].as_str().unwrap().to_owned()).collect());
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn should_fire_an_alert_once_and_again_only_after_it_was_armed() {
+        let (mut e, mut rx) = engine_with(EngineCfg::default(), &SYMBOLS, None);
+        watch_cmd(&mut e, "BTCUSDT", at(0)).await.unwrap();
+        trade(&mut e, "BTCUSDT", dec!(1000), at(0)).await;
+        let r = add_alert(&mut e, "a", "BTCUSDT", at_price(dec!(1010)), at(1)).await;
+        assert!(r.ok && r.alert.as_ref().is_some_and(|a| a.armed && a.watched && a.note == "n"), "{r:?}");
+        fired_frames(&mut rx);
+        trade(&mut e, "BTCUSDT", dec!(1000), at(2)).await;
+        assert!(fired_frames(&mut rx).is_empty(), "nothing on arming");
+        trade(&mut e, "BTCUSDT", dec!(1011), at(3)).await;
+        assert_eq!(fired_frames(&mut rx), [["a"]], "told at once");
+        trade(&mut e, "BTCUSDT", dec!(1000), at(4)).await;
+        trade(&mut e, "BTCUSDT", dec!(1011), at(5)).await;
+        assert!(fired_frames(&mut rx).is_empty());
+        let a = arm_alert(&mut e, "a", at(6)).await.alert.unwrap();
+        assert!(a.armed && a.fired_at.is_none() && a.armed_at == ms(at(6)) && a.created == ms(at(1)));
+        trade(&mut e, "BTCUSDT", dec!(1012), at(7)).await;
+        assert!(e.alert_dtos()[0].armed, "armed above the price");
+        trade(&mut e, "BTCUSDT", dec!(1009), at(8)).await;
+        let a = &e.alert_dtos()[0];
+        assert_eq!((a.armed, a.fired_at, a.fired_price), (false, Some(ms(at(8))), Some(1009.0)));
+        assert!(e.account().exec().open_orders().is_empty(), "an alert never sends an order");
+        assert!(delete_alert(&mut e, "a", at(9)).await.ok && e.alert_dtos().is_empty());
+        assert!(!delete_alert(&mut e, "a", at(9)).await.ok && !arm_alert(&mut e, "a", at(9)).await.ok);
+    }
+
+    #[tokio::test]
+    async fn should_keep_the_feed_of_an_armed_alert_within_the_limits() {
+        let mut e = limited(2, 100);
+        assert!(add_alert(&mut e, "a", "BTCUSDT", at_price(dec!(1)), at(0)).await.ok);
+        assert!(add_alert(&mut e, "b", "ETHUSDT", at_price(dec!(1)), at(0)).await.ok);
+        e.on_second(at(3600), false).await;
+        assert_eq!(watched(&e), ["BTCUSDT", "ETHUSDT"]);
+        let r = add_alert(&mut e, "c", "SOLUSDT", at_price(dec!(1)), at(3600)).await;
+        let reason = r.reason.unwrap();
+        assert!(!r.ok && reason.contains("SOLUSDT cannot be watched") && reason.contains("limit 2") && reason.contains("2 of them have an armed alert"), "{reason}");
+        assert_eq!(e.alert_dtos().len(), 2, "nothing is kept that cannot fire");
+        assert!(!add_alert(&mut e, "x", "NOPEUSDT", at_price(dec!(1)), at(3600)).await.ok);
+        // Fired or deleted: the slot is an ordinary idle one.
+        trade(&mut e, "BTCUSDT", dec!(2), at(3601)).await;
+        trade(&mut e, "BTCUSDT", dec!(1), at(3602)).await;
+        assert!(add_alert(&mut e, "c", "SOLUSDT", at_price(dec!(1)), at(3603)).await.ok);
+        assert_eq!(watched(&e), ["ETHUSDT", "SOLUSDT"]);
+        limit_reason(watch_cmd(&mut e, "BTCUSDT", at(3604)).await);
+        let r = arm_alert(&mut e, "a", at(3604)).await;
+        assert!(!r.ok && !e.alert_dtos()[0].armed, "arming needs the feed too");
+        delete_alert(&mut e, "b", at(3605)).await;
+        assert!(arm_alert(&mut e, "a", at(3606)).await.ok);
+    }
+
+    #[tokio::test]
+    async fn should_cap_the_number_of_alerts_and_not_repeat_one() {
+        let (mut e, _rx) = engine();
+        for i in 0..MAX_ALERTS {
+            assert!(add_alert(&mut e, &format!("a{i}"), "BTCUSDT", at_price(dec!(1)), at(0)).await.ok);
+        }
+        assert!(add_alert(&mut e, "a0", "BTCUSDT", at_price(dec!(5)), at(1)).await.ok, "a repeated request");
+        assert_eq!(e.alert_dtos()[0].price, Some(1.0));
+        let r = add_alert(&mut e, "one", "BTCUSDT", at_price(dec!(1)), at(1)).await;
+        assert!(!r.ok && r.reason.unwrap().contains("at most 50 alerts"));
+        assert_eq!(e.alert_dtos().len(), MAX_ALERTS);
+        delete_alert(&mut e, "a7", at(2)).await;
+        assert!(add_alert(&mut e, "one", "BTCUSDT", at_price(dec!(1)), at(2)).await.ok);
+    }
+
+    #[tokio::test]
+    async fn should_open_the_feeds_of_restored_alerts_step_by_step() {
+        let mut e = limited(4, 4);
+        let restored = |s: &&str| Alert::new((*s).into(), (*s).into(), at_price(dec!(1)), String::new(), None, at(0));
+        e.alerts = Alerts::restored(SYMBOLS.iter().map(restored).collect());
+        assert!(e.alert_dtos().iter().all(|a| !a.watched));
+        for s in 0..5 {
+            e.on_second(at(s), false).await;
+        }
+        assert_eq!(watched(&e).len(), 2, "half of the rate");
+        assert_eq!(watch_cmd(&mut e, "XRPUSDT", at(5)).await, Ok(()), "the owner still gets one");
+        for s in 60..300 {
+            e.on_second(at(s), false).await;
+        }
+        assert_eq!(watched(&e).len(), 4, "the cap counts for alerts");
+        assert_eq!(e.alert_dtos().iter().filter(|a| !a.watched).count(), 1, "and the page can say so");
+    }
+
+    #[tokio::test]
+    async fn should_fire_a_density_alert_from_the_book_of_the_symbol() {
+        let (mut e, mut rx) = engine();
+        watch_cmd(&mut e, "BTCUSDT", at(0)).await.unwrap();
+        let shared = book::BookShared::default();
+        let (prints, _prx) = mpsc::channel(8);
+        e.depth.insert("BTCUSDT".into(), book::DepthHandle { shared: shared.clone(), prints, tasks: Vec::new() });
+        trade(&mut e, "BTCUSDT", dec!(1000), at(0)).await;
+        let rule = AlertRule::Density { within_pct: dec!(1), huge_only: false, secs: 3, step: 5, mode: "manual".into(), big: dec!(10), huge: dec!(50) };
+        assert!(add_alert(&mut e, "d", "BTCUSDT", rule, at(0)).await.ok);
+        e.on_second(at(1), false).await;
+        let want = shared.walls.lock().unwrap().want.clone();
+        assert_eq!(want, [book::WallCfg { step: 5, mode: book::density_mode("manual", dec!(10), dec!(50)) }]);
+        fired_frames(&mut rx);
+        for s in 2..10 {
+            let wall = crate::platform::indicators::density::Density { price: dec!(995), size: dec!(12), bid: true, huge: false, since: 0, touches: 0 };
+            let rows = if s >= 4 { vec![wall] } else { Vec::new() };
+            shared.walls.lock().unwrap().seen = vec![book::Walls { cfg: want[0], ts: ms(at(s)), rows }];
+            e.on_second(at(s), false).await;
+            assert_eq!(e.alert_dtos()[0].armed, s < 7, "{s}");
+        }
+        assert_eq!(fired_frames(&mut rx), [["d"]]);
+        assert!(shared.walls.lock().unwrap().want.is_empty(), "nobody asks any more");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a scratch Postgres (TM_TEST_DATABASE_URL)"]
+    async fn should_have_the_alerts_again_after_a_restart() {
+        let pool = scratch_pool().await;
+        let acct = format!("test-{}", uuid::Uuid::new_v4());
+        let mut e = restarted(&pool, &acct).await;
+        let t0 = Utc::now();
+        // `late` is armed before there is a price: the first trade is what it compares with.
+        assert!(add_alert(&mut e, "late", "BTCUSDT", at_price(dec!(1010)), t0).await.ok);
+        trade(&mut e, "BTCUSDT", dec!(1000), t0).await;
+        let near = AlertRule::Level { price: dec!(950), near: dashboard_api::terminal::Near::Pct(dec!(1)) };
+        for (id, rule) in [("up", at_price(dec!(1020))), ("down", near), ("done", at_price(dec!(1001))), ("gone", at_price(dec!(1)))] {
+            assert!(add_alert(&mut e, id, "BTCUSDT", rule, t0).await.ok);
+        }
+        trade(&mut e, "BTCUSDT", dec!(1002), t0).await;
+        assert!(delete_alert(&mut e, "gone", t0).await.ok);
+        e.on_second(t0, false).await;
+        let before = e.alert_dtos();
+        assert_eq!(before.iter().filter(|a| !a.armed).map(|a| a.id.as_str()).collect::<Vec<_>>(), ["done"]);
+
+        // Same side as before: silence. Then the process is down while the price falls to 955.
+        let mut b = restarted(&pool, &acct).await;
+        b.on_second(Utc::now(), false).await;
+        // All were made at the same moment, so the database orders them by id.
+        let strip = |mut v: Vec<TmAlertDto>| -> Vec<_> {
+            v.sort_by(|a, b| a.id.cmp(&b.id));
+            v.into_iter().map(|a| TmAlertDto { created: 0, armed_at: 0, fired_at: a.fired_at.map(|_| 0), ..a }).collect()
+        };
+        assert_eq!(strip(b.alert_dtos()), strip(before));
+        trade(&mut b, "BTCUSDT", dec!(1005), Utc::now()).await;
+        assert_eq!(b.alert_dtos().iter().filter(|a| a.armed).count(), 3);
+
+        let mut c = restarted(&pool, &acct).await;
+        trade(&mut c, "BTCUSDT", dec!(955), Utc::now()).await;
+        let down = c.alert_dtos().into_iter().find(|a| a.id == "down").unwrap();
+        assert!(!down.armed && down.while_down && down.text.unwrap().contains("while the terminal was down"));
+        trade(&mut c, "BTCUSDT", dec!(1010), Utc::now()).await;
+        let late = c.alert_dtos().into_iter().find(|a| a.id == "late").unwrap();
+        assert!(!late.armed && !late.while_down, "that crossing was seen");
+        c.on_second(Utc::now(), false).await;
+
+        let mut d = restarted(&pool, &acct).await;
+        trade(&mut d, "BTCUSDT", dec!(1015), Utc::now()).await;
+        assert_eq!(d.alert_dtos().iter().filter(|a| a.armed).map(|a| a.id.as_str()).collect::<Vec<_>>(), ["up"], "a fired one stays off");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a scratch Postgres (TM_TEST_DATABASE_URL)"]
+    async fn should_refuse_an_alert_that_cannot_be_stored_and_store_a_fired_one_later() {
+        let pool = scratch_pool().await;
+        let acct = format!("test-{}", uuid::Uuid::new_v4());
+        let mut e = restarted(&pool, &acct).await;
+        trade(&mut e, "BTCUSDT", dec!(1000), Utc::now()).await;
+        assert!(add_alert(&mut e, "a", "BTCUSDT", at_price(dec!(1010)), Utc::now()).await.ok);
+        let dead = PgPool::connect(&std::env::var("TM_TEST_DATABASE_URL").unwrap()).await.unwrap();
+        dead.close().await;
+        e.pool = Some(dead);
+        let r = add_alert(&mut e, "b", "BTCUSDT", at_price(dec!(1)), Utc::now()).await;
+        assert!(!r.ok && r.reason.as_deref() == Some("storage unavailable"));
+        assert!(!delete_alert(&mut e, "a", Utc::now()).await.ok);
+        trade(&mut e, "BTCUSDT", dec!(1010), Utc::now()).await;
+        e.on_second(Utc::now(), false).await;
+        e.pool = Some(pool.clone());
+        e.on_second(Utc::now(), false).await;
+        let list = restarted(&pool, &acct).await.alert_dtos();
+        assert!(list.len() == 1 && !list[0].armed, "{list:?}");
     }
 
     /// R-04: a slow day-stats read must not stop the engine loop.
