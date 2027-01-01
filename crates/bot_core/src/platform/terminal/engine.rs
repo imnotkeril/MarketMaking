@@ -1236,7 +1236,7 @@ mod tests {
     async fn should_have_stop_limits_again_in_the_same_state_after_a_restart() {
         let pool = scratch_pool().await;
         let acct = format!("test-{}", uuid::Uuid::new_v4());
-        let print = |price| md(MdPayload::Trade(TradePrint { price, qty: dec!(0.001), aggressor: Side::Buy, trade_id: "1".into() }));
+        let print = |price| md(MdPayload::Trade(TradePrint { price, qty: dec!(1), aggressor: Side::Buy, trade_id: "1".into() }));
         let show = |e: &Engine| {
             let mut all: Vec<_> = e.account_dto().open_orders.into_iter().map(|o| (o.client_id, o.kind, o.trigger, o.price, o.triggered, o.stop)).collect();
             all.sort_by(|a, b| a.0.cmp(&b.0));
