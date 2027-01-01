@@ -202,7 +202,7 @@ pub fn exposure(account: &Account, extra: &[OrderRequest]) -> Decimal {
             sells: Decimal::ZERO,
             fallback: Decimal::ZERO,
         });
-        if let OrderKind::Limit { price } | OrderKind::StopMarket { trigger: price } = req.kind {
+        if let OrderKind::Limit { price } | OrderKind::StopLimit { price, .. } | OrderKind::StopMarket { trigger: price } = req.kind {
             entry.fallback = entry.fallback.max(price);
         }
         match req.side {

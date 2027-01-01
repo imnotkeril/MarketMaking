@@ -15,6 +15,13 @@
 //!   from the local copy until the next snapshot. A thinner book gives a
 //!   partial fill and the rest is cancelled (market / IOC) or rests (GTC limit).
 //! - Stops trigger on the last trade price and execute as market at once.
+//! - A stop-limit order (TERM-03) triggers the same way, at the venue and so
+//!   without a second latency, and is a limit order from then on: it takes what
+//!   its price reaches and rests with the remainder, at the back of the queue
+//!   if it takes nothing. Its time in force applies from the trigger.
+//! - Fill-or-kill (TERM-03) looks at the book on arrival: unless the levels
+//!   within its price hold all of it, it is cancelled without a fill.
+//!   Reduce-only: all of it is what the position left on arrival allows.
 //! - Post-only rejects when it would cross on arrival; reduce-only is clamped
 //!   to the position at every fill and cancelled when the position is gone.
 //! - Orders reach the venue after `order_latency`; cancels take effect after
@@ -55,7 +62,7 @@
 //! | side of a print through our price | any aggressor | only the opposite aggressor |
 //! | repeated or > 5 s old prints | matched; the feed must drop them | dropped |
 //! | post-only that crosses | rejected on arrival only | rejected at send and on arrival |
-//! | order types | limit, market, stop, IOC, reduce-only | post-only limit |
+//! | order types | limit, market, stop, stop-limit, IOC, FOK, reduce-only | post-only limit |
 //! | lot, tick, minimum notional, halt | checked | not checked |
 //! | fees | maker and taker from the venue schedule | one maker rate |
 //!
@@ -545,6 +552,12 @@ impl PaperExecution {
         if self.fees.fee(&req.instrument, Role::Taker, Decimal::ONE).is_none() {
             return Err(format!("no fee schedule for {} tier {}", req.instrument.venue, self.fees.tier_of(&req.instrument.venue)));
         }
+        let on_tick = |p: Decimal| {
+            if p <= Decimal::ZERO || inst.floor_price(p) != p {
+                return Err(format!("price {p} not on tick {}", inst.tick_size));
+            }
+            Ok(p)
+        };
         let px = match req.kind {
             OrderKind::Limit { price } => Some(price),
             OrderKind::StopMarket { trigger } => {
@@ -553,18 +566,22 @@ impl PaperExecution {
                 }
                 Some(trigger)
             }
-            OrderKind::StopLimit { .. } => return Err("stop-limit: not built yet".into()),
+            OrderKind::StopLimit { trigger, price } => {
+                on_tick(trigger)?;
+                Some(price)
+            }
             OrderKind::Market => {
                 if req.tif == Tif::PostOnly {
                     return Err("market order cannot be post-only".into());
+                }
+                if req.tif == Tif::Fok {
+                    return Err("fill-or-kill needs a limit price".into());
                 }
                 None
             }
         };
         if let Some(p) = px {
-            if p <= Decimal::ZERO || inst.floor_price(p) != p {
-                return Err(format!("price {p} not on tick {}", inst.tick_size));
-            }
+            on_tick(p)?;
         }
         let reference = px.or_else(|| self.reference_price(&req.instrument));
         if let (Some(min), Some(r)) = (inst.min_notional, reference) {
@@ -722,32 +739,65 @@ impl PaperExecution {
                 }
                 self.rest(seq, ts, None, out);
             }
-            OrderKind::StopLimit { .. } => {}
-            OrderKind::Limit { price } => {
-                let crosses = opposite_best.is_some_and(|b| at_or_better(req.side, price, b));
-                if crosses && req.tif == Tif::PostOnly {
-                    out.push(self.finish(seq, OrderStatus::Rejected, ts, ExecKind::Reject { reason: "post-only would cross".into() }));
+            OrderKind::StopLimit { trigger, .. } if !self.orders[&seq].view.triggered => {
+                // A restored one was accepted before: it goes on waiting for a print.
+                if !at_venue && market.last.is_some_and(|last| at_or_better(req.side.opposite(), trigger, last)) {
+                    out.push(self.finish(seq, OrderStatus::Rejected, ts, ExecKind::Reject { reason: "stop would trigger immediately".into() }));
                     return;
                 }
-                if crosses {
-                    out.push(Self::ev(&self.orders[&seq].view, ts, ExecKind::Ack));
-                    self.take(seq, Some(price), ts, out);
-                    if req.tif == Tif::Ioc {
-                        self.close_unfilled(seq, ts, "ioc remainder", out);
-                    } else if !self.orders[&seq].view.status.is_terminal() {
-                        // Everything at or better than our price is gone: we are first.
-                        self.rest(seq, ts, Some(Decimal::ZERO), &mut Vec::new());
-                    }
-                } else if req.tif == Tif::Ioc {
-                    out.push(Self::ev(&self.orders[&seq].view, ts, ExecKind::Ack));
-                    out.push(self.finish(seq, OrderStatus::Cancelled, ts, ExecKind::Cancelled { reason: "ioc not marketable".into() }));
-                } else {
-                    let ahead = match self.queue {
-                        QueueModel::Front => Decimal::ZERO,
-                        _ => market.side(req.side).iter().find(|l| l.price == price).map_or(Decimal::ZERO, |l| l.size),
-                    };
-                    self.rest(seq, ts, Some(ahead), out);
+                self.rest(seq, ts, None, out);
+            }
+            OrderKind::Limit { price } | OrderKind::StopLimit { price, .. } => {
+                self.work_limit(seq, price, true, ts, out);
+            }
+        }
+    }
+
+    /// A limit order, or a stop-limit order that was triggered, meets the book.
+    /// `ack`: it has just reached the venue, so the acknowledgement is due.
+    fn work_limit(&mut self, seq: u64, price: Decimal, ack: bool, ts: DateTime<Utc>, out: &mut Vec<ExecEvent>) {
+        let (id, side, tif) = {
+            let req = &self.orders[&seq].view.req;
+            (req.instrument.clone(), req.side, req.tif)
+        };
+        let levels = |side: Side| self.markets.get(&id).map_or(&[][..], |m| m.side(side));
+        let crosses = levels(side.opposite()).first().is_some_and(|b| at_or_better(side, price, b.price));
+        if crosses && tif == Tif::PostOnly {
+            out.push(self.finish(seq, OrderStatus::Rejected, ts, ExecKind::Reject { reason: "post-only would cross".into() }));
+            return;
+        }
+        if ack {
+            out.push(Self::ev(&self.orders[&seq].view, ts, ExecKind::Ack));
+        }
+        match tif {
+            Tif::Ioc if !crosses => self.close_unfilled(seq, ts, "ioc not marketable", out),
+            Tif::Ioc => {
+                self.take(seq, Some(price), ts, out);
+                self.close_unfilled(seq, ts, "ioc remainder", out);
+            }
+            Tif::Fok => {
+                let within = levels(side.opposite()).iter().filter(|l| at_or_better(side, price, l.price));
+                if within.map(|l| l.size).sum::<Decimal>() < self.fillable(&self.orders[&seq]) {
+                    self.close_unfilled(seq, ts, "fok: not enough size within the price", out);
+                    return;
                 }
+                self.take(seq, Some(price), ts, out);
+                self.close_unfilled(seq, ts, "fok: nothing left to reduce", out);
+            }
+            Tif::Gtc | Tif::PostOnly => {
+                let ahead = if crosses {
+                    self.take(seq, Some(price), ts, out);
+                    if self.orders[&seq].view.status.is_terminal() {
+                        return;
+                    }
+                    // Everything at or better than our price is gone: we are first.
+                    Decimal::ZERO
+                } else if self.queue == QueueModel::Front {
+                    Decimal::ZERO
+                } else {
+                    levels(side).iter().find(|l| l.price == price).map_or(Decimal::ZERO, |l| l.size)
+                };
+                self.rest(seq, ts, Some(ahead), &mut Vec::new());
             }
         }
     }
@@ -785,7 +835,7 @@ impl PaperExecution {
             if o.view.req.instrument != *id || !matches!(o.view.status, OrderStatus::Open | OrderStatus::PartiallyFilled) {
                 continue;
             }
-            let (OrderKind::Limit { price }, Some(ahead)) = (o.view.req.kind, o.view.queue_ahead) else { continue };
+            let (Some(price), Some(ahead)) = (o.view.limit_price(), o.view.queue_ahead) else { continue };
             let book = m.side(o.view.req.side);
             let shown = book.iter().find(|l| l.price == price).map(|l| l.size);
             let better_than_best = book.first().is_none_or(|b| at_or_better(o.view.req.side, price, b.price) && b.price != price);
@@ -821,7 +871,7 @@ impl PaperExecution {
         let resting: Vec<(u64, Side, Decimal)> = self
             .open_iter()
             .filter(|(_, o)| o.view.req.instrument == *id && matches!(o.view.status, OrderStatus::Open | OrderStatus::PartiallyFilled))
-            .filter_map(|(s, o)| if let OrderKind::Limit { price } = o.view.req.kind { Some((s, o.view.req.side, price)) } else { None })
+            .filter_map(|(s, o)| o.view.limit_price().map(|price| (s, o.view.req.side, price)))
             .collect();
         for (slot, side) in [(0, Side::Buy), (1, Side::Sell)] {
             if resting.iter().all(|&(_, sd, px)| sd != side || crossing(side, px).is_zero()) {
@@ -869,7 +919,19 @@ impl PaperExecution {
                         self.close_unfilled(seq, ts, "book exhausted", &mut out);
                     }
                 }
-                OrderKind::Limit { price: px } => {
+                OrderKind::StopLimit { trigger, price: px } if !self.orders[&seq].view.triggered => {
+                    if !at_or_better(side.opposite(), trigger, price) {
+                        continue;
+                    }
+                    // The print that triggers it came before the order was in
+                    // the book, so it does not fill it.
+                    let o = self.orders.get_mut(&seq).expect("order exists");
+                    o.view.triggered = true;
+                    o.view.updated_at = ts;
+                    out.push(Self::ev(&o.view, ts, ExecKind::Triggered { price }));
+                    self.work_limit(seq, px, false, ts, &mut out);
+                }
+                OrderKind::Limit { price: px } | OrderKind::StopLimit { price: px, .. } => {
                     if print_left.is_zero() {
                         continue;
                     }
@@ -895,7 +957,7 @@ impl PaperExecution {
                         out.push(self.apply_fill(seq, px, q, Role::Maker, ts));
                     }
                 }
-                OrderKind::Market | OrderKind::StopLimit { .. } => {}
+                OrderKind::Market => {}
             }
         }
         out.extend(self.sweep_reduce_only(id, ts));

@@ -491,7 +491,8 @@ fn should_give_the_position_of_a_fok_order_its_stop() {
     assert!(position(&a).is_zero() && a.protection(&btc()).is_none() && a.asked_stop("no").is_none());
     place(&mut a, fok("yes", dec!(50)), Some(dec!(990)), 2);
     assert_eq!(stop(&a), (Side::Sell, dec!(50), dec!(990)));
-    let reason = refusal(&mut a, fok("bad", dec!(1)), dec!(1000), 3);
+    a.on_market(&mid(3, dec!(1000.05)));
+    let reason = refusal(&mut a, fok("bad", dec!(1)), dec!(1000), 4);
     assert!(reason.contains("must be below"), "{reason}");
 }
 

@@ -6,7 +6,7 @@ use rust_decimal_macros::dec;
 use shared_core::market::{InstrumentId, OrderKind, OrderRequest, Tif};
 use shared_core::types::Side::{self, Buy, Sell};
 
-use super::risk::{OpenOrders, OrderWindow, RiskCfg, RiskCode, RiskGate, RiskView};
+use super::risk::{AtLimit, OpenOrders, OrderWindow, RiskCfg, RiskCode, RiskGate, RiskView};
 
 const MARKET: OrderKind = OrderKind::Market;
 
@@ -40,7 +40,7 @@ fn reduce_only(side: Side, qty: Decimal, kind: OrderKind) -> OrderRequest {
 
 /// Reference 100, equity 10,000, `open` resting on the order's side.
 fn view(position: Decimal, open: Decimal) -> RiskView {
-    RiskView { equity: dec!(10000), reference: Some(dec!(100)), position, open_same_side: open, contract_size: dec!(1), locked: false }
+    RiskView { equity: dec!(10000), reference: Some(dec!(100)), position, open_same_side: open, open_stop_limits: AtLimit::default(), contract_size: dec!(1), locked: false }
 }
 
 /// Code of the refusal by a fresh gate, "" if the order passes.

@@ -36,8 +36,9 @@ pub struct RiskCfg {
     pub majors: Vec<String>,
     /// Absolute cap on one instrument's position notional (quote units).
     pub max_position_usd: Decimal,
-    /// A limit order may sit at most this far through the reference price
-    /// (bps); protects against fat-finger marketable limits.
+    /// A limit order may sit at most this far through the reference price, a
+    /// stop-limit order through its trigger (bps); protects against fat-finger
+    /// marketable limits.
     pub collar_bps: Decimal,
     /// Orders per second, counted over a sliding 1 s window.
     pub max_orders_per_sec: usize,
@@ -163,6 +164,26 @@ fn refuse(code: RiskCode, reason: impl Into<String>) -> Result<(), RiskRefusal> 
     Err(RiskRefusal { code, reason: reason.into() })
 }
 
+/// Stop-limit orders, which count at their limit price instead of the reference
+/// (TERM-03): the price they wait for may be far from the one of now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AtLimit {
+    /// Venue units.
+    pub qty: Decimal,
+    /// Sum of quantity x limit price.
+    pub value: Decimal,
+}
+
+impl AtLimit {
+    /// Adds `qty` of an order, if it is a stop-limit order.
+    pub fn add(&mut self, kind: OrderKind, qty: Decimal) {
+        if let OrderKind::StopLimit { price, .. } = kind {
+            self.qty += qty;
+            self.value += qty * price;
+        }
+    }
+}
+
 /// What the gate needs to know about the account and the instrument.
 #[derive(Debug, Clone, Copy)]
 pub struct RiskView {
@@ -173,6 +194,8 @@ pub struct RiskView {
     pub position: Decimal,
     /// Open (unfilled, non-reduce-only) quantity of orders on the same side.
     pub open_same_side: Decimal,
+    /// The stop-limit orders among them.
+    pub open_stop_limits: AtLimit,
     pub contract_size: Decimal,
     /// Daily loss / profit lock or kill is on.
     pub locked: bool,
@@ -225,9 +248,10 @@ pub fn only_reduces(side: Side, qty: Decimal, position: Decimal) -> bool {
     }
 }
 
-/// `true` when the order is gone right after it reached the venue.
+/// `true` when the order is gone right after it reached the venue. A stop-limit
+/// order waits for its trigger whatever its time in force.
 const fn never_rests(req: &OrderRequest) -> bool {
-    matches!(req.kind, OrderKind::Market) || matches!(req.tif, Tif::Ioc)
+    matches!(req.kind, OrderKind::Market) || (matches!(req.tif, Tif::Ioc | Tif::Fok) && !matches!(req.kind, OrderKind::StopLimit { .. }))
 }
 
 impl RiskGate {
@@ -275,7 +299,13 @@ impl RiskGate {
         if !reducing && self.cfg.instruments.as_ref().is_some_and(|all| !all.contains(&req.instrument)) {
             return refuse(RiskCode::Instrument, format!("{} may not be opened by this account", req.instrument));
         }
-        if let (OrderKind::Limit { price }, Some(r)) = (req.kind, v.reference) {
+        let priced = match req.kind {
+            OrderKind::Limit { price } => v.reference.map(|r| (price, r)),
+            // The price will be at the trigger when the limit starts to count.
+            OrderKind::StopLimit { trigger, price } => Some((price, trigger)),
+            OrderKind::Market | OrderKind::StopMarket { .. } => None,
+        };
+        if let Some((price, r)) = priced {
             let band = r * self.cfg.collar_bps / Decimal::from(10_000);
             let through = match req.side {
                 Side::Buy => price > r + band,
@@ -296,8 +326,8 @@ impl RiskGate {
         };
         if let Some(max) = self.cfg.max_order_usd {
             let price = match req.kind {
-                OrderKind::Limit { price } | OrderKind::StopMarket { trigger: price } => price.max(r),
-                OrderKind::Market | OrderKind::StopLimit { .. } => r,
+                OrderKind::Limit { price } | OrderKind::StopLimit { price, .. } | OrderKind::StopMarket { trigger: price } => price.max(r),
+                OrderKind::Market => r,
             };
             let notional = req.qty * v.contract_size * price;
             if notional > max {
@@ -311,7 +341,15 @@ impl RiskGate {
         };
         let adding = v.open_same_side + req.qty;
         let exposure = if self.cfg.worst_case_position { toward.max(Decimal::ZERO) + adding } else { (toward + adding).abs() };
-        let notional = exposure * v.contract_size * r;
+        let mut at_limit = v.open_stop_limits;
+        at_limit.add(req.kind, req.qty);
+        let notional = if at_limit.qty.is_zero() {
+            exposure * v.contract_size * r
+        } else {
+            // What closes an opposite position first is no exposure.
+            let stop_limits = at_limit.qty.min(exposure);
+            ((exposure - stop_limits) * r + at_limit.value * stop_limits / at_limit.qty) * v.contract_size
+        };
         if notional > self.cfg.max_position_usd {
             return refuse(RiskCode::MaxPosition, format!("position would be {notional:.0} > max {}", self.cfg.max_position_usd));
         }
@@ -362,7 +400,7 @@ mod tests {
     }
 
     fn view(position: Decimal, locked: bool) -> RiskView {
-        RiskView { equity: dec!(10000), reference: Some(dec!(100)), position, open_same_side: dec!(0), contract_size: dec!(1), locked }
+        RiskView { equity: dec!(10000), reference: Some(dec!(100)), position, open_same_side: dec!(0), open_stop_limits: AtLimit::default(), contract_size: dec!(1), locked }
     }
 
     fn t(ms: i64) -> DateTime<Utc> {

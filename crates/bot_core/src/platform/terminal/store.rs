@@ -103,8 +103,11 @@ struct WithStop<'a> {
 }
 
 #[derive(Deserialize)]
-struct StopKey {
+struct BesideRequest {
     stop: Option<Decimal>,
+    /// Written by [`record_on`] once a stop-limit order is triggered.
+    #[serde(default)]
+    triggered: bool,
 }
 
 /// A stored order with the last reason (reject / cancel).
@@ -121,7 +124,7 @@ pub struct StoredOrder {
 fn row_to_order(row: &sqlx::postgres::PgRow) -> Result<StoredOrder, sqlx::Error> {
     let text: String = row.try_get("request")?;
     let req: OrderRequest = serde_json::from_str(&text).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
-    let stop = serde_json::from_str::<StopKey>(&text).map_err(|e| sqlx::Error::Decode(Box::new(e)))?.stop;
+    let BesideRequest { stop, triggered } = serde_json::from_str(&text).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
     let status: String = row.try_get("status")?;
     let status: OrderStatus =
         serde_json::from_value(serde_json::Value::String(status)).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
@@ -132,7 +135,7 @@ fn row_to_order(row: &sqlx::postgres::PgRow) -> Result<StoredOrder, sqlx::Error>
             filled_qty: row.try_get("filled_qty")?,
             avg_price: row.try_get("avg_price")?,
             queue_ahead: None,
-            triggered: false,
+            triggered,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
         },
@@ -331,7 +334,9 @@ pub async fn record_on(
     }
     for v in orders {
         sqlx::query(
-            "UPDATE tm_orders SET status = $3, filled_qty = $4, avg_price = $5, updated_at = $6 WHERE account = $1 AND client_id = $2",
+            "UPDATE tm_orders SET status = $3, filled_qty = $4, avg_price = $5, updated_at = $6, \
+             request = CASE WHEN $7 THEN request || '{\"triggered\": true}'::jsonb ELSE request END \
+             WHERE account = $1 AND client_id = $2",
         )
         .bind(account)
         .bind(&v.req.client_id)
@@ -339,6 +344,7 @@ pub async fn record_on(
         .bind(v.filled_qty)
         .bind(v.avg_price)
         .bind(v.updated_at)
+        .bind(v.triggered)
         .execute(&mut *tx)
         .await?;
     }

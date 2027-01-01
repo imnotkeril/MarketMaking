@@ -731,11 +731,11 @@ pub struct OrderBody {
     pub symbol: String,
     pub side: String,
     pub qty: String,
-    /// `limit` | `market` | `stop_market`
+    /// `limit` | `market` | `stop_market` | `stop_limit`
     pub kind: String,
     pub price: Option<String>,
     pub trigger: Option<String>,
-    /// `gtc` (default) | `ioc` | `post_only`
+    /// `gtc` (default) | `ioc` | `fok` | `post_only`
     pub tif: Option<String>,
     #[serde(default)]
     pub reduce_only: bool,
@@ -770,13 +770,15 @@ pub fn parse_order(venue: &VenueId, b: &OrderBody) -> Result<OrderRequest, Strin
         "limit" => OrderKind::Limit { price: dec("price", b.price.as_deref())? },
         "market" => OrderKind::Market,
         "stop_market" => OrderKind::StopMarket { trigger: dec("trigger", b.trigger.as_deref())? },
-        other => return Err(format!("kind must be limit, market or stop_market, got {other:?}")),
+        "stop_limit" => OrderKind::StopLimit { trigger: dec("trigger", b.trigger.as_deref())?, price: dec("price", b.price.as_deref())? },
+        other => return Err(format!("kind must be limit, market, stop_market or stop_limit, got {other:?}")),
     };
     let tif = match b.tif.as_deref().unwrap_or("gtc") {
         "gtc" => Tif::Gtc,
         "ioc" => Tif::Ioc,
+        "fok" => Tif::Fok,
         "post_only" => Tif::PostOnly,
-        other => return Err(format!("tif must be gtc, ioc or post_only, got {other:?}")),
+        other => return Err(format!("tif must be gtc, ioc, fok or post_only, got {other:?}")),
     };
     Ok(OrderRequest { client_id: b.client_id.clone(), instrument, side, qty: dec("qty", Some(&b.qty))?, kind, tif, reduce_only: b.reduce_only })
 }
