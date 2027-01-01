@@ -15,9 +15,12 @@ import { create } from "zustand";
 import { useAuthStore } from "@/stores/authStore";
 import { HistoryPacer, type HistoryState } from "@/lib/history";
 import { stopOfOrder, toTick, type CalcTicket } from "@/lib/tmStop";
+import { firedKeys, freshlyFired } from "@/lib/tmAlerts";
 import { DEFAULT_HOTKEYS, sanitizeHotkeys, type HotkeyMap, type Layout } from "@/lib/workspace";
 import type {
   TmAccount,
+  TmAlert,
+  TmAlertResult,
   TmBook,
   TmClusters,
   TmDayStats,
@@ -54,6 +57,9 @@ const EXEC_MAX = 100;
 const TOKEN_KEY = "mm_tm_trade_token";
 const SYMBOL_KEY = "mm_tm_symbol";
 const PRESETS_KEY = "mm_tm_presets";
+/** Firings this browser has told already, and its sound switch (TERM-04). */
+const ALERTS_TOLD_KEY = "mm_tm_alerts_told";
+const ALERT_SOUND_KEY = "mm_tm_alert_sound";
 
 export const DEFAULT_PRESETS = [100, 500, 1000, 5000, 10000];
 
@@ -199,6 +205,9 @@ interface TmStore {
   /** Symbol whose saved settings are loaded (F2-12); edits save only after the load. */
   settingsFor: string | null;
   message: { text: string; tone: "ok" | "err" } | null;
+  /** Alerts kept by the server (TERM-04); null: not read, or the server has none. */
+  alerts: TmAlert[] | null;
+  alertSound: boolean;
   /** Last submitted order: its status line follows `tm_exec` for this client id. */
   pending: { clientId: string; text: string } | null;
   setSymbol: (s: string) => void;
@@ -234,6 +243,8 @@ export const useTmStore = create<TmStore>((set) => ({
   sizeOverride: null,
   settingsFor: null,
   message: null,
+  alerts: null,
+  alertSound: false,
   pending: null,
   setSymbol: (s) => {
     try {
@@ -577,6 +588,55 @@ export async function reversePosition(): Promise<void> {
   if (report(r, "Reverse")) say(`Reversed ${symbol}`, "ok");
 }
 
+/** Takes the list of the server; what has fired since this browser last looked gets a message and the optional sound. */
+function takeAlerts(list: TmAlert[]): void {
+  let told: string[] = [];
+  try {
+    const v = JSON.parse(window.localStorage.getItem(ALERTS_TOLD_KEY) ?? "[]") as unknown;
+    if (Array.isArray(v)) told = v.filter((x): x is string => typeof x === "string");
+  } catch {
+    /* tell them again */
+  }
+  // another tab may have told it and written the key: this one still has its own list
+  const before = useTmStore.getState().alerts;
+  const news = freshlyFired(list, before ? firedKeys(before) : told);
+  useTmStore.setState({ alerts: list });
+  try {
+    window.localStorage.setItem(ALERTS_TOLD_KEY, JSON.stringify(firedKeys(list)));
+  } catch {
+    /* this page only */
+  }
+  if (news.length === 0) return;
+  useTmStore.getState().say(`ALERT ${news.map((a) => `${a.text}${a.note ? ` (${a.note})` : ""}`).join(" · ")}`, "ok");
+  if (useTmStore.getState().alertSound) beep(1320);
+}
+
+async function loadAlerts(): Promise<void> {
+  const r = await call<TmAlert[]>("GET", "/api/tm/alerts");
+  if (r.status === 200 && Array.isArray(r.data)) takeAlerts(r.data);
+}
+
+export function setAlertSound(on: boolean): void {
+  try {
+    window.localStorage.setItem(ALERT_SOUND_KEY, on ? "1" : "0");
+  } catch {
+    /* this page only */
+  }
+  useTmStore.setState({ alertSound: on });
+  if (on) beep(1320);
+}
+
+/** Adds an alert; needs the login only, it never sends an order. The reason when it is refused. */
+export async function addAlert(symbol: string, body: Record<string, unknown>): Promise<string | null> {
+  const r = await call<TmAlertResult>("POST", "/api/tm/alerts", { ...body, id: crypto.randomUUID(), symbol });
+  return r.data?.ok ? null : (r.data?.reason ?? `terminal unreachable (HTTP ${r.status})`);
+}
+
+export async function alertCommand(what: "arm" | "delete", id: string): Promise<void> {
+  const r = await call<TmAlertResult>("POST", `/api/tm/alerts/${what}`, { id });
+  if (!r.data?.ok) useTmStore.getState().say(`Alert: ${r.data?.reason ?? `terminal unreachable (HTTP ${r.status})`}`, "err");
+}
+
 /** PIN -> trade token. */
 export async function unlock(pin: string): Promise<{ ok: boolean; message?: string }> {
   const r = await call<TmUnlock & { error?: string }>("POST", "/api/tm/unlock", { pin });
@@ -625,7 +685,13 @@ export function useTmFeed(): void {
       /* ignore */
     }
     const sym = saved ?? useTmStore.getState().symbol;
-    useTmStore.setState({ trade: readToken(), presets: readPresets(), densCfg: readDens(sym), ...(saved ? { symbol: saved } : {}) });
+    let alertSound = false;
+    try {
+      alertSound = window.localStorage.getItem(ALERT_SOUND_KEY) === "1";
+    } catch {
+      /* off */
+    }
+    useTmStore.setState({ alertSound, trade: readToken(), presets: readPresets(), densCfg: readDens(sym), ...(saved ? { symbol: saved } : {}) });
   }, []);
 
   useEffect(() => {
@@ -729,7 +795,10 @@ export function useTmFeed(): void {
     const connect = () => {
       ws = new WebSocket(`${TM_WS}?token=${encodeURIComponent(jwt)}`);
       ws.binaryType = "arraybuffer";
-      ws.onopen = () => useTmStore.setState({ connected: true });
+      ws.onopen = () => {
+        useTmStore.setState({ connected: true });
+        void loadAlerts();
+      };
       ws.onmessage = (e: MessageEvent<ArrayBuffer>) => {
         let msg: TmWsMessage;
         try {
@@ -791,6 +860,9 @@ export function useTmFeed(): void {
               if (st) s.say(`${s.pending.text}: ${st.text}`, st.tone);
             }
             if (msg.data.kind === "fill") void loadFills();
+            break;
+          case "tm_alerts":
+            takeAlerts(msg.data);
             break;
         }
       };

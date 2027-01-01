@@ -16,6 +16,7 @@
 import "react-grid-layout/css/styles.css";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { GridLayout, verticalCompactor, type Layout as GridItems } from "react-grid-layout";
+import { Alerts } from "@/components/terminal/Alerts";
 import { CandleChart, CHART_INTERVALS, chartInterval } from "@/components/terminal/Chart";
 import { ClusterSearch } from "@/components/terminal/ClusterSearch";
 import { Footprint } from "@/components/terminal/Footprint";
@@ -70,6 +71,7 @@ const TITLE: Record<WidgetKind, string> = {
   account: "Account · orders",
   hotkeys: "Hotkeys",
   calc: "Position calc",
+  alerts: "Alerts",
 };
 
 function readKey(key: string): string | null {
@@ -185,6 +187,8 @@ function body(w: Widget, setLayout: (f: (l: Layout) => Layout) => void): ReactNo
       return <HotkeyHelp />;
     case "calc":
       return <PositionCalc />;
+    case "alerts":
+      return <Alerts />;
   }
 }
 
@@ -439,7 +443,7 @@ export function Workspace() {
                     !locked && "cursor-move",
                   )}
                 >
-                  {w.kind !== "account" && w.kind !== "hotkeys" && w.kind !== "calc" && (
+                  {w.kind !== "account" && w.kind !== "hotkeys" && w.kind !== "calc" && w.kind !== "alerts" && (
                     <GroupDot group={w.group} onChange={(g) => setLayout((l) => patchWidget(l, w.id, { group: g }))} />
                   )}
                   <span className="uppercase tracking-wide text-text-secondary">{TITLE[w.kind]}</span>
