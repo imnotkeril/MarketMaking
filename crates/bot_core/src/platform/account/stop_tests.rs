@@ -446,3 +446,63 @@ fn should_protect_every_instrument_by_itself() {
     assert_covered(&a, &bybit(), "still short");
     assert_eq!(a.exec().open_orders()[0].req.tif, Tif::Gtc);
 }
+
+// --- TERM-03: fill-or-kill and stop-limit entries ---
+
+fn stop_limit(trigger: Decimal, price: Decimal) -> OrderKind {
+    OrderKind::StopLimit { trigger, price }
+}
+
+#[test]
+fn should_check_the_stop_of_a_stop_limit_against_its_entry_price() {
+    // The price is 1000. A long entry between 1010 and 1012, a short one between 990 and 988.
+    let mut a = manual();
+    for (n, side, kind, bad, good) in [
+        (1, Side::Buy, stop_limit(dec!(1010), dec!(1012)), dec!(1010), dec!(1009.9)),
+        (2, Side::Sell, stop_limit(dec!(990), dec!(988)), dec!(990), dec!(990.1)),
+        // The limit is the better price: the order fills there or not at all.
+        (3, Side::Buy, stop_limit(dec!(1010), dec!(1005)), dec!(1005), dec!(1004.9)),
+    ] {
+        let reason = refusal(&mut a, order(&format!("bad{n}"), side, dec!(1), kind), bad, n);
+        assert!(reason.contains("must be"), "{reason}");
+        place(&mut a, order(&format!("ok{n}"), side, dec!(1), kind), Some(good), n);
+        assert_eq!(a.asked_stop(&format!("ok{n}")), Some(good));
+    }
+}
+
+#[test]
+fn should_give_the_position_of_a_stop_limit_its_stop() {
+    let mut a = manual();
+    place(&mut a, order("sl", Side::Buy, dec!(1), stop_limit(dec!(1010), dec!(1012))), Some(dec!(1005)), 1);
+    assert!(a.protection(&btc()).is_none(), "no position, no stop");
+    a.on_market(&mid(2, dec!(1010)));
+    a.on_market(&print(3, dec!(1010), dec!(1)));
+    assert_eq!(position(&a), dec!(1));
+    assert_eq!(stop(&a), (Side::Sell, dec!(1), dec!(1005)));
+    assert_covered(&a, &btc(), "after the trigger");
+}
+
+#[test]
+fn should_give_the_position_of_a_fok_order_its_stop() {
+    let fok = |id: &str, qty| OrderRequest { tif: Tif::Fok, ..order(id, Side::Buy, qty, limit(dec!(1001))) };
+    let mut a = manual();
+    // The book shows 50.
+    place(&mut a, fok("no", dec!(51)), Some(dec!(990)), 1);
+    assert!(position(&a).is_zero() && a.protection(&btc()).is_none() && a.asked_stop("no").is_none());
+    place(&mut a, fok("yes", dec!(50)), Some(dec!(990)), 2);
+    assert_eq!(stop(&a), (Side::Sell, dec!(50), dec!(990)));
+    let reason = refusal(&mut a, fok("bad", dec!(1)), dec!(1000), 3);
+    assert!(reason.contains("must be below"), "{reason}");
+}
+
+#[test]
+fn should_count_resting_stop_limits_at_their_limit_price() {
+    let mut a = manual_with(RiskCfg { max_position_usd: dec!(3300), ..RiskCfg::default() }, 0);
+    let entry = stop_limit(dec!(1100), dec!(1100));
+    for n in 1..=3 {
+        place(&mut a, order(&format!("sl{n}"), Side::Buy, dec!(1), entry), None, n);
+    }
+    // 3 x 1100 rest; at the reference of 1000.05 another 0.29 would still fit.
+    let r = a.place(order("more", Side::Buy, dec!(0.1), limit(dec!(990))), t(4)).unwrap_err();
+    assert_eq!(r.code, RiskCode::MaxPosition);
+}

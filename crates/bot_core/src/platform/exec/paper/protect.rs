@@ -53,6 +53,7 @@ impl PaperExecution {
             filled_qty: Decimal::ZERO,
             avg_price: None,
             queue_ahead: None,
+            triggered: false,
             created_at: now,
             updated_at: now,
         };

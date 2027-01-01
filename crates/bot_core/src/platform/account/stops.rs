@@ -175,7 +175,7 @@ impl Account {
             // A stop entry fills at its trigger, wherever the price is now.
             OrderKind::StopMarket { trigger } => Some(trigger),
             OrderKind::Limit { price } => Some(now.map_or(price, |n| nearer(long, n, price))),
-            OrderKind::Market => now,
+            OrderKind::Market | OrderKind::StopLimit { .. } => now,
         };
         let Some(against) = against else { return refuse("no price yet to check the stop against") };
         match self.check_stop_price(&req.instrument, long, stop, against) {

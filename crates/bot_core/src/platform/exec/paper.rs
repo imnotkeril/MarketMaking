@@ -553,6 +553,7 @@ impl PaperExecution {
                 }
                 Some(trigger)
             }
+            OrderKind::StopLimit { .. } => return Err("stop-limit: not built yet".into()),
             OrderKind::Market => {
                 if req.tif == Tif::PostOnly {
                     return Err("market order cannot be post-only".into());
@@ -721,6 +722,7 @@ impl PaperExecution {
                 }
                 self.rest(seq, ts, None, out);
             }
+            OrderKind::StopLimit { .. } => {}
             OrderKind::Limit { price } => {
                 let crosses = opposite_best.is_some_and(|b| at_or_better(req.side, price, b));
                 if crosses && req.tif == Tif::PostOnly {
@@ -893,7 +895,7 @@ impl PaperExecution {
                         out.push(self.apply_fill(seq, px, q, Role::Maker, ts));
                     }
                 }
-                OrderKind::Market => {}
+                OrderKind::Market | OrderKind::StopLimit { .. } => {}
             }
         }
         out.extend(self.sweep_reduce_only(id, ts));
@@ -938,6 +940,7 @@ impl PaperExecution {
             filled_qty: Decimal::ZERO,
             avg_price: None,
             queue_ahead: None,
+            triggered: false,
             created_at: now,
             updated_at: now,
         };

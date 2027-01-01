@@ -479,6 +479,7 @@ impl Engine {
             filled_qty: Decimal::ZERO,
             avg_price: None,
             queue_ahead: None,
+            triggered: false,
             created_at: now,
             updated_at: now,
         };
@@ -1228,6 +1229,45 @@ mod tests {
         assert!(c.account_dto().open_orders.is_empty() && c.account_dto().positions.is_empty(), "a stop fires once");
         let row = store::get_order(&pool, &acct, &stop.client_id).await.unwrap().unwrap();
         assert_eq!((row.view.status, row.view.filled_qty), (OrderStatus::Filled, dec!(1.5)));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a scratch Postgres (TM_TEST_DATABASE_URL)"]
+    async fn should_have_stop_limits_again_in_the_same_state_after_a_restart() {
+        let pool = scratch_pool().await;
+        let acct = format!("test-{}", uuid::Uuid::new_v4());
+        let print = |price| md(MdPayload::Trade(TradePrint { price, qty: dec!(0.001), aggressor: Side::Buy, trade_id: "1".into() }));
+        let show = |e: &Engine| {
+            let mut all: Vec<_> = e.account_dto().open_orders.into_iter().map(|o| (o.client_id, o.kind, o.trigger, o.price, o.triggered, o.stop)).collect();
+            all.sort_by(|a, b| a.0.cmp(&b.0));
+            all
+        };
+        let mut e = restarted(&pool, &acct).await;
+        quote(&mut e, dec!(1000)).await;
+        // Both wait; the first is triggered at 1005 and rests below the market.
+        for (id, trigger, price) in [("fired", dec!(1005), dec!(995)), ("waits", dec!(1010), dec!(1011))] {
+            assert!(submit_stop(&mut e, req(id, Side::Buy, dec!(1), OrderKind::StopLimit { trigger, price }), dec!(980)).await.ok);
+        }
+        e.on_md(&print(dec!(1005))).await;
+        let before = show(&e);
+        assert_eq!(before.iter().map(|o| (o.0.as_str(), o.4)).collect::<Vec<_>>(), [("fired", true), ("waits", false)]);
+
+        let mut b = restarted(&pool, &acct).await;
+        assert_eq!(show(&b), before);
+        let stored = store::recent_orders(&pool, &acct, 10).await.unwrap();
+        assert_eq!(stored.iter().map(|o| (o.view.triggered, o.stop)).collect::<Vec<_>>().len(), 2);
+        assert!(stored.iter().all(|o| o.stop == Some(dec!(980)) && o.view.triggered == (o.view.req.client_id == "fired")), "{stored:?}");
+        // A print through 995 fills the limit order only.
+        quote(&mut b, dec!(994)).await;
+        b.on_md(&print(dec!(994.5))).await;
+        quote(&mut b, dec!(1010)).await;
+        assert!(b.account_dto().open_orders.iter().any(|o| o.client_id == "waits" && !o.triggered));
+        b.on_md(&print(dec!(1010))).await;
+        let c = restarted(&pool, &acct).await;
+        let left = show(&c);
+        assert!(left.iter().all(|o| o.1 == "stop_market"), "only the protecting stop: {left:?}");
+        let row = store::get_order(&pool, &acct, "waits").await.unwrap().unwrap();
+        assert_eq!((row.view.status, row.view.triggered), (OrderStatus::Filled, true));
     }
 
     #[tokio::test]

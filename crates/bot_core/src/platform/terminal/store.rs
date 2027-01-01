@@ -132,6 +132,7 @@ fn row_to_order(row: &sqlx::postgres::PgRow) -> Result<StoredOrder, sqlx::Error>
             filled_qty: row.try_get("filled_qty")?,
             avg_price: row.try_get("avg_price")?,
             queue_ahead: None,
+            triggered: false,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
         },

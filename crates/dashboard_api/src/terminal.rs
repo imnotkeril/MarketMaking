@@ -1314,7 +1314,13 @@ mod tests {
         assert!(r.reduce_only);
         assert!(matches!(r.kind, OrderKind::StopMarket { .. }));
         assert!(parse_order(&v, &body("limit", serde_json::json!({}))).unwrap_err().contains("price"));
-        assert!(parse_order(&v, &body("market", serde_json::json!({ "tif": "fok" }))).is_err());
+        assert!(parse_order(&v, &body("market", serde_json::json!({ "tif": "day" }))).is_err());
+        let r = parse_order(&v, &body("limit", serde_json::json!({ "price": "2500", "tif": "fok" }))).expect("ok");
+        assert_eq!(r.tif, Tif::Fok);
+        let r = parse_order(&v, &body("stop_limit", serde_json::json!({ "price": "2499.5", "trigger": "2500" }))).expect("ok");
+        assert_eq!(r.kind, OrderKind::StopLimit { trigger: dec("t", Some("2500")).unwrap(), price: dec("p", Some("2499.5")).unwrap() });
+        assert!(parse_order(&v, &body("stop_limit", serde_json::json!({ "price": "1" }))).unwrap_err().contains("trigger"));
+        assert!(parse_order(&v, &body("stop_limit", serde_json::json!({ "trigger": "1" }))).unwrap_err().contains("price"));
         assert!(parse_order(&v, &body("market", serde_json::json!({ "client_id": "bad id" }))).is_err());
         assert!(parse_order(&v, &body("market", serde_json::json!({ "qty": "1e" }))).is_err());
     }

@@ -435,6 +435,19 @@ fn should_never_exceed_position_or_order_caps_in_a_random_session() {
     }
 }
 
+/// Every third limit order as fill-or-kill, every fourth as stop-limit
+/// (TERM-03). Strategies have neither, so only the manual session uses it.
+fn with_new_types(mut o: OrderRequest, n: u32) -> OrderRequest {
+    let OrderKind::Limit { price } = o.kind else { return o };
+    if n % 3 == 0 {
+        o.tif = Tif::Fok;
+    }
+    if n % 4 == 0 {
+        o.kind = OrderKind::StopLimit { trigger: price, price: price + if n % 8 == 0 { dec!(0.2) } else { dec!(-0.2) } };
+    }
+    o
+}
+
 /// The rule of the manual account: an open position has one stop for all of it,
 /// a closed one has none.
 pub(super) fn assert_covered(a: &Account, id: &InstrumentId, at: &str) {
@@ -498,13 +511,16 @@ fn should_never_leave_a_manual_position_without_a_stop_in_a_random_session() {
             }
             let before = a.exec().position(id).qty;
             let stop = (rng.below(2) == 0).then(|| rng.decimal(dec!(97.5), dec!(0.1), 50));
-            let placed = a.place_with_stop(random_order(&mut rng, id, n), stop, t(ms));
+            let placed = a.place_with_stop(with_new_types(random_order(&mut rng, id, n), n), stop, t(ms));
             for i in &ids {
                 assert_covered(&a, i, &at);
             }
             let after = a.exec().position(id).qty;
             if (before * after).is_sign_negative() && !(before * after).is_zero() {
                 *seen.entry("flipped").or_default() += 1;
+            }
+            for o in events.iter().filter(|e| matches!(e.kind, ExecKind::Triggered { .. })).filter_map(|e| a.exec().order(&e.client_id)) {
+                *seen.entry("triggered").or_default() += u32::from(o.triggered);
             }
             match placed {
                 Err(r) => *seen.entry(r.code.as_str()).or_default() += 1,
@@ -514,7 +530,7 @@ fn should_never_leave_a_manual_position_without_a_stop_in_a_random_session() {
                 }
             }
         }
-        for what in ["moved", "fired", "stop", "max_open_orders", "locked"] {
+        for what in ["moved", "fired", "stop", "max_open_orders", "locked", "triggered"] {
             assert!(seen.get(what).is_some_and(|n| *n >= 20), "seed {seed}: {what} hardly tested: {seen:?}");
         }
         assert!(latency_ms > 0 || seen.get("flipped").is_some_and(|n| *n >= 20), "seed {seed}: {seen:?}");

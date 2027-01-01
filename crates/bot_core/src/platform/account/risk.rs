@@ -297,7 +297,7 @@ impl RiskGate {
         if let Some(max) = self.cfg.max_order_usd {
             let price = match req.kind {
                 OrderKind::Limit { price } | OrderKind::StopMarket { trigger: price } => price.max(r),
-                OrderKind::Market => r,
+                OrderKind::Market | OrderKind::StopLimit { .. } => r,
             };
             let notional = req.qty * v.contract_size * price;
             if notional > max {
