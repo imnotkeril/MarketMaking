@@ -261,6 +261,8 @@ always at the front of the queue — an optimistic simplification, documented in
 eat the queue ahead first, and one print never fills more than its own size. Orders and cancels arrive after a
 configured latency. Marketable orders walk the recorded book and pay the taker fee.
 
+**Terminal alerts.** The terminal can watch for a price, a level or a big density while the page is closed. Alerts show only on the page; they never send an order or an outside message.
+
 ## Paper trading limits
 
 The bots' fill model assumes front-of-queue execution. The model of the terminal and the strategy platform has a queue and latency, but it cannot see hidden size. Neither includes market impact. Live exchange execution has not been validated. The paper stack uses public market data and requires no exchange credentials.

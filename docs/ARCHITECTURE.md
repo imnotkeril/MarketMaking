@@ -474,7 +474,7 @@ The decisions are in [`docs/platform/BLUEPRINT.md`](platform/BLUEPRINT.md) (ADR-
 | Service | Port | Job | Tables |
 |---|---|---|---|
 | `platform` | 8085 | Records public data of Binance USD-M, Bybit, OKX, Gate and MEXC; instrument catalog; data quality | `pf_*` (migration 021) |
-| `terminal` | 8086 | Manual paper orders on Binance USD-M | `tm_*` (022) |
+| `terminal` | 8086 | Manual paper orders and alerts on Binance USD-M | `tm_*` (022, 034) |
 | `strategy-host` | 8087 | Strategy instances on public data of spot and perpetual venues | `tm_*` for orders and fills, `st_*` (023) |
 
 **Shared parts.** `connectors/` turns venue messages into one event type. `exec/` is the paper engine (queue position, latency, fees) and the only order execution of these services. `account/` puts a risk gate in front of it.
@@ -482,6 +482,7 @@ The decisions are in [`docs/platform/BLUEPRINT.md`](platform/BLUEPRINT.md) (ADR-
 **Manual terminal.** `terminal/` is the order engine of the owner's paper account, the API is `crates/dashboard_api/src/terminal.rs`.
 - Order types: limit, market, stop (market) and stop-limit; time in force GTC, IOC, fill-or-kill, post-only. A stop-limit triggers on the last trade price and then is a limit order. Fill-or-kill is cancelled without any fill unless the book within its limit holds all of it (`exec/paper.rs`).
 - Unless `stop.required` is set to `false`, every position has one protecting stop (`account/stops.rs`, `exec/paper/protect.rs`). An order may name its price; without one the default distance is used (0.1 % for the symbols in `risk.majors`, 0.3 % for others). The stop only reduces, follows the size of the position, ends with it, and can be moved but not cancelled. The risk gate never refuses or delays it. The settings are the `stop:` section of `config/terminal.yaml`; strategy instances do not have it.
+- Alerts (`terminal/alerts.rs`): a price, a level with a distance, or a density (`indicators/density.rs`) that stands near the price. Each is stored with the last price it saw, fires once and then waits to be armed again. An alert never sends an order. An armed one keeps the feed of its symbol open within the limits of `watch`.
 - An order is stored as its request. An image from before these two order types cannot read stored fill-or-kill or stop-limit orders (`docs/RUNBOOK.md` section 17).
 
 **Strategy host.**
@@ -547,6 +548,7 @@ The host takes the lock back by itself when no other host ran in between. It end
 |---|---|---|---|
 | `pf_book`, `pf_bbo`, `pf_trades`, `pf_funding`, `pf_mark`, `pf_oi`, `pf_liquidations`, `pf_gaps`, `pf_clock`, `platform_instruments` | 021 | Recorded public data (hypertables), measured clock offsets, holes, instrument catalog | `pf_book`, `pf_bbo`: 30 days in the migration; on the live database the `pf_book` window was raised to 180 days on 2026-12-16 (TimescaleDB job 1028, `alter_job`, not part of the migration; details in `research/lab/DATA.md`), `pf_bbo` stays at 30 days; others none |
 | `tm_accounts`, `tm_orders`, `tm_fills`, `tm_positions`, `tm_risk_days`, `tm_events`, `tm_journal`, ... | 022, index in 024 | Paper accounts, orders, fills, positions and risk days. The strategy host uses the account `st:<instance>` (`st-host` for the daily window of all instances) | none yet |
+| `tm_alerts` | 034 | Alerts of the manual terminal: rule, last seen price or walls, when armed, when and why fired | until the owner deletes them, at most 50 per account |
 | `st_instances` | 023 | One row per instance: config, `params_hash`, `lifecycle` (candidate / paper / retired), `desired_state`, `generation`, `killed`, `kill_reason` | |
 | `st_snapshots` | 023 | Latest strategy state per instance (restore) | one row each |
 | `st_events` | 023 | Append-only log (host_start, kill, kill_cleared, lock, panic, late, position_left, latency, ...) | none |
