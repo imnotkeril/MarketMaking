@@ -29,6 +29,7 @@ use tracing::{error, info, warn};
 
 use super::account::{Account, STOP_PREFIX};
 use super::alerts::{Alert, Alerts, MAX_ALERTS};
+use super::density_scan::DensityScan;
 use super::flow::PrintRing;
 use super::{book, store};
 use crate::platform::indicators::iceberg::IcebergCfg;
@@ -109,6 +110,7 @@ pub struct Engine {
     io: EngineIo,
     /// Live prints for the order-flow API (F2-08).
     prints: Option<Arc<PrintRing>>,
+    scan: Option<Arc<DensityScan>>,
     alerts: Alerts,
     /// After a failed write: no alert is stored before this.
     alerts_wait: Option<DateTime<Utc>>,
@@ -160,6 +162,7 @@ impl Engine {
                 .unwrap_or_default(),
             io,
             prints: None,
+            scan: None,
             alerts: Alerts::default(),
             alerts_wait: None,
         }
@@ -168,6 +171,11 @@ impl Engine {
     /// Feeds every trade print into `ring` (footprint / profile API).
     pub fn set_prints(&mut self, ring: Arc<PrintRing>) {
         self.prints = Some(ring);
+    }
+
+    /// Gives the full books of watched symbols to the density screener (TERM-05).
+    pub fn set_scan(&mut self, scan: Arc<DensityScan>) {
+        self.scan = Some(scan);
     }
 
     #[must_use]
@@ -271,7 +279,7 @@ impl Engine {
         };
         if handle.is_some() && self.cfg.deep_book {
             let tick = self.instruments.get(symbol).map_or(Decimal::ONE, |i| i.tick_size);
-            let h = book::spawn(symbol, tick, self.http.clone(), self.io.out_tx.clone());
+            let h = book::spawn(symbol, tick, self.http.clone(), self.io.out_tx.clone(), self.scan.clone());
             self.depth.insert(symbol.to_string(), h);
         }
         info!(symbol, "terminal feed started");

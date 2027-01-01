@@ -28,6 +28,7 @@
 //! - `GET /api/tm/symbol_settings?symbol=`, `POST /api/tm/symbol_settings {symbol, body}` (F2-12, JWT only)
 //! - `GET /api/tm/alerts`, `POST /api/tm/alerts {id, symbol, kind, price?, ticks?, pct?, huge_only?, secs?, step?, density?, note?}`,
 //!   `POST /api/tm/alerts/{arm,delete} {id}` (TERM-04): JWT only, an alert never sends an order
+//! - `GET /api/tm/scan`: density screener, large resting orders over many symbols (TERM-05)
 //! - `GET /ws?token=`: msgpack `tm_book`, `tm_trades`, `tm_market`, `tm_account`, `tm_exec`, `tm_alerts`
 
 use std::collections::VecDeque;
@@ -56,7 +57,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use crate::auth::{self, Claims};
-use crate::serializers::{TmAccountDto, TmAlertDto, TmAlertResultDto, TmDayStatsDto, TmJournalNoteDto, TmJournalRowDto, TmSettingDto, TmFillDto, TmClustersDto, TmFootprintDto, TmInstrumentDto, TmKlineDto, TmOrderDto, TmOrderResultDto, TmProfileDto, TmUnlockDto, TmWsOut};
+use crate::serializers::{TmAccountDto, TmAlertDto, TmAlertResultDto, TmDayStatsDto, TmScanDto, TmJournalNoteDto, TmJournalRowDto, TmSettingDto, TmFillDto, TmClustersDto, TmFootprintDto, TmInstrumentDto, TmKlineDto, TmOrderDto, TmOrderResultDto, TmProfileDto, TmUnlockDto, TmWsOut};
 use crate::storage::Storage;
 use crate::{check_host_origin, cors_layer, rest_handlers, ws_handler, ApiConfig};
 
@@ -194,6 +195,9 @@ pub enum JournalOp {
 /// Runs a journal operation; `Put` returns an empty list.
 pub type JournalFn = Arc<dyn Fn(JournalOp) -> BoxFut<Vec<TmJournalRowDto>> + Send + Sync>;
 
+/// The density screener's table as of now; lives in `bot_core` (TERM-05).
+pub type ScanFn = Arc<dyn Fn() -> TmScanDto + Send + Sync>;
+
 /// Setup tags of the journal (empty = untagged).
 pub const SETUP_TAGS: [&str; 6] = ["", "density_bounce", "breakout", "false_breakout", "cvd_divergence", "other"];
 
@@ -268,6 +272,8 @@ pub struct TmApiDeps {
     pub settings: Option<SettingsFn>,
     /// `None`: journal endpoints answer 503.
     pub journal: Option<JournalFn>,
+    /// `None`: the density screener is off and says so.
+    pub scan: Option<ScanFn>,
 }
 
 /// Encodes a WS message as the dashboard decodes it (named msgpack map).
@@ -388,6 +394,11 @@ async fn fills(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Query(q):
 async fn day_stats(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap) -> Result<Json<TmDayStatsDto>, StatusCode> {
     require_jwt(&deps, &headers)?;
     Ok(Json(ask(&deps, |reply| TmCommand::DayStats { reply }).await?))
+}
+
+async fn scan(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap) -> Result<Json<TmScanDto>, StatusCode> {
+    require_jwt(&deps, &headers)?;
+    Ok(Json(deps.scan.as_ref().map(|f| f()).unwrap_or_default()))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1030,6 +1041,7 @@ pub fn router(deps: Arc<TmApiDeps>) -> Router {
         .route("/api/tm/fills", get(fills))
         .route("/api/tm/day_stats", get(day_stats))
         .route("/api/tm/journal", get(journal).post(put_journal))
+        .route("/api/tm/scan", get(scan))
         .route("/api/tm/klines", get(klines))
         .route("/api/tm/footprint", get(footprint))
         .route("/api/tm/profile", get(profile))
@@ -1165,6 +1177,7 @@ mod tests {
                     })
                 })
             })),
+            scan: None,
         })
     }
 
@@ -1302,6 +1315,14 @@ mod tests {
     }
 
     /// TERM-04: the login is enough, because an alert never sends an order.
+    #[tokio::test]
+    async fn the_screener_needs_the_login_and_says_when_it_is_off() {
+        let d = deps();
+        assert_eq!(call(&d, req(Method::GET, "/api/tm/scan", None, None)).await.0, StatusCode::UNAUTHORIZED);
+        let (s, r) = call(&d, req(Method::GET, "/api/tm/scan", Some(&jwt()), None)).await;
+        assert!(s == StatusCode::OK && r["enabled"] == false && r["rows"] == serde_json::json!([]), "{r}");
+    }
+
     #[tokio::test]
     async fn alerts_need_the_login_and_no_trade_token() {
         let d = deps();

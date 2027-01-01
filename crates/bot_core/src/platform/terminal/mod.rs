@@ -6,6 +6,7 @@
 pub mod alerts;
 pub mod backfill;
 pub mod book;
+pub mod density_scan;
 pub mod engine;
 pub mod flow;
 pub mod journal;

@@ -35,6 +35,15 @@ latency_ms: 50
 # rest:
 #   history_weight_per_min: 600
 
+# Density screener (TERM-05): large resting orders over the symbols with the largest 24 h volume. Off by default (0).
+# Two sockets, no REST weight but 40 an hour. Measured for 50 symbols: about 570 messages and 190 KiB a second; at most 100.
+# It sees the nearest 20 levels of a book, and the full book of the symbols that are open in the terminal. A wall is at
+# least min_ratio times the median row and min_usd. Same rule: uncomment only after the terminal image is rebuilt.
+# scan:
+#   max_symbols: 50
+#   min_ratio: "5"
+#   min_usd: "20000"
+
 # Pre-trade risk gate (docs/platform/BLUEPRINT.md ADR-P5; owner rules, archive.md C8).
 risk:
   daily_loss_pct: "0.05"
