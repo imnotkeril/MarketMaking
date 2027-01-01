@@ -170,6 +170,7 @@ impl FixOrder {
             filled_qty: self.filled_qty,
             avg_price: (!self.filled_qty.is_zero()).then(|| self.cum_quote / self.filled_qty),
             queue_ahead: None,
+            triggered: false,
             created_at: self.created_at,
             updated_at: self.updated_at,
         }
@@ -293,6 +294,7 @@ fn new_order<'a>(req: &'a OrderRequest, symbol: &'a str) -> Result<NewOrder<'a>,
             match tif {
                 Tif::Gtc => o.tif = Some(TimeInForce::Gtc),
                 Tif::Ioc => o.tif = Some(TimeInForce::Ioc),
+                Tif::Fok => o.tif = Some(TimeInForce::Fok),
                 // LIMIT_MAKER: 40=2|18=6, no TimeInForce.
                 Tif::PostOnly => o.post_only = true,
             }
@@ -300,6 +302,11 @@ fn new_order<'a>(req: &'a OrderRequest, symbol: &'a str) -> Result<NewOrder<'a>,
         (OrderKind::Market | OrderKind::StopMarket { .. }, Tif::PostOnly) => {
             return Err(ClientError::Invalid("post-only needs a limit price"));
         }
+        (OrderKind::Market | OrderKind::StopMarket { .. }, Tif::Fok) => {
+            return Err(ClientError::Invalid("fill-or-kill needs a limit price"));
+        }
+        // Only the paper engine of the manual terminal has it (TERM-03).
+        (OrderKind::StopLimit { .. }, _) => return Err(ClientError::Invalid("stop-limit orders are not supported")),
         (OrderKind::Market, _) => o.ord_type = OrdType::Market,
         (OrderKind::StopMarket { trigger }, _) => {
             if trigger <= Decimal::ZERO {

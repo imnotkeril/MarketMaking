@@ -11,7 +11,7 @@ use chrono::{DateTime, Duration, Utc};
 use dashboard_api::strategies::{StEquityDto, StError, StEventDto, StFillDto, StOrderDto, StPage, StPageDto};
 use serde::Serialize;
 use serde_json::Value;
-use shared_core::market::{OrderKind, OrderRequest};
+use shared_core::market::OrderRequest;
 use shared_core::math::decimal::to_f64;
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Row};
@@ -129,17 +129,13 @@ fn paged<T>(
 
 fn to_order(r: &PgRow) -> Result<StOrderDto, sqlx::Error> {
     let req: OrderRequest = serde_json::from_str(&r.try_get::<String, _>("request")?).map_err(decode)?;
-    let (kind, price, trigger) = match req.kind {
-        OrderKind::Limit { price } => ("limit", Some(to_f64(price)), None),
-        OrderKind::Market => ("market", None, None),
-        OrderKind::StopMarket { trigger } => ("stop_market", None, Some(to_f64(trigger))),
-    };
+    let (kind, price, trigger) = req.kind.parts();
     Ok(StOrderDto {
         instrument: req.instrument.to_string(),
         side: name(&req.side),
         kind: kind.into(),
-        price,
-        trigger,
+        price: price.map(to_f64),
+        trigger: trigger.map(to_f64),
         qty: to_f64(req.qty),
         filled: r.try_get("filled")?,
         avg_price: r.try_get("avg_price")?,
@@ -354,7 +350,7 @@ mod tests {
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
     use serde_json::json;
-    use shared_core::market::Tif;
+    use shared_core::market::{OrderKind, Tif};
     use shared_core::types::Side;
     use tokio::sync::OnceCell;
 

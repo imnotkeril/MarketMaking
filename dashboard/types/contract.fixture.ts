@@ -2589,7 +2589,8 @@ export const TmOrderDto_full: Required<TmOrder> = {
   "created": 1,
   "updated": 1,
   "protective": true,
-  "stop": 1.5
+  "stop": 1.5,
+  "triggered": true
 };
 
 export const TmOrderDto_sparse: TmOrder = {
@@ -2610,7 +2611,8 @@ export const TmOrderDto_sparse: TmOrder = {
   "created": 1,
   "updated": 1,
   "protective": true,
-  "stop": null
+  "stop": null,
+  "triggered": true
 };
 
 export const TmPositionDto_full: Required<TmPosition> = {
@@ -2705,7 +2707,8 @@ export const TmAccountDto_full: Required<TmAccount> = {
       "created": 1,
       "updated": 1,
       "protective": true,
-      "stop": 1.5
+      "stop": 1.5,
+      "triggered": true
     }
   ],
   "watched": [
@@ -2804,7 +2807,8 @@ export const TmOrderResultDto_full: Required<TmOrderResult> = {
     "created": 1,
     "updated": 1,
     "protective": true,
-    "stop": 1.5
+    "stop": 1.5,
+    "triggered": true
   },
   "events": [
     {
@@ -4725,7 +4729,8 @@ export const TmWsOut_TmAccount: TmWsMessage = {
         "created": 1,
         "updated": 1,
         "protective": true,
-        "stop": 1.5
+        "stop": 1.5,
+        "triggered": true
       }
     ],
     "watched": [

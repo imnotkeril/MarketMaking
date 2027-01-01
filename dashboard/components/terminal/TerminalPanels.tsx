@@ -14,12 +14,14 @@ import {
   decimalsOf,
   lockTrading,
   moveStop,
+  placeOrder,
   presetQty,
   reversePosition,
   unlock,
   useTmStore,
 } from "@/lib/tmApi";
 import { previewStop, type StopPreview } from "@/lib/tmStop";
+import { orderText, ticketOrder, TICKET_TYPES, type TicketType } from "@/lib/tmTicket";
 import { cn, pnlColor } from "@/lib/utils";
 import { DEFAULT_HOTKEYS, HOTKEY_ACTIONS, sanitizeHotkeys, bindableKey, type HotkeyAction } from "@/lib/workspace";
 
@@ -282,6 +284,7 @@ export function AccountPanel() {
           <Action label="Cancel all (Space)" title="The protecting stop of an open position stays" onClick={() => void cancelAll(symbol)} />
         </div>
       </div>
+      <Ticket key={`ticket-${symbol}`} tick={inst?.tick} />
       {others.length > 0 && (
         <div className="text-text-muted">
           Other positions:{" "}
@@ -296,6 +299,72 @@ export function AccountPanel() {
         {market?.funding_rate != null && <>funding {(market.funding_rate * 100).toFixed(4)}% · </>}
         {market?.oi != null && <>OI {money(market.oi, 0)} {inst?.base} · </>}
         fee tier {account.fee_tier}
+      </div>
+    </div>
+  );
+}
+
+const FIELD = "w-full min-w-0 rounded border border-bg-border bg-bg-primary px-1.5 py-0.5 text-right font-data text-text-primary";
+
+/** Orders with typed prices (TERM-03): limit, fill-or-kill, stop-limit. Size and stop as for a click in the ladder. */
+function Ticket({ tick }: { tick?: string }) {
+  const [type, setType] = useState<TicketType>("limit");
+  const [price, setPrice] = useState("");
+  const [trigger, setTrigger] = useState("");
+  const [reduceOnly, setReduceOnly] = useState(false);
+  const order = ticketOrder(type, price, trigger);
+  const missing = typeof order === "string" ? order : null;
+  const send = (side: "BUY" | "SELL") => {
+    if (typeof order !== "string") void placeOrder({ side, reduceOnly, ...order });
+  };
+  return (
+    <div className="flex flex-col gap-1.5 rounded border border-bg-border p-2">
+      <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Order type">
+        {TICKET_TYPES.map(([t, label, hint]) => (
+          <button
+            key={t}
+            type="button"
+            title={hint}
+            aria-pressed={t === type}
+            onClick={() => setType(t)}
+            className={cn("rounded px-2 py-0.5", t === type ? "bg-bg-tertiary text-text-primary" : "text-text-muted hover:text-text-primary")}
+          >
+            {label}
+          </button>
+        ))}
+        <label className="ml-auto flex items-center gap-1 text-text-muted" title="Only reduces the position">
+          <input type="checkbox" checked={reduceOnly} onChange={(e) => setReduceOnly(e.target.checked)} />
+          reduce only
+        </label>
+      </div>
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(110px,1fr))] gap-1.5">
+        {type === "stop_limit" && (
+          <label className="flex items-center gap-1.5 text-text-muted">
+            Trigger
+            <input type="number" min={0} step={tick ?? "any"} value={trigger} onChange={(e) => setTrigger(e.target.value)} className={FIELD} />
+          </label>
+        )}
+        <label className="flex items-center gap-1.5 text-text-muted">
+          Limit
+          <input type="number" min={0} step={tick ?? "any"} value={price} onChange={(e) => setPrice(e.target.value)} className={FIELD} />
+        </label>
+      </div>
+      <div className="flex gap-1.5">
+        {(["BUY", "SELL"] as const).map((side) => (
+          <button
+            key={side}
+            type="button"
+            disabled={missing !== null}
+            title={missing ?? undefined}
+            onClick={() => send(side)}
+            className={cn(
+              "flex-1 rounded border px-3 py-1 disabled:cursor-not-allowed disabled:opacity-40",
+              side === "BUY" ? "border-buy text-buy hover:bg-buy/10" : "border-sell text-sell hover:bg-sell/10",
+            )}
+          >
+            {side === "BUY" ? "Buy" : "Sell"}
+          </button>
+        ))}
       </div>
     </div>
   );
@@ -397,7 +466,7 @@ export function OrdersPanel() {
                     <td className={cn("px-1.5", o.side === "BUY" ? "text-buy" : "text-sell")}>{o.side}</td>
                     <td className="px-1.5">{o.symbol}</td>
                     <td className="px-1.5">
-                      {o.kind === "stop_market" ? `${o.protective ? "SL" : "stop"} ${o.trigger}` : o.kind === "limit" ? `@ ${o.price}` : "market"}
+                      {orderText(o)}
                       {o.stop != null && <span className="text-text-muted"> SL {o.stop}</span>}
                     </td>
                     <td className="px-1.5 text-right">

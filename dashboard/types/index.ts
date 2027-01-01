@@ -1001,8 +1001,8 @@ export type PfWsMessage = { type: "pf_state"; data: PfState }; // 1 s
 // Manual PAPER trading terminal. Mirrors `Tm*` in crates/dashboard_api/src/serializers.rs.
 
 export type TmSide = "BUY" | "SELL";
-export type TmOrderKind = "limit" | "market" | "stop_market";
-export type TmTif = "gtc" | "ioc" | "post_only";
+export type TmOrderKind = "limit" | "market" | "stop_market" | "stop_limit";
+export type TmTif = "gtc" | "ioc" | "fok" | "post_only";
 export type TmOrderStatus = "pending" | "open" | "partially_filled" | "filled" | "cancelled" | "rejected";
 
 export interface TmInstrument {
@@ -1211,6 +1211,8 @@ export interface TmOrder {
   protective: boolean;
   /** Stop price the position gets once this order fills; null: the default. */
   stop: number | null;
+  /** A stop-limit order that reached its trigger and is a limit order now; missing from an older server. */
+  triggered?: boolean;
 }
 
 export interface TmPosition {

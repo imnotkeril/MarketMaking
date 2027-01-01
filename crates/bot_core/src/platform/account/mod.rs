@@ -25,7 +25,7 @@ use shared_core::market::{
 };
 use shared_core::types::Side;
 
-pub use self::risk::{OpenOrders, OrderWindow, RiskCfg, RiskCode, RiskGate, RiskRefusal, RiskView};
+pub use self::risk::{AtLimit, OpenOrders, OrderWindow, RiskCfg, RiskCode, RiskGate, RiskRefusal, RiskView};
 pub use self::stops::{StopCfg, STOP_PREFIX};
 use crate::platform::exec::{PaperExecution, ReplaceMode};
 
@@ -301,17 +301,18 @@ impl Account {
     fn risk_view(&self, req: &OrderRequest) -> (RiskView, OpenOrders) {
         let pos = self.exec.position(&req.instrument);
         let open = self.exec.open_orders();
-        let open_same_side = open
-            .iter()
-            .filter(|o| o.req.instrument == req.instrument && o.req.side == req.side && !o.req.reduce_only)
-            .map(OrderView::remaining)
-            .sum();
+        let (mut open_same_side, mut open_stop_limits) = (Decimal::ZERO, AtLimit::default());
+        for o in open.iter().filter(|o| o.req.instrument == req.instrument && o.req.side == req.side && !o.req.reduce_only) {
+            open_same_side += o.remaining();
+            open_stop_limits.add(o.req.kind, o.remaining());
+        }
         let on_venue = open.iter().filter(|o| o.req.instrument.venue == req.instrument.venue).count();
         let view = RiskView {
             equity: self.equity(),
             reference: self.exec.reference_price(&req.instrument),
             position: pos.qty,
             open_same_side,
+            open_stop_limits,
             contract_size: pos.contract_size,
             locked: self.locked(),
         };

@@ -24,6 +24,7 @@
 
 import { useEffect, useRef } from "react";
 import { cancelOrder, decimalsOf, placeOrder, useTmStore } from "@/lib/tmApi";
+import { isWaiting, levelOf } from "@/lib/tmTicket";
 import type { TmOrder } from "@/types";
 
 const ROW_H = 16;
@@ -207,7 +208,7 @@ export function Ladder() {
       const mine = new Map<number, TmOrder[]>();
       for (const o of s.account?.open_orders ?? []) {
         if (o.symbol !== s.symbol) continue;
-        const p = o.price ?? o.trigger;
+        const p = levelOf(o);
         if (p === null) continue;
         const k = key(Math.round(p / step) * step);
         mine.set(k, [...(mine.get(k) ?? []), o]);
@@ -288,7 +289,7 @@ export function Ladder() {
         const os = mine.get(k);
         if (os) {
           const qty = os.reduce((acc, o) => acc + (o.qty - o.filled), 0);
-          const stop = os.some((o) => o.kind === "stop_market");
+          const stop = os.some(isWaiting);
           const guard = os.some((o) => o.protective);
           const buy = os[0].side === "BUY";
           g.fillStyle = stop ? C.warn : buy ? C.buy : C.sell;
@@ -361,7 +362,7 @@ export function Ladder() {
       if (x < COL_ORDERS) {
         const k = Math.round(price / step);
         for (const o of s.account?.open_orders ?? []) {
-          const p = o.price ?? o.trigger;
+          const p = levelOf(o);
           if (o.symbol === s.symbol && p !== null && Math.round(p / step) === k) void cancelOrder(o.client_id);
         }
         return;
@@ -386,6 +387,8 @@ export function Ladder() {
       cv.removeEventListener("mousedown", onDown);
       cv.removeEventListener("contextmenu", onMenu);
       if (frame.current !== null) window.cancelAnimationFrame(frame.current);
+      // `schedule` waits for a frame that is set: left over, the next mount (next dev mounts twice) never draws.
+      frame.current = null;
     };
   }, []);
 

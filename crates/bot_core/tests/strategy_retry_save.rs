@@ -60,6 +60,7 @@ fn fill(client_id: &str) -> Write {
             filled_qty: dec!(0.004),
             avg_price: Some(dec!(100)),
             queue_ahead: None,
+            triggered: false,
             created_at: ts,
             updated_at: ts,
         }],

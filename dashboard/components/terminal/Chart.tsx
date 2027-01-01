@@ -27,6 +27,7 @@ import { CHART_OPTIONS, COLORS } from "@/components/charts/chartTheme";
 import { useChartTools } from "@/components/terminal/ChartTools";
 import { usePositionTool } from "@/components/terminal/PositionTool";
 import { decimalsOf, loadKlines, onTrades, useTmStore } from "@/lib/tmApi";
+import { isWaiting, levelOf } from "@/lib/tmTicket";
 import type { TmKline } from "@/types";
 
 export const CHART_INTERVALS = ["1m", "5m", "15m", "1h", "4h"] as const;
@@ -242,10 +243,10 @@ export function CandleChart(props: ChartProps = {}) {
     }
     for (const o of account.open_orders) {
       if (o.symbol !== symbol) continue;
-      const stop = o.kind === "stop_market";
-      const price = stop ? o.trigger : o.price;
+      const stop = isWaiting(o);
+      const price = levelOf(o);
       if (price === null) continue;
-      const title = stop ? (o.reduce_only || pos ? "SL" : "STOP") : o.reduce_only ? "TP" : o.side === "BUY" ? "BUY" : "SELL";
+      const title = o.kind === "stop_limit" && stop ? "STOP LMT" : stop ? (o.reduce_only || pos ? "SL" : "STOP") : o.reduce_only ? "TP" : o.side === "BUY" ? "BUY" : "SELL";
       lines.current.push(
         c.createPriceLine({
           price,

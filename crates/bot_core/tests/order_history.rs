@@ -51,6 +51,7 @@ fn cancelled(client_id: &str, created_at: DateTime<Utc>, at: DateTime<Utc>) -> W
             filled_qty: dec!(0),
             avg_price: None,
             queue_ahead: None,
+            triggered: false,
             created_at,
             updated_at: at,
         }],

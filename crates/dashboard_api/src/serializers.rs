@@ -1494,7 +1494,7 @@ pub struct TmOrderDto {
     pub client_id: String,
     pub symbol: String,
     pub side: String,
-    /// `limit` | `market` | `stop_market`
+    /// `limit` | `market` | `stop_market` | `stop_limit`
     pub kind: String,
     pub price: Option<f64>,
     pub trigger: Option<f64>,
@@ -1503,7 +1503,7 @@ pub struct TmOrderDto {
     pub avg_price: Option<f64>,
     /// `pending` | `open` | `partially_filled` | `filled` | `cancelled` | `rejected`
     pub status: String,
-    /// `gtc` | `ioc` | `post_only`
+    /// `gtc` | `ioc` | `fok` | `post_only`
     pub tif: String,
     pub reduce_only: bool,
     pub queue_ahead: Option<f64>,
@@ -1514,6 +1514,8 @@ pub struct TmOrderDto {
     pub protective: bool,
     /// Stop price the position gets once this order fills; `None`: the default.
     pub stop: Option<f64>,
+    /// A stop-limit order that reached its trigger and is a limit order now.
+    pub triggered: bool,
 }
 
 /// A position with its valuation.
@@ -1890,7 +1892,7 @@ pub struct StOrderDto {
     pub client_id: String,
     pub instrument: String,
     pub side: String,
-    /// `limit`, `market` or `stop_market`.
+    /// `limit`, `market`, `stop_market` or `stop_limit`.
     pub kind: String,
     pub price: Option<f64>,
     pub trigger: Option<f64>,
@@ -1952,19 +1954,14 @@ fn enum_name<T: Serialize>(v: &T) -> String {
 
 impl From<&shared_core::market::OrderView> for TmOrderDto {
     fn from(v: &shared_core::market::OrderView) -> Self {
-        use shared_core::market::OrderKind;
-        let (kind, price, trigger) = match v.req.kind {
-            OrderKind::Limit { price } => ("limit", Some(to_f64(price)), None),
-            OrderKind::Market => ("market", None, None),
-            OrderKind::StopMarket { trigger } => ("stop_market", None, Some(to_f64(trigger))),
-        };
+        let (kind, price, trigger) = v.req.kind.parts();
         Self {
             client_id: v.req.client_id.clone(),
             symbol: v.req.instrument.symbol.clone(),
             side: enum_name(&v.req.side),
             kind: kind.into(),
-            price,
-            trigger,
+            price: price.map(to_f64),
+            trigger: trigger.map(to_f64),
             qty: to_f64(v.req.qty),
             filled: to_f64(v.filled_qty),
             avg_price: v.avg_price.map(to_f64),
@@ -1977,6 +1974,7 @@ impl From<&shared_core::market::OrderView> for TmOrderDto {
             updated: v.updated_at.timestamp_millis(),
             protective: false,
             stop: None,
+            triggered: v.triggered,
         }
     }
 }

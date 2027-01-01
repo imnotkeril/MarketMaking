@@ -693,7 +693,7 @@ mod tests {
             tif: new.tif,
             reduce_only: false,
         };
-        OrderView { req, status, filled_qty: Decimal::ZERO, avg_price: None, queue_ahead: None, created_at: t(0), updated_at: t(at) }
+        OrderView { req, status, filled_qty: Decimal::ZERO, avg_price: None, queue_ahead: None, triggered: false, created_at: t(0), updated_at: t(at) }
     }
 
     fn saved() -> Saved {

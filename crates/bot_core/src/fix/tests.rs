@@ -288,6 +288,13 @@ fn request_validation() {
     r.kind = OrderKind::Market;
     r.tif = Tif::PostOnly;
     assert!(matches!(c.place(r.clone(), t(1)), Err(ClientError::Invalid(_))));
+    // Fill-or-kill needs a limit price; a stop-limit exists only in the paper engine.
+    r.tif = Tif::Fok;
+    assert!(matches!(c.place(r.clone(), t(1)), Err(ClientError::Invalid(_))));
+    r.kind = OrderKind::StopLimit { trigger: dec!(101), price: dec!(102) };
+    r.tif = Tif::Gtc;
+    assert!(matches!(c.place(r.clone(), t(1)), Err(ClientError::Invalid(_))));
+    r.kind = OrderKind::Market;
     r.instrument = InstrumentId::new(VenueId::new("binance").unwrap(), "ETHUSDT", Kind::Spot).unwrap();
     r.tif = Tif::Ioc;
     assert_eq!(c.place(r.clone(), t(1)), Err(ClientError::UnknownInstrument));
@@ -298,6 +305,9 @@ fn request_validation() {
     let d = c.transport_mut().acceptor.sent_by_client("D")[0].clone();
     assert_eq!((d.get(40), d.get(1102), d.get(1109), d.get(44)), (Some("3"), Some("90"), Some("D"), None));
     assert_eq!(c.transport_mut().acceptor.sent_by_client("D").len(), 1, "refused requests send nothing");
+    c.place(limit("f1", Side::Buy, dec!(1), dec!(100), Tif::Fok), t(3)).unwrap();
+    let d = c.transport_mut().acceptor.sent_by_client("D")[1].clone();
+    assert_eq!((d.get(40), d.get(44), d.get(59)), (Some("2"), Some("100"), Some("4")), "fill-or-kill");
 }
 
 #[test]

@@ -731,11 +731,11 @@ pub struct OrderBody {
     pub symbol: String,
     pub side: String,
     pub qty: String,
-    /// `limit` | `market` | `stop_market`
+    /// `limit` | `market` | `stop_market` | `stop_limit`
     pub kind: String,
     pub price: Option<String>,
     pub trigger: Option<String>,
-    /// `gtc` (default) | `ioc` | `post_only`
+    /// `gtc` (default) | `ioc` | `fok` | `post_only`
     pub tif: Option<String>,
     #[serde(default)]
     pub reduce_only: bool,
@@ -770,13 +770,15 @@ pub fn parse_order(venue: &VenueId, b: &OrderBody) -> Result<OrderRequest, Strin
         "limit" => OrderKind::Limit { price: dec("price", b.price.as_deref())? },
         "market" => OrderKind::Market,
         "stop_market" => OrderKind::StopMarket { trigger: dec("trigger", b.trigger.as_deref())? },
-        other => return Err(format!("kind must be limit, market or stop_market, got {other:?}")),
+        "stop_limit" => OrderKind::StopLimit { trigger: dec("trigger", b.trigger.as_deref())?, price: dec("price", b.price.as_deref())? },
+        other => return Err(format!("kind must be limit, market, stop_market or stop_limit, got {other:?}")),
     };
     let tif = match b.tif.as_deref().unwrap_or("gtc") {
         "gtc" => Tif::Gtc,
         "ioc" => Tif::Ioc,
+        "fok" => Tif::Fok,
         "post_only" => Tif::PostOnly,
-        other => return Err(format!("tif must be gtc, ioc or post_only, got {other:?}")),
+        other => return Err(format!("tif must be gtc, ioc, fok or post_only, got {other:?}")),
     };
     Ok(OrderRequest { client_id: b.client_id.clone(), instrument, side, qty: dec("qty", Some(&b.qty))?, kind, tif, reduce_only: b.reduce_only })
 }
@@ -1314,7 +1316,13 @@ mod tests {
         assert!(r.reduce_only);
         assert!(matches!(r.kind, OrderKind::StopMarket { .. }));
         assert!(parse_order(&v, &body("limit", serde_json::json!({}))).unwrap_err().contains("price"));
-        assert!(parse_order(&v, &body("market", serde_json::json!({ "tif": "fok" }))).is_err());
+        assert!(parse_order(&v, &body("market", serde_json::json!({ "tif": "day" }))).is_err());
+        let r = parse_order(&v, &body("limit", serde_json::json!({ "price": "2500", "tif": "fok" }))).expect("ok");
+        assert_eq!(r.tif, Tif::Fok);
+        let r = parse_order(&v, &body("stop_limit", serde_json::json!({ "price": "2499.5", "trigger": "2500" }))).expect("ok");
+        assert_eq!(r.kind, OrderKind::StopLimit { trigger: dec("t", Some("2500")).unwrap(), price: dec("p", Some("2499.5")).unwrap() });
+        assert!(parse_order(&v, &body("stop_limit", serde_json::json!({ "price": "1" }))).unwrap_err().contains("trigger"));
+        assert!(parse_order(&v, &body("stop_limit", serde_json::json!({ "trigger": "1" }))).unwrap_err().contains("price"));
         assert!(parse_order(&v, &body("market", serde_json::json!({ "client_id": "bad id" }))).is_err());
         assert!(parse_order(&v, &body("market", serde_json::json!({ "qty": "1e" }))).is_err());
     }
