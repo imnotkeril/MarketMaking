@@ -51,7 +51,7 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ### Documentation
 - README, architecture (section 13: runtime map, tables, clock rule), runbook (section 15: start and stop, every kill path, clearing a kill, reconcile mismatch, adding a plugin in five steps) and API index describe the strategy platform. The result of the 24 h exit run (F3-V04) is recorded: 24 h in one piece were not reached (longest 19.42 h); the owner accepted 56.6 h in sum over nine starts on 2027-01-01, with reservations (`docs/ARCHITECTURE.md` section 13.3). Three market maker instances were stopped by their 20 % drawdown guard.
-- Strategy catalog: evidence column filled for the plugins built (`research/f3_plugins/REPORT.md`, `research/f3_parity/REPORT.md`). BLUEPRINT addenda of F3-00 stay PROPOSED until the owner's agreement is recorded.
+- Strategy catalog: evidence column filled for the plugins built (`research/f3_plugins/REPORT.md`, `research/f3_parity/REPORT.md`). The five F3-00 addenda of BLUEPRINT are accepted (2027-01-01).
 - Updated the README, added a local API index and refreshed the social preview and screenshot gallery from the running paper stack.
 - Runbook and architecture: the strategy host without its database (section 15.7 and 13.1), the protecting stop and the new order types of the paper terminal (section 17 and 13).
 
