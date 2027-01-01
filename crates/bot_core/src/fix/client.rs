@@ -170,6 +170,7 @@ impl FixOrder {
             filled_qty: self.filled_qty,
             avg_price: (!self.filled_qty.is_zero()).then(|| self.cum_quote / self.filled_qty),
             queue_ahead: None,
+            triggered: false,
             created_at: self.created_at,
             updated_at: self.updated_at,
         }

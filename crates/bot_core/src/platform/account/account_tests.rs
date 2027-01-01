@@ -439,11 +439,11 @@ fn should_never_exceed_position_or_order_caps_in_a_random_session() {
 /// (TERM-03). Strategies have neither, so only the manual session uses it.
 fn with_new_types(mut o: OrderRequest, n: u32) -> OrderRequest {
     let OrderKind::Limit { price } = o.kind else { return o };
-    if n % 3 == 0 {
+    if n.is_multiple_of(3) {
         o.tif = Tif::Fok;
     }
-    if n % 4 == 0 {
-        o.kind = OrderKind::StopLimit { trigger: price, price: price + if n % 8 == 0 { dec!(0.2) } else { dec!(-0.2) } };
+    if n.is_multiple_of(4) {
+        o.kind = OrderKind::StopLimit { trigger: price, price: price + if n.is_multiple_of(8) { dec!(0.2) } else { dec!(-0.2) } };
     }
     o
 }
