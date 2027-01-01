@@ -459,10 +459,11 @@ export async function placeOrder(o: OrderInput): Promise<boolean> {
     // Without one the server sets the default stop (TERM-01).
     stop: o.reduceOnly ? undefined : stopOfOrder(sizeOverride, symbol, o.side),
   };
-  const text = `${o.side} ${qty} ${o.kind}${body.price ? ` @ ${body.price}` : body.trigger ? ` stop ${body.trigger}` : ""}`;
+  const what = body.tif === "fok" ? "fok" : o.kind;
+  const text = `${o.side} ${qty} ${what}${body.trigger ? ` stop ${body.trigger}` : ""}${body.price ? ` @ ${body.price}` : ""}`;
   useTmStore.setState({ pending: { clientId: body.client_id, text } });
   const r = await call<TmOrderResult>("POST", "/api/tm/order", body);
-  const ok = report(r, `${o.side} ${o.kind}`);
+  const ok = report(r, `${o.side} ${what}`);
   // An exec frame may have beaten the HTTP reply: keep that newer status.
   if (ok && !useTmStore.getState().message?.text.startsWith(`${text}: `)) say(`${text}: ${r.data?.order?.status}`, "ok");
   return ok;
