@@ -107,6 +107,8 @@ import type {
   TmPosition,
   TmProfile,
   TmRoundTrip,
+  TmScan,
+  TmScanRow,
   TmSetting,
   TmTrade,
   TmTrades,
@@ -3063,6 +3065,73 @@ export const TmAlertResultDto_sparse: TmAlertResult = {
   "ok": true,
   "reason": null,
   "alert": null
+};
+
+export const TmScanRowDto_full: Required<TmScanRow> = {
+  "symbol": "s",
+  "bid": true,
+  "price": 1.5,
+  "dist_pct": 1.5,
+  "usd": 1.5,
+  "ratio": 1.5,
+  "age_s": 1,
+  "touches": 1,
+  "state": "stands",
+  "stale": true,
+  "book_age_s": 1,
+  "deep": true
+};
+
+export const TmScanRowDto_sparse: TmScanRow = {
+  "symbol": "s",
+  "bid": true,
+  "price": 1.5,
+  "dist_pct": 1.5,
+  "usd": 1.5,
+  "ratio": 1.5,
+  "age_s": 1,
+  "touches": 1,
+  "state": "stands",
+  "stale": true,
+  "book_age_s": 1,
+  "deep": true
+};
+
+export const TmScanDto_full: Required<TmScan> = {
+  "enabled": true,
+  "symbols": 1,
+  "fresh": 1,
+  "min_usd": 1.5,
+  "min_ratio": 1.5,
+  "hidden": 1,
+  "error": "s",
+  "rows": [
+    {
+      "symbol": "s",
+      "bid": true,
+      "price": 1.5,
+      "dist_pct": 1.5,
+      "usd": 1.5,
+      "ratio": 1.5,
+      "age_s": 1,
+      "touches": 1,
+      "state": "stands",
+      "stale": true,
+      "book_age_s": 1,
+      "deep": true
+    }
+  ]
+};
+
+export const TmScanDto_sparse: TmScan = {
+  "enabled": true,
+  "symbols": 1,
+  "fresh": 1,
+  "min_usd": 1.5,
+  "min_ratio": 1.5,
+  "hidden": 1,
+  "error": null,
+  "rows": []
 };
 
 export const TmUnlockDto_full: Required<TmUnlock> = {

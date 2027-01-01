@@ -263,6 +263,8 @@ configured latency. Marketable orders walk the recorded book and pay the taker f
 
 **Terminal alerts.** The terminal can watch for a price, a level or a big density while the page is closed. Alerts show only on the page; they never send an order or an outside message.
 
+**Density screener.** One table of large resting orders over the Binance USD-M symbols with the largest volume, with how long each stands and whether it was eaten or pulled. It is **off by default** (`scan` of `config/terminal.yaml`, at most 100 symbols). It sees the nearest 20 levels of a book (0.007 % of the price on BTC, 0.013 % on ETH) and the full book only of a symbol that is open; "stands" counts from when the screener first saw the order.
+
 ## Paper trading limits
 
 The bots' fill model assumes front-of-queue execution. The model of the terminal and the strategy platform has a queue and latency, but it cannot see hidden size. Neither includes market impact. Live exchange execution has not been validated. The paper stack uses public market data and requires no exchange credentials.

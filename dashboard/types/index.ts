@@ -1380,6 +1380,33 @@ export interface TmAlertResult {
   alert: TmAlert | null;
 }
 
+/** A large resting order of the density screener (TERM-05). */
+export interface TmScanRow {
+  symbol: string;
+  bid: boolean;
+  price: number;
+  dist_pct: number; // to the mid of the last book
+  usd: number;
+  ratio: number; // size / median row
+  age_s: number; // since it was first seen as a wall
+  touches: number;
+  state: "stands" | "eaten" | "pulled";
+  stale: boolean; // no book for too long: as it was `book_age_s` ago
+  book_age_s: number;
+  deep: boolean; // from the full book of an open symbol
+}
+
+export interface TmScan {
+  enabled: boolean;
+  symbols: number;
+  fresh: number; // symbols with a fresh book
+  min_usd: number;
+  min_ratio: number;
+  hidden: number; // rows left out
+  error: string | null;
+  rows: TmScanRow[];
+}
+
 export interface TmUnlock {
   trade_token: string;
   expires_at: number;

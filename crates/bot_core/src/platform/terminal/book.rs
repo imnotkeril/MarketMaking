@@ -28,6 +28,7 @@ use shared_core::math::decimal::to_f64;
 use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
 
+use super::density_scan::DensityScan;
 use crate::platform::connectors::binance_depth::{DepthCtl, DepthDiff, DepthMsg, DepthSnapshot};
 use crate::platform::indicators::density::{thresholds, Density, DensityMode, DensityTracker, VOL_WINDOW_MS};
 use crate::platform::indicators::iceberg::{IcebergCfg, IcebergDetector};
@@ -456,6 +457,8 @@ pub struct BookShared {
     pub step: Arc<AtomicU32>,
     pub flow: Arc<Mutex<FlowCfg>>,
     pub walls: Arc<Mutex<WallBoard>>,
+    /// The density screener reads the full book of an open symbol (TERM-05).
+    pub scan: Option<Arc<DensityScan>>,
 }
 
 /// Inputs and output of a book task.
@@ -562,6 +565,7 @@ pub async fn run(symbol: String, tick: Decimal, shared: BookShared, io: BookIo, 
     let mut sent_step = 0u32;
     let mut last_full = tokio::time::Instant::now();
     let mut last_ts = 0i64;
+    let mut scan_due = false;
     loop {
         tokio::select! {
             msg = rx.recv() => {
@@ -596,6 +600,7 @@ pub async fn run(symbol: String, tick: Decimal, shared: BookShared, io: BookIo, 
                     Outcome::Applied => dirty = true,
                     Outcome::Buffered => {}
                 }
+                scan_due |= sync.is_live();
             }
             Some(p) = prints.recv() => {
                 if sync.is_live() {
@@ -626,6 +631,12 @@ pub async fn run(symbol: String, tick: Decimal, shared: BookShared, io: BookIo, 
                             g.seen = seen;
                         }
                     }
+                }
+                // Only a book that changed since the last time: a silent socket must not look fresh.
+                if let Some(s) = shared.scan.as_ref().filter(|s| ticks.is_multiple_of(WALLS_EVERY) && scan_due && sync.is_live() && s.wants(&symbol)) {
+                    let (bids, asks) = sync.book().top(WALL_ROWS);
+                    s.on_book(&symbol, &bids, &asks, true, chrono::Utc::now().timestamp_millis());
+                    scan_due = false;
                 }
                 let full = force_full || st != sent_step || last_full.elapsed() >= cfg.full_every;
                 if !(dirty || full) {
@@ -671,11 +682,11 @@ pub struct DepthHandle {
 
 /// Starts the feed + book tasks for one symbol.
 #[must_use]
-pub fn spawn(symbol: &str, tick: Decimal, http: reqwest::Client, out: broadcast::Sender<Arc<Vec<u8>>>) -> DepthHandle {
+pub fn spawn(symbol: &str, tick: Decimal, http: reqwest::Client, out: broadcast::Sender<Arc<Vec<u8>>>, scan: Option<Arc<DensityScan>>) -> DepthHandle {
     let ctl = Arc::new(DepthCtl::default());
     let (tx, rx) = mpsc::channel(4096);
     let (ptx, prx) = mpsc::channel(16_384);
-    let shared = BookShared { step: Arc::new(AtomicU32::new(1)), ..BookShared::default() };
+    let shared = BookShared { step: Arc::new(AtomicU32::new(1)), scan, ..BookShared::default() };
     let io = BookIo { ctl: ctl.clone(), rx, prints: prx, out };
     let tasks = vec![
         tokio::spawn(crate::platform::connectors::binance_depth::run(symbol.to_string(), http, ctl, tx)),
@@ -820,6 +831,27 @@ mod tests {
         assert_eq!(rows, [(dec!(98), true, false), (dec!(102), false, true)]);
         tx.send(DepthMsg::Reset("test".into())).await.unwrap();
         seen(false).await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn should_give_the_full_book_to_the_screener_only_when_it_changed() {
+        use crate::platform::terminal::density_scan::ScanCfg;
+        let scan = DensityScan::new(ScanCfg { max_symbols: 1, min_ratio: dec!(20), min_usd: dec!(1000) });
+        scan.set_symbols(&["BTCUSDT".to_string()]);
+        let (tx, rx) = mpsc::channel(16);
+        let (_ptx, prints) = mpsc::channel(16);
+        let (out, _keep) = broadcast::channel(1024);
+        let shared = BookShared { scan: Some(scan.clone()), ..BookShared::default() };
+        let io = BookIo { ctl: Arc::new(DepthCtl::default()), rx, prints, out };
+        let task = tokio::spawn(run("BTCUSDT".into(), dec!(0.1), shared, io, BookCfg::default()));
+        tx.send(DepthMsg::Snapshot(snap(100))).await.unwrap();
+        tx.send(DepthMsg::Diff(diff(99, 105, 98, &[], &[(dec!(102), dec!(200))]))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        // The socket says nothing more: the row is as old as the last change, whatever the task does every second.
+        let t = scan.table(chrono::Utc::now().timestamp_millis());
+        assert_eq!(t.rows.iter().map(|r| (r.price, r.deep)).collect::<Vec<_>>(), vec![(102.0, true)], "{t:?}");
+        assert!(t.rows[0].book_age_s >= 1, "{t:?}");
         task.abort();
     }
 

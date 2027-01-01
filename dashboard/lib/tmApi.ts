@@ -38,6 +38,7 @@ import type {
   TmOrderKind,
   TmOrderResult,
   TmProfile,
+  TmScan,
   TmSetting,
   TmSide,
   TmTif,
@@ -322,6 +323,12 @@ function scheduleSettingsSave(): void {
 /** Closed round trips of the UTC day (F2-14); null when unreachable. */
 export async function loadDayStats(): Promise<TmDayStats | null> {
   const r = await call<TmDayStats>("GET", "/api/tm/day_stats");
+  return r.status === 200 ? r.data : null;
+}
+
+/** Table of the density screener (TERM-05); null when unreachable. */
+export async function loadScan(): Promise<TmScan | null> {
+  const r = await call<TmScan>("GET", "/api/tm/scan");
   return r.status === 200 ? r.data : null;
 }
 

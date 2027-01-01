@@ -20,6 +20,7 @@ use bot_core::persistence::db::{self, Opened};
 use bot_core::platform::connectors::{BinanceUsdm, ConnectorConfig};
 use bot_core::platform::exec::{FeeBook, PaperConfig, PaperExecution};
 use bot_core::platform::fees;
+use bot_core::platform::terminal::density_scan::{self, DensityScan, ScanCfg};
 use bot_core::platform::terminal::engine::{Engine, EngineCfg, EngineIo};
 use bot_core::platform::terminal::flow::{self, FlowSource, PrintRing};
 use bot_core::platform::terminal::rest_budget::{self, RestBudget};
@@ -104,6 +105,9 @@ struct TmConfig {
     watch: WatchSection,
     #[serde(default)]
     rest: RestSection,
+    /// Density screener (TERM-05), off by default.
+    #[serde(default)]
+    scan: ScanCfg,
     #[serde(default)]
     risk: RiskCfg,
     /// Mandatory stop of every manual position (TERM-01).
@@ -150,6 +154,7 @@ fn parse<S: config::Source + Send + Sync + 'static>(source: S, path: &str) -> Re
         return Err(format!("rest.history_weight_per_min must be {} .. {}", range.start(), range.end()));
     }
     cfg.stop.check()?;
+    cfg.scan.check()?;
     Ok(cfg)
 }
 
@@ -266,6 +271,12 @@ async fn run() -> Result<(), String> {
         Some(src),
         EngineIo { out_tx: out_tx.clone(), account_tx, md_tx },
     );
+    let scan = (cfg.scan.max_symbols > 0).then(|| DensityScan::new(cfg.scan.clone()));
+    if let Some(s) = &scan {
+        engine.set_scan(s.clone());
+        let http = reqwest::Client::builder().user_agent("mm-terminal/0.1").timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string())?;
+        tokio::spawn(density_scan::run(s.clone(), inst_dtos.iter().map(|i| i.symbol.clone()).collect(), http));
+    }
     engine.restore(now).await.map_err(|e| format!("restore: {e}"))?;
 
     let ring = PrintRing::new();
@@ -273,7 +284,7 @@ async fn run() -> Result<(), String> {
     let budget = Arc::new(RestBudget::new(cfg.rest.history_weight_per_min));
     let backfill = Some(Arc::new(backfill::Backfill::new(budget.clone())?));
     let flow = FlowSource { ring, pool: pool_ro, venue: venue.as_str().to_string(), backfill };
-    let deps = api_deps(&cfg, jwt_secret, control_pin, venue, inst_dtos, account_rx, cmd_tx, out_tx, flow, budget, storage)?;
+    let deps = api_deps(&cfg, jwt_secret, control_pin, venue, inst_dtos, account_rx, cmd_tx, out_tx, flow, budget, storage, scan)?;
     tokio::spawn(async move {
         if let Err(e) = serve(deps).await {
             error!(error = %e, "terminal api stopped");
@@ -300,6 +311,7 @@ fn api_deps(
     flow: FlowSource,
     budget: Arc<RestBudget>,
     storage: Storage,
+    scan: Option<Arc<DensityScan>>,
 ) -> Result<Arc<TmApiDeps>, String> {
     let api = dashboard_api::ApiConfig {
         host: cfg.api.host.clone(),
@@ -338,6 +350,7 @@ fn api_deps(
         clusters: Some(clusters),
         settings,
         journal,
+        scan: scan.map(|s| -> dashboard_api::terminal::ScanFn { Arc::new(move || s.table(Utc::now().timestamp_millis())) }),
     }))
 }
 
@@ -404,6 +417,14 @@ account: { id: t, deposit_usdt: '1000', fee_tier: retail }
         assert!(!with("stop: { required: false }").unwrap().stop.required);
         assert!(with("stop: { default_major_pct: '0' }").unwrap_err().contains("between 0 and 1"));
         assert!(with("stop: { default: '0.01' }").is_err());
+    }
+
+    #[test]
+    fn should_keep_the_screener_off_unless_the_config_asks_for_it() {
+        assert_eq!(with("").unwrap().scan.max_symbols, 0);
+        assert_eq!(with("scan: { max_symbols: 50, min_usd: '50000' }").unwrap().scan.max_symbols, 50);
+        assert!(with("scan: { max_symbols: 101 }").unwrap_err().contains("0 .. 100"));
+        assert!(with("scan: { symbols: 5 }").is_err());
     }
 
     /// OPS-02: the old code gave up after a few attempts and ran without persistence.

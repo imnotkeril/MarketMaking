@@ -1720,6 +1720,46 @@ pub struct TmAlertDto {
     pub created: i64,
 }
 
+/// A large resting order found by the density screener (TERM-05).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TmScanRowDto {
+    pub symbol: String,
+    pub bid: bool,
+    pub price: f64,
+    /// Distance to the mid of the last book, percent.
+    pub dist_pct: f64,
+    pub usd: f64,
+    /// Size over the median row of the same book.
+    pub ratio: f64,
+    /// Since it was first seen as a wall; it stops with the book and when the wall is gone.
+    pub age_s: i64,
+    /// Times the price traded into it.
+    pub touches: u32,
+    /// `stands` | `eaten` (trades took it) | `pulled` (it went without trades); the last two stay for some seconds.
+    pub state: String,
+    /// No book for too long: the row is how it was `book_age_s` ago.
+    pub stale: bool,
+    pub book_age_s: i64,
+    /// Found in the full book of an open symbol, not in the nearest 20 levels.
+    pub deep: bool,
+}
+
+/// Table of the density screener (`GET /api/tm/scan`); `enabled = false`: switched off in the config.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TmScanDto {
+    pub enabled: bool,
+    /// Symbols scanned, and those of them with a fresh book.
+    pub symbols: u32,
+    pub fresh: u32,
+    /// Limits of the server: nothing below them is in the table.
+    pub min_usd: f64,
+    pub min_ratio: f64,
+    /// Rows left out because the answer is full.
+    pub hidden: u32,
+    pub error: Option<String>,
+    pub rows: Vec<TmScanRowDto>,
+}
+
 /// Reply to an alert command; `ok = false` with `reason` when refused.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TmAlertResultDto {
