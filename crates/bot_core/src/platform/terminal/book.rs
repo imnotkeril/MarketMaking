@@ -834,6 +834,27 @@ mod tests {
         task.abort();
     }
 
+    #[tokio::test]
+    async fn should_give_the_full_book_to_the_screener_only_when_it_changed() {
+        use crate::platform::terminal::density_scan::ScanCfg;
+        let scan = DensityScan::new(ScanCfg { max_symbols: 1, min_ratio: dec!(20), min_usd: dec!(1000) });
+        scan.set_symbols(&["BTCUSDT".to_string()]);
+        let (tx, rx) = mpsc::channel(16);
+        let (_ptx, prints) = mpsc::channel(16);
+        let (out, _keep) = broadcast::channel(1024);
+        let shared = BookShared { scan: Some(scan.clone()), ..BookShared::default() };
+        let io = BookIo { ctl: Arc::new(DepthCtl::default()), rx, prints, out };
+        let task = tokio::spawn(run("BTCUSDT".into(), dec!(0.1), shared, io, BookCfg::default()));
+        tx.send(DepthMsg::Snapshot(snap(100))).await.unwrap();
+        tx.send(DepthMsg::Diff(diff(99, 105, 98, &[], &[(dec!(102), dec!(200))]))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        // The socket says nothing more: the row is as old as the last change, whatever the task does every second.
+        let t = scan.table(chrono::Utc::now().timestamp_millis());
+        assert!(t.rows.len() == 1 && t.rows[0].deep && t.rows[0].price == 102.0, "{t:?}");
+        assert!(t.rows[0].book_age_s >= 1, "{t:?}");
+        task.abort();
+    }
+
     #[test]
     fn should_delta_encode_changes_and_removals_that_rebuild_the_frame() {
         let r = |p: Decimal, q: Decimal| Row { price: p, size: q, since: 5 };
