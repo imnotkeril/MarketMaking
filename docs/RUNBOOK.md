@@ -491,3 +491,22 @@ The `stop:` section of `config/terminal.yaml` is commented out, so the defaults 
 - **Stop-limit** (a trigger and a limit price): it waits for the last trade price to reach the trigger and then is a limit order: it takes what the price reaches and rests the remainder at the back of the queue. An order whose trigger is already passed when it arrives is rejected (`stop would trigger immediately`); one restored after a restart keeps waiting. A limit order can still be left unfilled after the trigger.
 
 **Older images cannot read these orders.** An image from before the two types (TERM-03) does not start while an open fill-or-kill or stop-limit order is stored, and its order list fails while one is among the orders it reads. Do not roll the terminal back to such an image once one of these orders was stored.
+
+### 17.3 Alerts
+
+Add them in the "Alerts" widget, or with "+ Alert" on a chart and a click on the price. They need the login, not the PIN, and never send an order.
+
+| Kind | Fires when |
+|---|---|
+| Price | the last trade reaches the price or jumps over it |
+| Near level | the last trade comes within the given ticks or percent of the level, or jumps over it |
+| Density | a big (or only a huge) density within the given percent of the price has stood for the given seconds. Step and thresholds are those of the ladder when the alert was added; densities that stood already do not count until they were gone |
+
+- Each fires **once**. "Arm" makes it wait again, from the price now.
+- They work with the page closed. What fired meanwhile shows in a banner when the page opens. There are **no messages outside the page** (no Telegram, no mail).
+- **Restart.** Alerts come back. If the price is beyond the level at the first trade after the restart, the alert fires and says "while the terminal was down". **A level that was reached and left again in that time is not noticed.**
+- At most **50** alerts, armed and fired together. An armed alert keeps its symbol watched and takes one of the `watch` places of `config/terminal.yaml`; without a free place a new alert is refused with the reason. "armed, no feed" in the list means that it cannot fire yet.
+- A density alert sees the book as the terminal knows it (1000 levels a side at the start). With thresholds by volume it sees nothing in the first 5 minutes.
+- If the database does not answer, a new alert is refused. One that has fired still shows, and the terminal tries to store it again every 10 s.
+
+The table is `tm_alerts` (migration 034). The terminal creates it itself at its start. An older image ignores it.

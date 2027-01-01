@@ -26,7 +26,9 @@
 //! - `POST /api/tm/{cancel {client_id}, cancel_all {symbol?}, close {symbol, client_id}}`
 //! - `GET /api/tm/layouts`, `POST /api/tm/layouts {name, body}`, `POST /api/tm/layouts/delete {name}` (F2-12)
 //! - `GET /api/tm/symbol_settings?symbol=`, `POST /api/tm/symbol_settings {symbol, body}` (F2-12, JWT only)
-//! - `GET /ws?token=`: msgpack `tm_book`, `tm_trades`, `tm_market`, `tm_account`, `tm_exec`
+//! - `GET /api/tm/alerts`, `POST /api/tm/alerts {id, symbol, kind, price?, ticks?, pct?, huge_only?, secs?, step?, density?, note?}`,
+//!   `POST /api/tm/alerts/{arm,delete} {id}` (TERM-04): JWT only, an alert never sends an order
+//! - `GET /ws?token=`: msgpack `tm_book`, `tm_trades`, `tm_market`, `tm_account`, `tm_exec`, `tm_alerts`
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -47,14 +49,14 @@ use axum::{Json, Router};
 use chrono::Utc;
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use rust_decimal::Decimal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use shared_core::market::{InstrumentId, Kind, OrderKind, OrderRequest, Tif, VenueId};
 use shared_core::types::Side;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use crate::auth::{self, Claims};
-use crate::serializers::{TmAccountDto, TmDayStatsDto, TmJournalNoteDto, TmJournalRowDto, TmSettingDto, TmFillDto, TmClustersDto, TmFootprintDto, TmInstrumentDto, TmKlineDto, TmOrderDto, TmOrderResultDto, TmProfileDto, TmUnlockDto, TmWsOut};
+use crate::serializers::{TmAccountDto, TmAlertDto, TmAlertResultDto, TmDayStatsDto, TmJournalNoteDto, TmJournalRowDto, TmSettingDto, TmFillDto, TmClustersDto, TmFootprintDto, TmInstrumentDto, TmKlineDto, TmOrderDto, TmOrderResultDto, TmProfileDto, TmUnlockDto, TmWsOut};
 use crate::storage::Storage;
 use crate::{check_host_origin, cors_layer, rest_handlers, ws_handler, ApiConfig};
 
@@ -91,6 +93,32 @@ pub enum TmCommand {
     Fills { hours: i64, reply: Reply<Vec<TmFillDto>> },
     /// Closed round trips of the UTC day (F2-14).
     DayStats { reply: Reply<TmDayStatsDto> },
+    /// Alerts (TERM-04). `id` comes from the client: a repeated request does not make a second alert.
+    Alerts { reply: Reply<Vec<TmAlertDto>> },
+    AddAlert { id: String, symbol: String, rule: AlertRule, note: String, reply: Reply<TmAlertResultDto> },
+    ArmAlert { id: String, reply: Reply<TmAlertResultDto> },
+    DeleteAlert { id: String, reply: Reply<TmAlertResultDto> },
+}
+
+/// How near a level counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Near {
+    Ticks(u32),
+    Pct(Decimal),
+}
+
+/// What an alert waits for (TERM-04); stored as JSON in `tm_alerts.rule`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AlertRule {
+    /// The last trade reaches or crosses `price`.
+    Price { price: Decimal },
+    /// The last trade comes near `price`.
+    Level { price: Decimal, near: Near },
+    /// A big (or only a huge) density within `within_pct` of the price has stood for `secs`. Step and thresholds
+    /// belong to the alert, so that it does not change with what a page shows.
+    Density { within_pct: Decimal, huge_only: bool, secs: u32, step: u32, mode: String, big: Decimal, huge: Decimal },
 }
 
 /// Fetches public klines `(symbol, interval, limit)`; lives in `bot_core`.
@@ -743,6 +771,109 @@ pub struct OrderBody {
     pub stop: Option<String>,
 }
 
+/// Alert body; prices and percents are decimal strings.
+#[derive(Debug, Default, Deserialize)]
+pub struct AlertBody {
+    pub id: String,
+    pub symbol: String,
+    /// `price` | `level` | `density`
+    pub kind: String,
+    pub price: Option<String>,
+    /// `level`: either ticks or percent.
+    pub ticks: Option<u32>,
+    pub pct: Option<String>,
+    #[serde(default)]
+    pub huge_only: bool,
+    pub secs: Option<u32>,
+    /// Ladder step in ticks (1/5/10/50).
+    pub step: Option<u32>,
+    /// Default: the thresholds of the ladder (median row x 20 and x 60).
+    pub density: Option<DensityParams>,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// Longest note of an alert, characters.
+const ALERT_NOTE_MAX: usize = 200;
+
+/// Checks an alert body.
+///
+/// # Errors
+/// The first invalid field.
+pub fn parse_alert(b: &AlertBody) -> Result<AlertRule, String> {
+    if !valid_client_id(&b.id) {
+        return Err("id must be 1-64 chars of [A-Za-z0-9_-]".into());
+    }
+    if b.note.chars().count() > ALERT_NOTE_MAX {
+        return Err(format!("note is longer than {ALERT_NOTE_MAX} characters"));
+    }
+    let price = || dec("price", b.price.as_deref()).and_then(|p| if p > Decimal::ZERO { Ok(p) } else { Err("price must be > 0".into()) });
+    let pct = || {
+        let p = dec("pct", b.pct.as_deref())?;
+        if p > Decimal::ZERO && p <= Decimal::TEN { Ok(p) } else { Err("pct must be above 0 and at most 10".to_string()) }
+    };
+    match b.kind.as_str() {
+        "price" => Ok(AlertRule::Price { price: price()? }),
+        "level" => {
+            let near = match b.ticks {
+                Some(_) if b.pct.is_some() => return Err("level: ticks or pct, not both".into()),
+                Some(t) if (1..=100_000).contains(&t) => Near::Ticks(t),
+                Some(_) => return Err("ticks must be 1 .. 100000".into()),
+                None => Near::Pct(pct()?),
+            };
+            Ok(AlertRule::Level { price: price()?, near })
+        }
+        "density" => {
+            let secs = b.secs.unwrap_or(0);
+            if secs > 3600 {
+                return Err("secs must be 0 .. 3600".into());
+            }
+            let step = b.step.unwrap_or(1);
+            if ![1, 5, 10, 50].contains(&step) {
+                return Err("step must be 1, 5, 10 or 50".into());
+            }
+            let (mode, big, huge) = b.density.as_ref().map_or(("median", 20.0, 60.0), |d| (d.mode.as_str(), d.big, d.huge));
+            if !matches!(mode, "median" | "volume" | "manual") {
+                return Err("density mode must be median, volume or manual".into());
+            }
+            let size = |x: f64| Decimal::try_from(x).ok().filter(|d| *d > Decimal::ZERO).ok_or("density thresholds must be > 0");
+            let (big, huge) = (size(big)?, size(huge)?);
+            Ok(AlertRule::Density { within_pct: pct()?, huge_only: b.huge_only, secs, step, mode: mode.into(), big, huge })
+        }
+        other => Err(format!("unknown alert kind {other:?}")),
+    }
+}
+
+async fn alerts(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap) -> Result<Json<Vec<TmAlertDto>>, StatusCode> {
+    require_jwt(&deps, &headers)?;
+    Ok(Json(ask(&deps, |reply| TmCommand::Alerts { reply }).await?))
+}
+
+async fn add_alert(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b): Json<AlertBody>) -> Result<Json<TmAlertResultDto>, StatusCode> {
+    require_jwt(&deps, &headers)?;
+    let rule = match parse_alert(&b) {
+        Ok(r) => r,
+        Err(e) => return Ok(Json(TmAlertResultDto { reason: Some(e), ..TmAlertResultDto::default() })),
+    };
+    let symbol = b.symbol.to_ascii_uppercase();
+    Ok(Json(ask(&deps, |reply| TmCommand::AddAlert { id: b.id, symbol, rule, note: b.note, reply }).await?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AlertIdBody {
+    pub id: String,
+}
+
+async fn arm_alert(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b): Json<AlertIdBody>) -> Result<Json<TmAlertResultDto>, StatusCode> {
+    require_jwt(&deps, &headers)?;
+    Ok(Json(ask(&deps, |reply| TmCommand::ArmAlert { id: b.id, reply }).await?))
+}
+
+async fn delete_alert(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b): Json<AlertIdBody>) -> Result<Json<TmAlertResultDto>, StatusCode> {
+    require_jwt(&deps, &headers)?;
+    Ok(Json(ask(&deps, |reply| TmCommand::DeleteAlert { id: b.id, reply }).await?))
+}
+
 fn valid_client_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
@@ -915,6 +1046,9 @@ pub fn router(deps: Arc<TmApiDeps>) -> Router {
         .route("/api/tm/close", post(close))
         .route("/api/tm/cancel", post(cancel))
         .route("/api/tm/cancel_all", post(cancel_all))
+        .route("/api/tm/alerts", get(alerts).post(add_alert))
+        .route("/api/tm/alerts/arm", post(arm_alert))
+        .route("/api/tm/alerts/delete", post(delete_alert))
         .route("/ws", get(ws))
         .layer(cors)
         .layer(middleware::from_fn_with_state(Arc::clone(&deps), guard))
@@ -974,6 +1108,17 @@ mod tests {
                             "NOPEUSDT" => Err(WatchError::Other("unknown symbol NOPEUSDT".into())),
                             _ => Ok(()),
                         });
+                    }
+                    TmCommand::Alerts { reply } => {
+                        let _ = reply.send(vec![TmAlertDto { id: "a1".into(), ..TmAlertDto::default() }]);
+                    }
+                    TmCommand::AddAlert { id, symbol, rule, note, reply } => {
+                        let alert = Some(TmAlertDto { id, symbol, note, text: Some(serde_json::to_string(&rule).expect("json")), ..TmAlertDto::default() });
+                        let _ = reply.send(TmAlertResultDto { ok: true, alert, reason: None });
+                    }
+                    TmCommand::ArmAlert { id, reply } | TmCommand::DeleteAlert { id, reply } => {
+                        let ok = id == "a1";
+                        let _ = reply.send(TmAlertResultDto { ok, reason: (!ok).then(|| "unknown alert".into()), alert: None });
                     }
                     TmCommand::Orders { reply, .. } => {
                         let _ = reply.send(Vec::new());
@@ -1083,7 +1228,7 @@ mod tests {
     #[tokio::test]
     async fn reads_need_a_jwt() {
         let d = deps();
-        for uri in ["/api/tm/instruments", "/api/tm/account", "/api/tm/orders", "/api/tm/fills"] {
+        for uri in ["/api/tm/instruments", "/api/tm/account", "/api/tm/orders", "/api/tm/fills", "/api/tm/alerts"] {
             assert_eq!(call(&d, req(Method::GET, uri, None, None)).await.0, StatusCode::UNAUTHORIZED, "{uri}");
             assert_eq!(call(&d, req(Method::GET, uri, Some(&jwt()), None)).await.0, StatusCode::OK, "{uri}");
         }
@@ -1154,6 +1299,69 @@ mod tests {
         assert_eq!(call(&d, post("/api/tm/stop", stop(&tt, ""))).await.1["ok"], false);
         let (s, v) = call(&d, post("/api/tm/stop", stop(&tt, "99000"))).await;
         assert_eq!((s, &v["order"]["symbol"], &v["order"]["trigger"]), (StatusCode::OK, &"BTCUSDT".into(), &99000.0.into()));
+    }
+
+    /// TERM-04: the login is enough, because an alert never sends an order.
+    #[tokio::test]
+    async fn alerts_need_the_login_and_no_trade_token() {
+        let d = deps();
+        let post = |uri: &str, token: Option<&str>, v: serde_json::Value| req(Method::POST, uri, token, Some(v));
+        let price = serde_json::json!({ "id": "a-1", "symbol": "btcusdt", "kind": "price", "price": "100000.10", "note": "high" });
+        for (uri, v) in [
+            ("/api/tm/alerts", price.clone()),
+            ("/api/tm/alerts/arm", serde_json::json!({ "id": "a1" })),
+            ("/api/tm/alerts/delete", serde_json::json!({ "id": "a1" })),
+        ] {
+            assert_eq!(call(&d, post(uri, None, v.clone())).await.0, StatusCode::UNAUTHORIZED, "{uri}");
+            let (s, r) = call(&d, post(uri, Some(&jwt()), v)).await;
+            assert!(s == StatusCode::OK && r["ok"] == true, "{uri}: {r}");
+        }
+        let (_, r) = call(&d, post("/api/tm/alerts", Some(&jwt()), price)).await;
+        assert_eq!((r["alert"]["symbol"].as_str(), r["alert"]["note"].as_str()), (Some("BTCUSDT"), Some("high")));
+        assert_eq!(r["alert"]["text"], r#"{"kind":"price","price":"100000.10"}"#);
+        let (s, r) = call(&d, post("/api/tm/alerts", Some(&jwt()), serde_json::json!({ "id": "a", "symbol": "BTCUSDT", "kind": "price" }))).await;
+        assert!(s == StatusCode::OK && r["ok"] == false && r["reason"] == "price is required", "{r}");
+        let (_, r) = call(&d, post("/api/tm/alerts/arm", Some(&jwt()), serde_json::json!({ "id": "x" }))).await;
+        assert_eq!(r["reason"], "unknown alert");
+    }
+
+    #[test]
+    fn parses_alerts_and_rejects_bad_fields() {
+        let parse = |v: serde_json::Value| {
+            let mut b = serde_json::json!({ "id": "a", "symbol": "BTCUSDT" });
+            b.as_object_mut().unwrap().extend(v.as_object().unwrap().clone());
+            parse_alert(&serde_json::from_value(b).unwrap())
+        };
+        let d = |s: &str| Decimal::from_str(s).unwrap();
+        let level = parse(serde_json::json!({ "kind": "level", "price": "100", "ticks": 5 }));
+        assert_eq!(level, Ok(AlertRule::Level { price: d("100"), near: Near::Ticks(5) }));
+        let level = parse(serde_json::json!({ "kind": "level", "price": "100", "pct": "0.5" })).unwrap();
+        assert_eq!(level, AlertRule::Level { price: d("100"), near: Near::Pct(d("0.5")) });
+        let text = serde_json::to_string(&level).unwrap();
+        assert_eq!(serde_json::from_str::<AlertRule>(&text).unwrap(), level, "{text}");
+        let wall = parse(serde_json::json!({ "kind": "density", "pct": "1", "secs": 10 })).unwrap();
+        let want = AlertRule::Density { within_pct: d("1"), huge_only: false, secs: 10, step: 1, mode: "median".into(), big: d("20"), huge: d("60") };
+        assert_eq!(wall, want, "the thresholds of the ladder");
+        let text = serde_json::to_string(&wall).unwrap();
+        assert_eq!(serde_json::from_str::<AlertRule>(&text).unwrap(), wall, "{text}");
+        for (bad, why) in [
+            (serde_json::json!({ "kind": "nope" }), "unknown alert kind"),
+            (serde_json::json!({ "kind": "price", "price": "0" }), "price must be"),
+            (serde_json::json!({ "kind": "price", "price": "x" }), "not a number"),
+            (serde_json::json!({ "kind": "level", "price": "1" }), "pct is required"),
+            (serde_json::json!({ "kind": "level", "price": "1", "ticks": 0 }), "ticks must be"),
+            (serde_json::json!({ "kind": "level", "price": "1", "ticks": 1, "pct": "1" }), "not both"),
+            (serde_json::json!({ "kind": "level", "price": "1", "pct": "11" }), "pct must be"),
+            (serde_json::json!({ "kind": "density", "pct": "1", "secs": 3601 }), "secs must be"),
+            (serde_json::json!({ "kind": "density", "pct": "1", "step": 7 }), "step must be"),
+            (serde_json::json!({ "kind": "density", "pct": "1", "density": { "mode": "x", "big": 1.0, "huge": 2.0 } }), "density mode"),
+            (serde_json::json!({ "kind": "density", "pct": "1", "density": { "mode": "manual", "big": 0.0, "huge": 2.0 } }), "thresholds"),
+            (serde_json::json!({ "kind": "price", "price": "1", "note": "x".repeat(201) }), "note is longer"),
+            (serde_json::json!({ "kind": "price", "price": "1", "id": "a b" }), "id must be"),
+        ] {
+            let e = parse(bad.clone()).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
     }
 
     /// S-03: locking the screen revokes the trade tokens issued so far, on the server.

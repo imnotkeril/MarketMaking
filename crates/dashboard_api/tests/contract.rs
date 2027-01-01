@@ -59,6 +59,8 @@ fn text(owner: &str, field: &str) -> &'static str {
         ("TmOrderDto", "tif") => "gtc",
         ("TmOrderDto" | "StOrderDto", "status") => "open",
         ("TmExecDto", "kind") => "ack",
+        ("TmAlertDto", "kind") => "price",
+        ("TmAlertDto", "mode") => "median",
         ("TmExecDto" | "TmFillDto" | "StFillDto", "role") => "maker",
         ("StInstanceDto", "capture") => "off",
         ("StInstanceDto", "lifecycle") => "paper",
@@ -384,6 +386,8 @@ fn terminal_strategies_lab(f: &mut Fixture) {
         TmJournalNoteDto => "TmJournalNote",
         TmJournalRowDto => "TmJournalRow",
         TmDayStatsDto => "TmDayStats",
+        TmAlertDto => "TmAlert",
+        TmAlertResultDto => "TmAlertResult",
         TmUnlockDto => "TmUnlock",
         TmSettingDto => "TmSetting",
         StPositionDto => "StPosition",
@@ -547,6 +551,7 @@ fn messages(f: &mut Fixture) {
         TmMarket(sample(true)),
         TmAccount(sample(true)),
         TmExec(sample(true)),
+        TmAlerts(sample(true)),
     );
     ws!(StWsOut, "StWsMessage", StState(sample(true)),);
 }

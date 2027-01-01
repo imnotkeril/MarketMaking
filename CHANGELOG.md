@@ -23,6 +23,7 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 - Lab: hypotheses on hourly and daily bars with a calendar of US releases (migration 032), pair, signal and bar views, results by market regime, a status per hypothesis version with a forward check (migration 033), and drawdown, in-sample beside out-of-sample and excursion (MAE, MFE) views on `/lab/<id>`.
 - Paper terminal: every manual position has a protecting stop on the server, with a default distance, that can be moved but not cancelled and comes back after a restart (`stop:` in `config/terminal.yaml`).
 - Paper terminal: fill-or-kill and stop-limit orders, in the ticket, the API and the paper engine. An older terminal image cannot read stored orders of these two kinds.
+- Paper terminal: alerts on a price, near a level, or when a big density stands near the price. The server keeps them (migration 034), each fires once until it is armed again, and the page shows a banner with an optional sound.
 - Paper terminal: liquidity heatmap and drawings on the candle chart.
 - Scripts that compress the order history of the strategy host without deleting a row, and code that reads both layouts (`scripts/ops/history/`). They are not applied to the running database.
 - A `cargo audit` job in CI, and the drill and acceptance scripts of the strategy host (`research/f3_parity/`).

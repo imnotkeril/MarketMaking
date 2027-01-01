@@ -29,7 +29,7 @@ use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
 
 use crate::platform::connectors::binance_depth::{DepthCtl, DepthDiff, DepthMsg, DepthSnapshot};
-use crate::platform::indicators::density::{thresholds, DensityMode, DensityTracker};
+use crate::platform::indicators::density::{thresholds, Density, DensityMode, DensityTracker, VOL_WINDOW_MS};
 use crate::platform::indicators::iceberg::{IcebergCfg, IcebergDetector};
 use crate::platform::indicators::Print;
 
@@ -37,6 +37,10 @@ use crate::platform::indicators::Print;
 const MAX_BUFFER: usize = 2000;
 /// Density / iceberg frames every this many 50 ms timer ticks (2 Hz).
 const FLOW_EVERY: u64 = 10;
+/// The walls for the alerts are looked up every this many 50 ms timer ticks (1 Hz).
+const WALLS_EVERY: u64 = 20;
+/// Rows per side in which walls are looked for; the ladder shows [`BookCfg::rows`], a fraction of a percent on BTC.
+const WALL_ROWS: usize = 10_000;
 /// Ladder aggregation steps (multiples of the tick).
 pub const STEPS: [u32; 4] = [1, 5, 10, 50];
 
@@ -410,12 +414,48 @@ impl FlowCfg {
     }
 }
 
+/// Thresholds by the name of the mode, as the API sends them.
+#[must_use]
+pub fn density_mode(name: &str, big: Decimal, huge: Decimal) -> DensityMode {
+    match name {
+        "volume" => DensityMode::Volume { k_big: big, k_huge: huge },
+        "manual" => DensityMode::Manual { big, huge },
+        _ => DensityMode::Median { k_big: big, k_huge: huge },
+    }
+}
+
+/// How a density alert looks at the book (TERM-04): its own step and thresholds, whatever the ladder shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WallCfg {
+    /// Row height in ticks.
+    pub step: u32,
+    pub mode: DensityMode,
+}
+
+/// The densities of one [`WallCfg`] in a live book.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Walls {
+    pub cfg: WallCfg,
+    /// Time of the last change of the book, ms.
+    pub ts: i64,
+    pub rows: Vec<Density>,
+}
+
+/// Exchange of walls with the engine: it says which views it wants, the book task fills them in.
+#[derive(Debug, Default)]
+pub struct WallBoard {
+    pub want: Vec<WallCfg>,
+    /// Empty while the book is not live.
+    pub seen: Vec<Walls>,
+}
+
 /// Live knobs of a book task.
 #[derive(Debug, Clone, Default)]
 pub struct BookShared {
     /// Ladder step in ticks.
     pub step: Arc<AtomicU32>,
     pub flow: Arc<Mutex<FlowCfg>>,
+    pub walls: Arc<Mutex<WallBoard>>,
 }
 
 /// Inputs and output of a book task.
@@ -432,6 +472,8 @@ pub struct BookIo {
 struct FlowState {
     dens: DensityTracker,
     ice: IcebergDetector,
+    /// First print, ms: before a whole window the volume per minute is too low.
+    first_print: Option<i64>,
 }
 
 impl FlowState {
@@ -445,10 +487,24 @@ impl FlowState {
     }
 
     fn on_print(&mut self, p: &Print, book: &LocalBook, bucket: Decimal) {
+        self.first_print.get_or_insert(p.ts);
         self.ice.on_print(p, book.level(!p.buy, p.price));
         if bucket > Decimal::ZERO {
             self.dens.on_print(p, (p.price / bucket).floor() * bucket, (p.price / bucket).ceil() * bucket);
         }
+    }
+
+    /// The densities as one alert setting sees them; the thresholds come from the `near` rows next to the spread, as on
+    /// the ladder. `None`: volume thresholds before their window is full.
+    fn walls(&self, cfg: WallCfg, tick: Decimal, ts: i64, book: &LocalBook, near: usize) -> Option<Walls> {
+        if matches!(cfg.mode, DensityMode::Volume { .. }) && self.first_print.is_none_or(|t| ts - t < VOL_WINDOW_MS) {
+            return None;
+        }
+        let (bids, asks) = book.aggregate(tick * Decimal::from(clamp_step(cfg.step)), WALL_ROWS);
+        let sizes: Vec<Decimal> = bids.iter().take(near).chain(asks.iter().take(near)).map(|r| r.size).collect();
+        let tri = |v: &[Row]| v.iter().map(|r| (r.price, r.size, r.since)).collect::<Vec<_>>();
+        let rows = DensityTracker::default().evaluate(&tri(&bids), &tri(&asks), thresholds(cfg.mode, &sizes, self.dens.vol_per_min()));
+        Some(Walls { cfg, ts, rows })
     }
 
     /// Density frame + iceberg events (2 Hz).
@@ -558,6 +614,19 @@ pub async fn run(symbol: String, tick: Decimal, shared: BookShared, io: BookIo, 
                         }
                     }
                 }
+                if ticks.is_multiple_of(WALLS_EVERY) {
+                    let want = shared.walls.lock().map(|g| g.want.clone()).unwrap_or_default();
+                    if !want.is_empty() {
+                        let seen = if sync.is_live() {
+                            want.iter().filter_map(|w| flow.walls(*w, tick, last_ts, sync.book(), cfg.rows)).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        if let Ok(mut g) = shared.walls.lock() {
+                            g.seen = seen;
+                        }
+                    }
+                }
                 let full = force_full || st != sent_step || last_full.elapsed() >= cfg.full_every;
                 if !(dirty || full) {
                     continue;
@@ -606,7 +675,7 @@ pub fn spawn(symbol: &str, tick: Decimal, http: reqwest::Client, out: broadcast:
     let ctl = Arc::new(DepthCtl::default());
     let (tx, rx) = mpsc::channel(4096);
     let (ptx, prx) = mpsc::channel(16_384);
-    let shared = BookShared { step: Arc::new(AtomicU32::new(1)), flow: Arc::new(Mutex::new(FlowCfg::default())) };
+    let shared = BookShared { step: Arc::new(AtomicU32::new(1)), ..BookShared::default() };
     let io = BookIo { ctl: ctl.clone(), rx, prints: prx, out };
     let tasks = vec![
         tokio::spawn(crate::platform::connectors::binance_depth::run(symbol.to_string(), http, ctl, tx)),
@@ -714,6 +783,44 @@ mod tests {
         assert_eq!(s.book().aggregate(dec!(0.5), 1).0.len(), 1, "row cap");
         assert_eq!(clamp_step(7), 1);
         assert_eq!(clamp_step(50), 50);
+    }
+
+    /// TERM-04: the alerts see walls beyond the rows of the ladder, with their own step and thresholds.
+    #[tokio::test]
+    async fn should_show_the_walls_an_alert_asks_for_while_the_book_is_live() {
+        let (tx, rx) = mpsc::channel(16);
+        let (_ptx, prints) = mpsc::channel(16);
+        let (out, _keep) = broadcast::channel(1024);
+        let shared = BookShared::default();
+        let cfg = WallCfg { step: 1, mode: density_mode("median", dec!(20), dec!(60)) };
+        let by_volume = WallCfg { step: 1, mode: density_mode("volume", dec!(1), dec!(2)) };
+        shared.walls.lock().unwrap().want = vec![cfg, by_volume];
+        let io = BookIo { ctl: Arc::new(DepthCtl::default()), rx, prints, out };
+        let task = tokio::spawn(run("BTCUSDT".into(), dec!(0.1), shared.clone(), io, BookCfg { rows: 2, ..BookCfg::default() }));
+        tx.send(DepthMsg::Snapshot(snap(100))).await.unwrap();
+        tx.send(DepthMsg::Diff(diff(99, 105, 98, &[(dec!(98), dec!(31))], &[(dec!(102), dec!(200))]))).await.unwrap();
+        let seen = |want: bool| {
+            let walls = shared.walls.clone();
+            async move {
+                for _ in 0..100 {
+                    let s = walls.lock().unwrap().seen.clone();
+                    if s.is_empty() != want {
+                        return s;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                panic!("walls seen: still not {want}");
+            }
+        };
+        let s = seen(true).await;
+        assert_eq!(s.len(), 1, "a minute of volume is not known yet");
+        assert_eq!((s[0].cfg, s[0].ts), (cfg, 105));
+        // Median of the two rows next to the spread on each side: 1.5.
+        let rows: Vec<_> = s[0].rows.iter().map(|d| (d.price, d.bid, d.huge)).collect();
+        assert_eq!(rows, [(dec!(98), true, false), (dec!(102), false, true)]);
+        tx.send(DepthMsg::Reset("test".into())).await.unwrap();
+        seen(false).await;
+        task.abort();
     }
 
     #[test]

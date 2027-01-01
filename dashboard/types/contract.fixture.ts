@@ -81,6 +81,8 @@ import type {
   StWsMessage,
   TickData,
   TmAccount,
+  TmAlert,
+  TmAlertResult,
   TmBook,
   TmCluster,
   TmClusters,
@@ -2981,6 +2983,88 @@ export const TmDayStatsDto_sparse: TmDayStats = {
   "worst": 1.5
 };
 
+export const TmAlertDto_full: Required<TmAlert> = {
+  "id": "s",
+  "symbol": "s",
+  "kind": "price",
+  "price": 1.5,
+  "ticks": 1,
+  "pct": 1.5,
+  "huge_only": true,
+  "secs": 1,
+  "step": 1,
+  "mode": "median",
+  "big": 1.5,
+  "huge": 1.5,
+  "note": "s",
+  "armed": true,
+  "armed_at": 1,
+  "watched": true,
+  "fired_at": 1,
+  "fired_price": 1.5,
+  "text": "s",
+  "while_down": true,
+  "created": 1
+};
+
+export const TmAlertDto_sparse: TmAlert = {
+  "id": "s",
+  "symbol": "s",
+  "kind": "price",
+  "price": null,
+  "ticks": null,
+  "pct": null,
+  "huge_only": true,
+  "secs": null,
+  "step": null,
+  "mode": null,
+  "big": null,
+  "huge": null,
+  "note": "s",
+  "armed": true,
+  "armed_at": 1,
+  "watched": true,
+  "fired_at": null,
+  "fired_price": null,
+  "text": null,
+  "while_down": true,
+  "created": 1
+};
+
+export const TmAlertResultDto_full: Required<TmAlertResult> = {
+  "ok": true,
+  "reason": "s",
+  "alert": {
+    "id": "s",
+    "symbol": "s",
+    "kind": "price",
+    "price": 1.5,
+    "ticks": 1,
+    "pct": 1.5,
+    "huge_only": true,
+    "secs": 1,
+    "step": 1,
+    "mode": "median",
+    "big": 1.5,
+    "huge": 1.5,
+    "note": "s",
+    "armed": true,
+    "armed_at": 1,
+    "watched": true,
+    "fired_at": 1,
+    "fired_price": 1.5,
+    "text": "s",
+    "while_down": true,
+    "created": 1
+  }
+};
+
+export const TmAlertResultDto_sparse: TmAlertResult = {
+  "ok": true,
+  "reason": null,
+  "alert": null
+};
+
 export const TmUnlockDto_full: Required<TmUnlock> = {
   "trade_token": "s",
   "expires_at": 1
@@ -4754,6 +4838,35 @@ export const TmWsOut_TmExec: TmWsMessage = {
     "remaining": 1.5,
     "reason": "s"
   }
+};
+
+export const TmWsOut_TmAlerts: TmWsMessage = {
+  "type": "tm_alerts",
+  "data": [
+    {
+      "id": "s",
+      "symbol": "s",
+      "kind": "price",
+      "price": 1.5,
+      "ticks": 1,
+      "pct": 1.5,
+      "huge_only": true,
+      "secs": 1,
+      "step": 1,
+      "mode": "median",
+      "big": 1.5,
+      "huge": 1.5,
+      "note": "s",
+      "armed": true,
+      "armed_at": 1,
+      "watched": true,
+      "fired_at": 1,
+      "fired_price": 1.5,
+      "text": "s",
+      "while_down": true,
+      "created": 1
+    }
+  ]
 };
 
 export const StWsOut_StState: StWsMessage = {
