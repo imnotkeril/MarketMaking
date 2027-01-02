@@ -13,6 +13,7 @@ import { useEffect } from "react";
 import { decode } from "@msgpack/msgpack";
 import { create } from "zustand";
 import { useAuthStore } from "@/stores/authStore";
+import { TM_API } from "@/lib/tmUrl";
 import { HistoryPacer, type HistoryState } from "@/lib/history";
 import { stopOfOrder, toTick, type CalcTicket } from "@/lib/tmStop";
 import { firedKeys, freshlyFired } from "@/lib/tmAlerts";
@@ -47,7 +48,7 @@ import type {
   TmWsMessage,
 } from "@/types";
 
-export const TM_API = process.env.NEXT_PUBLIC_TM_API_URL ?? "http://localhost:8086";
+export { TM_API };
 export const TM_WS = process.env.NEXT_PUBLIC_TM_WS_URL ?? "ws://localhost:8086/ws";
 
 const RECONNECT_MS = 3_000;
