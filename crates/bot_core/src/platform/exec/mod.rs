@@ -6,9 +6,13 @@
 
 mod paper;
 #[cfg(test)]
+mod order_types_tests;
+#[cfg(test)]
 mod queue_tests;
 #[cfg(test)]
 mod replace_tests;
+#[cfg(test)]
+mod sim_tests;
 #[cfg(test)]
 mod venue_tests;
 

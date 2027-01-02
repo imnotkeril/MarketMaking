@@ -1,0 +1,817 @@
+{
+ "ACTUSDT": {
+  "baseAsset": "ACT",
+  "baseAssetPrecision": 2,
+  "baseCommissionPrecision": 2,
+  "baseSizePrecision": "0",
+  "conceptPlateIds": [
+   51,
+   29
+  ],
+  "conceptPlates": [
+   "Innovation",
+   "MEME"
+  ],
+  "contractAddress": "GJAFwWjJ3vnTsrQVabjBVK2TYB1YtRCQXRDfDgUnpump",
+  "filters": [
+   {
+    "askMultiplierDown": "0.2",
+    "bidMultiplierUp": "0.2",
+    "filterType": "PERCENT_PRICE_BY_SIDE"
+   }
+  ],
+  "firstOpenTime": 1729767600000,
+  "fullName": "The AI Prophecy",
+  "isMarginTradingAllowed": false,
+  "isSpotTradingAllowed": true,
+  "makerCommission": "0",
+  "maxQuoteAmount": "2000000",
+  "maxQuoteAmountMarket": "200000",
+  "orderTypes": [
+   "LIMIT",
+   "MARKET",
+   "LIMIT_MAKER"
+  ],
+  "permissions": [
+   "SPOT"
+  ],
+  "quoteAmountPrecision": "1",
+  "quoteAmountPrecisionMarket": "1",
+  "quoteAsset": "USDT",
+  "quoteAssetPrecision": 6,
+  "quoteCommissionPrecision": 6,
+  "quotePrecision": 6,
+  "st": false,
+  "status": "1",
+  "symbol": "ACTUSDT",
+  "takerCommission": "0.0008",
+  "tradeSideType": 1
+ },
+ "ALGOUSDT": {
+  "baseAsset": "ALGO",
+  "baseAssetPrecision": 2,
+  "baseCommissionPrecision": 2,
+  "baseSizePrecision": "0.001",
+  "conceptPlateIds": [
+   50,
+   5,
+   105
+  ],
+  "conceptPlates": [
+   "Main",
+   "LAYER 1 / LAYER 2",
+   "Quantum"
+  ],
+  "contractAddress": "",
+  "filters": [
+   {
+    "askMultiplierDown": "0.2",
+    "bidMultiplierUp": "0.2",
+    "filterType": "PERCENT_PRICE_BY_SIDE"
+   }
+  ],
+  "firstOpenTime": 1561047000000,
+  "fullName": "Algorand",
+  "isMarginTradingAllowed": false,
+  "isSpotTradingAllowed": true,
+  "makerCommission": "0",
+  "maxQuoteAmount": "2000000",
+  "maxQuoteAmountMarket": "200000",
+  "orderTypes": [
+   "LIMIT",
+   "MARKET",
+   "LIMIT_MAKER"
+  ],
+  "permissions": [
+   "SPOT"
+  ],
+  "quoteAmountPrecision": "1",
+  "quoteAmountPrecisionMarket": "1",
+  "quoteAsset": "USDT",
+  "quoteAssetPrecision": 5,
+  "quoteCommissionPrecision": 5,
+  "quotePrecision": 5,
+  "st": false,
+  "status": "1",
+  "symbol": "ALGOUSDT",
+  "takerCommission": "0.0005",
+  "tradeSideType": 1
+ },
+ "ARIAUSDT": {
+  "baseAsset": "ARIA",
+  "baseAssetPrecision": 2,
+  "baseCommissionPrecision": 2,
+  "baseSizePrecision": "0",
+  "conceptPlateIds": [
+   51
+  ],
+  "conceptPlates": [
+   "Innovation"
+  ],
+  "contractAddress": "0x5d3A12c42E5372B2CC3264AB3cdcF660a1555238",
+  "filters": [
+   {
+    "askMultiplierDown": "0.2",
+    "bidMultiplierUp": "0.2",
+    "filterType": "PERCENT_PRICE_BY_SIDE"
+   }
+  ],
+  "firstOpenTime": 1755781200000,
+  "fullName": "AriaAI",
+  "isMarginTradingAllowed": false,
+  "isSpotTradingAllowed": true,
+  "makerCommission": "0",
+  "maxQuoteAmount": "2000000",
+  "maxQuoteAmountMarket": "100000",
+  "orderTypes": [
+   "LIMIT",
+   "MARKET",
+   "LIMIT_MAKER"
+  ],
+  "permissions": [
+   "SPOT"
+  ],
+  "quoteAmountPrecision": "1",
+  "quoteAmountPrecisionMarket": "1",
+  "quoteAsset": "USDT",
+  "quoteAssetPrecision": 5,
+  "quoteCommissionPrecision": 5,
+  "quotePrecision": 5,
+  "st": false,
+  "status": "1",
+  "symbol": "ARIAUSDT",
+  "takerCommission": "0.0008",
+  "tradeSideType": 1
+ },
+ "BSVUSDT": {
+  "baseAsset": "BSV",
+  "baseAssetPrecision": 5,
+  "baseCommissionPrecision": 5,
+  "baseSizePrecision": "0.001",
+  "conceptPlateIds": [
+   50,
+   39
+  ],
+  "conceptPlates": [
+   "Main",
+   "BTC Ecosystem"
+  ],
+  "contractAddress": "",
+  "filters": [
+   {
+    "askMultiplierDown": "0.2",
+    "bidMultiplierUp": "0.2",
+    "filterType": "PERCENT_PRICE_BY_SIDE"
+   }
+  ],
+  "firstOpenTime": 1541566800000,
+  "fullName": "BitcoinSV",
+  "isMarginTradingAllowed": false,
+  "isSpotTradingAllowed": true,
+  "makerCommission": "0",
+  "maxQuoteAmount": "2000000",
+  "maxQuoteAmountMarket": "200000",
+  "orderTypes": [
+   "LIMIT",
+   "MARKET",
+   "LIMIT_MAKER"
+  ],
+  "permissions": [
+   "SPOT"
+  ],
+  "quoteAmountPrecision": "1",
+  "quoteAmountPrecisionMarket": "1",
+  "quoteAsset": "USDT",
+  "quoteAssetPrecision": 2,
+  "quoteCommissionPrecision": 2,
+  "quotePrecision": 2,
+  "st": false,
+  "status": "1",
+  "symbol": "BSVUSDT",
+  "takerCommission": "0.0005",
+  "tradeSideType": 1
+ },
+ "BTCUSDT": {
+  "baseAsset": "BTC",
+  "baseAssetPrecision": 8,
+  "baseCommissionPrecision": 8,
+  "baseSizePrecision": "0.000001",
+  "conceptPlateIds": [
+   50,
+   5,
+   39,
+   12
+  ],
+  "conceptPlates": [
+   "Main",
+   "LAYER 1 / LAYER 2",
+   "BTC Ecosystem",
+   "POW"
+  ],
+  "contractAddress": "",
+  "filters": [
+   {
+    "askMultiplierDown": "0.005",
+    "bidMultiplierUp": "0.005",
+    "filterType": "PERCENT_PRICE_BY_SIDE"
+   }
+  ],
+  "firstOpenTime": 1506787200000,
+  "fullName": "Bitcoin",
+  "isMarginTradingAllowed": false,
+  "isSpotTradingAllowed": true,
+  "makerCommission": "0",
+  "maxQuoteAmount": "4000000",
+  "maxQuoteAmountMarket": "4000000",
+  "orderTypes": [
+   "LIMIT",
+   "MARKET",
+   "LIMIT_MAKER"
+  ],
+  "permissions": [
+   "SPOT"
+  ],
+  "quoteAmountPrecision": "1",
+  "quoteAmountPrecisionMarket": "1",
+  "quoteAsset": "USDT",
+  "quoteAssetPrecision": 2,
+  "quoteCommissionPrecision": 2,
+  "quotePrecision": 2,
+  "st": false,
+  "status": "1",
+  "symbol": "BTCUSDT",
+  "takerCommission": "0.0005",
+  "tradeSideType": 1
+ },
+ "DEPUSDT": {
+  "baseAsset": "DEP",
+  "baseAssetPrecision": 2,
+  "baseCommissionPrecision": 2,
+  "baseSizePrecision": "0.0001",
+  "conceptPlateIds": [
+   3,
+   51
+  ],
+  "conceptPlates": [
+   "NFT",
+   "Innovation"
+  ],
+  "contractAddress": "0x1A3496C18d558bd9C6C8f609E1B129f67AB08163",
+  "filters": [
+   {
+    "askMultiplierDown": "0.2",
+    "bidMultiplierUp": "0.2",
+    "filterType": "PERCENT_PRICE_BY_SIDE"
+   }
+  ],
+  "firstOpenTime": 1649340000000,
+  "fullName": "DEAPcoin",
+  "isMarginTradingAllowed": false,
+  "isSpotTradingAllowed": true,
+  "makerCommission": "0",
+  "maxQuoteAmount": "2000000",
+  "maxQuoteAmountMarket": "100000",
+  "orderTypes": [
+   "LIMIT",
+   "MARKET",
+   "LIMIT_MAKER"
+  ],
+  "permissions": [
+   "SPOT"
+  ],
+  "quoteAmountPrecision": "1",
+  "quoteAmountPrecisionMarket": "1",
+  "quoteAsset": "USDT",
+  "quoteAssetPrecision": 7,
+  "quoteCommissionPrecision": 7,
+  "quotePrecision": 7,
+  "st": false,
+  "status": "1",
+  "symbol": "DEPUSDT",
+  "takerCommission": "0.0008",
+  "tradeSideType": 1
+ },
+ "ETHUSDT": {
+  "baseAsset": "ETH",
+  "baseAssetPrecision": 5,
+  "baseCommissionPrecision": 5,
+  "baseSizePrecision": "0.0001",
+  "conceptPlateIds": [
+   50,
+   5
+  ],
+  "conceptPlates": [
+   "Main",
+   "LAYER 1 / LAYER 2"
+  ],
+  "contractAddress": "",
+  "filters": [
+   {
+    "askMultiplierDown": "0.005",
+    "bidMultiplierUp": "0.005",
+    "filterType": "PERCENT_PRICE_BY_SIDE"
+   }
+  ],
+  "fullName": "Ethereum",
+  "isMarginTradingAllowed": false,
+  "isSpotTradingAllowed": true,
+  "makerCommission": "0",
+  "maxQuoteAmount": "4000000",
+  "maxQuoteAmountMarket": "4000000",
+  "orderTypes": [
+   "LIMIT",
+   "MARKET",
+   "LIMIT_MAKER"
+  ],
+  "permissions": [
+   "SPOT"
+  ],
+  "quoteAmountPrecision": "1",
+  "quoteAmountPrecisionMarket": "1",
+  "quoteAsset": "USDT",
+  "quoteAssetPrecision": 2,
+  "quoteCommissionPrecision": 2,
+  "quotePrecision": 2,
+  "st": false,
+  "status": "1",
+  "symbol": "ETHUSDT",
+  "takerCommission": "0.0005",
+  "tradeSideType": 1
+ },
+ "FHEUSDT": {
+  "baseAsset": "FHE",
+  "baseAssetPrecision": 2,
+  "baseCommissionPrecision": 2,
+  "baseSizePrecision": "0",
+  "conceptPlateIds": [
+   51,
+   105
+  ],
+  "conceptPlates": [
+   "Innovation",
+   "Quantum"
+  ],
+  "contractAddress": "0xd55C9fB62E176a8Eb6968f32958FeFDD0962727E",
+  "filters": [
+   {
+    "askMultiplierDown": "0.2",
+    "bidMultiplierUp": "0.2",
+    "filterType": "PERCENT_PRICE_BY_SIDE"
+   }
+  ],
+  "firstOpenTime": 1744286400000,
+  "fullName": "MindNetwork FHE",
+  "isMarginTradingAllowed": false,
+  "isSpotTradingAllowed": true,
+  "makerCommission": "0",
+  "maxQuoteAmount": "2000000",
+  "maxQuoteAmountMarket": "100000",
+  "orderTypes": [
+   "LIMIT",
+   "MARKET",
+   "LIMIT_MAKER"
+  ],
+  "permissions": [
+   "SPOT"
+  ],
+  "quoteAmountPrecision": "1",
+  "quoteAmountPrecisionMarket": "1",
+  "quoteAsset": "USDT",
+  "quoteAssetPrecision": 5,
+  "quoteCommissionPrecision": 5,
+  "quotePrecision": 5,
+  "st": false,
+  "status": "1",
+  "symbol": "FHEUSDT",
+  "takerCommission": "0.0008",
+  "tradeSideType": 1
+ },
+ "KASUSDT": {
+  "baseAsset": "KAS",
+  "baseAssetPrecision": 2,
+  "baseCommissionPrecision": 2,
+  "baseSizePrecision": "0.001",
+  "conceptPlateIds": [
+   50,
+   5
+  ],
+  "conceptPlates": [
+   "Main",
+   "LAYER 1 / LAYER 2"
+  ],
+  "contractAddress": "",
+  "filters": [
+   {
+    "askMultiplierDown": "0.2",
+    "bidMultiplierUp": "0.2",
+    "filterType": "PERCENT_PRICE_BY_SIDE"
+   }
+  ],
+  "firstOpenTime": 1664290800000,
+  "fullName": "Kaspa",
+  "isMarginTradingAllowed": false,
+  "isSpotTradingAllowed": true,
+  "makerCommission": "0",
+  "maxQuoteAmount": "2000000",
+  "maxQuoteAmountMarket": "600000",
+  "orderTypes": [
+   "LIMIT",
+   "MARKET",
+   "LIMIT_MAKER"
+  ],
+  "permissions": [
+   "SPOT"
+  ],
+  "quoteAmountPrecision": "1",
+  "quoteAmountPrecisionMarket": "1",
+  "quoteAsset": "USDT",
+  "quoteAssetPrecision": 6,
+  "quoteCommissionPrecision": 6,
+  "quotePrecision": 6,
+  "st": false,
+  "status": "1",
+  "symbol": "KASUSDT",
+  "takerCommission": "0.0005",
+  "tradeSideType": 1
+ },
+ "LABUSDT": {
+  "baseAsset": "LAB",
+  "baseAssetPrecision": 2,
+  "baseCommissionPrecision": 2,
+  "baseSizePrecision": "0",
+  "conceptPlateIds": [
+   51
+  ],
+  "conceptPlates": [
+   "Innovation"
+  ],
+  "contractAddress": "0x7ec43Cf65F1663F820427C62A5780b8f2E25593A",
+  "filters": [
+   {
+    "askMultiplierDown": "0.2",
+    "bidMultiplierUp": "0.2",
+    "filterType": "PERCENT_PRICE_BY_SIDE"
+   }
+  ],
+  "firstOpenTime": 1760443200000,
+  "fullName": "LAB",
+  "isMarginTradingAllowed": false,
+  "isSpotTradingAllowed": true,
+  "makerCommission": "0",
+  "maxQuoteAmount": "2000000",
+  "maxQuoteAmountMarket": "100000",
+  "orderTypes": [
+   "LIMIT",
+   "MARKET",
+   "LIMIT_MAKER"
+  ],
+  "permissions": [
+   "SPOT"
+  ],
+  "quoteAmountPrecision": "1",
+  "quoteAmountPrecisionMarket": "1",
+  "quoteAsset": "USDT",
+  "quoteAssetPrecision": 5,
+  "quoteCommissionPrecision": 5,
+  "quotePrecision": 5,
+  "st": false,
+  "status": "1",
+  "symbol": "LABUSDT",
+  "takerCommission": "0.0008",
+  "tradeSideType": 1
+ },
+ "MIRAUSDT": {
+  "baseAsset": "MIRA",
+  "baseAssetPrecision": 2,
+  "baseCommissionPrecision": 2,
+  "baseSizePrecision": "0",
+  "conceptPlateIds": [
+   51
+  ],
+  "conceptPlates": [
+   "Innovation"
+  ],
+  "contractAddress": "0x7AaFD31a321d3627b30A8e2171264B56852187fe",
+  "filters": [
+   {
+    "askMultiplierDown": "0.2",
+    "bidMultiplierUp": "0.2",
+    "filterType": "PERCENT_PRICE_BY_SIDE"
+   }
+  ],
+  "firstOpenTime": 1758888000000,
+  "fullName": "Mira",
+  "isMarginTradingAllowed": false,
+  "isSpotTradingAllowed": true,
+  "makerCommission": "0",
+  "maxQuoteAmount": "2000000",
+  "maxQuoteAmountMarket": "100000",
+  "orderTypes": [
+   "LIMIT",
+   "MARKET",
+   "LIMIT_MAKER"
+  ],
+  "permissions": [
+   "SPOT"
+  ],
+  "quoteAmountPrecision": "1",
+  "quoteAmountPrecisionMarket": "1",
+  "quoteAsset": "USDT",
+  "quoteAssetPrecision": 5,
+  "quoteCommissionPrecision": 5,
+  "quotePrecision": 5,
+  "st": false,
+  "status": "1",
+  "symbol": "MIRAUSDT",
+  "takerCommission": "0.0008",
+  "tradeSideType": 1
+ },
+ "SKRUSDT": {
+  "baseAsset": "SKR",
+  "baseAssetPrecision": 2,
+  "baseCommissionPrecision": 2,
+  "baseSizePrecision": "0",
+  "conceptPlateIds": [
+   51,
+   40
+  ],
+  "conceptPlates": [
+   "Innovation",
+   "DePIN"
+  ],
+  "contractAddress": "SKRbvo6Gf7GondiT3BbTfuRDPqLWei4j2Qy2NPGZhW3",
+  "filters": [
+   {
+    "askMultiplierDown": "0.2",
+    "bidMultiplierUp": "0.2",
+    "filterType": "PERCENT_PRICE_BY_SIDE"
+   }
+  ],
+  "firstOpenTime": 1768960800000,
+  "fullName": "Seeker",
+  "isMarginTradingAllowed": false,
+  "isSpotTradingAllowed": true,
+  "makerCommission": "0",
+  "maxQuoteAmount": "2000000",
+  "maxQuoteAmountMarket": "100000",
+  "orderTypes": [
+   "LIMIT",
+   "MARKET",
+   "LIMIT_MAKER"
+  ],
+  "permissions": [
+   "SPOT"
+  ],
+  "quoteAmountPrecision": "1",
+  "quoteAmountPrecisionMarket": "1",
+  "quoteAsset": "USDT",
+  "quoteAssetPrecision": 6,
+  "quoteCommissionPrecision": 6,
+  "quotePrecision": 6,
+  "st": false,
+  "status": "1",
+  "symbol": "SKRUSDT",
+  "takerCommission": "0.0008",
+  "tradeSideType": 1
+ },
+ "SPXUSDT": {
+  "baseAsset": "SPX",
+  "baseAssetPrecision": 2,
+  "baseCommissionPrecision": 2,
+  "baseSizePrecision": "0",
+  "conceptPlateIds": [
+   51,
+   29
+  ],
+  "conceptPlates": [
+   "Innovation",
+   "MEME"
+  ],
+  "contractAddress": "0xE0f63A424a4439cBE457D80E4f4b51aD25b2c56C",
+  "filters": [
+   {
+    "askMultiplierDown": "0.2",
+    "bidMultiplierUp": "0.2",
+    "filterType": "PERCENT_PRICE_BY_SIDE"
+   }
+  ],
+  "firstOpenTime": 1728565200000,
+  "fullName": "SPX6900",
+  "isMarginTradingAllowed": false,
+  "isSpotTradingAllowed": true,
+  "makerCommission": "0",
+  "maxQuoteAmount": "2000000",
+  "maxQuoteAmountMarket": "100000",
+  "orderTypes": [
+   "LIMIT",
+   "MARKET",
+   "LIMIT_MAKER"
+  ],
+  "permissions": [
+   "SPOT"
+  ],
+  "quoteAmountPrecision": "1",
+  "quoteAmountPrecisionMarket": "1",
+  "quoteAsset": "USDT",
+  "quoteAssetPrecision": 4,
+  "quoteCommissionPrecision": 4,
+  "quotePrecision": 4,
+  "st": false,
+  "status": "1",
+  "symbol": "SPXUSDT",
+  "takerCommission": "0.0008",
+  "tradeSideType": 1
+ },
+ "TLMUSDT": {
+  "baseAsset": "TLM",
+  "baseAssetPrecision": 2,
+  "baseCommissionPrecision": 2,
+  "baseSizePrecision": "0.0001",
+  "conceptPlateIds": [
+   18,
+   35,
+   51
+  ],
+  "conceptPlates": [
+   "Metaverse",
+   "GameFi",
+   "Innovation"
+  ],
+  "contractAddress": "0x2222227e22102fe3322098e4cbfe18cfebd57c95",
+  "filters": [
+   {
+    "askMultiplierDown": "0.2",
+    "bidMultiplierUp": "0.2",
+    "filterType": "PERCENT_PRICE_BY_SIDE"
+   }
+  ],
+  "firstOpenTime": 1617714000000,
+  "fullName": "Alien Worlds Trilium",
+  "isMarginTradingAllowed": false,
+  "isSpotTradingAllowed": true,
+  "makerCommission": "0",
+  "maxQuoteAmount": "2000000",
+  "maxQuoteAmountMarket": "200000",
+  "orderTypes": [
+   "LIMIT",
+   "MARKET",
+   "LIMIT_MAKER"
+  ],
+  "permissions": [
+   "SPOT"
+  ],
+  "quoteAmountPrecision": "1",
+  "quoteAmountPrecisionMarket": "1",
+  "quoteAsset": "USDT",
+  "quoteAssetPrecision": 7,
+  "quoteCommissionPrecision": 7,
+  "quotePrecision": 7,
+  "st": false,
+  "status": "1",
+  "symbol": "TLMUSDT",
+  "takerCommission": "0.0008",
+  "tradeSideType": 1
+ },
+ "TRADOORUSDT": {
+  "baseAsset": "TRADOOR",
+  "baseAssetPrecision": 2,
+  "baseCommissionPrecision": 2,
+  "baseSizePrecision": "0",
+  "conceptPlateIds": [
+   51,
+   63
+  ],
+  "conceptPlates": [
+   "Innovation",
+   "Perp Dex"
+  ],
+  "contractAddress": "0x9123400446a56176Eb1B6BE9ee5CF703e409F492",
+  "filters": [
+   {
+    "askMultiplierDown": "0.2",
+    "bidMultiplierUp": "0.2",
+    "filterType": "PERCENT_PRICE_BY_SIDE"
+   }
+  ],
+  "firstOpenTime": 1756987200000,
+  "fullName": "Tradoor",
+  "isMarginTradingAllowed": false,
+  "isSpotTradingAllowed": true,
+  "makerCommission": "0",
+  "maxQuoteAmount": "2000000",
+  "maxQuoteAmountMarket": "100000",
+  "orderTypes": [
+   "LIMIT",
+   "MARKET",
+   "LIMIT_MAKER"
+  ],
+  "permissions": [
+   "SPOT"
+  ],
+  "quoteAmountPrecision": "1",
+  "quoteAmountPrecisionMarket": "1",
+  "quoteAsset": "USDT",
+  "quoteAssetPrecision": 4,
+  "quoteCommissionPrecision": 4,
+  "quotePrecision": 4,
+  "st": false,
+  "status": "1",
+  "symbol": "TRADOORUSDT",
+  "takerCommission": "0.0008",
+  "tradeSideType": 1
+ },
+ "WFIUSDT": {
+  "baseAsset": "WFI",
+  "baseAssetPrecision": 2,
+  "baseCommissionPrecision": 2,
+  "baseSizePrecision": "0",
+  "conceptPlateIds": [
+   51
+  ],
+  "conceptPlates": [
+   "Innovation"
+  ],
+  "contractAddress": "0x90c48855Bb69f9D2C261Efd0D8C7F35990F2dd6f",
+  "filters": [
+   {
+    "askMultiplierDown": "0.2",
+    "bidMultiplierUp": "0.2",
+    "filterType": "PERCENT_PRICE_BY_SIDE"
+   }
+  ],
+  "firstOpenTime": 1791280800000,
+  "fullName": "WeFi",
+  "isMarginTradingAllowed": false,
+  "isSpotTradingAllowed": true,
+  "makerCommission": "0",
+  "maxQuoteAmount": "2000000",
+  "maxQuoteAmountMarket": "100000",
+  "orderTypes": [
+   "LIMIT",
+   "MARKET",
+   "LIMIT_MAKER"
+  ],
+  "permissions": [
+   "SPOT"
+  ],
+  "quoteAmountPrecision": "1",
+  "quoteAmountPrecisionMarket": "1",
+  "quoteAsset": "USDT",
+  "quoteAssetPrecision": 4,
+  "quoteCommissionPrecision": 4,
+  "quotePrecision": 4,
+  "st": false,
+  "status": "1",
+  "symbol": "WFIUSDT",
+  "takerCommission": "0.0008",
+  "tradeSideType": 1
+ },
+ "XDCUSDT": {
+  "baseAsset": "XDC",
+  "baseAssetPrecision": 2,
+  "baseCommissionPrecision": 2,
+  "baseSizePrecision": "0",
+  "conceptPlateIds": [
+   50,
+   5
+  ],
+  "conceptPlates": [
+   "Main",
+   "LAYER 1 / LAYER 2"
+  ],
+  "contractAddress": "",
+  "filters": [
+   {
+    "askMultiplierDown": "0.2",
+    "bidMultiplierUp": "0.2",
+    "filterType": "PERCENT_PRICE_BY_SIDE"
+   }
+  ],
+  "firstOpenTime": 1702652400000,
+  "fullName": "XDC Network",
+  "isMarginTradingAllowed": false,
+  "isSpotTradingAllowed": true,
+  "makerCommission": "0",
+  "maxQuoteAmount": "2000000",
+  "maxQuoteAmountMarket": "200000",
+  "orderTypes": [
+   "LIMIT",
+   "MARKET",
+   "LIMIT_MAKER"
+  ],
+  "permissions": [
+   "SPOT"
+  ],
+  "quoteAmountPrecision": "1",
+  "quoteAmountPrecisionMarket": "1",
+  "quoteAsset": "USDT",
+  "quoteAssetPrecision": 5,
+  "quoteCommissionPrecision": 5,
+  "quotePrecision": 5,
+  "st": false,
+  "status": "1",
+  "symbol": "XDCUSDT",
+  "takerCommission": "0.0005",
+  "tradeSideType": 1
+ }
+}

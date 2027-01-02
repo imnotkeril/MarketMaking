@@ -39,7 +39,8 @@ export interface HeatmapColumn extends CustomData<Time> {
   mid: number;
 }
 
-const colorScale = scaleSequential(interpolateViridis).domain([0, 1]);
+/** Viridis over 0..1; the terminal chart heatmap (components/terminal/heatmapLayer) uses it too. */
+export const colorScale = scaleSequential(interpolateViridis).domain([0, 1]);
 
 /** Median positive gap between sorted prices → one book level's price step. */
 function medianStep(prices: number[]): number {

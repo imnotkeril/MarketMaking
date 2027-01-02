@@ -646,4 +646,99 @@ mod tests {
         assert_eq!((with.inputs, &log), (timed.0.inputs + 1, &timed.1));
         assert_ne!(with.digest, timed.0.digest, "it is an input like any other");
     }
+
+    /// LEAD-01 end to end through the replay host: 60 s of a slow follower (MEXC book every 500 ms) and a leader (the
+    /// perp's prints) that moves 450 ms earlier, twice (up at 20 s, down at 40 s), with a print through the stale quote
+    /// in between each time; `mm_pro` with the lead part off and on.
+    mod lead01 {
+        use super::*;
+        use shared_core::market::{BookSnapshot, InstrumentId, MdEvent, MdPayload, TradePrint};
+        use shared_core::types::Level;
+
+        const MEXC: &str = "mexc_spot:ETHUSDT:spot";
+        const LEAD: &str = "binance_usdm:ETHUSDT:perp";
+        const LEAD_ON: &str = "lead_enabled: true, lead_move_bps: \"2\", lead_hold_ms: 1000";
+
+        fn id(s: &str) -> InstrumentId {
+            s.parse().unwrap()
+        }
+
+        fn mm_pro(ids: &[&str], params: &str) -> InstanceCfg {
+            let venues: Vec<&str> = ids.iter().map(|i| i.split(':').next().unwrap()).collect();
+            let each = |v: &str| venues.iter().map(|n| format!("{n}: {v}")).collect::<Vec<_>>().join(", ");
+            InstanceCfg::from_yaml(&format!(
+                "id: t\nstrategy: mm_pro\ninstruments: {ids:?}\nfee_tier: {{ {} }}\nlatency: {{ {} }}\n\
+                 limits: {{ max_open_orders: 40, max_venue_orders: 20 }}\nparams: {{ regime_source: recorded, {params} }}\n",
+                each("retail"),
+                each("{ order_ms: 0, cancel_ms: 0 }"),
+            ))
+            .unwrap()
+        }
+
+        fn meta(s: &str) -> Instrument {
+            Instrument { id: id(s), base: "ETH".into(), tick_size: dec!(0.01), lot_size: dec!(0.0001), funding_interval_h: None, ..instrument() }
+        }
+
+        fn row(ms: i64, on: &str, payload: MdPayload) -> MdRow {
+            MdRow { at: t(ms), item: Item::Market(MdEvent { instrument: id(on), ts_exchange: t(ms), ts_local: t(ms), payload }) }
+        }
+
+        fn print(ms: i64, on: &str, price: Decimal, aggressor: Side, id: &str) -> MdRow {
+            row(ms, on, MdPayload::Trade(TradePrint { price, qty: dec!(1), aggressor, trade_id: id.into() }))
+        }
+
+        /// Follower rows only, or with the leader's prints merged in (by arrival).
+        fn rows(with_leader: bool) -> Vec<MdRow> {
+            let moved = |ms: i64, from: i64| if (from..from + 20_000).contains(&ms) { dec!(2004.05) } else { dec!(2000.05) };
+            let mut out = Vec::new();
+            for ms in (0..60_000).step_by(100) {
+                if ms % 500 == 0 {
+                    let mid = moved(ms, 20_500);
+                    let side = |sign: Decimal| vec![Level::new(mid + sign * dec!(0.04), dec!(5.1234)), Level::new(mid + sign * dec!(1), dec!(5.1234))];
+                    out.push(row(ms, MEXC, MdPayload::Book(BookSnapshot { bids: side(dec!(-1)), asks: side(dec!(1)), sequence: None })));
+                }
+                match ms {
+                    20_200 => out.push(print(ms, MEXC, dec!(2003), Side::Buy, "up")),
+                    40_200 => out.push(print(ms, MEXC, dec!(2001), Side::Sell, "down")),
+                    _ => {}
+                }
+                if with_leader && ms >= 1_000 {
+                    out.push(print(ms + 50, LEAD, moved(ms + 50, 20_000), Side::Buy, &ms.to_string()));
+                }
+            }
+            out.sort_by_key(|r| r.at);
+            out
+        }
+
+        fn replay(name: &str, ids: &[&str], params: &str, with_leader: bool) -> (Summary, String) {
+            let cfg = mm_pro(ids, params);
+            let catalog: Vec<_> = cfg.instruments.iter().map(|i| meta(&i.to_string())).collect();
+            let window = Window { from: t(0), to: t(60_000), warmup: Duration::zero() };
+            let out = std::env::temp_dir().join(format!("mm-lead01-{}-{name}", std::process::id()));
+            let mut host = HistoryHost::new(&cfg, &catalog, schedules(), &window, &out).unwrap();
+            host.feed_rows(rows(with_leader)).unwrap();
+            let summary = host.finish().unwrap();
+            let log = fs::read_to_string(out.join("decisions.log")).unwrap();
+            fs::remove_dir_all(out).unwrap();
+            (summary, log)
+        }
+
+        #[test]
+        fn should_reproduce_the_run_with_the_flag_off_and_avoid_both_stale_fills_with_it_on() {
+            let (base, base_log) = replay("base", &[MEXC], "", false);
+            assert_eq!(base.fills, 2, "the ask is lifted at 20.2 s and the bid hit at 40.2 s: {base:?}");
+            // Flag off: the same run, to the digest and the decision log.
+            let (off, off_log) = replay("off", &[MEXC], "lead_enabled: false", false);
+            assert_eq!((off, off_log), (base.clone(), base_log));
+            // Flag off with the leader's rows in the feed: they reach no strategy, nothing traded changes.
+            let (fed, _) = replay("fed", &[MEXC], "lead_enabled: false", true);
+            assert_eq!((fed.orders, fed.fills, fed.notional, fed.equity, &fed.refused), (base.orders, base.fills, base.notional, base.equity, &base.refused));
+            // Flag on: each side is pulled 450 ms before the follower moves; neither stale quote is filled.
+            let (on, log) = replay("on", &[MEXC, LEAD], LEAD_ON, true);
+            assert_eq!(on.fills, 0, "{on:?}");
+            assert!(on.equity > base.equity, "{} vs {}", on.equity, base.equity);
+            let counters: String = log.lines().filter(|l| l.contains("mm_pro counters")).collect();
+            assert!(counters.contains(r#"lead_pulls\":[1,1]"#), "{counters}");
+        }
+    }
 }

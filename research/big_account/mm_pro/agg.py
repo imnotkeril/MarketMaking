@@ -15,13 +15,20 @@ import json
 import math
 import os
 import statistics as st
+import sys
 from collections import defaultdict
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # research/: `common`
+
+from common import report, runs  # noqa: E402
+from common.metrics import bps, se  # noqa: E402
 
 
 def run_metrics(d, horizon):
-    s = json.load(open(os.path.join(d, "summary.json")))
-    deposit, equity, fees = float(s["deposit"]), float(s["equity"]), float(s["fees"])
-    net = equity - deposit
+    rs = runs.read_summary(Path(d))
+    s = rs.raw
+    net, fees = rs.net, rs.fees
     m_num = m_den = 0.0
     path = os.path.join(d, "markouts.csv")
     if os.path.exists(path):
@@ -37,7 +44,7 @@ def run_metrics(d, horizon):
         if "{" in line:
             counters = json.loads(line[line.index("{"):])
     return {
-        "net": net, "fees": fees, "gross": net + fees, "notional": float(s["notional"]), "fills": int(s["fills"]),
+        "net": net, "fees": fees, "gross": rs.gross, "notional": rs.notional, "fills": rs.fills,
         "maker": int(s["maker_fills"]), "refused": sum(v for k, v in s.get("refused", {}).items() if k != "warmup"), "mk_num": m_num, "mk_den": m_den,
         "digest": s.get("digest"), "counters": counters,
     }
@@ -59,25 +66,19 @@ def load(out, horizon):
     return data
 
 
-def bps(x, notional):
-    return x / notional * 1e4 if notional else float("nan")
-
-
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "out"))
     ap.add_argument("--base", default="mm")
     ap.add_argument("--horizon", type=float, default=5)
     ap.add_argument("--md")
     ap.add_argument("--pair", help="eth or btc only")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
     data = load(a.out, a.horizon)
     base = data.get(a.base, {})
     rows, missing = [], []
-    head = ("| config | runs | net $ | net bps | gross bps | fees bps | markout bps | notional $ | fills (maker) | refused "
-            "| dnet $ (SE) | better | dgross bps (SE) | rep sd $ |")
-    rows.append(head)
-    rows.append("|---" + "|---:" * 13 + "|")
+    rows += report.md_head(["config", "runs", "net $", "net bps", "gross bps", "fees bps", "markout bps", "notional $", "fills (maker)",
+                            "refused", "dnet $ (SE)", "better", "dgross bps (SE)", "rep sd $"], "l" + "r" * 13)
     for cfg in [a.base] + [c for c in data if c != a.base]:
         tot = defaultdict(float)
         deltas, dgross, rep_var = [], [], []
@@ -104,7 +105,6 @@ def main():
         if not n_runs:
             continue
         r = len(reps) or 1
-        se = lambda v: st.stdev(v) / math.sqrt(len(v)) if len(v) > 1 else float("nan")
         better = sum(1 for d in deltas if d > 0)
         rep_sd = math.sqrt(st.mean(rep_var)) if rep_var else float("nan")
         mk = tot["mk_num"] / tot["mk_den"] if tot["mk_den"] else float("nan")
@@ -120,7 +120,7 @@ def main():
         text += "\n\nwithout a base run: " + ", ".join(missing[:20])
     print(text)
     if a.md:
-        open(a.md, "w", encoding="utf-8").write(text + "\n")
+        report.write_text(a.md, text)
 
 
 if __name__ == "__main__":

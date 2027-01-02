@@ -221,7 +221,8 @@ pub fn build_account(
     let (_, tier) = cfg.fee_tier.iter().next().ok_or_else(|| FieldError::new("fee_tier", "no venue"))?;
     let fees = cfg.fee_tier.iter().fold(FeeBook::new(schedules, tier.clone()), |f, (venue, tier)| f.with_venue_tier(venue, tier.clone()));
     let mut exec = PaperExecution::new(PaperConfig { retain_terminal: RETAIN_TERMINAL, ..PaperConfig::default() }, fees)
-        .with_queue_model(cfg.paper_queue);
+        .with_queue_model(cfg.paper_queue)
+        .with_cross_fill(cfg.paper_cross_fill);
     for (venue, model) in &cfg.paper_impact {
         exec = exec.with_impact(venue.clone(), *model);
     }
@@ -1286,6 +1287,9 @@ mod tests {
         assert_eq!(a.exec().queue_model(), QueueModel::CancelsBehind);
         let c = InstanceCfg { paper_queue: QueueModel::ProRata, ..cfg(0) };
         assert_eq!(build_account(&c, &meta, schedules(), t(0)).unwrap().exec().queue_model(), QueueModel::ProRata);
+        assert!(!a.exec().cross_fill());
+        let c = InstanceCfg { paper_cross_fill: true, ..cfg(0) };
+        assert!(build_account(&c, &meta, schedules(), t(0)).unwrap().exec().cross_fill());
     }
 
     #[test]

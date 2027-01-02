@@ -164,7 +164,7 @@ async fn send_segment() {
     let begun = restore::begin_journaled(&pool, &cfg, account, strategy, &desk, wall(), false, journaled.then_some(path.as_path()))
         .await
         .unwrap();
-    assert!(desk.flush(&mut PgLedger(pool.clone())).await);
+    assert!(desk.flush(&mut PgLedger::new(&pool)).await);
     let Start { core, generation, state, closing } = begun.expect("starts");
 
     let pg = PgStorage::new(pool.clone(), &cfg.id, generation);

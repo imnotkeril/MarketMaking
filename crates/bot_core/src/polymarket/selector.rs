@@ -11,12 +11,11 @@
 
 use chrono::{DateTime, Utc};
 use rust_decimal::prelude::ToPrimitive;
-use rust_decimal::Decimal;
 use serde::Deserialize;
 
 use super::book::YesBook;
 use super::rewards::{qmin, score_side, share};
-use super::strategy::{targets, StrategyConfig};
+use super::strategy::{targets, InvState, StrategyConfig};
 use super::types::{BookSide, PmMarket};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -80,7 +79,7 @@ pub struct Estimate {
 pub fn estimate(m: &PmMarket, book: &YesBook, strat: &StrategyConfig) -> Option<Estimate> {
     let mid = book.adj_mid(m.rewards.min_size)?.to_f64()?;
     let v_c = m.rewards.max_spread_c.to_f64()?;
-    let t = targets(m, book, Decimal::ZERO, strat);
+    let t = targets(m, book, &InvState::default(), strat);
     let px = |o: Option<super::strategy::Target>| o.and_then(|t| Some((t.price.to_f64()?, t.size.to_f64()?)));
     let our_q = qmin(
         score_side(px(t.bid), mid, v_c, true),
@@ -142,6 +141,7 @@ pub fn select(cands: &mut [Candidate], keep: &[String], cfg: &SelectorConfig) {
 #[cfg(test)]
 mod tests {
     use chrono::Duration;
+    use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
 
     use super::*;

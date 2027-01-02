@@ -1,0 +1,78 @@
+# H14 v1 (AL-05, SPEC-INTEGRATION M9-5). Frozen by its first run; a change is version 2. Format: README.md in this folder.
+id: H14
+version: 1
+family: MO-3-cross-sectional-momentum
+kind: bars
+statement: |
+  cross-sectional momentum: long the strongest fifth, short the weakest fifth of the coins, one week at a time
+  Every Monday 00:00 UTC the eligible coins are ranked by their return over the last L days (L = 7, 14, 21 or 28, one per
+  parameter set). ONE trade is opened: long the strongest fifth, short the weakest fifth, equal weights, sum of weights 0,
+  closed as a whole at the next Monday open. Claim: the net result per trade at the retail tier (bps of the gross notional,
+  both sides together) is positive. Null: net bps <= 0.
+rationale: "money moves slowly from weak to strong coins; the market move, which decides H12 and H13, is mostly hedged here"
+sources:
+  - "docs/plan.md AL-05; SPEC-INTEGRATION M9-5"
+  - "Liu, Tsyvinski, Wu (2022), Common Risk Factors in Cryptocurrency, J. Finance 77(2): weekly sorts into fifths by the past one- to four-week return"
+
+data_spec:
+  source: tables bars and funding_hist (python -m lab backfill), lab.data.bars
+  venue: binance_usdm
+  interval: 1d
+  interval_why: "chosen before any run: the claim is about moves of one to four weeks, whose usual size is hundreds of bps against 14 bps of costs; an hourly clock adds noise and orders, not information about them"
+  instruments: [BTCUSDT, ETHUSDT, SOLUSDT, BNBUSDT, XRPUSDT, ADAUSDT, DOGEUSDT, LINKUSDT, AVAXUSDT, DOTUSDT, LTCUSDT, BCHUSDT, ATOMUSDT, NEARUSDT, APTUSDT, ARBUSDT, OPUSDT, INJUSDT, SUIUSDT, TIAUSDT, FILUSDT, AAVEUSDT, UNIUSDT, ETCUSDT, HBARUSDT, ICPUSDT, TRXUSDT, XLMUSDT, ENAUSDT, 1000PEPEUSDT, 1000SHIBUSDT, WLDUSDT, SEIUSDT, JUPUSDT, FETUSDT, ONDOUSDT, STXUSDT, TAOUSDT, ZECUSDT, HYPEUSDT, MKRUSDT, CRVUSDT, LDOUSDT, RUNEUSDT, ALGOUSDT, VETUSDT, GRTUSDT, SANDUSDT, MANAUSDT]
+  from: "2024-01-01"
+  to: "blocks 3 to 35 of the 30-day grid: --from 2024-03-31 --to 2026-12-16 (the first blocks have no 60 train days; the last entry, Monday 2026-12-14, leaves on 2026-12-21)"
+  cut: "a bar with volume 0 is no bar; in every block a coin takes part only if the train slice of that block holds 90 % of its 60 days and a trade on its last day (h08.eligible). The slice ends 28 days before the block, so a new coin joins about 82 days after its listing"
+  universe_src: "the 49 coins of S01 (hourly scan list of the owner's pairs screener)"
+  survivorship: "the list was made with today's knowledge: it holds the coins that survived and are still large. Coins that went on rising favour the long side; coins that fell to nothing are missing, which hurts the short side. `python -m lab.setups.h14 sides` reports both sides separately, so that a result that lives on the long side only is seen"
+
+engine:
+  slippage_bps: {value: 2, assumed: true, why: "per fill, as H08; right for the large coins, low for the smallest of the 49 on a bad day"}
+  funding: settled
+  fees: {verdict_tier: retail, beside: [vip3]}
+  notional_usd: 16000
+  deposit_usd: 16000
+  notional_why: "gross notional of the one trade = the deposit: no leverage; a scale only, the verdict is in bps of the trade"
+
+horizon: {feature_window_min: 40320, max_hold_min: 10080, note: "look-back 28 days of the longest set, hold 7 days; purge 28 days"}
+walk_forward: {test_days: 30, train_days: 60}
+
+# Numbers that are not varied are axes with one value, so that the setup gets them as parameters.
+grid:
+  sets: 4
+  axes:
+    lookback_days: {values: [7, 14, 21, 28], src: "Liu, Tsyvinski, Wu (2022), Common Risk Factors in Cryptocurrency, J. Finance 77(2): past one-, two-, three- and four-week returns"}
+    hold_days: {values: [7], src: "the same paper: weekly rebalance"}
+    groups: {values: [5], src: "the same paper: fifths. A group holds floor(coins / 5) coins"}
+    min_coins: {values: [20], assumed: true, why: "with fewer than 4 coins a side one coin decides the week; no trade then"}
+    train_bars: {values: [60], assumed: true, why: "about two months of daily bars show that a coin really trades; = walk_forward.train_days"}
+    min_coverage: {values: [0.9], src: "H08, MIN_COVERAGE_PCT of the pairs plugin"}
+
+objective: "t-statistic of per-trade net bps on train, among sets with >= 30 train trades"
+
+trials: {count: 4, of_them: "4 look-backs, one trade a week each. H12, H13 and H14 are three forms of one idea in three families: 10 sets together"}
+
+rules_note: >
+  A coin is ranked only if it has a bar at the signal and L days before it. If a leg has no bar at the entry, the engine opens no
+  trade that week. A leg that stops trading while the trade is open delays the exit of the WHOLE trade: the engine closes all legs at
+  one open that all of them have. If the coin never trades again, all legs stay open until the data of the block ends (block end +
+  8 days) and are then valued at their last close, with exit costs (`exit_reason: end`, `marked`). The effect on the result: that one
+  trade holds up to about 5 weeks instead of 1, with more noise and more funding; the dead leg is frozen at its last price, not at a
+  price somebody could trade at; and the later weeks of that block are not traded (`skipped_busy`), because there is one position
+  at a time. Known case in this universe: MKRUSDT, last traded bar 2025-09-08, so at most block 20 and only if it is in a group then.
+
+exposure:
+  rule1_queue: {exposed: false, effect: "market orders only"}
+  rule2_taker_price: {exposed: true, effect: "fills at the next daily open (00:00 UTC) plus 2 bps; no book is known"}
+  rule3_far_density: {exposed: false, effect: "closed bars only"}
+  rule4_subsecond: {exposed: false, effect: "closed bars only"}
+  rule5_quoting_latency: {exposed: false, effect: "no quoting"}
+  bars_only: "bar fills are optimistic: no queue, no book, every coin filled at the same open. A verdict `evidence` leads to a check on ticks, not to paper trading"
+
+kill:
+  - "verdict negative (CI entirely below 0): weekly cross-sectional momentum is retired for this universe"
+  - "OOS gross (before fees and funding) <= 0: the ranking does not go on"
+  - "fewer than 30 OOS trades: parked as too few trades; no new sets"
+
+prior_look: "the period was on screen in the pairs screener, scan S01 and H08, and its large moves are general knowledge; no run, chart or IC of this rule was made before registration (lab.validation.ic was not used)"
+data_gaps: "one trade a week: 30 train trades are there about 30 weeks after the first trade, which leaves about 107 weeks out of sample. With a weekly standard deviation of 4 % the smallest effect that can be shown is about 100 bps a week; a smaller one ends as no evidence. A coin that stays in its group is closed and opened again every week, so costs are overstated, never understated"

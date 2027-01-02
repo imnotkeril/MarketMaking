@@ -36,6 +36,7 @@ use super::config::InstanceCfg;
 use super::core::{Input, InputKind, InstanceCore, State};
 use super::ctx::Ctx;
 use super::event::Event;
+use super::fence::Db;
 use super::health::FundingWatch;
 use super::host::admit;
 use super::journal;
@@ -147,9 +148,11 @@ pub enum Way {
 ///
 /// # Errors
 /// On any database error.
-pub async fn way(pool: &PgPool, cfg: &InstanceCfg, desk: &Desk, now: DateTime<Utc>) -> Result<Way, sqlx::Error> {
+pub async fn way(db: impl Into<Db>, cfg: &InstanceCfg, desk: &Desk, now: DateTime<Utc>) -> Result<Way, sqlx::Error> {
+    let db = db.into();
+    let pool = db.pool();
     // The kill file may be newer than what the database says.
-    let Some(reason) = admit(pool, cfg, now).await?.or_else(|| desk.reason(&cfg.id)) else { return Ok(Way::Trade) };
+    let Some(reason) = admit(&db, cfg, now).await?.or_else(|| desk.reason(&cfg.id)) else { return Ok(Way::Trade) };
     let row = store::instance(pool, &cfg.id).await?.ok_or(sqlx::Error::RowNotFound)?;
     if !desk.is_killed(&cfg.id) || row.lifecycle != Lifecycle::Paper || row.desired != DesiredState::Running {
         return Ok(Way::Blocked(reason));
@@ -377,7 +380,7 @@ impl Found {
 }
 
 /// Ends the orders that did not survive, in one transaction.
-async fn close(pool: &PgPool, account: &str, closed: Closed, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+async fn close(db: &Db, account: &str, closed: Closed, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
     let (mut events, mut views) = (Vec::new(), Vec::new());
     for (view, reason) in closed {
         let (status, kind) = if view.status == OrderStatus::Pending {
@@ -389,7 +392,12 @@ async fn close(pool: &PgPool, account: &str, closed: Closed, now: DateTime<Utc>)
         events.push(ExecEvent { ts: now, client_id, instrument, side: view.req.side, kind });
         views.push(OrderView { status, updated_at: now, ..view });
     }
-    tm::record(pool, account, &events, &views, &[]).await
+    if events.is_empty() {
+        return Ok(());
+    }
+    let mut tx = db.begin().await?;
+    tm::record_on(&mut tx, account, &events, &views, &[]).await?;
+    tx.commit().await
 }
 
 /// A core that may trade, or only close.
@@ -413,7 +421,7 @@ pub struct Start {
 /// # Errors
 /// On any database error.
 pub async fn begin(
-    pool: &PgPool,
+    db: impl Into<Db>,
     cfg: &InstanceCfg,
     account: Account,
     strategy: Box<dyn Strategy>,
@@ -421,7 +429,7 @@ pub async fn begin(
     now: DateTime<Utc>,
     closing: bool,
 ) -> Result<Result<Start, String>, sqlx::Error> {
-    begin_journaled(pool, cfg, account, strategy, desk, now, closing, None).await
+    begin_journaled(db, cfg, account, strategy, desk, now, closing, None).await
 }
 
 /// [`begin`] of a host with a write-ahead journal (F3-30) at `journal`: its
@@ -433,7 +441,7 @@ pub async fn begin(
 /// On any database error.
 #[allow(clippy::too_many_arguments)]
 pub async fn begin_journaled(
-    pool: &PgPool,
+    db: impl Into<Db>,
     cfg: &InstanceCfg,
     mut account: Account,
     mut strategy: Box<dyn Strategy>,
@@ -442,6 +450,7 @@ pub async fn begin_journaled(
     closing: bool,
     journal: Option<&Path>,
 ) -> Result<Result<Start, String>, sqlx::Error> {
+    let db = &db.into();
     let refuse = |why: String| {
         let reason = format!("not restored: {why}");
         error!(instance = %cfg.id, reason, "instance stays stopped");
@@ -451,11 +460,11 @@ pub async fn begin_journaled(
         Ok(Err(reason))
     };
     // Also without `journal:`: one an unclean stop left must be stored (J-01).
-    let recovered = match journal::recover(pool, journal, &cfg.id).await? {
+    let recovered = match journal::recover(db, journal, &cfg.id).await? {
         Ok(ids) => ids,
         Err(why) => return refuse(why),
     };
-    let found = Found::load(pool, &cfg.id, now).await?;
+    let found = Found::load(db.pool(), &cfg.id, now).await?;
     let alive = found.alive();
     let kept = closing.then(|| ClosingOnly { saved: found.saved() });
     let planned = found.reconcile().and_then(|()| found.plan(cfg, &strategy.meta(), now, closing));
@@ -472,7 +481,10 @@ pub async fn begin_journaled(
         watch.check(&account, now)
     };
 
-    let generation = store::bump_generation(pool, &cfg.id, now).await?;
+    let mut tx = db.begin().await?;
+    let generation = store::bump_generation(&mut *tx, &cfg.id, now).await?;
+    tx.commit().await?;
+    db.ran(&cfg.id, generation);
     let log = |kind: &str, detail: Value| EventRow {
         instance: Some(cfg.id.clone()),
         generation: Some(generation),
@@ -485,16 +497,18 @@ pub async fn begin_journaled(
         instance = %cfg.id, generation, positions = state.positions.len(), orders = state.open_orders.len(), closed = ended.len(),
         snapshot = state.state.is_some(), closing, "restored"
     );
-    store::log_event(pool, &log("restore", json!({ "last_seen": alive, "start": state, "closed": ended, "closing_only": closing }))).await?;
+    let mut tx = db.begin().await?;
+    store::log_event(&mut *tx, &log("restore", json!({ "last_seen": alive, "start": state, "closed": ended, "closing_only": closing }))).await?;
     if !recovered.is_empty() {
-        store::log_event(pool, &log("journal_recovered", json!({ "client_ids": recovered }))).await?;
+        store::log_event(&mut *tx, &log("journal_recovered", json!({ "client_ids": recovered }))).await?;
     }
     for m in missed {
         warn!(instance = %cfg.id, instrument = %m.instrument, qty = %m.qty, "funding not booked: the host was down");
         let detail = json!({ "instrument": m.instrument.to_string(), "settled_at": m.at, "qty": m.qty, "why": "the host was down" });
-        store::log_event(pool, &log("funding_unknown", detail)).await?;
+        store::log_event(&mut *tx, &log("funding_unknown", detail)).await?;
     }
-    close(pool, &store::account_id(&cfg.id), closed, now).await?;
+    tx.commit().await?;
+    close(db, &store::account_id(&cfg.id), closed, now).await?;
     Ok(InstanceCore::new(cfg, account, strategy, generation, now)
         .map(|core| Start { core, generation, state, closing: kept })
         .map_err(|e: FieldError| e.to_string()))
@@ -679,7 +693,7 @@ mod tests {
             tif: new.tif,
             reduce_only: false,
         };
-        OrderView { req, status, filled_qty: Decimal::ZERO, avg_price: None, queue_ahead: None, created_at: t(0), updated_at: t(at) }
+        OrderView { req, status, filled_qty: Decimal::ZERO, avg_price: None, queue_ahead: None, triggered: false, created_at: t(0), updated_at: t(at) }
     }
 
     fn saved() -> Saved {

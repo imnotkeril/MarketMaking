@@ -1,4 +1,5 @@
 /** Small shared pieces of the lab pages: verdict badge, disclaimer, power note, banners. */
+import Link from "next/link";
 import { Badge, type BadgeVariant } from "@/components/ui/Badge";
 import { DISCLAIMER, powerSentence, verdictLabel, verdictTone, type LabTone } from "@/lib/labFormat";
 import { cn } from "@/lib/utils";
@@ -17,6 +18,24 @@ export function VerdictBadge({ verdict, className }: { verdict: string | null | 
     <Badge variant={verdictTone(verdict) as BadgeVariant} className={className}>
       {verdictLabel(verdict)}
     </Badge>
+  );
+}
+
+/** The two views of a page, kept in `?view=`; the first one is the bare path. */
+export function ViewTabs({ label, tabs, active }: { label: string; tabs: { key: string; href: string; text: string }[]; active: string }) {
+  return (
+    <nav aria-label={label} className="flex shrink-0 gap-1">
+      {tabs.map((t) => (
+        <Link
+          key={t.key}
+          href={t.href}
+          aria-current={t.key === active ? "page" : undefined}
+          className={cn("rounded-sm border px-2.5 py-1 font-ui text-sm", t.key === active ? "border-info bg-bg-tertiary text-text-primary" : "border-bg-border text-text-secondary hover:bg-bg-tertiary")}
+        >
+          {t.text}
+        </Link>
+      ))}
+    </nav>
   );
 }
 

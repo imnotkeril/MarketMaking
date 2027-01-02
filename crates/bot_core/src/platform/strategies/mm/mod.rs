@@ -95,18 +95,8 @@ struct Regimes {
 
 impl Regimes {
     fn new(s: &Settings) -> Self {
-        let c = &s.signals;
         Self {
-            signals: SignalEngine::new(
-                c.cum_delta_window_secs,
-                c.ofi_levels,
-                c.momentum_window_trades,
-                c.vol_window_size,
-                c.vol_sample_interval_secs,
-                c.large_print_threshold_eth,
-                c.large_print_tail_window_secs,
-                c.large_print_tail_threshold,
-            ),
+            signals: SignalEngine::from_config(&s.signals),
             // No model file: a plug-in does no I/O.
             classifier: build_classifier(&s.regime, None),
             debouncer: RegimeDebouncer::new(s.regime.confirm_ticks),

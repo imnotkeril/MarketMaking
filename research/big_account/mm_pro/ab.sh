@@ -5,8 +5,9 @@
 #   ab.sh one NAME PAIR LABEL WARM   one run again
 # CONFIGS: lines `name|strategy|params` (params = YAML map entries, may be empty); WINDOWS (default the 8 golden windows of
 # research/s3_backtest/windows.txt, schema golden) and SCHEMA=public for the hold-out / hedge windows. WARMUPS default "15 45".
-# Each run starts at from - warmup with `--warmup-mins warmup`: orders are muted until `from`, so every run trades exactly
-# [from, to) and the replicates differ only in the history the signals and the regime saw. Same instance for every config:
+# Each run passes `--from from --warmup-mins warmup`: replay itself reads data from from - warmup and mutes orders until
+# `from`, so every run trades exactly [from, to) and the replicates differ only in the history the signals and the regime
+# saw. (Runs before 2026-12-23 moved --from back too and traded one warm-up early, see REPORT.md.) Same instance for every config:
 # config/strategies/mm-<pair>.yaml, loss limits out of reach (as closed_loop.sh), open-order caps raised for the ladder.
 # Outputs: research/big_account/mm_pro/out/<config>/<pair>_<label>_w<warm>/ (git-ignored); agg.py reads summary.json and markouts.csv.
 # Reads the database only (read-only connection); `replay` asks the venues' public REST endpoints for ticks and lots, no keys.
@@ -56,10 +57,9 @@ instance() { # <config name> <strategy> <params> <pair>: the instance file of a 
 }
 
 one() { # "<name> <strategy> <pair> <label> <from> <to> <warm>" (params in $PARAMS_<name>)
-  local name strategy pair label from to warm dir start
+  local name strategy pair label from to warm dir  # replay subtracts the warm-up itself: --from is the first traded instant
   read -r name strategy pair label from to warm <<<"$1"
   dir="$rel/$name/${pair}_${label}_w$warm"
-  start="$(date -u -d "$from - $warm minutes" +%Y-%m-%dT%H:%M:%SZ)"
   rm -rf "${root:?}/$dir"
   mkdir -p "$root/$dir"
   in_rust --cpus 1 --memory "${RUN_MEM:-3g}" --network marketmaking_default -v "$repo/.env:/run/mm.env:ro" -e BIN="$bin" -- bash -c '
@@ -71,7 +71,7 @@ one() { # "<name> <strategy> <pair> <label> <from> <to> <warm>" (params in $PARA
       --warmup-mins "$5" --out "$6" >/dev/null
     grep -h "mm_pro counters" "$6/decisions.log" | tail -1 >"$6/counters.txt" || true
     rm -f "$6/decisions.log"
-  ' x "$rel/$name/mm-$pair.yaml" "$schema" "$start" "$to" "$warm" "$dir" 2>"$root/$dir/stderr.txt" \
+  ' x "$rel/$name/mm-$pair.yaml" "$schema" "$from" "$to" "$warm" "$dir" 2>"$root/$dir/stderr.txt" \
     && touch "$root/$dir/done" || echo "FAILED $dir: $(tail -1 "$root/$dir/stderr.txt")" >&2
 }
 

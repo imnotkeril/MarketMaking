@@ -1,6 +1,6 @@
 #!/bin/sh
-# Test of the row rules of strategy-host and terminal in scripts/watchdog.sh
-# (OPS-04) on a real Postgres. NEVER the live database: it writes and truncates.
+# Test of the row rules of strategy-host, terminal (OPS-04) and record-mexc and of
+# WATCHDOG_STOPPED (OPS-10) in scripts/watchdog.sh on a real Postgres. NEVER the live database: it writes and truncates.
 # Every case runs against a scratch container, from the repository root:
 #   docker run -d --name wd-scratch --memory 1g -e POSTGRES_PASSWORD=scratch \
 #     -v "$PWD:/repo:ro" timescale/timescaledb:latest-pg16
@@ -14,7 +14,7 @@ trap 'rm -rf "$T"' EXIT
 export PGUSER=postgres PGDATABASE=watchdog_test
 psql -d postgres -qc "DROP DATABASE IF EXISTS watchdog_test" -c "CREATE DATABASE watchdog_test" 2>/dev/null
 q() { psql -v ON_ERROR_STOP=1 -qAt -c "$1"; }
-for f in 22_terminal 23_strategies; do
+for f in 22_terminal 23_strategies 30_mdx; do
   psql -v ON_ERROR_STOP=1 -q -f "$here/../../migrations/202601010000$f.up.sql"
 done
 q "CREATE TABLE alerts (severity TEXT, kind TEXT, venue TEXT, message TEXT, ts TIMESTAMPTZ, symbol TEXT)"
@@ -25,7 +25,7 @@ export PATH="$T/bin:$PATH"
 check() {
   rm -rf "$T/state"; q "TRUNCATE alerts"
   env WATCHDOG_STATE_DIR="$T/state" WATCHDOG_THRESHOLD_S=0 WATCHDOG_STALE_DELAY_S=0 WATCHDOG_POLLS=1 \
-    WATCHDOG_TARGETS='eth|http://bot:8080|localhost:8080|ETH/USDT' WATCHDOG_ROWS="$1|-|300" \
+    WATCHDOG_TARGETS='eth|http://bot:8080|localhost:8080|ETH/USDT' WATCHDOG_ROWS="$1|-|300" WATCHDOG_STOPPED="${stopped:-}" \
     sh "$here/../watchdog.sh" > "$T/log"
   got="$(q "SELECT count(*) FROM alerts WHERE severity = 'CRITICAL'")"
   [ "$got" = "$2" ] || { echo "FAIL: $3: want $2 alerts, got $got"; cat "$T/log"; exit 1; }
@@ -87,5 +87,14 @@ q "UPDATE tm_positions SET updated_at = now() - interval '6 minutes' WHERE accou
 term 1 "positions are not saved any more"
 clean; day owner 2; day st:a 0; position owner 1; term 1 "the day was not stored"
 clean; term 1 "nothing is stored"
+
+mexc() { check "record-mexc-book|mdx_book" "$1" "$2"; }
+# book <written, minutes ago>
+book() { q "INSERT INTO mdx_book (ts, recv_ts, symbol, venue, bid_px, bid_sz, ask_px, ask_sz) VALUES (now() - interval '$1 minutes', now(), 'BTC/USDT', 'mexc', '{}', '{}', '{}', '{}')"; }
+q "TRUNCATE mdx_book"; book 1; mexc 0 "the MEXC recorder stores rows"
+q "TRUNCATE mdx_book"; book 6; mexc 1 "the MEXC recorder fell silent"
+stopped=record-mexc; mexc 0 "silent, but stopped on purpose"
+stopped=record-mexc-book; mexc 0 "stopped by the name of the check"
+stopped=bot; mexc 1 "another service on the list"
 
 echo "watchdog_sql_test: OK"

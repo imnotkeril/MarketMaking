@@ -11,12 +11,13 @@ use chrono::{DateTime, Duration, Utc};
 use dashboard_api::strategies::{StEquityDto, StError, StEventDto, StFillDto, StOrderDto, StPage, StPageDto};
 use serde::Serialize;
 use serde_json::Value;
-use shared_core::market::{OrderKind, OrderRequest};
+use shared_core::market::OrderRequest;
 use shared_core::math::decimal::to_f64;
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Row};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
+use super::fence::Db;
 use super::restore::Saved;
 use super::store::{self, account_id, DesiredState, Lifecycle};
 
@@ -60,11 +61,18 @@ pub trait Records: Send + Sync {
     async fn fills(&self, id: &str, page: StPage) -> Page<StFillDto>;
     async fn orders(&self, id: &str, page: StPage) -> Page<StOrderDto>;
     async fn events(&self, id: &str, page: StPage) -> Page<StEventDto>;
+
+    /// Whether what the host does is stored right now; must not block.
+    fn is_up(&self) -> bool {
+        true
+    }
 }
 
 /// [`Records`] in `st_*` and `tm_*`.
 #[derive(Debug)]
 pub struct PgRecords {
+    db: Db,
+    /// Of `db`, for the reads.
     pool: PgPool,
     reads: Semaphore,
 }
@@ -121,17 +129,13 @@ fn paged<T>(
 
 fn to_order(r: &PgRow) -> Result<StOrderDto, sqlx::Error> {
     let req: OrderRequest = serde_json::from_str(&r.try_get::<String, _>("request")?).map_err(decode)?;
-    let (kind, price, trigger) = match req.kind {
-        OrderKind::Limit { price } => ("limit", Some(to_f64(price)), None),
-        OrderKind::Market => ("market", None, None),
-        OrderKind::StopMarket { trigger } => ("stop_market", None, Some(to_f64(trigger))),
-    };
+    let (kind, price, trigger) = req.kind.parts();
     Ok(StOrderDto {
         instrument: req.instrument.to_string(),
         side: name(&req.side),
         kind: kind.into(),
-        price,
-        trigger,
+        price: price.map(to_f64),
+        trigger: trigger.map(to_f64),
         qty: to_f64(req.qty),
         filled: r.try_get("filled")?,
         avg_price: r.try_get("avg_price")?,
@@ -147,8 +151,9 @@ fn to_order(r: &PgRow) -> Result<StOrderDto, sqlx::Error> {
 
 impl PgRecords {
     #[must_use]
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool, reads: Semaphore::new(MAX_READS) }
+    pub fn new(db: impl Into<Db>) -> Self {
+        let db = db.into();
+        Self { pool: db.pool().clone(), db, reads: Semaphore::new(MAX_READS) }
     }
 
     async fn turn(&self) -> Result<SemaphorePermit<'_>, StError> {
@@ -201,16 +206,30 @@ impl PgRecords {
 
 #[async_trait]
 impl Records for PgRecords {
+    fn is_up(&self) -> bool {
+        self.db.is_open()
+    }
+
     async fn facts(&self, now: DateTime<Utc>) -> Result<BTreeMap<String, Facts>, String> {
         self.try_facts(now).await.map_err(|e| e.to_string())
     }
 
     async fn set_desired(&self, id: &str, desired: DesiredState, now: DateTime<Utc>) -> Result<(), String> {
-        store::set_desired(&self.pool, id, desired, now).await.map_err(|e| e.to_string())
+        let stored = async {
+            let mut tx = self.db.begin().await?;
+            store::set_desired(&mut *tx, id, desired, now).await?;
+            tx.commit().await
+        };
+        stored.await.map_err(|e: sqlx::Error| e.to_string())
     }
 
     async fn set_lifecycle(&self, id: &str, lifecycle: Lifecycle, now: DateTime<Utc>) -> Result<(), String> {
-        store::set_lifecycle(&self.pool, id, lifecycle, now).await.map_err(|e| e.to_string())
+        let stored = async {
+            let mut tx = self.db.begin().await?;
+            store::set_lifecycle(&mut *tx, id, lifecycle, now).await?;
+            tx.commit().await
+        };
+        stored.await.map_err(|e: sqlx::Error| e.to_string())
     }
 
     async fn stored(&self, id: &str) -> Result<Stored, StError> {
@@ -280,10 +299,14 @@ impl Records for PgRecords {
     async fn orders(&self, id: &str, page: StPage) -> Page<StOrderDto> {
         let (at, key) = below(&page, String::new())?;
         let _turn = self.turn().await?;
-        let rows = sqlx::query(
+        let table = store::all_orders(&self.pool).await.map_err(db)?;
+        // `created_at <= $2` says nothing new, but only that skips the days of the archive after the cursor.
+        let query = format!(
             "SELECT request::text AS request, status, filled_qty::float8 AS filled, avg_price::float8 AS avg_price, reason, created_at, updated_at \
-             FROM tm_orders WHERE account = $1 AND (created_at, client_id) < ($2, $3) ORDER BY created_at DESC, client_id DESC LIMIT $4",
-        )
+             FROM {table} WHERE account = $1 AND created_at <= $2 AND (created_at, client_id) < ($2, $3) \
+             ORDER BY created_at DESC, client_id DESC LIMIT $4"
+        );
+        let rows = sqlx::query(&query)
         .bind(account_id(id))
         .bind(at)
         .bind(key)
@@ -327,7 +350,7 @@ mod tests {
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
     use serde_json::json;
-    use shared_core::market::Tif;
+    use shared_core::market::{OrderKind, Tif};
     use shared_core::types::Side;
     use tokio::sync::OnceCell;
 

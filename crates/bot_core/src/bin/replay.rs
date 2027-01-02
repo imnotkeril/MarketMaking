@@ -5,6 +5,7 @@
 //! replay --instance FILE --from 2026-12-11T23:00:00Z --to 2026-12-12T00:00:00Z --out DIR \
 //!        [--warmup-mins N] [--source pf] [--chunk-mins 10] [--db-url URL] [--fees config/fees]
 //! replay --instance FILE --from T --to T --out DIR --source md [--md-schema public|golden] [--md-tables core|mdx] [--chunk-mins 30]
+//!        [--lead-source pf]
 //! replay --instance FILE --from T --to T --out DIR --scenarios config/fees/scenarios
 //!        [--deposits 10000,100000,1000000] [--scale-params order_usd]
 //! ```
@@ -17,7 +18,9 @@
 //! `--source md` replays what the `bot` recorded (`md_book`, `md_trades`) on the
 //! three spot venues (`--md-tables mdx`: the MEXC recording of `record_mexc`); ticks and lots come from their public REST endpoints. A
 //! strategy with the parameter `regime_source` gets the recorded regimes unless
-//! its file says otherwise.
+//! its file says otherwise. `--lead-source pf` (LEAD-01) reads the instruments
+//! that the md recording does not have (a leading perp) from `pf_*` and merges
+//! them by arrival: md rows at their md time, pf rows at the runtime clock.
 //!
 //! `--scenarios` runs the same window once per deposit and fee tier and writes
 //! `scenarios.md` / `scenarios.json` into `--out` (BIG-02).
@@ -30,7 +33,7 @@ use bot_core::platform::connectors::{self, ConnectorConfig};
 use bot_core::platform::fee_scenarios::{self, Plan, Runner};
 use bot_core::platform::fees;
 use bot_core::platform::runtime::replay::{replay_capture, HistoryHost, Summary, Window};
-use bot_core::platform::runtime::source_md::{MdRow, MdSource, Tables, BACKTEST_CHUNK_MINS};
+use bot_core::platform::runtime::source_md::{merge_until, MdRow, MdSource, Tables, BACKTEST_CHUNK_MINS};
 use bot_core::platform::runtime::source_pf::{connect_read_only, load_instruments, PfSource, Timed};
 use bot_core::platform::runtime::InstanceCfg;
 use bot_core::platform::strategies::registry;
@@ -39,9 +42,9 @@ use rust_decimal::Decimal;
 use shared_core::fees::FeeSchedule;
 use shared_core::market::{Instrument, InstrumentId, Stream, Subscription};
 
-const OPTIONS: [&str; 15] = [
+const OPTIONS: [&str; 16] = [
     "instance", "capture", "from", "to", "warmup-mins", "out", "source", "chunk-mins", "db-url", "fees", "scenarios",
-    "deposits", "scale-params", "md-schema", "md-tables",
+    "deposits", "scale-params", "md-schema", "md-tables", "lead-source",
 ];
 
 /// Parameter that chooses between computed and recorded regimes.
@@ -59,8 +62,10 @@ impl Args {
             let value = raw.next().ok_or_else(|| anyhow!("--{key} needs a value"))?;
             ensure!(map.insert(key.to_owned(), value).is_none(), "--{key} given twice");
         }
-        let history =
-            ["from", "to", "warmup-mins", "source", "chunk-mins", "db-url", "fees", "scenarios", "deposits", "scale-params", "md-schema", "md-tables"];
+        let history = [
+            "from", "to", "warmup-mins", "source", "chunk-mins", "db-url", "fees", "scenarios", "deposits", "scale-params", "md-schema", "md-tables",
+            "lead-source",
+        ];
         if map.contains_key("capture") {
             if let Some(k) = history.iter().find(|k| map.contains_key(**k)) {
                 bail!("--{k} does not apply to --capture");
@@ -79,6 +84,15 @@ impl Args {
         }
         if map.get("md-tables").is_some_and(|t| t != "core") && map.get("md-schema").is_some_and(|s| s != "public") {
             bail!("--md-tables mdx has only the public schema");
+        }
+        if map.contains_key("lead-source") && map.get("source").is_none_or(|s| s != "md") {
+            bail!("--lead-source needs --source md");
+        }
+        if map.get("lead-source").is_some_and(|s| s != "pf") {
+            bail!("--lead-source must be pf");
+        }
+        if map.contains_key("lead-source") && map.contains_key("scenarios") {
+            bail!("--lead-source does not apply to --scenarios");
         }
         Ok(Self(map))
     }
@@ -131,6 +145,38 @@ impl Args {
 enum Source {
     Pf(PfSource),
     Md(MdSource),
+    /// md rows with the leader's pf rows merged in (LEAD-01).
+    MdLead(Box<MdLead>),
+}
+
+/// An md source and a pf source of the instruments it does not have.
+struct MdLead {
+    md: MdSource,
+    pf: PfSource,
+    md_buf: Vec<MdRow>,
+    pf_buf: Vec<Timed>,
+    done: bool,
+}
+
+impl MdLead {
+    /// Merged rows up to where both sources are complete; `None` at the end.
+    async fn next_chunk(&mut self) -> anyhow::Result<Option<Vec<MdRow>>> {
+        if self.done {
+            return Ok(None);
+        }
+        match self.md.next_chunk().await? {
+            Some(rows) => self.md_buf.extend(rows),
+            None => self.done = true,
+        }
+        let due = self.md.frontier();
+        while self.pf.frontier() < due {
+            match self.pf.next_chunk().await? {
+                Some(rows) => self.pf_buf.extend(rows),
+                None => break,
+            }
+        }
+        Ok(Some(merge_until(&mut self.md_buf, &mut self.pf_buf, due.min(self.pf.frontier()))))
+    }
 }
 
 /// Rows of one chunk.
@@ -144,6 +190,7 @@ impl Source {
         Ok(match self {
             Self::Pf(s) => s.next_chunk().await?.map(Rows::Pf),
             Self::Md(s) => s.next_chunk().await?.map(Rows::Md),
+            Self::MdLead(s) => s.next_chunk().await?.map(Rows::Md),
         })
     }
 }
@@ -168,13 +215,26 @@ async fn open(args: &Args) -> anyhow::Result<Recorded> {
 
     if kind == "md" {
         let tables: Tables = args.get("md-tables").unwrap_or("core").parse()?;
+        let (subscriptions, lead) = if args.get("lead-source").is_some() { split_lead(subscriptions, tables) } else { (subscriptions, Vec::new()) };
         check_streams(&subscriptions, tables)?;
         let schema = args.get("md-schema").unwrap_or("public").parse()?;
         let regimes = recorded_regimes(&mut cfg, args.get("scenarios").is_some());
-        let catalog = venue_catalog(&cfg.instruments).await?;
+        let lead_ids: Vec<InstrumentId> = lead.iter().flat_map(|s| s.instruments.iter().cloned()).collect();
+        let md_ids: Vec<InstrumentId> = cfg.instruments.iter().filter(|i| !lead_ids.contains(i)).cloned().collect();
+        let mut catalog = venue_catalog(&md_ids).await?;
         let chunk = args.minutes("chunk-mins", u32::try_from(BACKTEST_CHUNK_MINS)?)?;
         let conn = connect_read_only(&args.db_url()?).await?;
-        let source = Source::Md(MdSource::new(conn, schema, &pair(&catalog)?, cfg.instruments.clone(), regimes, span, chunk).with_tables(tables));
+        let md = MdSource::new(conn, schema, &pair(&catalog)?, cfg.instruments.clone(), regimes, span, chunk).with_tables(tables);
+        if lead.is_empty() {
+            return Ok(Recorded { cfg, window, schedules, catalog, source: Source::Md(md) });
+        }
+        let mut conn = connect_read_only(&args.db_url()?).await?;
+        catalog.extend(load_instruments(&mut conn, &lead_ids).await?);
+        let pf = PfSource::new(conn, &lead, span, chunk).await?;
+        for venue in pf.venues_without_clock() {
+            eprintln!("warning: no clock offset recorded for {venue}; its receive times are used as they are");
+        }
+        let source = Source::MdLead(Box::new(MdLead { md, pf, md_buf: Vec::new(), pf_buf: Vec::new(), done: false }));
         return Ok(Recorded { cfg, window, schedules, catalog, source });
     }
     let mut conn = connect_read_only(&args.db_url()?).await?;
@@ -186,10 +246,32 @@ async fn open(args: &Args) -> anyhow::Result<Recorded> {
     Ok(Recorded { cfg, window, schedules, catalog, source: Source::Pf(source) })
 }
 
+/// Venues of an md recording.
+const fn recorded_venues(tables: Tables) -> &'static [&'static str] {
+    if matches!(tables, Tables::Extra) { &["mexc_spot"] } else { &["binance_spot", "coinbase_spot", "kraken_spot"] }
+}
+
+/// `--lead-source pf`: the subscriptions split into what the md recording has
+/// and the rest (read from `pf_*`), instrument by instrument.
+fn split_lead(subscriptions: Vec<Subscription>, tables: Tables) -> (Vec<Subscription>, Vec<Subscription>) {
+    let recorded = recorded_venues(tables);
+    let (mut md, mut lead) = (Vec::new(), Vec::new());
+    for sub in subscriptions {
+        let (have, other): (Vec<_>, Vec<_>) = sub.instruments.into_iter().partition(|i| recorded.contains(&i.venue.as_str()));
+        if !have.is_empty() {
+            md.push(Subscription { instruments: have, streams: sub.streams.clone() });
+        }
+        if !other.is_empty() {
+            lead.push(Subscription { instruments: other, streams: sub.streams });
+        }
+    }
+    (md, lead)
+}
+
 /// The `bot` recorded books and prints of its three spot venues (`md_*`), the
 /// MM-V01 recorder those of MEXC (`mdx_*`), nothing else.
 fn check_streams(subscriptions: &[Subscription], tables: Tables) -> anyhow::Result<()> {
-    let recorded: &[&str] = if tables == Tables::Extra { &["mexc_spot"] } else { &["binance_spot", "coinbase_spot", "kraken_spot"] };
+    let recorded = recorded_venues(tables);
     for sub in subscriptions {
         if let Some(id) = sub.instruments.iter().find(|i| !recorded.contains(&i.venue.as_str())) {
             bail!("--source md has no recording of {id}");
@@ -231,7 +313,11 @@ fn pair(catalog: &[Instrument]) -> anyhow::Result<String> {
 }
 
 fn check_rows(source: &Source) -> anyhow::Result<()> {
-    let Source::Pf(source) = source else { return Ok(()) };
+    let source = match source {
+        Source::Pf(s) => s,
+        Source::MdLead(s) => &s.pf,
+        Source::Md(_) => return Ok(()),
+    };
     if source.bad_rows() > 0 {
         eprintln!("warning: {} unusable rows skipped", source.bad_rows());
     }
@@ -324,6 +410,9 @@ mod tests {
             (&["--capture", "a", "--source", "md", "--md-schema", "golden"][..], "does not apply"),
             (&["--md-tables", "mdx"][..], "needs --source md"),
             (&["--source", "md", "--md-tables", "mdx", "--md-schema", "golden"][..], "only the public schema"),
+            (&["--lead-source", "pf"][..], "needs --source md"),
+            (&["--source", "md", "--lead-source", "md"][..], "must be pf"),
+            (&["--source", "md", "--lead-source", "pf", "--scenarios", "d"][..], "does not apply"),
         ] {
             let err = parse(args).err().expect("refused").to_string();
             assert!(err.contains(hint), "{err}");
@@ -382,6 +471,23 @@ mod tests {
         let mut marks = subscriptions("mm-eth.yaml");
         marks[0].streams.push(Stream::Mark);
         assert!(check_streams(&marks, Tables::Core).unwrap_err().to_string().contains("no stream"));
+    }
+
+    #[test]
+    fn should_read_the_leader_from_pf_and_the_rest_from_the_md_recording() {
+        let cfg = InstanceCfg::from_yaml(
+            "id: t\nstrategy: mm_pro\ninstruments: [mexc_spot:BTCUSDT:spot, binance_usdm:BTCUSDT:perp]\n\
+             fee_tier: { mexc_spot: retail, binance_usdm: retail }\n\
+             latency: { mexc_spot: { order_ms: 125, cancel_ms: 125 }, binance_usdm: { order_ms: 0, cancel_ms: 0 } }\n\
+             params: { lead_enabled: true }\n",
+        )
+        .unwrap();
+        let subscriptions = registry::build(&cfg).unwrap().subscriptions();
+        assert!(check_streams(&subscriptions, Tables::Extra).unwrap_err().to_string().contains("binance_usdm"), "without --lead-source");
+        let (md, lead) = split_lead(subscriptions, Tables::Extra);
+        assert!(check_streams(&md, Tables::Extra).is_ok());
+        assert_eq!(md[0].instruments, cfg.instruments[..1]);
+        assert_eq!((lead.len(), &lead[0].instruments[..], &lead[0].streams[..]), (1, &cfg.instruments[1..], &[Stream::Trades][..]));
     }
 
     #[test]

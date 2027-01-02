@@ -10,7 +10,8 @@ import { useEffect, useState } from "react";
 import { errorText } from "@/lib/labFormat";
 import { useAuthStore } from "@/stores/authStore";
 import { usePairStore } from "@/stores/pairStore";
-import type { LabBoardRow, LabHypothesisDetail, LabPage } from "@/types/lab";
+import type { LabBoardRow, LabHypothesis, LabHypothesisDetail, LabPage, LabScan, LabSignalRegistry } from "@/types/lab";
+import type { ResearchResult } from "@/types";
 
 const READ_TIMEOUT_MS = 8_000;
 export const BOARD_REFRESH_MS = 30_000;
@@ -22,6 +23,10 @@ export const RUNS_LIMIT = 50;
 export const boardPath = `/api/lab/leaderboard?limit=${BOARD_LIMIT}`;
 export const detailPath = (id: string, version?: number) =>
   `/api/lab/hypotheses/${encodeURIComponent(id)}?limit=${RUNS_LIMIT}${version === undefined ? "" : `&version=${version}`}`;
+
+export const SCAN_LIMIT = 100;
+export const scanPath = (id: string, version: number, interval: string, offset: number) =>
+  `/api/lab/scans/${encodeURIComponent(id)}?version=${version}&limit=${SCAN_LIMIT}&offset=${offset}${interval ? `&interval=${encodeURIComponent(interval)}` : ""}`;
 
 export interface LabReading<T> {
   /** The last good answer, also while a newer read fails. */
@@ -96,3 +101,8 @@ export function useLabRead<T>(path: string | null, everyMs: number): LabReading<
 
 export const useLabBoard = () => useLabRead<LabPage<LabBoardRow>>(boardPath, BOARD_REFRESH_MS);
 export const useLabDetail = (id: string, version?: number) => useLabRead<LabHypothesisDetail>(detailPath(id, version), DETAIL_REFRESH_MS);
+
+export const useLatestScan = () => useLabRead<LabPage<LabHypothesis>>("/api/lab/scans?limit=1", DETAIL_REFRESH_MS);
+export const useLabScan = (path: string | null) => useLabRead<LabScan>(path, DETAIL_REFRESH_MS);
+/** 404 = nothing published yet. */
+export const useSignalRegistry = () => useLabRead<ResearchResult<LabSignalRegistry>>("/api/research/signals", DETAIL_REFRESH_MS);

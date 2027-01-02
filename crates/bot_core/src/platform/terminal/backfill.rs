@@ -16,12 +16,11 @@ use serde::Deserialize;
 use tokio::time::Instant;
 
 use crate::platform::indicators::Print;
-use crate::platform::terminal::rest_budget::{Hold, RestBudget, Tier};
+use crate::platform::terminal::rest_budget::{weight, Hold, RestBudget, Tier};
 
 const REST: &str = "https://fapi.binance.com";
-/// Trades per page (venue maximum) and its request weight.
+/// Trades per page (venue maximum).
 const PAGE: usize = 1000;
-const PAGE_WEIGHT: u32 = 20;
 /// Newest trades kept per symbol; a walk goes no further back (60 pages).
 pub const MAX_TRADES: usize = 60 * PAGE;
 /// Trades of a symbol that count as recent for the budget, older ones as deep.
@@ -244,7 +243,7 @@ impl Backfill {
             Next::Newest => (None, Tier::Recent),
             Next::Before(id, tier) => (Some(id), tier),
         };
-        self.budget.take(PAGE_WEIGHT, tier)?;
+        self.budget.pay(weight::AGG_TRADES, tier).await?;
         let page = self.page(symbol, from_id).await?;
         let mut c = self.cache();
         if let Some(e) = c.get_mut(symbol) {

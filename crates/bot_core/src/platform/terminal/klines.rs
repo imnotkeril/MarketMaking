@@ -8,7 +8,7 @@ use std::time::Duration;
 use dashboard_api::serializers::TmKlineDto;
 use dashboard_api::terminal::KlinesFn;
 
-use crate::platform::terminal::rest_budget::{RestBudget, Tier};
+use crate::platform::terminal::rest_budget::{weight, RestBudget, Tier};
 
 const REST: &str = "https://fapi.binance.com";
 
@@ -35,18 +35,8 @@ pub fn parse(body: &serde_json::Value) -> Result<Vec<TmKlineDto>, String> {
         .collect()
 }
 
-/// Request weight of `limit` candles (venue table).
-const fn weight(limit: u16) -> u32 {
-    match limit {
-        0..=99 => 1,
-        100..=499 => 2,
-        500..=1000 => 5,
-        _ => 10,
-    }
-}
-
 /// Fetches up to `limit` candles ending now, paid from `budget`.
-async fn fetch(
+pub(super) async fn fetch(
     http: &reqwest::Client,
     base: &str,
     budget: &RestBudget,
@@ -54,7 +44,7 @@ async fn fetch(
     interval: &str,
     limit: u16,
 ) -> Result<Vec<TmKlineDto>, String> {
-    budget.take(weight(limit), Tier::Chart).map_err(|e| format!("klines: {e}"))?;
+    budget.pay(weight::klines(limit), Tier::Chart).await.map_err(|e| format!("klines: {e}"))?;
     let resp = http
         .get(format!("{base}/fapi/v1/klines"))
         .query(&[("symbol", symbol), ("interval", interval), ("limit", &limit.to_string())])

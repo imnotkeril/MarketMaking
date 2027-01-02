@@ -1,6 +1,8 @@
 -- F3-31 A/B: mm-* (A, 500 ms cycle + book events) against mm-*-fast (B, touch + budget pace + cancel-replace).
 -- Read only. Run through report.sh, which sets :from and :to (ISO-8601 UTC) and checks them.
 \pset footer off
+-- :orders = tm_orders, or the view over it and the archive where OPS-03 was applied (scripts/ops/history).
+SELECT CASE WHEN to_regclass('tm_orders_all') IS NULL THEN 'tm_orders' ELSE 'tm_orders_all' END AS orders \gset
 \echo '== P&L per arm (tm_fills, st_equity, st_markouts) =='
 WITH pairs(pair, a, b) AS (VALUES ('eth', 'mm-eth', 'mm-eth-fast'), ('btc', 'mm-btc', 'mm-btc-fast')),
 arms AS (SELECT pair, 'A' AS arm, a AS instance FROM pairs UNION ALL SELECT pair, 'B', b FROM pairs),
@@ -24,7 +26,7 @@ mk AS (
 ),
 o AS (
   SELECT substr(o.account, 4) AS instance, count(*) AS orders
-  FROM tm_orders o JOIN arms a ON o.account = 'st:' || a.instance
+  FROM :orders o JOIN arms a ON o.account = 'st:' || a.instance
   WHERE o.created_at >= :'from' AND o.created_at < :'to'
   GROUP BY 1
 )
@@ -76,7 +78,7 @@ ORDER BY instance, array_position(ARRAY['queue', 'decide', 'send', 'total'], seg
 
 \echo '== Refusals and budget skips (B should show no storm after reconnects) =='
 SELECT substr(account, 4) AS instance, coalesce(split_part(reason, ':', 1), status) AS why, count(*)
-FROM tm_orders
+FROM :orders
 WHERE account IN ('st:mm-eth', 'st:mm-eth-fast', 'st:mm-btc', 'st:mm-btc-fast')
   AND created_at >= :'from' AND created_at < :'to' AND status = 'rejected'
 GROUP BY 1, 2 ORDER BY 1, 3 DESC;

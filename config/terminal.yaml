@@ -35,6 +35,15 @@ latency_ms: 50
 # rest:
 #   history_weight_per_min: 600
 
+# Density screener (TERM-05): large resting orders over the symbols with the largest 24 h volume. Off by default (0 in the code); on here since 2027-01-02.
+# Two sockets, no REST weight but 40 an hour. Measured for 50 symbols: about 570 messages and 190 KiB a second; at most 100.
+# It sees the nearest 20 levels of a book, and the full book of the symbols that are open in the terminal. A wall is at
+# least min_ratio times the median row and min_usd. Same rule: uncomment only after the terminal image is rebuilt.
+scan:
+  max_symbols: 50
+  min_ratio: "5"
+  min_usd: "20000"
+
 # Pre-trade risk gate (docs/platform/BLUEPRINT.md ADR-P5; owner rules, archive.md C8).
 risk:
   daily_loss_pct: "0.05"
@@ -45,5 +54,14 @@ risk:
   max_position_usd: "200000"
   collar_bps: "100"
   max_orders_per_sec: 10
+
+# Mandatory stop of every manual position (TERM-01). An order without a stop price gets one at the default distance;
+# the stop covers the whole position and cannot be cancelled, only moved. Values below are the defaults in the code
+# (owner rules, archive.md D2): 0.1 % for risk.majors, 0.3 % for the rest. Uncomment only after the terminal image is
+# rebuilt: images before TERM-01 refuse unknown keys and would not start.
+stop:
+  required: true
+  default_major_pct: "0.001"
+  default_alt_pct: "0.003"
 
 fees_dir: config/fees

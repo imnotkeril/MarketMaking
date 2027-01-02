@@ -4,6 +4,8 @@
  * through the terminal API; the live bar is built from the `tm_trades` feed.
  * Overlays: own paper fills as markers, position entry and open orders
  * (limit, stop = SL, reduce-only limit = TP) as price lines.
+ * TERM-02: liquidity heatmap behind the candles and drawings (ChartTools).
+ * TERM-04: lines of the armed alerts and "+ Alert" (Alerts). TERM-08: ✕ at each line.
  */
 "use client";
 
@@ -23,8 +25,11 @@ import {
   type UTCTimestamp,
 } from "lightweight-charts";
 import { CHART_OPTIONS, COLORS } from "@/components/charts/chartTheme";
+import { useAlertTool } from "@/components/terminal/Alerts";
+import { useChartTools } from "@/components/terminal/ChartTools";
 import { usePositionTool } from "@/components/terminal/PositionTool";
 import { decimalsOf, loadKlines, onTrades, useTmStore } from "@/lib/tmApi";
+import { isWaiting, levelOf } from "@/lib/tmTicket";
 import type { TmKline } from "@/types";
 
 export const CHART_INTERVALS = ["1m", "5m", "15m", "1h", "4h"] as const;
@@ -137,6 +142,9 @@ export function CandleChart(props: ChartProps = {}) {
 
   // After the chart-lifetime effect: its effects must see the created series (R-09).
   usePositionTool(symbol, box, candles);
+  const alertTool = useAlertTool(symbol, box, chartRef, candles);
+  // After the position tool: its mouse handler goes first.
+  const tools = useChartTools({ symbol, live, box, chart: chartRef, candles, lastBar: last, stepMs: INTERVAL_MS[interval] });
 
   // Price format follows the instrument tick.
   useEffect(() => {
@@ -238,10 +246,10 @@ export function CandleChart(props: ChartProps = {}) {
     }
     for (const o of account.open_orders) {
       if (o.symbol !== symbol) continue;
-      const stop = o.kind === "stop_market";
-      const price = stop ? o.trigger : o.price;
+      const stop = isWaiting(o);
+      const price = levelOf(o);
       if (price === null) continue;
-      const title = stop ? (o.reduce_only || pos ? "SL" : "STOP") : o.reduce_only ? "TP" : o.side === "BUY" ? "BUY" : "SELL";
+      const title = o.kind === "stop_limit" && stop ? "STOP LMT" : stop ? (o.reduce_only || pos ? "SL" : "STOP") : o.reduce_only ? "TP" : o.side === "BUY" ? "BUY" : "SELL";
       lines.current.push(
         c.createPriceLine({
           price,
@@ -273,7 +281,11 @@ export function CandleChart(props: ChartProps = {}) {
           </button>
         ))}
       </div>
-      <div ref={box} className="flex-1 min-h-0" />
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <div ref={box} className="peer flex-1 min-h-0" />
+        {tools}
+        {alertTool}
+      </div>
     </div>
   );
 }

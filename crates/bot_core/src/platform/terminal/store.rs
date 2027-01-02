@@ -5,23 +5,40 @@
 //! is a no-op and the caller returns the stored order (idempotent replay).
 //! JSON goes through text casts (the workspace sqlx has no `json` feature).
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use shared_core::market::{ExecEvent, ExecKind, InstrumentId, OrderRequest, OrderStatus, OrderView, Position};
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgExecutor, PgPool, Row};
 
 use super::account::{LockInfo, RiskDay};
+use super::alerts::{Alert, Fired};
 
-/// Same file the sqlx migrator embeds for `mm_bot` (idempotent, see its header).
-const SCHEMA: &str = include_str!("../../../../../migrations/20260101000022_terminal.up.sql");
+/// Same files the sqlx migrator embeds for `mm_bot` (idempotent, see their headers).
+const SCHEMA: [&str; 2] = [
+    include_str!("../../../../../migrations/20260101000022_terminal.up.sql"),
+    include_str!("../../../../../migrations/20260101000034_terminal_alerts.up.sql"),
+];
 
 /// Applies the terminal schema (idempotent).
 ///
 /// # Errors
 /// On any SQL error.
 pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
-    sqlx::raw_sql(SCHEMA).execute(pool).await.map(|_| ())
+    for sql in SCHEMA {
+        sqlx::raw_sql(sql).execute(pool).await?;
+    }
+    Ok(())
+}
+
+/// The schema for database tests, applied once: `CREATE TABLE IF NOT EXISTS`
+/// from two connections at a time fails on an empty database.
+#[cfg(test)]
+pub(super) async fn test_schema(pool: &PgPool) {
+    static APPLIED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    APPLIED.get_or_init(|| async { ensure_schema(pool).await.unwrap() }).await;
 }
 
 fn enum_text<T: Serialize>(v: &T) -> String {
@@ -36,12 +53,12 @@ fn json_text<T: Serialize>(v: &T) -> String {
 ///
 /// # Errors
 /// On any SQL error.
-pub async fn upsert_account(pool: &PgPool, id: &str, deposit: Decimal, fee_tier: &str) -> Result<(), sqlx::Error> {
+pub async fn upsert_account(db: impl PgExecutor<'_>, id: &str, deposit: Decimal, fee_tier: &str) -> Result<(), sqlx::Error> {
     sqlx::query("INSERT INTO tm_accounts (id, deposit, fee_tier) VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET fee_tier = $3")
         .bind(id)
         .bind(deposit)
         .bind(fee_tier)
-        .execute(pool)
+        .execute(db)
         .await
         .map(|_| ())
 }
@@ -51,6 +68,25 @@ pub async fn upsert_account(pool: &PgPool, id: &str, deposit: Decimal, fee_tier:
 /// # Errors
 /// On any SQL error.
 pub async fn insert_order(pool: &PgPool, account: &str, req: &OrderRequest, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
+    insert_order_with_stop(pool, account, req, None, now).await
+}
+
+/// [`insert_order`] with the price of the stop the position gets once the order
+/// fills (TERM-01). It is kept next to the request, as key `stop`.
+///
+/// # Errors
+/// On any SQL error.
+pub async fn insert_order_with_stop(
+    pool: &PgPool,
+    account: &str,
+    req: &OrderRequest,
+    stop: Option<Decimal>,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let request = match stop {
+        None => json_text(req),
+        Some(stop) => json_text(&WithStop { req, stop }),
+    };
     let r = sqlx::query(
         "INSERT INTO tm_orders (account, client_id, instrument, side, request, status, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, $5::jsonb, 'pending', $6, $6) ON CONFLICT (account, client_id) DO NOTHING",
@@ -59,11 +95,26 @@ pub async fn insert_order(pool: &PgPool, account: &str, req: &OrderRequest, now:
     .bind(&req.client_id)
     .bind(req.instrument.to_string())
     .bind(enum_text(&req.side))
-    .bind(json_text(req))
+    .bind(request)
     .bind(now)
     .execute(pool)
     .await?;
     Ok(r.rows_affected() == 1)
+}
+
+#[derive(Serialize)]
+struct WithStop<'a> {
+    #[serde(flatten)]
+    req: &'a OrderRequest,
+    stop: Decimal,
+}
+
+#[derive(Deserialize)]
+struct BesideRequest {
+    stop: Option<Decimal>,
+    /// Written by [`record_on`] once a stop-limit order is triggered.
+    #[serde(default)]
+    triggered: bool,
 }
 
 /// A stored order with the last reason (reject / cancel).
@@ -72,11 +123,15 @@ pub struct StoredOrder {
     #[serde(flatten)]
     pub view: OrderView,
     pub reason: Option<String>,
+    /// Stop price the order brought along (TERM-01).
+    #[serde(default)]
+    pub stop: Option<Decimal>,
 }
 
 fn row_to_order(row: &sqlx::postgres::PgRow) -> Result<StoredOrder, sqlx::Error> {
-    let req: String = row.try_get("request")?;
-    let req: OrderRequest = serde_json::from_str(&req).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+    let text: String = row.try_get("request")?;
+    let req: OrderRequest = serde_json::from_str(&text).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+    let BesideRequest { stop, triggered } = serde_json::from_str(&text).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
     let status: String = row.try_get("status")?;
     let status: OrderStatus =
         serde_json::from_value(serde_json::Value::String(status)).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
@@ -87,10 +142,12 @@ fn row_to_order(row: &sqlx::postgres::PgRow) -> Result<StoredOrder, sqlx::Error>
             filled_qty: row.try_get("filled_qty")?,
             avg_price: row.try_get("avg_price")?,
             queue_ahead: None,
+            triggered,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
         },
         reason: row.try_get("reason")?,
+        stop,
     })
 }
 
@@ -119,14 +176,28 @@ pub async fn recent_orders(pool: &PgPool, account: &str, limit: i64) -> Result<V
 /// # Errors
 /// On any SQL error.
 pub async fn record_reject(pool: &PgPool, account: &str, client_id: &str, reason: &str, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+    record_reject_on(&mut *pool.acquire().await?, account, client_id, reason, now).await
+}
+
+/// [`record_reject`] on a connection, or in a transaction, of the caller.
+///
+/// # Errors
+/// On any SQL error.
+pub async fn record_reject_on(
+    conn: &mut PgConnection,
+    account: &str,
+    client_id: &str,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE tm_orders SET status = 'rejected', reason = $3, updated_at = $4 WHERE account = $1 AND client_id = $2")
         .bind(account)
         .bind(client_id)
         .bind(reason)
         .bind(now)
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
-    log_event(pool, account, now, "risk_reject", Some(client_id), &serde_json::json!({ "reason": reason })).await
+    log_event(conn, account, now, "risk_reject", Some(client_id), &serde_json::json!({ "reason": reason })).await
 }
 
 /// Appends to the event log.
@@ -134,7 +205,7 @@ pub async fn record_reject(pool: &PgPool, account: &str, client_id: &str, reason
 /// # Errors
 /// On any SQL error.
 pub async fn log_event(
-    pool: &PgPool,
+    db: impl PgExecutor<'_>,
     account: &str,
     ts: DateTime<Utc>,
     kind: &str,
@@ -147,7 +218,7 @@ pub async fn log_event(
         .bind(kind)
         .bind(client_id)
         .bind(detail.to_string())
-        .execute(pool)
+        .execute(db)
         .await
         .map(|_| ())
 }
@@ -168,6 +239,60 @@ pub async fn record(
         return Ok(());
     }
     let mut tx = pool.begin().await?;
+    record_on(&mut tx, account, events, orders, positions).await?;
+    tx.commit().await
+}
+
+/// [`record`] of the manual account: with the protecting stops that are new or
+/// changed (TERM-01), so that a fill and the stop of its position are stored
+/// together or not at all.
+///
+/// # Errors
+/// On any SQL error.
+pub async fn record_with_stops(
+    pool: &PgPool,
+    account: &str,
+    events: &[ExecEvent],
+    orders: &[OrderView],
+    positions: &[Position],
+    stops: &[OrderView],
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    for s in stops {
+        sqlx::query(
+            "INSERT INTO tm_orders (account, client_id, instrument, side, request, status, filled_qty, avg_price, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10) ON CONFLICT (account, client_id) DO UPDATE SET \
+             request = EXCLUDED.request, status = EXCLUDED.status, filled_qty = EXCLUDED.filled_qty, \
+             avg_price = EXCLUDED.avg_price, updated_at = EXCLUDED.updated_at",
+        )
+        .bind(account)
+        .bind(&s.req.client_id)
+        .bind(s.req.instrument.to_string())
+        .bind(enum_text(&s.req.side))
+        .bind(json_text(&s.req))
+        .bind(enum_text(&s.status))
+        .bind(s.filled_qty)
+        .bind(s.avg_price)
+        .bind(s.created_at)
+        .bind(s.updated_at)
+        .execute(&mut *tx)
+        .await?;
+    }
+    record_on(&mut tx, account, events, orders, positions).await?;
+    tx.commit().await
+}
+
+/// [`record`] in the transaction of the caller, who commits it.
+///
+/// # Errors
+/// On any SQL error.
+pub async fn record_on(
+    tx: &mut PgConnection,
+    account: &str,
+    events: &[ExecEvent],
+    orders: &[OrderView],
+    positions: &[Position],
+) -> Result<(), sqlx::Error> {
     for ev in events {
         let kind = match &ev.kind {
             ExecKind::Ack => "ack",
@@ -216,7 +341,9 @@ pub async fn record(
     }
     for v in orders {
         sqlx::query(
-            "UPDATE tm_orders SET status = $3, filled_qty = $4, avg_price = $5, updated_at = $6 WHERE account = $1 AND client_id = $2",
+            "UPDATE tm_orders SET status = $3, filled_qty = $4, avg_price = $5, updated_at = $6, \
+             request = CASE WHEN $7 THEN request || '{\"triggered\": true}'::jsonb ELSE request END \
+             WHERE account = $1 AND client_id = $2",
         )
         .bind(account)
         .bind(&v.req.client_id)
@@ -224,22 +351,18 @@ pub async fn record(
         .bind(v.filled_qty)
         .bind(v.avg_price)
         .bind(v.updated_at)
+        .bind(v.triggered)
         .execute(&mut *tx)
         .await?;
     }
     let ts = events.last().map_or_else(Utc::now, |e| e.ts);
     for p in positions {
-        upsert_position(&mut tx, account, p, ts).await?;
+        upsert_position(tx, account, p, ts).await?;
     }
-    tx.commit().await
+    Ok(())
 }
 
-async fn upsert_position(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    account: &str,
-    p: &Position,
-    ts: DateTime<Utc>,
-) -> Result<(), sqlx::Error> {
+async fn upsert_position(tx: &mut PgConnection, account: &str, p: &Position, ts: DateTime<Utc>) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO tm_positions (account, instrument, qty, avg_entry, realized, fees, funding, contract_size, updated_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (account, instrument) DO UPDATE SET \
@@ -254,7 +377,7 @@ async fn upsert_position(
     .bind(p.funding)
     .bind(p.contract_size)
     .bind(ts)
-    .execute(&mut **tx)
+    .execute(tx)
     .await
     .map(|_| ())
 }
@@ -275,7 +398,7 @@ pub async fn save_positions(pool: &PgPool, account: &str, positions: &[Position]
 ///
 /// # Errors
 /// On any SQL error.
-pub async fn upsert_risk_day(pool: &PgPool, account: &str, d: &RiskDay) -> Result<(), sqlx::Error> {
+pub async fn upsert_risk_day(db: impl PgExecutor<'_>, account: &str, d: &RiskDay) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO tm_risk_days (account, day, start_equity, locked_at, lock_reason) VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT (account, day) DO UPDATE SET locked_at = $4, lock_reason = $5",
@@ -285,7 +408,7 @@ pub async fn upsert_risk_day(pool: &PgPool, account: &str, d: &RiskDay) -> Resul
     .bind(d.start_equity)
     .bind(d.lock.as_ref().map(|l| l.at))
     .bind(d.lock.as_ref().map(|l| l.reason.clone()))
-    .execute(pool)
+    .execute(db)
     .await
     .map(|_| ())
 }
@@ -296,6 +419,8 @@ pub struct Restored {
     pub positions: Vec<Position>,
     /// Orders that were resting or pending (market orders excluded by the engine).
     pub open_orders: Vec<OrderView>,
+    /// Stop prices the open orders brought along, by client id (TERM-01).
+    pub stops: BTreeMap<String, Decimal>,
     pub day: Option<RiskDay>,
 }
 
@@ -328,7 +453,11 @@ pub async fn load(pool: &PgPool, account: &str, today: NaiveDate) -> Result<Rest
         "SELECT {ORDER_COLS} FROM tm_orders WHERE account = $1 AND status IN ('pending', 'open', 'partially_filled') ORDER BY created_at"
     );
     for r in sqlx::query(&q).bind(account).fetch_all(pool).await? {
-        out.open_orders.push(row_to_order(&r)?.view);
+        let o = row_to_order(&r)?;
+        if let Some(stop) = o.stop {
+            out.stops.insert(o.view.req.client_id.clone(), stop);
+        }
+        out.open_orders.push(o.view);
     }
     let day = sqlx::query("SELECT start_equity, locked_at, lock_reason FROM tm_risk_days WHERE account = $1 AND day = $2")
         .bind(account)
@@ -423,6 +552,81 @@ pub async fn fills_before(pool: &PgPool, account: &str, instruments: &[String], 
     .fetch_all(pool)
     .await?;
     rows.iter().map(fill_row).collect()
+}
+
+/// Stores an alert (TERM-04), new or changed.
+///
+/// # Errors
+/// On any SQL error.
+pub async fn save_alert(pool: &PgPool, account: &str, a: &Alert) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO tm_alerts (account, id, symbol, rule, note, seen, created_at, armed_at, fired_at, fired_price, fired_text, while_down) \
+         VALUES ($1, $2, $3, $4::jsonb, $5, $6::jsonb, $7, $8, $9, $10, $11, $12) ON CONFLICT (account, id) DO UPDATE SET \
+         seen = EXCLUDED.seen, armed_at = EXCLUDED.armed_at, fired_at = EXCLUDED.fired_at, fired_price = EXCLUDED.fired_price, \
+         fired_text = EXCLUDED.fired_text, while_down = EXCLUDED.while_down",
+    )
+    .bind(account)
+    .bind(&a.id)
+    .bind(&a.symbol)
+    .bind(json_text(&a.rule))
+    .bind(&a.note)
+    .bind(json_text(&a.seen))
+    .bind(a.created_at)
+    .bind(a.armed_at)
+    .bind(a.fired.as_ref().map(|f| f.at))
+    .bind(a.fired.as_ref().map(|f| f.price))
+    .bind(a.fired.as_ref().map(|f| f.text.as_str()))
+    .bind(a.fired.as_ref().is_some_and(|f| f.while_down))
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+/// Deletes an alert.
+///
+/// # Errors
+/// On any SQL error.
+pub async fn delete_alert(pool: &PgPool, account: &str, id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM tm_alerts WHERE account = $1 AND id = $2").bind(account).bind(id).execute(pool).await.map(|_| ())
+}
+
+fn alert_row(r: &sqlx::postgres::PgRow) -> Result<Alert, sqlx::Error> {
+    let json = |e: serde_json::Error| sqlx::Error::Decode(Box::new(e));
+    let (rule, seen): (String, String) = (r.try_get("rule")?, r.try_get("seen")?);
+    let fired = match r.try_get::<Option<DateTime<Utc>>, _>("fired_at")? {
+        None => None,
+        Some(at) => Some(Fired {
+            at,
+            price: r.try_get::<Option<Decimal>, _>("fired_price")?.unwrap_or_default(),
+            text: r.try_get::<Option<String>, _>("fired_text")?.unwrap_or_default(),
+            while_down: r.try_get("while_down")?,
+        }),
+    };
+    let rule = serde_json::from_str(&rule).map_err(json)?;
+    let created: DateTime<Utc> = r.try_get("created_at")?;
+    Ok(Alert {
+        armed_at: r.try_get("armed_at")?,
+        seen: serde_json::from_str(&seen).map_err(json)?,
+        fired,
+        restored: true,
+        ..Alert::new(r.try_get("id")?, r.try_get("symbol")?, rule, r.try_get("note")?, None, created)
+    })
+}
+
+/// The stored alerts, oldest first. One that cannot be read is left out with a warning: it must not stop the terminal.
+///
+/// # Errors
+/// On any SQL error.
+pub async fn load_alerts(pool: &PgPool, account: &str) -> Result<Vec<Alert>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT id, symbol, rule::text AS rule, note, seen::text AS seen, created_at, armed_at, fired_at, fired_price, fired_text, while_down \
+         FROM tm_alerts WHERE account = $1 ORDER BY created_at, id",
+    )
+    .bind(account)
+    .fetch_all(pool)
+    .await?;
+    let read = |r| alert_row(r).inspect_err(|e| tracing::warn!(error = %e, "terminal: a stored alert cannot be read")).ok();
+    Ok(rows.iter().filter_map(read).collect())
 }
 
 /// Most named layouts per account.
@@ -541,7 +745,7 @@ mod tests {
     async fn should_write_ahead_record_and_restore_without_duplicates() {
         let url = std::env::var("TM_TEST_DATABASE_URL").expect("TM_TEST_DATABASE_URL");
         let pool = PgPool::connect(&url).await.unwrap();
-        ensure_schema(&pool).await.unwrap();
+        test_schema(&pool).await;
         ensure_schema(&pool).await.unwrap();
         let acct = format!("test-{}", uuid::Uuid::new_v4());
         upsert_account(&pool, &acct, dec!(10000), "retail").await.unwrap();

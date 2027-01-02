@@ -16,7 +16,7 @@ run_once() {
   # truncated file that looks like a backup.
   if pg_dump -Fc -f "$f.part"; then
     mv "$f.part" "$f"
-    echo "backup ok: $f ($(wc -c < "$f") bytes)"
+    echo "backup ok: $f ($(stat -c %s "$f") bytes)"
   else
     rm -f "$f.part"
     echo "backup FAILED" >&2

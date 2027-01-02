@@ -1,0 +1,21 @@
+{
+ "deposit": "10000",
+ "equity": "10026.592192",
+ "fees": "14.946933",
+ "notional": "192937.0568",
+ "fills": 192,
+ "maker_fills": 192,
+ "refused": {
+  "warmup": 3,
+  "cap": 5
+ },
+ "digest": "2c199bd3",
+ "stats": {
+  "markouts": {
+   "5": {
+    "bps": "-0.5985",
+    "n": 192
+   }
+  }
+ }
+}

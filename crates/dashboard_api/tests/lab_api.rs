@@ -17,7 +17,7 @@ use axum::body::{to_bytes, Body};
 use axum::http::{header, Method, Request, StatusCode};
 use dashboard_api::lab::{
     LabBoardRowDto, LabErrorDto, LabFoldDto, LabHypothesisDetailDto, LabHypothesisDto, LabPageDto, LabResultDto,
-    LabRunDto, LabTrialsDto,
+    LabRunDto, LabScanDto, LabScanRowDto, LabTrialsDto,
 };
 use dashboard_api::{halt, router, AggSeed, ApiConfig, ApiDeps, LimitsInfo};
 use jsonwebtoken::{encode, EncodingKey, Header};
@@ -106,8 +106,14 @@ fn error_code(body: &Value) -> &str {
     body.get("error").and_then(Value::as_str).unwrap_or("<none>")
 }
 
-const ROUTES: [&str; 4] =
-    ["/api/lab/hypotheses", "/api/lab/leaderboard", "/api/lab/hypotheses/H01", "/api/lab/hypotheses/H01?version=1"];
+const ROUTES: [&str; 6] = [
+    "/api/lab/hypotheses",
+    "/api/lab/leaderboard",
+    "/api/lab/hypotheses/H01",
+    "/api/lab/hypotheses/H01?version=1",
+    "/api/lab/scans",
+    "/api/lab/scans/S01",
+];
 
 // ---------------------------------------------------------------- without a database
 
@@ -162,6 +168,7 @@ async fn a_query_that_is_not_understood_is_400() {
         "/api/lab/leaderboard?offset=x",
         "/api/lab/hypotheses/H01?version=latest",
         "/api/lab/hypotheses?limit=1.5",
+        "/api/lab/scans/S01?offset=first",
     ] {
         let (status, body) = call(&d, Method::GET, uri, Some(&login())).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
@@ -196,6 +203,7 @@ fn keys(v: &impl serde::Serialize) -> BTreeSet<String> {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn dtos_have_the_fields_of_lab_ts() {
     let trials = LabTrialsDto { hypothesis: 2, family: 3, global: 3 };
     let hypothesis = LabHypothesisDto {
@@ -259,7 +267,37 @@ fn dtos_have_the_fields_of_lab_ts() {
         runs: page.clone(),
     };
     let error = LabErrorDto { error: "database".into(), message: "m".into() };
-    let pairs: [(&str, BTreeSet<String>); 9] = [
+    let scan_row = LabScanRowDto {
+        pair: "A/B".into(),
+        interval: "1h".into(),
+        status: "ok".into(),
+        p: None,
+        q: None,
+        beta: None,
+        half_life_bars: None,
+        hurst: None,
+        net_edge_bps: None,
+        n_bars: None,
+        error: None,
+    };
+    let scan = LabScanDto {
+        id: "S01".into(),
+        version: 1,
+        family: "f".into(),
+        statement: "s".into(),
+        evaluated_at: "t".into(),
+        verdict: None,
+        family_size: None,
+        window_start: None,
+        window_end: None,
+        intervals: vec![],
+        candidates: None,
+        failed: None,
+        rows: LabPageDto { items: vec![scan_row.clone()], total: 1, limit: 100, offset: 0 },
+    };
+    let pairs: [(&str, BTreeSet<String>); 11] = [
+        ("LabScanRow", keys(&scan_row)),
+        ("LabScan", keys(&scan)),
         ("LabTrials", keys(&trials)),
         ("LabHypothesis", keys(&hypothesis)),
         ("LabBoardRow", keys(&row)),
@@ -403,6 +441,97 @@ async fn before_the_migration_the_lists_are_empty_and_a_detail_is_404() {
     assert_eq!(list, LabPageDto::empty(100, 0));
     let (status, body) = call(&d, Method::GET, "/api/lab/hypotheses/H01", Some(&login())).await;
     assert_eq!((status, error_code(&body)), (StatusCode::NOT_FOUND, "unknown_hypothesis"));
+    let scans: LabPageDto<LabHypothesisDto> = get_ok(&d, "/api/lab/scans?limit=1").await;
+    assert_eq!(scans, LabPageDto::empty(1, 0));
+    let (status, body) = call(&d, Method::GET, "/api/lab/scans/S01", Some(&login())).await;
+    assert_eq!((status, error_code(&body)), (StatusCode::NOT_FOUND, "unknown_hypothesis"));
+}
+
+/// One scan run of `lab.run.record_scan`.
+async fn scan_run(pool: &PgPool, pair: &str, interval: &str, digest: &str, metrics: Value) {
+    let params = json!({"pair": pair, "interval": interval});
+    let status = if metrics.get("error").is_some() { "failed" } else { "ok" };
+    sqlx::query(
+        "INSERT INTO lab_runs (hypothesis_id, hypothesis_version, params_hash, params, engine, digest, status, metrics) \
+         VALUES ('S01', 1, $1, $2::jsonb, 'scan', $3, $4, $5::jsonb)",
+    )
+    .bind(format!("{pair}|{interval}"))
+    .bind(params.to_string())
+    .bind(digest)
+    .bind(status)
+    .bind(metrics.to_string())
+    .execute(pool)
+    .await
+    .expect("scan run");
+}
+
+fn scan_metrics(q: f64) -> Value {
+    json!({"p": q / 2.0, "q": q, "beta": 1.1, "half_life_bars": 12.5, "hurst": 0.4, "net_edge_bps": 33.0, "n_bars": 2000})
+}
+
+#[tokio::test]
+#[ignore = "needs a scratch TimescaleDB (LAB_TEST_DATABASE_URL)"]
+async fn a_scan_is_read_as_its_latest_run_with_the_lowest_q_first() {
+    let pool = scratch(true).await;
+    hypothesis(&pool, "H01", 1, "density", "event").await;
+    result(&pool, "H01", 1, "no evidence", &json!({})).await;
+    let spec = json!({"kind": "scan", "grid": {"axes": {"interval": {"values": ["1h", "1d"]}}}});
+    sqlx::query(
+        "INSERT INTO lab_hypotheses (id, version, family, statement, data_spec, grid, objective, exposure, spec, spec_hash) \
+         VALUES ('S01', 1, 'pair-scan', 'pair scan', '{}', '{}', 'none', '{}', $1::jsonb, 'h')",
+    )
+    .bind(spec.to_string())
+    .execute(&pool)
+    .await
+    .expect("scan hypothesis");
+    let d = deps(Some(pool.clone()));
+
+    // Registered and not yet evaluated: no scan to show.
+    let none: LabPageDto<LabHypothesisDto> = get_ok(&d, "/api/lab/scans").await;
+    assert_eq!(none.total, 0);
+    let (status, _) = call(&d, Method::GET, "/api/lab/scans/S01", Some(&login())).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // An older scan, then the stored one, then the rows of a repeat that never reached its result.
+    scan_run(&pool, "A/B", "1h", "old", scan_metrics(0.9)).await;
+    scan_run(&pool, "A/B", "1h", "new", scan_metrics(0.20)).await;
+    scan_run(&pool, "A/C", "1h", "new", scan_metrics(0.01)).await;
+    scan_run(&pool, "B/C", "1h", "new", json!({"error": "3 common bars"})).await;
+    scan_run(&pool, "A/B", "1d", "new", scan_metrics(0.05)).await;
+    scan_run(&pool, "A/C", "1h", "unfinished", scan_metrics(0.99)).await;
+    let meta = json!({"family_size": 3, "candidates": 6, "failed": 1, "digest": "new",
+        "window": ["2024-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00"]});
+    result(&pool, "S01", 1, "no evidence", &meta).await;
+
+    let list: LabPageDto<LabHypothesisDto> = get_ok(&d, "/api/lab/scans?limit=1").await;
+    assert_eq!((list.total, list.items.first().map(|h| h.id.as_str())), (1, Some("S01")));
+
+    let scan: LabScanDto = get_ok(&d, "/api/lab/scans/S01").await;
+    assert_eq!((scan.version, scan.family_size, scan.candidates, scan.failed), (1, Some(3), Some(6), Some(1)));
+    assert_eq!(scan.window_start.as_deref(), Some("2024-01-01T00:00:00+00:00"));
+    assert_eq!(scan.window_end.as_deref(), Some("2026-01-01T00:00:00+00:00"));
+    assert_eq!(scan.intervals, ["1h", "1d"]);
+    let got: Vec<(&str, &str, Option<f64>)> =
+        scan.rows.items.iter().map(|r| (r.pair.as_str(), r.interval.as_str(), r.q)).collect();
+    assert_eq!(
+        got,
+        [("A/C", "1h", Some(0.01)), ("A/B", "1d", Some(0.05)), ("A/B", "1h", Some(0.20)), ("B/C", "1h", None)]
+    );
+    assert_eq!(scan.rows.total, 4);
+    assert_eq!(scan.rows.items[0].net_edge_bps, Some(33.0));
+    assert_eq!(scan.rows.items[0].n_bars, Some(2000));
+    let failed = &scan.rows.items[3];
+    assert_eq!((failed.status.as_str(), failed.error.as_deref()), ("failed", Some("3 common bars")));
+
+    let page: LabScanDto = get_ok(&d, "/api/lab/scans/S01?interval=1h&limit=1&offset=1").await;
+    assert_eq!(page.rows.total, 3);
+    assert_eq!(page.rows.items.iter().map(|r| r.pair.as_str()).collect::<Vec<_>>(), ["A/B"]);
+
+    // A hypothesis of another kind is not a scan, and an unknown version is not one either.
+    for uri in ["/api/lab/scans/H01", "/api/lab/scans/S01?version=2"] {
+        let (status, body) = call(&d, Method::GET, uri, Some(&login())).await;
+        assert_eq!((status, error_code(&body)), (StatusCode::NOT_FOUND, "unknown_hypothesis"), "{uri}");
+    }
 }
 
 #[tokio::test]

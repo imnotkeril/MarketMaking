@@ -1,0 +1,6 @@
+| bin d07b by hour | variant | gross bps by hour mean (SE) | delta bps vs base mean (SE) | hours better | gross $ delta mean (SE) |
+|---|---|---:|---:|---:|---:|
+| btc | base | +2.83 (1.55) | - | - | - |
+| btc | lead2 | +5.44 (0.89) | +2.61 (1.91) | 2/3 | +3.14 (2.29) |
+| eth | base | +2.77 (0.52) | - | - | - |
+| eth | lead2 | +2.87 (1.49) | +0.09 (1.91) | 1/3 | +0.11 (2.29) |

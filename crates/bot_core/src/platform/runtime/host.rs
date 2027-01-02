@@ -43,7 +43,7 @@ use shared_core::market::{
     OrderView, Position, Stream, Subscription, VenueId,
 };
 use shared_core::math::decimal::to_f64;
-use sqlx::PgPool;
+use sqlx::{PgConnection, Postgres, Transaction};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{error, info, warn};
@@ -51,6 +51,7 @@ use tracing::{error, info, warn};
 use super::capture::{Capture, Frame};
 use super::config::InstanceCfg;
 use super::core::{Denial, Denials, Input, InputKind, InstanceCore, State, StepOut};
+use super::fence::Db;
 use super::health::{not_trading, FundingWatch, Health, HealthSection, Trouble};
 use super::journal::JournalCfg;
 use super::kill::{open_positions, Desk, Enforcer, Halts};
@@ -62,11 +63,16 @@ use super::restore::{ClosingOnly, Held, Saved};
 use super::stats::{Stats, Totals};
 use super::store::{self, DesiredState, EquityPoint, EventRow, IntentError, Lifecycle, Markout, Snapshot};
 use crate::config::ExecutionMode;
+use crate::platform::connectors::SpotMdFormat;
 use crate::platform::strategies::registry;
 use crate::platform::terminal::{store as tm, RiskDay};
 
 /// Longest wait for one database call of a running instance.
 const DB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// First key of the advisory lock on an account ("f3sv" in ASCII), the second
+/// is a hash of the account. Two-key locks never meet the one-key ones, as that
+/// of the running host.
+const SAVE_LOCK: i32 = 0x6633_7376;
 /// A failed write is tried again at most this often.
 const RETRY_EVERY_MS: i64 = 1_000;
 /// How long a stopping instance waits for its cancels to land.
@@ -180,6 +186,10 @@ pub struct HostCfg {
     /// waits for its database write.
     #[serde(default)]
     pub journal: Option<JournalCfg>,
+    /// Wire format of Binance spot market data: `json` (default) or `sbe` (CODE-04; needs a build with the cargo
+    /// feature `sbe`, else the host refuses to start).
+    #[serde(default)]
+    pub binance_spot_md: SpotMdFormat,
 }
 
 impl HostCfg {
@@ -204,6 +214,7 @@ impl HostCfg {
             return Err("health.max_clock_offset_ms must be > 0".into());
         }
         cfg.risk.validate()?;
+        cfg.binance_spot_md.ensure_available().map_err(|e| format!("binance_spot_md: {e}"))?;
         if let Some(journal) = &cfg.journal {
             journal.validate()?;
         }
@@ -213,6 +224,29 @@ impl HostCfg {
 
 /// Streams wanted per instrument.
 pub type Wants = BTreeMap<InstrumentId, BTreeSet<Stream>>;
+
+/// Currencies worth one US dollar. Accounts and the portfolio add the `PnL` of all
+/// instruments up as one currency, so any other money would give wrong totals
+/// without a word. The same list as the catalog's private `USD_QUOTES`.
+const USD_UNITS: [&str; 5] = ["USDT", "USDC", "USD", "FDUSD", "USDE"];
+
+/// An instrument whose prices or margin are not in US dollars.
+#[derive(Debug, thiserror::Error)]
+#[error("instance {instance}: {instrument} has {role} currency {currency:?}, which is not a USD unit")]
+struct NotUsd {
+    instance: String,
+    instrument: InstrumentId,
+    role: &'static str,
+    currency: String,
+}
+
+fn in_usd(instance: &str, listed: &Instrument) -> Result<(), NotUsd> {
+    let money = [("quote", &listed.quote), ("settle", &listed.settle)];
+    let Some((role, currency)) = money.into_iter().find(|(_, c)| !USD_UNITS.contains(&c.as_str())) else {
+        return Ok(());
+    };
+    Err(NotUsd { instance: instance.into(), instrument: listed.id.clone(), role, currency: currency.clone() })
+}
 
 /// A configured instance and the market data its strategy asks for.
 #[derive(Debug, Clone)]
@@ -246,6 +280,10 @@ impl Planned {
             let Some(listed) = catalog.iter().find(|i| i.id == *id) else {
                 return Some(format!("{id} is not listed by its venue"));
             };
+            // Asked before trading only: a position held from before can still be closed.
+            if let Err(error) = in_usd(&self.cfg.id, listed) {
+                return Some(error.to_string());
+            }
             if let Some(trouble) = not_trading(listed.status) {
                 return Some(format!("{id}: {trouble}"));
             }
@@ -576,6 +614,12 @@ pub trait Storage: Send {
         Ok(())
     }
 
+    /// Whether a file has every result `save` took that is not in the database:
+    /// the next start stores them from it.
+    fn keeps_unsaved(&self) -> bool {
+        false
+    }
+
     /// Makes the results `save` took since the last call durable (one write
     /// for all of them, LAT-09e); the runner calls it at the end of each flush.
     fn sync(&mut self) {}
@@ -583,12 +627,12 @@ pub trait Storage: Send {
 
 /// [`Storage`] in `tm_*` (account `st:<instance>`) and `st_events`.
 ///
-/// Known limit: a commit that lands after our timeout AND after the check of
-/// the retry would store a fill twice. That needs a database that answers the
-/// check while it still sits on the older transaction for over a second.
+/// What must not be stored twice goes through [`Self::exclusive`]: an attempt
+/// given up on may still commit later (2026-12-17: two fills stored twice), so
+/// its retry waits for the end of it before looking for its rows (F3-36).
 #[derive(Debug, Clone)]
 pub struct PgStorage {
-    pool: PgPool,
+    db: Db,
     instance: String,
     account: String,
     generation: u64,
@@ -596,11 +640,23 @@ pub struct PgStorage {
 
 impl PgStorage {
     #[must_use]
-    pub fn new(pool: PgPool, instance: &str, generation: u64) -> Self {
-        Self { pool, instance: instance.to_owned(), account: store::account_id(instance), generation }
+    pub fn new(db: impl Into<Db>, instance: &str, generation: u64) -> Self {
+        Self { db: db.into(), instance: instance.to_owned(), account: store::account_id(instance), generation }
     }
 
-    async fn stored(&self, client_id: &str, ts: DateTime<Utc>, detail: String) -> Result<bool, sqlx::Error> {
+    /// A transaction that holds the lock of the account until it ends. An
+    /// attempt whose COMMIT was sent has the lock, so whoever gets it next sees
+    /// its rows; one given up on earlier is rolled back.
+    ///
+    /// The lock is a statement of its own, not part of the BEGIN: sqlx rolls
+    /// back a transaction dropped while it waits only once the BEGIN is through.
+    async fn exclusive(&self) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+        let mut tx = self.db.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))").bind(SAVE_LOCK).bind(&self.account).execute(&mut *tx).await?;
+        Ok(tx)
+    }
+
+    async fn stored(&self, tx: &mut PgConnection, client_id: &str, ts: DateTime<Utc>, detail: String) -> Result<bool, sqlx::Error> {
         sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM tm_events WHERE account = $1 AND client_id = $2 AND ts = $3 AND detail = $4::jsonb)",
         )
@@ -608,11 +664,11 @@ impl PgStorage {
         .bind(client_id)
         .bind(ts)
         .bind(detail)
-        .fetch_one(&self.pool)
+        .fetch_one(tx)
         .await
     }
 
-    async fn event_stored(&self, at: DateTime<Utc>, kind: &str, detail: &Value) -> Result<bool, sqlx::Error> {
+    async fn event_stored(&self, tx: &mut PgConnection, at: DateTime<Utc>, kind: &str, detail: &Value) -> Result<bool, sqlx::Error> {
         let generation = i64::try_from(self.generation).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
         let detail = serde_json::to_string(detail).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
         sqlx::query_scalar(
@@ -624,7 +680,7 @@ impl PgStorage {
         .bind(at)
         .bind(kind)
         .bind(detail)
-        .fetch_one(&self.pool)
+        .fetch_one(tx)
         .await
     }
 
@@ -636,40 +692,58 @@ impl PgStorage {
     pub(crate) async fn try_save(&self, write: &Write, retry: bool) -> Result<(), sqlx::Error> {
         match write {
             Write::Exec { events, orders, positions } => {
+                let Some(first) = events.first() else { return Ok(()) };
+                let mut tx = self.exclusive().await?;
                 // One transaction: one event stored means all of them are.
-                if let (true, Some(first)) = (retry, events.first()) {
+                if retry {
                     let detail = serde_json::to_string(first).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
-                    if self.stored(&first.client_id, first.ts, detail).await? {
+                    if self.stored(&mut tx, &first.client_id, first.ts, detail).await? {
                         return Ok(());
                     }
                 }
-                tm::record(&self.pool, &self.account, events, orders, positions).await
+                tm::record_on(&mut tx, &self.account, events, orders, positions).await?;
+                tx.commit().await
             }
             Write::Reject { client_id, reason, at } => {
-                // The event is written last, so it proves the update.
-                if retry && self.stored(client_id, *at, json!({ "reason": reason }).to_string()).await? {
+                let mut tx = self.exclusive().await?;
+                // One transaction: the event proves the update.
+                if retry && self.stored(&mut tx, client_id, *at, json!({ "reason": reason }).to_string()).await? {
                     return Ok(());
                 }
-                tm::record_reject(&self.pool, &self.account, client_id, reason, *at).await
+                tm::record_reject_on(&mut tx, &self.account, client_id, reason, *at).await?;
+                tx.commit().await
             }
-            Write::RiskDay(day) => store::save_risk_day(&self.pool, &self.account, day).await,
+            Write::RiskDay(day) => {
+                let mut tx = self.db.begin().await?;
+                store::save_risk_day(&mut *tx, &self.account, day).await?;
+                tx.commit().await
+            }
             Write::Snapshot { at, data } => {
                 let snapshot = Snapshot { generation: self.generation, ts: *at, data: data.clone() };
-                if !store::save_snapshot(&self.pool, &self.instance, &snapshot).await? {
+                let mut tx = self.db.begin().await?;
+                let newest = store::save_snapshot(&mut *tx, &self.instance, &snapshot).await?;
+                tx.commit().await?;
+                if !newest {
                     error!(instance = %self.instance, generation = self.generation, "snapshot not stored: a newer run owns this instance");
                 }
                 Ok(())
             }
-            Write::Equity(point) => store::save_equity(&self.pool, &self.instance, point).await,
+            Write::Equity(point) => {
+                let mut tx = self.db.begin().await?;
+                store::save_equity(&mut *tx, &self.instance, point).await?;
+                tx.commit().await
+            }
             Write::Markouts(all) => {
+                let mut tx = self.db.begin().await?;
                 for m in all {
-                    store::save_markout(&self.pool, &self.instance, m).await?;
+                    store::save_markout(&mut *tx, &self.instance, m).await?;
                 }
-                Ok(())
+                tx.commit().await
             }
             Write::Event { at, kind, detail } => {
+                let mut tx = self.exclusive().await?;
                 // The same instance, run, time, kind and detail is the same event.
-                if retry && self.event_stored(*at, kind, detail).await? {
+                if retry && self.event_stored(&mut tx, *at, kind, detail).await? {
                     return Ok(());
                 }
                 let row = EventRow {
@@ -679,7 +753,8 @@ impl PgStorage {
                     kind: kind.clone(),
                     detail: detail.clone(),
                 };
-                store::log_event(&self.pool, &row).await
+                store::log_event(&mut *tx, &row).await?;
+                tx.commit().await
             }
         }
     }
@@ -688,7 +763,7 @@ impl PgStorage {
 #[async_trait]
 impl Storage for PgStorage {
     async fn write_ahead(&mut self, orders: &[OrderRequest], now: DateTime<Utc>) -> Result<(), IntentError> {
-        store::write_intents(&self.pool, &self.account, orders, now).await
+        store::write_intents(&self.db, &self.account, orders, now).await
     }
 
     async fn save(&mut self, write: &Write, retry: bool) -> Result<(), String> {
@@ -702,13 +777,17 @@ impl Storage for PgStorage {
 ///
 /// # Errors
 /// On any database error.
-pub async fn admit(pool: &PgPool, cfg: &InstanceCfg, now: DateTime<Utc>) -> Result<Option<String>, sqlx::Error> {
+pub async fn admit(db: impl Into<Db>, cfg: &InstanceCfg, now: DateTime<Utc>) -> Result<Option<String>, sqlx::Error> {
+    let db = db.into();
+    let pool = db.pool();
     let before = store::instance(pool, &cfg.id).await?;
-    store::register_instance(pool, cfg, now).await?;
+    store::register_instance(&db, cfg, now).await?;
     // A crash right after the registration leaves a candidate that never ran.
     if before.is_none_or(|r| r.lifecycle == Lifecycle::Candidate && r.generation == 0) {
-        store::set_lifecycle(pool, &cfg.id, Lifecycle::Paper, now).await?;
-        store::set_desired(pool, &cfg.id, DesiredState::Running, now).await?;
+        let mut tx = db.begin().await?;
+        store::set_lifecycle(&mut *tx, &cfg.id, Lifecycle::Paper, now).await?;
+        store::set_desired(&mut *tx, &cfg.id, DesiredState::Running, now).await?;
+        tx.commit().await?;
     }
     let row = store::instance(pool, &cfg.id).await?.ok_or(sqlx::Error::RowNotFound)?;
     if let Some(reason) = Halts::load(pool, now).await?.reason(&cfg.id) {
@@ -1491,7 +1570,11 @@ impl Runner {
         // Results a background writer still holds (LAT-09d).
         let settled = tokio::time::timeout(SETTLE_WAIT, self.storage.settle()).await;
         if let Err(e) = settled.unwrap_or_else(|_| Err("timeout".into())) {
-            error!(instance = %self.cfg.id, error = %e, "results lost: the database did not take them before the stop");
+            if self.storage.keeps_unsaved() {
+                warn!(instance = %self.cfg.id, error = %e, "results not stored before the stop: the next start stores them from the journal");
+            } else {
+                error!(instance = %self.cfg.id, error = %e, "results lost: the database did not take them before the stop");
+            }
         }
         if !self.backlog.is_empty() {
             error!(instance = %self.cfg.id, lost = self.backlog.len(), "results lost: the database did not take them before the stop");
@@ -1635,12 +1718,23 @@ pub(super) mod tests {
         /// Commits, then reports an error, this many times.
         lose_answer: u32,
         tries: u32,
+        /// The end finds results not stored; `true`: a file has them.
+        unsettled: Option<bool>,
+        /// Every call takes this long.
+        slow: StdDuration,
     }
 
     #[derive(Clone, Default)]
     pub(crate) struct Fake(Arc<Mutex<Db>>);
 
     impl Fake {
+        async fn work(&self) {
+            let slow = self.db().slow;
+            if !slow.is_zero() {
+                tokio::time::sleep(slow).await;
+            }
+        }
+
         pub(crate) fn db(&self) -> std::sync::MutexGuard<'_, Db> {
             self.0.lock().unwrap()
         }
@@ -1667,6 +1761,7 @@ pub(super) mod tests {
     #[async_trait]
     impl Storage for Fake {
         async fn write_ahead(&mut self, orders: &[OrderRequest], _now: DateTime<Utc>) -> Result<(), IntentError> {
+            self.work().await;
             let mut db = self.db();
             if db.down {
                 return Err(IntentError::Db(sqlx::Error::PoolTimedOut));
@@ -1683,6 +1778,7 @@ pub(super) mod tests {
         }
 
         async fn save(&mut self, write: &Write, retry: bool) -> Result<(), String> {
+            self.work().await;
             let mut db = self.db();
             db.tries += 1;
             if db.down {
@@ -1699,6 +1795,14 @@ pub(super) mod tests {
                 return Err("connection lost".into());
             }
             Ok(())
+        }
+
+        async fn settle(&mut self) -> Result<(), String> {
+            self.db().unsettled.map_or(Ok(()), |_| Err("3 results not stored".into()))
+        }
+
+        fn keeps_unsaved(&self) -> bool {
+            self.db().unsettled == Some(true)
         }
     }
 
@@ -1875,6 +1979,51 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn an_instrument_that_is_not_in_us_dollars_is_refused_by_name() {
+        let planned = Planned::new(testkit::cfg(50)).unwrap();
+        let streams = BTreeMap::from([(btc().venue, vec![Stream::Book, Stream::Trades])]);
+        let listed = |quote: &str, settle: &str| [Instrument { quote: quote.into(), settle: settle.into(), ..instrument() }];
+        // JPY-quoted, coin-settled, and a settle currency the venue left empty.
+        for (quote, settle, named) in [
+            ("JPY", "JPY", "quote currency \"JPY\""),
+            ("USD", "BTC", "settle currency \"BTC\""),
+            ("JPY", "USDT", "quote currency \"JPY\""),
+            ("USDT", "", "settle currency \"\""),
+        ] {
+            let reason = planned.refusal(&listed(quote, settle), &streams).expect("refused");
+            assert_eq!(reason, format!("instance probe: {} has {named}, which is not a USD unit", btc()));
+        }
+        for unit in ["USDT", "USDC", "USD", "FDUSD", "USDE"] {
+            assert_eq!(planned.refusal(&listed(unit, unit), &streams), None, "{unit}");
+        }
+    }
+
+    #[test]
+    fn every_shipped_instance_loads_and_passes_the_currency_guard() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/strategies");
+        let shipped = load_instances(&dir).unwrap();
+        assert!(!shipped.is_empty());
+        for planned in shipped {
+            let catalog: Vec<Instrument> = planned
+                .cfg
+                .instruments
+                .iter()
+                .map(|id| {
+                    // Offline: the currency is the one the symbol ends with.
+                    let unit = ["USDT", "USDC", "USD"].into_iter().find(|u| id.symbol.ends_with(u));
+                    let unit = unit.unwrap_or_else(|| panic!("{id}: no USD unit in the symbol"));
+                    Instrument { id: id.clone(), quote: unit.into(), settle: unit.into(), ..instrument() }
+                })
+                .collect();
+            let mut supported: BTreeMap<VenueId, Vec<Stream>> = BTreeMap::new();
+            for (id, streams) in &planned.wants {
+                supported.entry(id.venue.clone()).or_default().extend(streams.iter().copied());
+            }
+            assert_eq!(planned.refusal(&catalog, &supported), None, "{}", planned.cfg.id);
+        }
+    }
+
+    #[test]
     fn one_subscription_per_venue_covers_all_instances() {
         let eth: InstrumentId = "binance_usdm:ETHUSDT:perp".parse().unwrap();
         let okx: InstrumentId = "okx_swap:BTC-USDT-SWAP:perp".parse().unwrap();
@@ -2037,6 +2186,40 @@ pub(super) mod tests {
         rig.handle.route.send(&old);
         settle().await;
         assert_eq!(rig.stop().await.0.orders, 0);
+    }
+
+    /// F3-40: a database that answers, but slowly, holds the runner up until the
+    /// rest of its queue is too old. That costs the queue, once, and not the
+    /// instance: it takes the next book and trades on.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_database_costs_the_queue_but_not_the_instance() {
+        let prints = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&prints);
+        let strategy = Scripted::new(move |ev, ctx: &mut Ctx<'_>| {
+            if is_book(ev) {
+                ctx.submit(limit(Side::Buy, dec!(0.1), dec!(99.5)));
+            } else if is_trade(ev) {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let rig = rig(strategy, 1_024);
+        let print = |ms| testkit::trade(ms, dec!(100), dec!(1), Side::Buy);
+        rig.db.db().slow = StdDuration::from_millis(300);
+        for ms in 1..=200 {
+            rig.push(quotes(ms));
+        }
+        rig.push(print(201));
+        assert!(!rig.handle.route.lagged.load(Ordering::SeqCst), "the queue has room for all of it");
+        tokio::time::sleep(StdDuration::from_mins(1)).await;
+        let before = rig.db.db().rows.len();
+        assert!((1..200).contains(&before), "{before} orders");
+        assert_eq!(prints.load(Ordering::SeqCst), 0, "the print was dropped with the queue");
+
+        rig.push(quotes(60_000));
+        rig.push(print(60_001));
+        tokio::time::sleep(StdDuration::from_secs(5)).await;
+        assert_eq!((rig.db.db().rows.len(), prints.load(Ordering::SeqCst)), (before + 1, 1), "it goes on");
+        assert_eq!(rig.stop().await.0.lags, 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2278,6 +2461,44 @@ pub(super) mod tests {
         // The insert was tried and may have left a row: closed as well.
         assert_eq!(rig.db.rejects().len(), 1);
         assert_eq!(rig.stop().await.0.unsaved_writes, 0);
+    }
+
+    /// What the log says about the results at a stop.
+    async fn told_at_the_stop(prepare: impl FnOnce(&mut Db)) -> Vec<String> {
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let rig = rig(rests_then_cancels(), 64);
+        rig.feed(quotes(1)).await;
+        prepare(&mut rig.db.db());
+        rig.stop().await;
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let about = |l: &&str| l.contains("before the stop");
+        text.lines().filter(about).map(|l| l.split_whitespace().skip(1).collect::<Vec<_>>().join(" ")).collect()
+    }
+
+    /// F3-37: with a journal nothing is lost, the next start stores it.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_says_results_are_lost_only_when_no_file_has_them() {
+        assert!(told_at_the_stop(|_| ()).await.is_empty());
+        let kept = told_at_the_stop(|db| db.unsettled = Some(true)).await;
+        assert!(kept.len() == 1 && kept[0].starts_with("WARN") && kept[0].contains("the next start stores them from the journal"), "{kept:?}");
+        let lost = told_at_the_stop(|db| db.unsettled = Some(false)).await;
+        assert!(lost.len() == 1 && lost[0].starts_with("ERROR") && lost[0].contains("results lost"), "{lost:?}");
+        // Results the storage never took are in no file.
+        let refused = told_at_the_stop(|db| db.down = true).await;
+        assert!(refused.len() == 1 && refused[0].starts_with("ERROR") && refused[0].contains("results lost"), "{refused:?}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -2706,7 +2927,7 @@ pub(super) mod tests {
     #[tokio::test]
     #[ignore = "needs a scratch Postgres (ST_TEST_DATABASE_URL)"]
     async fn postgres_start_trade_and_retry() {
-        let pool = PgPool::connect(&std::env::var("ST_TEST_DATABASE_URL").expect("ST_TEST_DATABASE_URL")).await.unwrap();
+        let pool = sqlx::PgPool::connect(&std::env::var("ST_TEST_DATABASE_URL").expect("ST_TEST_DATABASE_URL")).await.unwrap();
         store::ensure_schema(&pool).await.unwrap();
         let now = Utc::now();
         let id = format!("host-{}", now.timestamp_micros());

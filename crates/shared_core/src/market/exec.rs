@@ -29,6 +29,22 @@ pub enum OrderKind {
     /// Becomes a market order when a print reaches `trigger` (buy: print >=
     /// trigger, sell: print <= trigger).
     StopMarket { trigger: Decimal },
+    /// Becomes a limit order at `price` when a print reaches `trigger`, the
+    /// same way as [`Self::StopMarket`]. Until then it has no place in the book.
+    StopLimit { trigger: Decimal, price: Decimal },
+}
+
+impl OrderKind {
+    /// Name, limit price and trigger, as the API and the pages show them.
+    #[must_use]
+    pub const fn parts(self) -> (&'static str, Option<Decimal>, Option<Decimal>) {
+        match self {
+            Self::Limit { price } => ("limit", Some(price), None),
+            Self::Market => ("market", None, None),
+            Self::StopMarket { trigger } => ("stop_market", None, Some(trigger)),
+            Self::StopLimit { trigger, price } => ("stop_limit", Some(price), Some(trigger)),
+        }
+    }
 }
 
 /// Time in force.
@@ -39,6 +55,9 @@ pub enum Tif {
     Gtc,
     /// Fill what crosses now, cancel the rest.
     Ioc,
+    /// Fill completely on arrival within the limit price, else cancel without a
+    /// fill. A reduce-only order is complete when nothing is left to reduce.
+    Fok,
     /// Rest only; rejected if it would cross on arrival.
     PostOnly,
 }
@@ -92,6 +111,10 @@ pub struct OrderView {
     pub avg_price: Option<Decimal>,
     /// Displayed size still ahead of us at our price (resting limits only).
     pub queue_ahead: Option<Decimal>,
+    /// A stop-limit order that has reached its trigger: a limit order from then
+    /// on. Left out of the stored form of every other order.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub triggered: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -101,6 +124,17 @@ impl OrderView {
     #[must_use]
     pub fn remaining(&self) -> Decimal {
         self.req.qty - self.filled_qty
+    }
+
+    /// Price at which the order works as a limit order now; `None` for market
+    /// orders and for stops that wait for their trigger.
+    #[must_use]
+    pub const fn limit_price(&self) -> Option<Decimal> {
+        match self.req.kind {
+            OrderKind::Limit { price } => Some(price),
+            OrderKind::StopLimit { price, .. } if self.triggered => Some(price),
+            _ => None,
+        }
     }
 }
 
@@ -125,7 +159,7 @@ pub enum ExecKind {
     Reject { reason: String },
     Fill(FillInfo),
     Cancelled { reason: String },
-    /// A stop reached its trigger and became a market order.
+    /// A stop reached its trigger and became a market or limit order.
     Triggered { price: Decimal },
 }
 

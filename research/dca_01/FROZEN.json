@@ -1,0 +1,101 @@
+{
+ "frozen_at": "2026-12-23T02:18:46+00:00",
+ "files": {
+  "PREREG.md": "fb2011778074e32dd0161044a220f165fbbc6028ed17c2abba12dfbe45bbd74a",
+  "coins.csv": "39683018c05471c180dc03a4ce3140f2e7cea39c92579806a1ec73214af0e48a",
+  "data.py": "91d9ef3915c7aa67c454a6bf557b0a4f48e16cd0e4dca44722634a315a4f0940",
+  "engine.py": "579e62b1a70d386afc98204e0dae8fc0fd629117079035ab878b55d48e79bb73",
+  "run.py": "e83aede6273ef90304f8ac178c7d091ba03609e0005ad408f1e723a09ea21a3a",
+  "signals.py": "5e3ee1d270dd15a73b71ee5a3a111ea1d435c58f252c10b611e28d1a704d28e4",
+  "../lab/data/bars.py": "6f33867feec1544c2a6c68b3081284293934d3104a3e2fb1139df47755c9e1bc",
+  "../lab/validation/bootstrap.py": "1eb04cf69a631bdb9d1758d3e88395ce7a3dcd05df136c2423cb62a07184f924"
+ },
+ "bars": {
+  "BTCUSDT": "466a480730ef48d8c1975ce5a07f61db7b03b89705a48868af81f3347edf6c25",
+  "EOSUSDT": "343f8c1eb00d31aca2bcf41a6ce58cd932b4f5ad2478ffeabb97a9583f12167d",
+  "ETHUSDT": "49eaa22dbbf1e89fa719242107091fcef1ab6c44767e0ef449ac07d1d581de55",
+  "BNBUSDT": "192e8a41a4b3aec4c4a31a46dbf8bde9262de31fe8182e45dca1b1df9995abbe",
+  "BCCUSDT": "7711af668a70517211a2e7ffedcc7a635a6b7e7014759ac6aa6a1e94f0be0af2",
+  "XRPUSDT": "998c6e9c094ea2feaa7a41acf36e81c5aafd71b4c2acc99c733b50b4c8b8a183",
+  "ADAUSDT": "3135b15907047fca2c9b47ba98f8f5e66caac13dbc103e0a62a25626d187c74f",
+  "LTCUSDT": "37e920ecfc2cb9c4e17b6e4ef6a15992cc6125c10c36e4fc251bfb1c41ce545b",
+  "IOTAUSDT": "a1317e8bbf691c303792a519ddeac9a5c7209615418826ca345379c156bb5c49",
+  "NEOUSDT": "f258fdedfb279e3d0adf8f4b29ce66ad90d8771aa65d7c71ffe6b34b2986a950",
+  "XLMUSDT": "1c1a09ac38adc94a5d264de0b3d318f3e5a88986b7600c8aee7ce7764585cb07",
+  "QTUMUSDT": "58ef080e3a334c544c5dca19a5746c0be533b044a39b458d1c68879a512b2fee"
+ },
+ "span_first_last_days_filled": {
+  "BTCUSDT": [
+   "2017-08-17",
+   "2026-11-30",
+   3393,
+   0
+  ],
+  "EOSUSDT": [
+   "2018-05-28",
+   "2025-05-26",
+   2556,
+   0
+  ],
+  "ETHUSDT": [
+   "2017-08-17",
+   "2026-11-30",
+   3393,
+   0
+  ],
+  "BNBUSDT": [
+   "2017-11-06",
+   "2026-11-30",
+   3312,
+   0
+  ],
+  "BCCUSDT": [
+   "2017-11-11",
+   "2018-11-15",
+   370,
+   0
+  ],
+  "XRPUSDT": [
+   "2018-05-04",
+   "2026-11-30",
+   3133,
+   0
+  ],
+  "ADAUSDT": [
+   "2018-04-17",
+   "2026-11-30",
+   3150,
+   0
+  ],
+  "LTCUSDT": [
+   "2017-12-13",
+   "2026-11-30",
+   3275,
+   0
+  ],
+  "IOTAUSDT": [
+   "2018-05-31",
+   "2026-11-30",
+   3106,
+   0
+  ],
+  "NEOUSDT": [
+   "2017-11-20",
+   "2026-11-30",
+   3298,
+   0
+  ],
+  "XLMUSDT": [
+   "2018-05-31",
+   "2026-11-30",
+   3106,
+   0
+  ],
+  "QTUMUSDT": [
+   "2018-03-19",
+   "2026-11-30",
+   3179,
+   0
+  ]
+ }
+}

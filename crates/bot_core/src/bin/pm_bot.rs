@@ -13,9 +13,12 @@ use std::time::Duration;
 use bot_core::config::{check_secrets, ExecutionMode};
 use bot_core::persistence::db;
 use bot_core::polymarket::connector::{run_ws, RestClient};
-use bot_core::polymarket::engine::{selection_loop, Engine, EngineConfig};
+use bot_core::polymarket::engine::{
+    check_resolutions, next_settle_wait, selection_loop, Engine, EngineConfig, SETTLE_POLL,
+};
 use bot_core::polymarket::store;
-use chrono::Utc;
+use bot_core::polymarket::strategy::trend_horizon;
+use chrono::{TimeZone, Utc};
 use config::{Config, File};
 use dashboard_api::polymarket::{serve, PmApiDeps};
 use dashboard_api::serializers::PmStateDto;
@@ -68,6 +71,8 @@ async fn main() {
     }
 }
 
+// The wiring of one process: config, storage, restore, tasks and the event loop.
+#[allow(clippy::too_many_lines)]
 async fn run() -> Result<(), String> {
     let cfg = load()?;
     let jwt_secret = env("JWT_SECRET")?;
@@ -80,7 +85,7 @@ async fn run() -> Result<(), String> {
     info!(%run_id, "pm_bot starting (PAPER ONLY: public data, simulated quotes)");
 
     let url = std::env::var("DATABASE_URL").ok();
-    let db = db::open("pm_bot", url.as_deref(), (&cfg.api.host, cfg.api.port), |p| async move { store::ensure_schema(&p).await })
+    let db = db::open("pm_bot", url.as_deref(), (&cfg.api.host, cfg.api.port), |p| async move { store::prepare(&p).await })
         .await
         .map_err(|e| e.to_string())?;
 
@@ -97,6 +102,26 @@ async fn run() -> Result<(), String> {
     let out_tx = broadcast::channel(1024).0;
     let (state_tx, state_rx) = watch::channel(Arc::new(PmStateDto::default()));
     let mut engine = Engine::new(cfg.engine.clone(), run_id.clone(), store_tx, state_tx, out_tx.clone(), assets_tx);
+    // PM-04: markets that held a paper position at the last stop come back with it (before the first selection).
+    // The trend guard looks `trend_h` back: take those mids from the recorded books (before any market exists).
+    let strategy = &cfg.engine.strategy;
+    if let (Some(pool), true) = (&db.pool, strategy.trend_c > 0.0) {
+        let since = Utc.timestamp_millis_opt(trend_horizon(Utc::now().timestamp_millis(), strategy)).single();
+        match store::load_trend(pool, since.unwrap_or_else(Utc::now)).await {
+            Ok(seeds) => {
+                info!(markets = seeds.len(), "trend guard history read from pm_book");
+                engine.seed_trend(seeds);
+            }
+            Err(e) => warn!(error = %e, "pm_book history could not be read; the trend guard starts empty"),
+        }
+    }
+    // Read by `store::prepare`: the start waits until they could be read.
+    if let Some(carried) = db.prepared {
+        info!(markets = carried.held.len(), waiting = carried.unlisted.len(), "pm positions restored from pm_positions");
+        engine.seed_rewards(carried.rewards);
+        engine.restore(carried.held);
+        engine.await_listing(carried.unlisted);
+    }
 
     let api_cfg = dashboard_api::ApiConfig {
         host: cfg.api.host.clone(),
@@ -119,7 +144,13 @@ async fn run() -> Result<(), String> {
         }
     });
     tokio::spawn(run_ws(assets_rx, ws_tx));
-    tokio::spawn(selection_loop(RestClient::new()?, cfg.engine.clone(), sel_tx));
+    let rest = RestClient::new()?;
+    tokio::spawn(selection_loop(rest.clone(), cfg.engine.clone(), sel_tx));
+    // PM-07: ask for the result of every market with an open position, now and then about once an hour.
+    let (res_tx, mut res_rx) = mpsc::channel(4);
+    let mut settle_wait = SETTLE_POLL;
+    let settle = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(settle);
 
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -130,11 +161,24 @@ async fn run() -> Result<(), String> {
             Some(msg) = ws_rx.recv() => engine.on_ws(msg),
             Some(c) = sel_rx.recv() => engine.apply_selection(c),
             _ = tick.tick() => engine.on_tick(Utc::now().timestamp_millis()),
+            () = &mut settle => {
+                settle.as_mut().reset(tokio::time::Instant::now() + settle_wait);
+                let due = engine.due_for_settlement();
+                if !due.is_empty() {
+                    let (rest, tx) = (rest.clone(), res_tx.clone());
+                    tokio::spawn(async move { tx.send(check_resolutions(&rest, due).await).await });
+                }
+            }
+            Some(found) = res_rx.recv() => {
+                settle_wait = next_settle_wait(settle_wait, found.back_off);
+                settle.as_mut().reset(tokio::time::Instant::now() + settle_wait);
+                engine.apply_resolutions(&found.answers, Utc::now().timestamp_millis());
+            }
             () = &mut shutdown => break,
         }
     }
     info!("pm_bot stopping; flushing storage");
-    drop(engine);
+    engine.close().await;
     if let Some(w) = writer {
         let _ = tokio::time::timeout(Duration::from_secs(10), w).await;
     }

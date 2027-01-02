@@ -9,6 +9,8 @@ pub mod arb;
 pub mod bus;
 pub mod clock;
 pub mod config;
+#[cfg(feature = "fix")]
+pub mod fix;
 pub mod market_data;
 pub mod markout;
 pub mod monitors;
@@ -23,3 +25,4 @@ pub mod screener;
 pub mod routing;
 pub mod signals;
 pub mod supervisor;
+pub mod trading_alerts;

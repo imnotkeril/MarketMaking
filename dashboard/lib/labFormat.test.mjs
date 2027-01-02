@@ -1,16 +1,23 @@
 // Lab page helper tests (F4-08). Run: node dashboard/lib/labFormat.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   STALE_DAYS,
+  bucketRows,
+  pValue,
+  periodSuffix,
+  plain,
   bpsCi,
   ciTone,
   count,
+  drawdownPoints,
   equityPoints,
   errorText,
   feedStatus,
   fixed,
   newestEvaluation,
+  noRatioReason,
   parseExposure,
   parseGrid,
   powerSentence,
@@ -18,12 +25,16 @@ import {
   signed,
   sortBoard,
   thin,
+  thinDeepest,
   utcDay,
   utcShort,
   verdictLabel,
   verdictRank,
   verdictTone,
   windowText,
+  price,
+  tradePrices,
+  axisDate,
 } from "./labFormat.ts";
 
 const row = (verdict, dsr) => ({ verdict, metrics: dsr === undefined ? {} : { dsr } });
@@ -186,4 +197,87 @@ test("equityPoints sorts and drops bad points", () => {
     [1, 2],
   );
   assert.deepEqual(equityPoints(null), []);
+});
+
+test("sharpe period and p-values", () => {
+  assert.equal(periodSuffix("day"), "/d");
+  assert.equal(periodSuffix("hour"), "/h");
+  assert.equal(periodSuffix(undefined), "");
+  assert.equal(pValue(0.0000123), "1.2e-5");
+  assert.equal(pValue(0.05), "0.050");
+  assert.equal(pValue(0), "0.000");
+  assert.equal(pValue(null), "–");
+});
+
+test("buckets come in numeric order with bar shares; plain() flattens registry values", () => {
+  const rows = bucketRows({ 10: { trades: 2, net_bps: -20 }, 2: { trades: 1, net_bps: 5 } }, "hour");
+  assert.deepEqual(rows.map((r) => [r.label, r.share]), [["02:00", 0.25], ["10:00", 1]]);
+  assert.equal(bucketRows({ 0: { trades: 1, net_bps: 0 } }, "weekday")[0].label, "Mon");
+  assert.deepEqual(bucketRows(undefined, "hour"), []);
+  assert.equal(plain(["a", "b"]), "a, b");
+  assert.equal(plain(false), "false");
+  assert.equal(plain(null), "–");
+});
+
+// labMetrics.fixture.json is cut from one real `lab.eval.evaluate` of synthetic bars runs (oos_equity as bare numbers).
+const real = JSON.parse(readFileSync(new URL("./labMetrics.fixture.json", import.meta.url), "utf8"));
+const curve = (values) => values.map((net_bps, i) => ({ ts: new Date(Date.UTC(2026, 0, 1, i)).toISOString(), net_bps }));
+
+test("drawdown: running maximum from 0, its largest value is the stored max_drawdown_bps", () => {
+  assert.deepEqual(drawdownPoints(curve([-2, 3, 1, 5, 0])).map((p) => p.dd), [2, 0, 2, 0, 5]);
+  assert.deepEqual(drawdownPoints(null), []);
+  const dd = drawdownPoints(curve(real.oos_equity));
+  const max = Math.max(...dd.map((p) => p.dd));
+  assert.ok(Math.abs(max - real.bars.max_drawdown_bps) < 1e-4, `${max} != ${real.bars.max_drawdown_bps}`);
+  const thinned = thinDeepest(dd, 50);
+  assert.equal(thinned.length, 50);
+  assert.equal(Math.max(...thinned.map((p) => p.dd)), max);
+  assert.deepEqual([thinned[0], thinned.at(-1)], [dd[0], dd.at(-1)]);
+});
+
+test("no OOS / IS ratio without a positive in-sample mean, with the reason", () => {
+  assert.equal(noRatioReason(real.is_oos), null);
+  const losing = real.folds.find((f) => f.is_mean_bps <= 0);
+  assert.equal(noRatioReason(losing), "in-sample mean not positive");
+  assert.equal(noRatioReason({ chosen: null }), "no set chosen");
+  assert.equal(noRatioReason({ oos_is_ratio: null, is_mean_bps: 1, oos_mean_bps: null }), "no out-of-sample trades");
+});
+
+test("every metrics key the panels read is in the real result and still written by eval.py", () => {
+  const py = ["../../research/lab/eval.py", "../../research/lab/engine/bars.py"].map((f) => readFileSync(new URL(f, import.meta.url), "utf8")).join("\n");
+  const read = {
+    is_oos: [real.is_oos, ["folds", "oos_trades", "is_mean_bps", "oos_mean_bps", "oos_is_ratio"]],
+    folds: [real.folds[0], ["fold", "test_from", "test_to", "chosen", "is_trades", "is_mean_bps", "oos_trades", "oos_mean_bps", "oos_is_ratio"]],
+    oos_by_set: [real.oos_by_set[0], ["set", "params", "trades", "net_bps", "net_bps_ci", "blocks", "folds_chosen"]],
+    mae_mfe: [real.mae_mfe.mae_bps, ["n", "mean", "min", "p10", "p25", "p50", "p75", "p90", "max"]],
+  };
+  for (const [name, [object, keys]] of Object.entries(read)) {
+    for (const k of [name, ...keys]) assert.ok(py.includes(`"${k}"`), `eval.py no longer writes "${k}"`);
+    for (const k of keys) assert.ok(k in object, `${name}.${k} missing from the fixture`);
+  }
+  for (const k of ["oos_by_set_note", "mae_bps", "mfe_bps", "max_drawdown_bps"]) assert.ok(py.includes(`"${k}"`), k);
+});
+
+test("a sampled trade shows its own prices, else those of its only leg", () => {
+  // As `eval.py` stores a bars trade: the prices are in `legs` (research/lab/engine/bars.py).
+  const leg = { instrument: "binance_usdm:BTCUSDT", side: 1, qty: 0.1, entry_px: 101.5, exit_px: 99.25, funding_usd: 0 };
+  assert.deepEqual(tradePrices({ legs: [leg] }), { entry: 101.5, exit: 99.25 });
+  assert.deepEqual(tradePrices({ entry_price: 2978.4, exit_price: 2980 }), { entry: 2978.4, exit: 2980 });
+  for (const none of [{ legs: [leg, leg] }, { legs: null }, {}]) assert.deepEqual(tradePrices(none), { entry: null, exit: null });
+  const py = readFileSync(new URL("../../research/lab/engine/bars.py", import.meta.url), "utf8");
+  for (const k of ["legs", "entry_px", "exit_px"]) assert.ok(py.includes(`"${k}"`), `bars.py no longer writes "${k}"`);
+});
+
+test("a price keeps its digits for a cheap coin", () => {
+  assert.equal(price(97250.5), "97250.50");
+  assert.equal(price(2978.4), "2978.40");
+  assert.equal(price(0.0123456789), "0.0123457");
+  assert.equal(price(101.5), "101.5");
+  assert.equal(price(null), "–");
+});
+
+test("a time axis names the year once it covers more than one", () => {
+  const t = Date.UTC(2026, 4, 20);
+  assert.equal(axisDate(t, 40 * 86_400_000), "05-20");
+  assert.equal(axisDate(t, 900 * 86_400_000), "2026-05");
 });

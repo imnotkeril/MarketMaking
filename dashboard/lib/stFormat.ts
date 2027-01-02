@@ -76,6 +76,11 @@ export function rowActions(i: Pick<StInstance, "killed" | "desired_state" | "ali
   return out;
 }
 
+/** Instances at work: a killed one keeps its task, but it does not count. */
+export function runningCount(instances: Pick<StInstance, "alive" | "killed">[]): number {
+  return instances.filter((i) => i.alive && !i.killed).length;
+}
+
 /** An instance without a task may report nothing: that is "unknown", not zero. */
 export function knownEquity(i: Pick<StInstance, "alive" | "equity">): number | null {
   return !i.alive && i.equity === 0 ? null : i.equity;

@@ -1,0 +1,19 @@
+# LEAD-01 step 3 windows, fixed 2026-12-22 05:25Z BEFORE any replay result was read. venue label from to (UTC).
+# MEXC follower (mdx_*): MM-X01 dev a1, d1-d3 + the 12-22 recording 03:00-05:00 (d4-d7) as dev; MM-X01 hold-out h1, h2
+# (never read by step 1) + h3 (12-22 05:00-06:00, recorded after step 1 was run) as hold-out. Warm-up 10 min.
+# Binance spot follower (golden md_*, 3 venues as BIG-04/05): the one BIG-05 dev window with perps recorded (d07b);
+# hold-out h14a / h14b only if dev shows a gain (> 0 by 2 SE). Warm-up 15 min.
+mexc a1 2026-12-21T00:43:30Z 2026-12-21T00:58:30Z
+mexc d1 2026-12-21T03:45:00Z 2026-12-21T04:15:00Z
+mexc d2 2026-12-21T04:15:00Z 2026-12-21T04:45:00Z
+mexc d3 2026-12-21T04:45:00Z 2026-12-21T05:15:00Z
+mexc d4 2026-12-22T03:00:00Z 2026-12-22T03:30:00Z
+mexc d5 2026-12-22T03:30:00Z 2026-12-22T04:00:00Z
+mexc d6 2026-12-22T04:00:00Z 2026-12-22T04:30:00Z
+mexc d7 2026-12-22T04:30:00Z 2026-12-22T05:00:00Z
+mexc h1 2026-12-21T05:15:00Z 2026-12-21T05:55:00Z
+mexc h2 2026-12-21T05:55:00Z 2026-12-21T06:35:00Z
+mexc h3 2026-12-22T05:00:00Z 2026-12-22T06:00:00Z
+bin d07b 2026-12-07T08:00:00Z 2026-12-07T14:00:00Z
+bin h14a 2026-12-14T04:00:00Z 2026-12-14T10:00:00Z
+bin h14b 2026-12-14T10:00:00Z 2026-12-14T16:00:00Z

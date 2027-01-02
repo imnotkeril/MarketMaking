@@ -1,0 +1,5 @@
+period,case,variant,accounts,G,G_30pct_cash_never_spent,cash_share,ledger_error
+train,starting capital 100 contributions (fixed),P as written,212,-0.795808,-1.50112,0.170026,7.45058e-09
+train,starting capital 100 contributions (fixed),P vol units,212,-0.882991,-1.50112,0.205507,1.02445e-08
+test,starting capital 100 contributions (fixed),P as written,396,-0.0604873,-0.117956,0.173051,8.73115e-10
+test,starting capital 100 contributions (fixed),P vol units,396,-0.062333,-0.117956,0.196424,1.04774e-09

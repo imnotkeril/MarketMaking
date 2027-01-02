@@ -1,0 +1,231 @@
+coin,accounts,d,timing,variant,period
+BTCUSDT,19,-0.623392,-0.00694396,P as written,train
+EOSUSDT,19,-0.0645382,-0.0170178,P as written,train
+ETHUSDT,19,-1.55526,-0.035731,P as written,train
+BNBUSDT,19,-2.34027,-0.0430684,P as written,train
+BCCUSDT,3,0.038052,0.000900693,P as written,train
+XRPUSDT,19,-0.379836,-0.0296638,P as written,train
+ADAUSDT,19,-3.29459,-0.0928393,P as written,train
+LTCUSDT,19,-0.327096,-0.0248103,P as written,train
+IOTAUSDT,19,-0.557683,-0.0327585,P as written,train
+NEOUSDT,19,-0.482267,-0.0113912,P as written,train
+XLMUSDT,19,-0.572939,-0.041028,P as written,train
+QTUMUSDT,19,-0.59193,-0.0471102,P as written,train
+BTCUSDT,19,-0.646203,0.00725045,P vol units,train
+EOSUSDT,19,-0.0450235,0.00482786,P vol units,train
+ETHUSDT,19,-1.59562,-0.0245602,P vol units,train
+BNBUSDT,19,-2.29566,0.159706,P vol units,train
+BCCUSDT,3,0.0478,0.00437578,P vol units,train
+XRPUSDT,19,-0.36081,0.00344215,P vol units,train
+ADAUSDT,19,-3.25898,-0.0284444,P vol units,train
+LTCUSDT,19,-0.29333,0.00653942,P vol units,train
+IOTAUSDT,19,-0.524291,5.78517e-05,P vol units,train
+NEOUSDT,19,-0.43788,0.0063628,P vol units,train
+XLMUSDT,19,-0.492549,0.0313434,P vol units,train
+QTUMUSDT,19,-0.567711,-0.0154145,P vol units,train
+BTCUSDT,19,-0.096011,0.0923864,N1 as written,train
+EOSUSDT,19,0.00110806,0.0068457,N1 as written,train
+ETHUSDT,19,-0.13221,0.255423,N1 as written,train
+BNBUSDT,19,-0.887904,0.00126697,N1 as written,train
+BCCUSDT,3,0.0364667,0.024831,N1 as written,train
+XRPUSDT,19,-0.071617,0.00337883,N1 as written,train
+ADAUSDT,19,-0.726357,0.108303,N1 as written,train
+LTCUSDT,19,-0.00689156,0.0456435,N1 as written,train
+IOTAUSDT,19,0.0157992,0.109344,N1 as written,train
+NEOUSDT,19,-0.0711898,0.00973519,N1 as written,train
+XLMUSDT,19,-0.0492291,0.0329867,N1 as written,train
+QTUMUSDT,19,-0.0780602,0.0161778,N1 as written,train
+BTCUSDT,19,-0.366267,0.364066,N1 vol units,train
+EOSUSDT,19,-0.0104439,0.0437929,N1 vol units,train
+ETHUSDT,19,-0.593141,0.987689,N1 vol units,train
+BNBUSDT,19,-3.32522,0.247395,N1 vol units,train
+BCCUSDT,3,0.0701158,0.000249047,N1 vol units,train
+XRPUSDT,19,-0.08787,0.257569,N1 vol units,train
+ADAUSDT,19,-0.326347,2.91128,N1 vol units,train
+LTCUSDT,19,-0.0654149,0.221753,N1 vol units,train
+IOTAUSDT,19,-0.0426541,0.473535,N1 vol units,train
+NEOUSDT,19,-0.13325,0.353313,N1 vol units,train
+XLMUSDT,19,0.0299031,0.507818,N1 vol units,train
+QTUMUSDT,19,-0.119582,0.303644,N1 vol units,train
+BTCUSDT,19,-0.00234217,0.000124738,N2 as written,train
+EOSUSDT,19,0.000496925,0.000535979,N2 as written,train
+ETHUSDT,19,-0.00976327,-0.00504967,N2 as written,train
+BNBUSDT,19,-0.0419779,-0.033974,N2 as written,train
+BCCUSDT,3,0,1.26319e-17,N2 as written,train
+XRPUSDT,19,9.13767e-05,8.66684e-05,N2 as written,train
+ADAUSDT,19,-0.00774396,0.000173872,N2 as written,train
+LTCUSDT,19,-0.00396586,-0.00273708,N2 as written,train
+IOTAUSDT,19,0.000180249,0.00083926,N2 as written,train
+NEOUSDT,19,0.00317557,0.0040238,N2 as written,train
+XLMUSDT,19,0.000980222,0.000995117,N2 as written,train
+QTUMUSDT,19,-0.00129386,-0.000985629,N2 as written,train
+BTCUSDT,19,-0.077238,-0.0374958,N2 vol units,train
+EOSUSDT,19,-0.00280409,-0.00208572,N2 vol units,train
+ETHUSDT,19,-0.0528481,-0.0103196,N2 vol units,train
+BNBUSDT,19,-0.177317,-0.0482316,N2 vol units,train
+BCCUSDT,3,-0.000133227,-0.000472095,N2 vol units,train
+XRPUSDT,19,0.00338756,0.0103605,N2 vol units,train
+ADAUSDT,19,-0.251221,-0.0939985,N2 vol units,train
+LTCUSDT,19,0.0105687,0.0170298,N2 vol units,train
+IOTAUSDT,19,-0.00801497,-0.00012055,N2 vol units,train
+NEOUSDT,19,-0.0133854,0.00232997,N2 vol units,train
+XLMUSDT,19,0.0224148,0.0340944,N2 vol units,train
+QTUMUSDT,19,-0.00317077,0.00122781,N2 vol units,train
+BTCUSDT,19,-1.7477,-0.207523,P as written + TP z,train
+EOSUSDT,19,-0.137245,-0.0135547,P as written + TP z,train
+ETHUSDT,19,-5.34344,-0.552647,P as written + TP z,train
+BNBUSDT,19,-7.23694,-1.38203,P as written + TP z,train
+BCCUSDT,3,0.038052,0.000900693,P as written + TP z,train
+XRPUSDT,19,-1.15967,-0.258011,P as written + TP z,train
+ADAUSDT,19,-11.0745,-1.08709,P as written + TP z,train
+LTCUSDT,19,-0.997876,-0.186733,P as written + TP z,train
+IOTAUSDT,19,-1.71362,-0.18257,P as written + TP z,train
+NEOUSDT,19,-1.4749,-0.101385,P as written + TP z,train
+XLMUSDT,19,-1.80545,-0.468782,P as written + TP z,train
+QTUMUSDT,19,-1.87932,-0.302418,P as written + TP z,train
+BTCUSDT,19,-1.99317,-0.391764,P as written + TP ma,train
+EOSUSDT,19,-0.129907,-0.00314104,P as written + TP ma,train
+ETHUSDT,19,-4.75126,-0.32763,P as written + TP ma,train
+BNBUSDT,19,-6.86977,-0.75596,P as written + TP ma,train
+BCCUSDT,3,0.038052,0.000900693,P as written + TP ma,train
+XRPUSDT,19,-1.14932,-0.146278,P as written + TP ma,train
+ADAUSDT,19,-11.1291,-1.84651,P as written + TP ma,train
+LTCUSDT,19,-0.965967,-0.102408,P as written + TP ma,train
+IOTAUSDT,19,-1.82014,-0.195109,P as written + TP ma,train
+NEOUSDT,19,-1.50411,-0.0845267,P as written + TP ma,train
+XLMUSDT,19,-1.71513,-0.196737,P as written + TP ma,train
+QTUMUSDT,19,-1.91384,-0.288048,P as written + TP ma,train
+BTCUSDT,19,-1.94984,-0.225751,P vol units + TP z,train
+EOSUSDT,19,-0.00266607,0.127546,P vol units + TP z,train
+ETHUSDT,19,-5.47837,-0.451658,P vol units + TP z,train
+BNBUSDT,19,-8.38828,-1.42927,P vol units + TP z,train
+BCCUSDT,3,0.0478,0.00437578,P vol units + TP z,train
+XRPUSDT,19,-1.0724,-0.0939607,P vol units + TP z,train
+ADAUSDT,19,-11.5429,-0.956875,P vol units + TP z,train
+LTCUSDT,19,-0.926426,-0.0881993,P vol units + TP z,train
+IOTAUSDT,19,-1.69361,-0.118677,P vol units + TP z,train
+NEOUSDT,19,-1.38756,-0.0598064,P vol units + TP z,train
+XLMUSDT,19,-1.82535,-0.324484,P vol units + TP z,train
+QTUMUSDT,19,-1.75797,-0.113347,P vol units + TP z,train
+BTCUSDT,19,-1.15468,0.258095,P vol units + TP ma,train
+EOSUSDT,19,0.253683,0.31419,P vol units + TP ma,train
+ETHUSDT,19,-3.1772,-0.261858,P vol units + TP ma,train
+BNBUSDT,19,-5.26738,-0.650053,P vol units + TP ma,train
+BCCUSDT,3,0.0478,0.00437578,P vol units + TP ma,train
+XRPUSDT,19,-0.323467,0.185026,P vol units + TP ma,train
+ADAUSDT,19,-5.50158,-0.225388,P vol units + TP ma,train
+LTCUSDT,19,-0.145539,0.293512,P vol units + TP ma,train
+IOTAUSDT,19,-0.346459,0.468719,P vol units + TP ma,train
+NEOUSDT,19,0.0564749,0.640284,P vol units + TP ma,train
+XLMUSDT,19,-0.371008,0.310614,P vol units + TP ma,train
+QTUMUSDT,19,-0.219312,0.529281,P vol units + TP ma,train
+BTCUSDT,36,-0.186988,-0.0124382,P as written,test
+EOSUSDT,36,-0.0108366,-0.000178561,P as written,test
+ETHUSDT,36,-0.0711583,-0.00629618,P as written,test
+BNBUSDT,36,-0.141927,-0.00978816,P as written,test
+XRPUSDT,36,-0.272127,-0.0143421,P as written,test
+ADAUSDT,36,-0.0364657,0.00335975,P as written,test
+LTCUSDT,36,0.00667013,0.00365818,P as written,test
+IOTAUSDT,36,0.0596085,0.00422608,P as written,test
+NEOUSDT,36,0.0499886,0.00263915,P as written,test
+XLMUSDT,36,-0.139096,0.00674697,P as written,test
+QTUMUSDT,36,0.0548481,0.00298017,P as written,test
+BTCUSDT,36,-0.197505,-0.00283925,P vol units,test
+EOSUSDT,36,-0.0127517,-0.000509818,P vol units,test
+ETHUSDT,36,-0.0549205,0.00983836,P vol units,test
+BNBUSDT,36,-0.116876,0.0180564,P vol units,test
+XRPUSDT,36,-0.213476,0.0495296,P vol units,test
+ADAUSDT,36,-0.026677,0.00896605,P vol units,test
+LTCUSDT,36,0.0100297,0.00672733,P vol units,test
+IOTAUSDT,36,0.0614077,0.00771121,P vol units,test
+NEOUSDT,36,0.0522852,0.0035997,P vol units,test
+XLMUSDT,36,-0.119322,0.0176358,P vol units,test
+QTUMUSDT,36,0.0599758,0.0107436,P vol units,test
+BTCUSDT,36,-0.0668474,0.0313919,N1 as written,test
+EOSUSDT,36,-0.00205042,0.000996951,N1 as written,test
+ETHUSDT,36,-0.0118086,0.00322592,N1 as written,test
+BNBUSDT,36,-0.0671981,0.0128691,N1 as written,test
+XRPUSDT,36,-0.0166394,0.0374901,N1 as written,test
+ADAUSDT,36,-0.006717,0.0063758,N1 as written,test
+LTCUSDT,36,0.00383796,0.00320393,N1 as written,test
+IOTAUSDT,36,0.0119071,0.00597873,N1 as written,test
+NEOUSDT,36,-0.0104719,-0.0140215,N1 as written,test
+XLMUSDT,36,-0.0103937,0.0225093,N1 as written,test
+QTUMUSDT,36,-0.00673055,-0.0125273,N1 as written,test
+BTCUSDT,36,-0.260187,-0.0021903,N1 vol units,test
+EOSUSDT,36,-0.0182938,-0.00798452,N1 vol units,test
+ETHUSDT,36,-0.0689971,0.00542538,N1 vol units,test
+BNBUSDT,36,-0.21482,0.00152948,N1 vol units,test
+XRPUSDT,36,-0.399975,0.00306283,N1 vol units,test
+ADAUSDT,36,-0.0610556,0.00147404,N1 vol units,test
+LTCUSDT,36,0.0128136,0.00642851,N1 vol units,test
+IOTAUSDT,36,0.0701006,-0.00405989,N1 vol units,test
+NEOUSDT,36,0.0607722,0.000564572,N1 vol units,test
+XLMUSDT,36,-0.216417,-0.00267977,N1 vol units,test
+QTUMUSDT,36,0.0656717,-0.000821841,N1 vol units,test
+BTCUSDT,36,-0.00326168,0.00135748,N2 as written,test
+EOSUSDT,36,-0.0019445,-0.00185342,N2 as written,test
+ETHUSDT,36,-0.00181001,-0.00145871,N2 as written,test
+BNBUSDT,36,-0.00175967,-0.00156278,N2 as written,test
+XRPUSDT,36,-0.00159831,-0.0010709,N2 as written,test
+ADAUSDT,36,-0.000583057,-0.00055927,N2 as written,test
+LTCUSDT,36,-0.00169346,-0.00169509,N2 as written,test
+IOTAUSDT,36,-0.000992707,-0.00101587,N2 as written,test
+NEOUSDT,36,-0.00088117,-0.00102188,N2 as written,test
+XLMUSDT,36,0.000814475,0.000924354,N2 as written,test
+QTUMUSDT,36,-0.00140852,-0.00158149,N2 as written,test
+BTCUSDT,36,-0.00147841,0.0177506,N2 vol units,test
+EOSUSDT,36,0.00052484,0.000678109,N2 vol units,test
+ETHUSDT,36,0.00163138,0.00344742,N2 vol units,test
+BNBUSDT,36,-0.0128947,-0.00859486,N2 vol units,test
+XRPUSDT,36,0.0118901,0.0190015,N2 vol units,test
+ADAUSDT,36,-0.00265526,-0.00155765,N2 vol units,test
+LTCUSDT,36,0.00349743,0.00436197,N2 vol units,test
+IOTAUSDT,36,-0.00160344,-0.00195264,N2 vol units,test
+NEOUSDT,36,-0.00129805,-0.00182271,N2 vol units,test
+XLMUSDT,36,0.00521004,0.00669587,N2 vol units,test
+QTUMUSDT,36,0.000636059,8.26183e-05,N2 vol units,test
+BTCUSDT,36,-0.54678,-0.0594984,P as written + TP z,test
+EOSUSDT,36,0.102472,0.134884,P as written + TP z,test
+ETHUSDT,36,-0.187001,-0.00790573,P as written + TP z,test
+BNBUSDT,36,-0.351641,-0.015023,P as written + TP z,test
+XRPUSDT,36,-0.799525,-0.0843878,P as written + TP z,test
+ADAUSDT,36,-0.00794863,0.0927692,P as written + TP z,test
+LTCUSDT,36,0.104411,0.0929933,P as written + TP z,test
+IOTAUSDT,36,0.27158,0.137525,P as written + TP z,test
+NEOUSDT,36,0.224903,0.109557,P as written + TP z,test
+XLMUSDT,36,-0.30628,0.0785679,P as written + TP z,test
+QTUMUSDT,36,0.277123,0.145409,P as written + TP z,test
+BTCUSDT,36,-0.512477,-0.0624606,P as written + TP ma,test
+EOSUSDT,36,0.053822,0.0842234,P as written + TP ma,test
+ETHUSDT,36,-0.195073,-0.0159,P as written + TP ma,test
+BNBUSDT,36,-0.376539,-0.0609685,P as written + TP ma,test
+XRPUSDT,36,-0.796787,-0.0677414,P as written + TP ma,test
+ADAUSDT,36,-0.00803681,0.071536,P as written + TP ma,test
+LTCUSDT,36,0.115697,0.112712,P as written + TP ma,test
+IOTAUSDT,36,0.167995,0.0503189,P as written + TP ma,test
+NEOUSDT,36,0.140098,0.0495201,P as written + TP ma,test
+XLMUSDT,36,-0.305838,0.10411,P as written + TP ma,test
+QTUMUSDT,36,0.248916,0.108564,P as written + TP ma,test
+BTCUSDT,36,-0.571617,-0.0348088,P vol units + TP z,test
+EOSUSDT,36,0.101742,0.137974,P vol units + TP z,test
+ETHUSDT,36,-0.0877437,0.0826939,P vol units + TP z,test
+BNBUSDT,36,-0.298804,0.0550536,P vol units + TP z,test
+XRPUSDT,36,-0.701727,0.0538555,P vol units + TP z,test
+ADAUSDT,36,-0.00273037,0.0952408,P vol units + TP z,test
+LTCUSDT,36,0.113622,0.101469,P vol units + TP z,test
+IOTAUSDT,36,0.278832,0.146968,P vol units + TP z,test
+NEOUSDT,36,0.226397,0.111123,P vol units + TP z,test
+XLMUSDT,36,-0.250695,0.123714,P vol units + TP z,test
+QTUMUSDT,36,0.316684,0.189851,P vol units + TP z,test
+BTCUSDT,36,-0.388336,-0.0195663,P vol units + TP ma,test
+EOSUSDT,36,0.040929,0.0611833,P vol units + TP ma,test
+ETHUSDT,36,-0.0112466,0.0872565,P vol units + TP ma,test
+BNBUSDT,36,-0.119874,0.136621,P vol units + TP ma,test
+XRPUSDT,36,-0.469274,-0.0184916,P vol units + TP ma,test
+ADAUSDT,36,0.0851199,0.170707,P vol units + TP ma,test
+LTCUSDT,36,0.0100297,0.00672733,P vol units + TP ma,test
+IOTAUSDT,36,0.295832,0.188938,P vol units + TP ma,test
+NEOUSDT,36,0.0522852,0.0035997,P vol units + TP ma,test
+XLMUSDT,36,-0.0404424,0.188576,P vol units + TP ma,test
+QTUMUSDT,36,0.0599758,0.0107436,P vol units + TP ma,test

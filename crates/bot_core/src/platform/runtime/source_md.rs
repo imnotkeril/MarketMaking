@@ -181,6 +181,25 @@ fn never_back(rows: &mut [MdRow], reached: &mut DateTime<Utc>) {
     }
 }
 
+/// LEAD-01: the rows of both buffers that arrive before `until`, merged by
+/// arrival (stable; at equal times the `md` row first); the rest stays. Each
+/// buffer must already be in order of arrival.
+#[must_use]
+pub fn merge_until(md: &mut Vec<MdRow>, other: &mut Vec<Timed>, until: DateTime<Utc>) -> Vec<MdRow> {
+    let a: Vec<MdRow> = md.drain(..md.partition_point(|r| r.at < until)).collect();
+    let b: Vec<Timed> = other.drain(..other.partition_point(|r| r.at < until)).collect();
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let mut b = b.into_iter().peekable();
+    for row in a {
+        while let Some(t) = b.next_if(|t| t.at < row.at) {
+            out.push(MdRow { at: t.at, item: Item::Market(t.event) });
+        }
+        out.push(row);
+    }
+    out.extend(b.map(|t| MdRow { at: t.at, item: Item::Market(t.event) }));
+    out
+}
+
 /// Chunked loader of `[start, end)` of one trading symbol.
 #[derive(Debug)]
 pub struct MdSource {
@@ -235,6 +254,13 @@ impl MdSource {
     pub const fn with_tables(mut self, tables: Tables) -> Self {
         self.tables = tables;
         self
+    }
+
+    /// Every row arriving before this time has been handed out (LEAD-01:
+    /// merging with another source); the end of time after the window.
+    #[must_use]
+    pub fn frontier(&self) -> DateTime<Utc> {
+        if self.next >= self.end { DateTime::<Utc>::MAX_UTC } else { self.next }
     }
 
     /// Next rows in order of arrival (may be empty); `None` after the window.
@@ -317,6 +343,22 @@ mod tests {
 
     fn times(rows: &[MdRow]) -> Vec<DateTime<Utc>> {
         rows.iter().map(|r| r.at).collect()
+    }
+
+    #[test]
+    fn should_merge_two_sources_by_arrival_and_keep_what_is_not_due() {
+        let book = |ms| book_row(&ids()[0], t(ms), vec![], vec![]);
+        let lead: InstrumentId = "binance_usdm:ETHUSDT:perp".parse().unwrap();
+        let timed = |ms| Timed { at: t(ms), event: MdEvent { instrument: lead.clone(), ts_exchange: t(ms), ts_local: t(ms), payload: MdPayload::Trade(print("p")) } };
+        let mut md = vec![book(10), book(20), book(30), book(50)];
+        let mut pf = vec![timed(5), timed(20), timed(25), timed(40), timed(60)];
+        let out = merge_until(&mut md, &mut pf, t(45));
+        assert_eq!(times(&out), [5, 10, 20, 20, 25, 30, 40].map(t));
+        let lead_at = |r: &MdRow| matches!(&r.item, Item::Market(e) if e.instrument == lead);
+        assert!(!lead_at(&out[2]) && lead_at(&out[3]), "md row first at equal times");
+        assert_eq!((times(&md), pf.iter().map(|r| r.at).collect::<Vec<_>>()), (vec![t(50)], vec![t(60)]));
+        assert_eq!(times(&merge_until(&mut md, &mut pf, DateTime::<Utc>::MAX_UTC)), [50, 60].map(t));
+        assert!(md.is_empty() && pf.is_empty());
     }
 
     #[test]

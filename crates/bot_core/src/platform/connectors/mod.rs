@@ -12,6 +12,8 @@
 //! Public endpoints only: no keys, no order entry.
 
 pub mod binance_depth;
+#[cfg(feature = "sbe")]
+pub mod binance_sbe;
 pub mod binance_usdm;
 pub mod bybit;
 pub mod clock;
@@ -20,6 +22,7 @@ pub mod legacy_spot;
 pub mod mexc;
 pub mod okx;
 pub(crate) mod spot;
+pub mod spot_md;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -36,7 +39,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
-use super::terminal::rest_budget::VenuePause;
+use super::terminal::rest_budget::{spot_call, VenueBudget};
 
 pub use binance_usdm::BinanceUsdm;
 pub use bybit::BybitLinear;
@@ -45,6 +48,7 @@ pub use gate::GateSpot;
 pub use legacy_spot::LegacySpot;
 pub use mexc::MexcSpot;
 pub use okx::OkxSwap;
+pub use spot_md::{Frame, SpotMdDecoder, SpotMdError, SpotMdFormat, SpotMdMsg};
 
 /// Tunables shared by all connectors.
 #[derive(Debug, Clone)]
@@ -70,6 +74,9 @@ pub struct ConnectorConfig {
     /// `bookTicker`, ordered with the depth book by update id. Off by default,
     /// so a connector built without it publishes what it always did.
     pub fast_bbo: bool,
+    /// Binance spot only (CODE-04): wire format of its market data. `json` unless asked for; `sbe` needs the cargo
+    /// feature of that name ([`SpotMdFormat::ensure_available`]) and the key in `BINANCE_SBE_API_KEY`.
+    pub spot_md: SpotMdFormat,
 }
 
 impl Default for ConnectorConfig {
@@ -85,6 +92,7 @@ impl Default for ConnectorConfig {
             topics_per_socket: 100,
             http_timeout: Duration::from_secs(10),
             fast_bbo: false,
+            spot_md: SpotMdFormat::Json,
         }
     }
 }
@@ -131,39 +139,41 @@ pub(crate) fn venue_err(venue: &VenueId, msg: impl std::fmt::Display) -> BotErro
     BotError::SerializationError(format!("{venue}: {msg}"))
 }
 
-/// GET + JSON decode.
+/// GET + JSON decode. A call to Binance spot pays from the spot budget of the process.
 pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(
     http: &reqwest::Client,
     venue: &VenueId,
     url: &str,
 ) -> Result<T, BotError> {
-    fetch_json(http, venue, url, None).await
+    let paid = spot_call(url);
+    fetch_json(http, venue, url, paid.as_ref().map(|(b, w)| (b.as_ref(), *w))).await
 }
 
-/// [`get_json`] that sends nothing while the venue has us on hold and starts
-/// the pause when it refuses this request (S-04c).
-pub(crate) async fn get_json_paused<T: serde::de::DeserializeOwned>(
+/// [`get_json`] of a periodic call that pays `weight` from `budget`: nothing is sent
+/// without room or while the venue has us on hold, and a refusal stops the other callers.
+pub(crate) async fn get_json_paid<T: serde::de::DeserializeOwned>(
     http: &reqwest::Client,
     venue: &VenueId,
     url: &str,
-    pause: &VenuePause,
+    budget: &VenueBudget,
+    weight: u32,
 ) -> Result<T, BotError> {
-    fetch_json(http, venue, url, Some(pause)).await
+    fetch_json(http, venue, url, Some((budget, weight))).await
 }
 
 async fn fetch_json<T: serde::de::DeserializeOwned>(
     http: &reqwest::Client,
     venue: &VenueId,
     url: &str,
-    pause: Option<&VenuePause>,
+    paid: Option<(&VenueBudget, u32)>,
 ) -> Result<T, BotError> {
-    if let Some(p) = pause {
-        p.check().map_err(|e| venue_err(venue, format!("GET {url}: {e}")))?;
+    if let Some((budget, weight)) = paid {
+        budget.poll(weight).map_err(|e| venue_err(venue, format!("GET {url}: {e}")))?;
     }
     let resp = http.get(url).send().await.map_err(|e| venue_err(venue, format!("GET {url}: {e}")))?;
     let status = resp.status();
-    if let Some(p) = pause {
-        p.observe(status.as_u16(), resp.headers());
+    if let Some((budget, _)) = paid {
+        budget.observe(status.as_u16(), resp.headers());
     }
     if !status.is_success() {
         return Err(venue_err(venue, format!("GET {url}: HTTP {status}")));

@@ -1,0 +1,82 @@
+    Finished `bench` profile [optimized] target(s) in 1.44s
+  Executable benches/hot_path.rs (/build/lat09a-base/release/deps/hot_path-57d1aeb031af4d32)
+tail control/clock p50_ns=20 p90_ns=21 p99_ns=30 p999_ns=100 max_ns=11743
+tail parse/spot_trade p50_ns=1403 p90_ns=1583 p99_ns=2464 p999_ns=76179 max_ns=2686635
+tail parse/spot_depth_20 p50_ns=8396 p90_ns=9488 p99_ns=33425 p999_ns=133336 max_ns=4281748
+tail parse/spot_depth_100 p50_ns=39557 p90_ns=60778 p99_ns=232951 p999_ns=837633 max_ns=5562161
+tail parse/platform_depth_20 p50_ns=5240 p90_ns=5801 p99_ns=45720 p999_ns=483517 max_ns=9606331
+tail parse/platform_depth_100 p50_ns=21943 p90_ns=23967 p99_ns=80708 p999_ns=305352 max_ns=5059517
+tail book/apply_20 p50_ns=5972 p90_ns=6603 p99_ns=35298 p999_ns=205677 max_ns=2661341
+tail book/apply_100 p50_ns=33354 p90_ns=50528 p99_ns=262139 p999_ns=1502266 max_ns=11552394
+tail book/publish_200 p50_ns=1313 p90_ns=1463 p99_ns=1914 p999_ns=51510 max_ns=357815
+tail book/clone_200 p50_ns=150 p90_ns=231 p99_ns=300 p999_ns=631 max_ns=178436
+tail quote/event_hold p50_ns=2164 p90_ns=2515 p99_ns=17895 p999_ns=131945 max_ns=2412834
+tail quote/event_requote p50_ns=2946 p90_ns=3557 p99_ns=9648 p999_ns=67279 max_ns=557430
+tail quote/cycle_requote_3_venues p50_ns=8286 p90_ns=10029 p99_ns=43793 p999_ns=198713 max_ns=2196035
+tail risk/check_place p50_ns=481 p90_ns=762 p99_ns=881 p999_ns=9709 max_ns=143960
+tail total/depth_100_to_2_orders p50_ns=98531 p90_ns=142165 p99_ns=426003 p999_ns=1475686 max_ns=10612360
+---
+tail control/clock p50_ns=20 p90_ns=30 p99_ns=31 p999_ns=190 max_ns=107383
+tail parse/spot_trade p50_ns=1452 p90_ns=1603 p99_ns=2455 p999_ns=80617 max_ns=2300107
+tail parse/spot_depth_20 p50_ns=8527 p90_ns=9538 p99_ns=45388 p999_ns=285502 max_ns=9819852
+tail parse/spot_depth_100 p50_ns=37844 p90_ns=47532 p99_ns=174908 p999_ns=741938 max_ns=5203545
+tail parse/platform_depth_20 p50_ns=4809 p90_ns=5651 p99_ns=22434 p999_ns=120663 max_ns=1564441
+tail parse/platform_depth_100 p50_ns=21632 p90_ns=24067 p99_ns=109862 p999_ns=573119 max_ns=5099209
+tail book/apply_20 p50_ns=5370 p90_ns=6432 p99_ns=22544 p999_ns=115845 max_ns=10337519
+tail book/apply_100 p50_ns=29267 p90_ns=37373 p99_ns=108170 p999_ns=342694 max_ns=3066930
+tail book/publish_200 p50_ns=1282 p90_ns=1452 p99_ns=1923 p999_ns=95585 max_ns=5870190
+tail book/clone_200 p50_ns=240 p90_ns=271 p99_ns=350 p999_ns=1603 max_ns=152706
+tail quote/event_hold p50_ns=1973 p90_ns=2395 p99_ns=5741 p999_ns=70096 max_ns=553170
+tail quote/event_requote p50_ns=3096 p90_ns=3587 p99_ns=21462 p999_ns=131749 max_ns=1242997
+tail quote/cycle_requote_3_venues p50_ns=8376 p90_ns=9889 p99_ns=42225 p999_ns=183156 max_ns=4303199
+tail risk/check_place p50_ns=701 p90_ns=781 p99_ns=1273 p999_ns=48213 max_ns=1261284
+tail total/depth_100_to_2_orders p50_ns=101676 p90_ns=152625 p99_ns=474891 p999_ns=1702198 max_ns=11638976
+---
+tail control/clock p50_ns=20 p90_ns=30 p99_ns=31 p999_ns=120 max_ns=61439
+tail parse/spot_trade p50_ns=1243 p90_ns=1563 p99_ns=2225 p999_ns=44657 max_ns=988907
+tail parse/spot_depth_20 p50_ns=8727 p90_ns=9919 p99_ns=45596 p999_ns=249821 max_ns=9573810
+tail parse/spot_depth_100 p50_ns=38315 p90_ns=48173 p99_ns=160361 p999_ns=499707 max_ns=4747549
+tail parse/platform_depth_20 p50_ns=5180 p90_ns=5691 p99_ns=27152 p999_ns=147466 max_ns=4772532
+tail parse/platform_depth_100 p50_ns=20410 p90_ns=23766 p99_ns=88317 p999_ns=320697 max_ns=4712661
+tail book/apply_20 p50_ns=5701 p90_ns=6553 p99_ns=24277 p999_ns=99392 max_ns=931935
+tail book/apply_100 p50_ns=26321 p90_ns=36290 p99_ns=94832 p999_ns=308367 max_ns=3102945
+tail book/publish_200 p50_ns=1133 p90_ns=1462 p99_ns=1783 p999_ns=21487 max_ns=298984
+tail book/clone_200 p50_ns=211 p90_ns=250 p99_ns=361 p999_ns=1533 max_ns=551161
+tail quote/event_hold p50_ns=1233 p90_ns=2364 p99_ns=3065 p999_ns=29908 max_ns=477524
+tail quote/event_requote p50_ns=2575 p90_ns=3517 p99_ns=6893 p999_ns=56860 max_ns=599174
+tail quote/cycle_requote_3_venues p50_ns=7515 p90_ns=9899 p99_ns=32111 p999_ns=135100 max_ns=1009803
+tail risk/check_place p50_ns=471 p90_ns=722 p99_ns=892 p999_ns=10730 max_ns=182012
+tail total/depth_100_to_2_orders p50_ns=92840 p90_ns=126035 p99_ns=281945 p999_ns=803292 max_ns=10386206
+---
+tail control/clock p50_ns=20 p90_ns=30 p99_ns=30 p999_ns=50 max_ns=22577
+tail parse/spot_trade p50_ns=882 p90_ns=1573 p99_ns=2044 p999_ns=28119 max_ns=410960
+tail parse/spot_depth_20 p50_ns=8687 p90_ns=10110 p99_ns=38165 p999_ns=166338 max_ns=11482623
+tail parse/spot_depth_100 p50_ns=34116 p90_ns=42602 p99_ns=103460 p999_ns=285774 max_ns=3349178
+tail parse/platform_depth_20 p50_ns=3346 p90_ns=5611 p99_ns=17414 p999_ns=69509 max_ns=573919
+tail parse/platform_depth_100 p50_ns=20900 p90_ns=23886 p99_ns=82229 p999_ns=322304 max_ns=1776430
+tail book/apply_20 p50_ns=4819 p90_ns=6433 p99_ns=21511 p999_ns=71469 max_ns=315130
+tail book/apply_100 p50_ns=30830 p90_ns=37703 p99_ns=111716 p999_ns=388120 max_ns=8810309
+tail book/publish_200 p50_ns=1293 p90_ns=1443 p99_ns=1943 p999_ns=51732 max_ns=990268
+tail book/clone_200 p50_ns=151 p90_ns=251 p99_ns=311 p999_ns=571 max_ns=98269
+tail quote/event_hold p50_ns=1914 p90_ns=2445 p99_ns=3446 p999_ns=48364 max_ns=720924
+tail quote/event_requote p50_ns=2966 p90_ns=3597 p99_ns=13266 p999_ns=64545 max_ns=787131
+tail quote/cycle_requote_3_venues p50_ns=8196 p90_ns=10099 p99_ns=41060 p999_ns=175869 max_ns=1755614
+tail risk/check_place p50_ns=471 p90_ns=751 p99_ns=942 p999_ns=15790 max_ns=196019
+tail total/depth_100_to_2_orders p50_ns=84894 p90_ns=117497 p99_ns=244266 p999_ns=565170 max_ns=3660271
+---
+tail control/clock p50_ns=20 p90_ns=21 p99_ns=30 p999_ns=31 max_ns=20549
+tail parse/spot_trade p50_ns=812 p90_ns=1512 p99_ns=1784 p999_ns=19909 max_ns=279512
+tail parse/spot_depth_20 p50_ns=5521 p90_ns=9258 p99_ns=15420 p999_ns=56147 max_ns=418900
+tail parse/spot_depth_100 p50_ns=26130 p90_ns=41100 p99_ns=82310 p999_ns=225346 max_ns=3403608
+tail parse/platform_depth_20 p50_ns=3116 p90_ns=5440 p99_ns=6403 p999_ns=31489 max_ns=233988
+tail parse/platform_depth_100 p50_ns=13446 p90_ns=22934 p99_ns=42815 p999_ns=130835 max_ns=2390045
+tail book/apply_20 p50_ns=3417 p90_ns=5791 p99_ns=7013 p999_ns=32182 max_ns=345548
+tail book/apply_100 p50_ns=27233 p90_ns=44396 p99_ns=103048 p999_ns=446088 max_ns=6180285
+tail book/publish_200 p50_ns=791 p90_ns=1332 p99_ns=1533 p999_ns=15299 max_ns=238971
+tail book/clone_200 p50_ns=220 p90_ns=250 p99_ns=401 p999_ns=12755 max_ns=98280
+tail quote/event_hold p50_ns=1183 p90_ns=1313 p99_ns=2495 p999_ns=16643 max_ns=208583
+tail quote/event_requote p50_ns=1834 p90_ns=3297 p99_ns=4248 p999_ns=27733 max_ns=207783
+tail quote/cycle_requote_3_venues p50_ns=5210 p90_ns=9348 p99_ns=23886 p999_ns=97728 max_ns=5138981
+tail risk/check_place p50_ns=461 p90_ns=671 p99_ns=831 p999_ns=11482 max_ns=166410
+tail total/depth_100_to_2_orders p50_ns=58884 p90_ns=100054 p99_ns=154168 p999_ns=297917 max_ns=1292769
+---

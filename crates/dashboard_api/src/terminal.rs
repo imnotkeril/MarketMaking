@@ -19,12 +19,17 @@
 //!   429 `{ok: false, reason}` above the `watch` limits of `config/terminal.yaml` (S-04)
 //! - `POST /api/tm/unlock {pin}`
 //! - `POST /api/tm/lock`: revokes every trade token issued so far (S-03)
-//! - `POST /api/tm/order {trade_token, client_id, symbol, side, qty, kind, price?, trigger?, tif?, reduce_only?}`
+//! - `POST /api/tm/order {trade_token, client_id, symbol, side, qty, kind, price?, trigger?, tif?, reduce_only?, stop?}`;
+//!   `stop`: price of the protecting stop, else the server sets it at the default distance (TERM-01)
+//! - `POST /api/tm/stop {trade_token, symbol, price}`: moves the protecting stop of a position (TERM-01)
 //! - `POST /api/tm/reverse {trade_token, symbol, client_id}`
 //! - `POST /api/tm/{cancel {client_id}, cancel_all {symbol?}, close {symbol, client_id}}`
 //! - `GET /api/tm/layouts`, `POST /api/tm/layouts {name, body}`, `POST /api/tm/layouts/delete {name}` (F2-12)
 //! - `GET /api/tm/symbol_settings?symbol=`, `POST /api/tm/symbol_settings {symbol, body}` (F2-12, JWT only)
-//! - `GET /ws?token=`: msgpack `tm_book`, `tm_trades`, `tm_market`, `tm_account`, `tm_exec`
+//! - `GET /api/tm/alerts`, `POST /api/tm/alerts {id, symbol, kind, price?, ticks?, pct?, huge_only?, secs?, step?, density?, note?}`,
+//!   `POST /api/tm/alerts/{arm,delete} {id}` (TERM-04): JWT only, an alert never sends an order
+//! - `GET /api/tm/scan`: density screener, large resting orders over many symbols (TERM-05)
+//! - `GET /ws?token=`: msgpack `tm_book`, `tm_trades`, `tm_market`, `tm_account`, `tm_exec`, `tm_alerts`
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -45,14 +50,14 @@ use axum::{Json, Router};
 use chrono::Utc;
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use rust_decimal::Decimal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use shared_core::market::{InstrumentId, Kind, OrderKind, OrderRequest, Tif, VenueId};
 use shared_core::types::Side;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use crate::auth::{self, Claims};
-use crate::serializers::{TmAccountDto, TmDayStatsDto, TmJournalNoteDto, TmJournalRowDto, TmSettingDto, TmFillDto, TmClustersDto, TmFootprintDto, TmInstrumentDto, TmKlineDto, TmOrderDto, TmOrderResultDto, TmProfileDto, TmUnlockDto, TmWsOut};
+use crate::serializers::{TmAccountDto, TmAlertDto, TmAlertResultDto, TmDayStatsDto, TmScanDto, TmJournalNoteDto, TmJournalRowDto, TmSettingDto, TmFillDto, TmClustersDto, TmFootprintDto, TmInstrumentDto, TmKlineDto, TmOrderDto, TmOrderResultDto, TmProfileDto, TmUnlockDto, TmWsOut};
 use crate::storage::Storage;
 use crate::{check_host_origin, cors_layer, rest_handlers, ws_handler, ApiConfig};
 
@@ -60,6 +65,8 @@ const TRADE_SUBJECT: &str = "trade";
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Wrong PINs tolerated per minute before `429`.
 const MAX_PIN_FAILURES: usize = 5;
+/// Wrong passwords tolerated per minute before `429` (its own counter).
+const MAX_LOGIN_FAILURES: usize = 5;
 
 /// Reply channel of a command.
 pub type Reply<T> = oneshot::Sender<T>;
@@ -76,7 +83,10 @@ pub enum WatchError {
 /// A command for the engine task (`bot_core` binary `terminal`).
 #[derive(Debug)]
 pub enum TmCommand {
-    Submit { req: OrderRequest, reply: Reply<TmOrderResultDto> },
+    /// `stop`: price of the protecting stop (TERM-01), `None` for the default.
+    Submit { req: OrderRequest, stop: Option<Decimal>, reply: Reply<TmOrderResultDto> },
+    /// Moves the protecting stop of a position (TERM-01).
+    SetStop { symbol: String, price: Decimal, reply: Reply<TmOrderResultDto> },
     Cancel { client_id: String, reply: Reply<TmOrderResultDto> },
     CancelAll { symbol: Option<String>, reply: Reply<TmOrderResultDto> },
     Close { symbol: String, client_id: String, reply: Reply<TmOrderResultDto> },
@@ -86,6 +96,32 @@ pub enum TmCommand {
     Fills { hours: i64, reply: Reply<Vec<TmFillDto>> },
     /// Closed round trips of the UTC day (F2-14).
     DayStats { reply: Reply<TmDayStatsDto> },
+    /// Alerts (TERM-04). `id` comes from the client: a repeated request does not make a second alert.
+    Alerts { reply: Reply<Vec<TmAlertDto>> },
+    AddAlert { id: String, symbol: String, rule: AlertRule, note: String, reply: Reply<TmAlertResultDto> },
+    ArmAlert { id: String, reply: Reply<TmAlertResultDto> },
+    DeleteAlert { id: String, reply: Reply<TmAlertResultDto> },
+}
+
+/// How near a level counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Near {
+    Ticks(u32),
+    Pct(Decimal),
+}
+
+/// What an alert waits for (TERM-04); stored as JSON in `tm_alerts.rule`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AlertRule {
+    /// The last trade reaches or crosses `price`.
+    Price { price: Decimal },
+    /// The last trade comes near `price`.
+    Level { price: Decimal, near: Near },
+    /// A big (or only a huge) density within `within_pct` of the price has stood for `secs`. Step and thresholds
+    /// belong to the alert, so that it does not change with what a page shows.
+    Density { within_pct: Decimal, huge_only: bool, secs: u32, step: u32, mode: String, big: Decimal, huge: Decimal },
 }
 
 /// Fetches public klines `(symbol, interval, limit)`; lives in `bot_core`.
@@ -161,6 +197,9 @@ pub enum JournalOp {
 /// Runs a journal operation; `Put` returns an empty list.
 pub type JournalFn = Arc<dyn Fn(JournalOp) -> BoxFut<Vec<TmJournalRowDto>> + Send + Sync>;
 
+/// The density screener's table as of now; lives in `bot_core` (TERM-05).
+pub type ScanFn = Arc<dyn Fn() -> TmScanDto + Send + Sync>;
+
 /// Setup tags of the journal (empty = untagged).
 pub const SETUP_TAGS: [&str; 6] = ["", "density_bounce", "breakout", "false_breakout", "cvd_divergence", "other"];
 
@@ -222,6 +261,8 @@ pub struct TmApiDeps {
     pub out_tx: broadcast::Sender<Arc<Vec<u8>>>,
     pub trade_token_secs: u64,
     pub pin_failures: Mutex<VecDeque<chrono::DateTime<Utc>>>,
+    /// Wrong or unfinished password checks of the last minute.
+    pub login_failures: Mutex<VecDeque<chrono::DateTime<Utc>>>,
     /// Trade tokens issued at or before this second (unix) are revoked by a lock (S-03).
     pub trade_floor: AtomicI64,
     /// `None`: klines endpoint answers 503.
@@ -235,6 +276,8 @@ pub struct TmApiDeps {
     pub settings: Option<SettingsFn>,
     /// `None`: journal endpoints answer 503.
     pub journal: Option<JournalFn>,
+    /// `None`: the density screener is off and says so.
+    pub scan: Option<ScanFn>,
 }
 
 /// Encodes a WS message as the dashboard decodes it (named msgpack map).
@@ -355,6 +398,11 @@ async fn fills(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Query(q):
 async fn day_stats(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap) -> Result<Json<TmDayStatsDto>, StatusCode> {
     require_jwt(&deps, &headers)?;
     Ok(Json(ask(&deps, |reply| TmCommand::DayStats { reply }).await?))
+}
+
+async fn scan(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap) -> Result<Json<TmScanDto>, StatusCode> {
+    require_jwt(&deps, &headers)?;
+    Ok(Json(deps.scan.as_ref().map(|f| f()).unwrap_or_default()))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -710,6 +758,59 @@ async fn unlock(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b):
     }
 }
 
+fn say(status: StatusCode, error: &str) -> Response {
+    (status, Json(serde_json::json!({ "error": error }))).into_response()
+}
+
+/// `POST /api/login` (TERM-06): the login of the `bot` API, served here too so that
+/// the pages open while `bot` is stopped. Same body, answer, token and secret.
+async fn login(State(deps): State<Arc<TmApiDeps>>, Json(b): Json<rest_handlers::LoginRequest>) -> Response {
+    let hash = deps.cfg.auth_password_hash.clone();
+    if hash.trim().is_empty() {
+        return say(StatusCode::SERVICE_UNAVAILABLE, "login is off on the terminal: AUTH_PASSWORD_HASH is not set");
+    }
+    let failures = || deps.login_failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Utc::now();
+    {
+        let mut f = failures();
+        while f.front().is_some_and(|t| *t < now - chrono::Duration::minutes(1)) {
+            f.pop_front();
+        }
+        if f.len() >= MAX_LOGIN_FAILURES {
+            return say(StatusCode::TOO_MANY_REQUESTS, "too many wrong passwords, wait a minute");
+        }
+        // Taken before the check and given back unless the password is wrong, so
+        // that parallel guesses cannot outrun the limit.
+        f.push_back(now);
+    }
+    let release = || {
+        let mut f = failures();
+        if let Some(i) = f.iter().rposition(|t| *t == now) {
+            f.remove(i);
+        }
+    };
+    // argon2 off the async threads: the engine runs on the same runtime.
+    match tokio::task::spawn_blocking(move || auth::verify_password(&b.password, &hash)).await {
+        Ok(Ok(())) => release(),
+        Ok(Err(auth::AuthError::InvalidCredentials)) => {
+            warn!("terminal login: wrong password");
+            return say(StatusCode::UNAUTHORIZED, "invalid credentials");
+        }
+        _ => {
+            release();
+            warn!("terminal login: AUTH_PASSWORD_HASH cannot be used");
+            return say(StatusCode::SERVICE_UNAVAILABLE, "login is off on the terminal: AUTH_PASSWORD_HASH is not a valid argon2 hash");
+        }
+    }
+    match auth::issue_token(&deps.cfg.jwt_secret, deps.cfg.jwt_expiry_secs) {
+        Ok((token, expires_at)) => {
+            info!("terminal login: token issued");
+            Json(rest_handlers::LoginResponse { token, expires_at: expires_at.to_rfc3339() }).into_response()
+        }
+        Err(_) => say(StatusCode::INTERNAL_SERVER_ERROR, "token could not be issued"),
+    }
+}
+
 /// `http://localhost` / `http://127.0.0.1` with nothing but a port or path
 /// after the host (not `http://localhost.evil.example`).
 fn local_http(u: &str) -> bool {
@@ -726,14 +827,119 @@ pub struct OrderBody {
     pub symbol: String,
     pub side: String,
     pub qty: String,
-    /// `limit` | `market` | `stop_market`
+    /// `limit` | `market` | `stop_market` | `stop_limit`
     pub kind: String,
     pub price: Option<String>,
     pub trigger: Option<String>,
-    /// `gtc` (default) | `ioc` | `post_only`
+    /// `gtc` (default) | `ioc` | `fok` | `post_only`
     pub tif: Option<String>,
     #[serde(default)]
     pub reduce_only: bool,
+    /// Price of the protecting stop (TERM-01).
+    pub stop: Option<String>,
+}
+
+/// Alert body; prices and percents are decimal strings.
+#[derive(Debug, Default, Deserialize)]
+pub struct AlertBody {
+    pub id: String,
+    pub symbol: String,
+    /// `price` | `level` | `density`
+    pub kind: String,
+    pub price: Option<String>,
+    /// `level`: either ticks or percent.
+    pub ticks: Option<u32>,
+    pub pct: Option<String>,
+    #[serde(default)]
+    pub huge_only: bool,
+    pub secs: Option<u32>,
+    /// Ladder step in ticks (1/5/10/50).
+    pub step: Option<u32>,
+    /// Default: the thresholds of the ladder (median row x 20 and x 60).
+    pub density: Option<DensityParams>,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// Longest note of an alert, characters.
+const ALERT_NOTE_MAX: usize = 200;
+
+/// Checks an alert body.
+///
+/// # Errors
+/// The first invalid field.
+pub fn parse_alert(b: &AlertBody) -> Result<AlertRule, String> {
+    if !valid_client_id(&b.id) {
+        return Err("id must be 1-64 chars of [A-Za-z0-9_-]".into());
+    }
+    if b.note.chars().count() > ALERT_NOTE_MAX {
+        return Err(format!("note is longer than {ALERT_NOTE_MAX} characters"));
+    }
+    let price = || dec("price", b.price.as_deref()).and_then(|p| if p > Decimal::ZERO { Ok(p) } else { Err("price must be > 0".into()) });
+    let pct = || {
+        let p = dec("pct", b.pct.as_deref())?;
+        if p > Decimal::ZERO && p <= Decimal::TEN { Ok(p) } else { Err("pct must be above 0 and at most 10".to_string()) }
+    };
+    match b.kind.as_str() {
+        "price" => Ok(AlertRule::Price { price: price()? }),
+        "level" => {
+            let near = match b.ticks {
+                Some(_) if b.pct.is_some() => return Err("level: ticks or pct, not both".into()),
+                Some(t) if (1..=100_000).contains(&t) => Near::Ticks(t),
+                Some(_) => return Err("ticks must be 1 .. 100000".into()),
+                None => Near::Pct(pct()?),
+            };
+            Ok(AlertRule::Level { price: price()?, near })
+        }
+        "density" => {
+            let secs = b.secs.unwrap_or(0);
+            if secs > 3600 {
+                return Err("secs must be 0 .. 3600".into());
+            }
+            let step = b.step.unwrap_or(1);
+            if ![1, 5, 10, 50].contains(&step) {
+                return Err("step must be 1, 5, 10 or 50".into());
+            }
+            let (mode, big, huge) = b.density.as_ref().map_or(("median", 20.0, 60.0), |d| (d.mode.as_str(), d.big, d.huge));
+            if !matches!(mode, "median" | "volume" | "manual") {
+                return Err("density mode must be median, volume or manual".into());
+            }
+            let size = |x: f64| Decimal::try_from(x).ok().filter(|d| *d > Decimal::ZERO).ok_or("density thresholds must be > 0");
+            let (big, huge) = (size(big)?, size(huge)?);
+            Ok(AlertRule::Density { within_pct: pct()?, huge_only: b.huge_only, secs, step, mode: mode.into(), big, huge })
+        }
+        other => Err(format!("unknown alert kind {other:?}")),
+    }
+}
+
+async fn alerts(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap) -> Result<Json<Vec<TmAlertDto>>, StatusCode> {
+    require_jwt(&deps, &headers)?;
+    Ok(Json(ask(&deps, |reply| TmCommand::Alerts { reply }).await?))
+}
+
+async fn add_alert(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b): Json<AlertBody>) -> Result<Json<TmAlertResultDto>, StatusCode> {
+    require_jwt(&deps, &headers)?;
+    let rule = match parse_alert(&b) {
+        Ok(r) => r,
+        Err(e) => return Ok(Json(TmAlertResultDto { reason: Some(e), ..TmAlertResultDto::default() })),
+    };
+    let symbol = b.symbol.to_ascii_uppercase();
+    Ok(Json(ask(&deps, |reply| TmCommand::AddAlert { id: b.id, symbol, rule, note: b.note, reply }).await?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AlertIdBody {
+    pub id: String,
+}
+
+async fn arm_alert(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b): Json<AlertIdBody>) -> Result<Json<TmAlertResultDto>, StatusCode> {
+    require_jwt(&deps, &headers)?;
+    Ok(Json(ask(&deps, |reply| TmCommand::ArmAlert { id: b.id, reply }).await?))
+}
+
+async fn delete_alert(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b): Json<AlertIdBody>) -> Result<Json<TmAlertResultDto>, StatusCode> {
+    require_jwt(&deps, &headers)?;
+    Ok(Json(ask(&deps, |reply| TmCommand::DeleteAlert { id: b.id, reply }).await?))
 }
 
 fn valid_client_id(id: &str) -> bool {
@@ -763,13 +969,15 @@ pub fn parse_order(venue: &VenueId, b: &OrderBody) -> Result<OrderRequest, Strin
         "limit" => OrderKind::Limit { price: dec("price", b.price.as_deref())? },
         "market" => OrderKind::Market,
         "stop_market" => OrderKind::StopMarket { trigger: dec("trigger", b.trigger.as_deref())? },
-        other => return Err(format!("kind must be limit, market or stop_market, got {other:?}")),
+        "stop_limit" => OrderKind::StopLimit { trigger: dec("trigger", b.trigger.as_deref())?, price: dec("price", b.price.as_deref())? },
+        other => return Err(format!("kind must be limit, market, stop_market or stop_limit, got {other:?}")),
     };
     let tif = match b.tif.as_deref().unwrap_or("gtc") {
         "gtc" => Tif::Gtc,
         "ioc" => Tif::Ioc,
+        "fok" => Tif::Fok,
         "post_only" => Tif::PostOnly,
-        other => return Err(format!("tif must be gtc, ioc or post_only, got {other:?}")),
+        other => return Err(format!("tif must be gtc, ioc, fok or post_only, got {other:?}")),
     };
     Ok(OrderRequest { client_id: b.client_id.clone(), instrument, side, qty: dec("qty", Some(&b.qty))?, kind, tif, reduce_only: b.reduce_only })
 }
@@ -779,11 +987,32 @@ async fn order(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b): 
     if !trade_ok(&deps, &b.trade_token) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let req = match parse_order(&deps.venue, &b) {
+    let stop = b.stop.as_deref().map(|s| dec("stop", Some(s))).transpose();
+    let (req, stop) = match parse_order(&deps.venue, &b).and_then(|r| Ok((r, stop?))) {
         Ok(r) => r,
         Err(e) => return Ok(refused(e)),
     };
-    Ok(Json(ask(&deps, |reply| TmCommand::Submit { req, reply }).await?))
+    Ok(Json(ask(&deps, |reply| TmCommand::Submit { req, stop, reply }).await?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StopBody {
+    pub trade_token: String,
+    pub symbol: String,
+    pub price: String,
+}
+
+async fn set_stop(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b): Json<StopBody>) -> Result<Json<TmOrderResultDto>, StatusCode> {
+    require_jwt(&deps, &headers)?;
+    if !trade_ok(&deps, &b.trade_token) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let price = match dec("price", Some(&b.price)) {
+        Ok(p) => p,
+        Err(e) => return Ok(refused(e)),
+    };
+    let symbol = b.symbol.to_ascii_uppercase();
+    Ok(Json(ask(&deps, |reply| TmCommand::SetStop { symbol, price, reply }).await?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -863,12 +1092,14 @@ pub fn router(deps: Arc<TmApiDeps>) -> Router {
     let cors = cors_layer(&deps.cfg);
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/login", post(login))
         .route("/api/tm/instruments", get(instruments))
         .route("/api/tm/account", get(account))
         .route("/api/tm/orders", get(orders))
         .route("/api/tm/fills", get(fills))
         .route("/api/tm/day_stats", get(day_stats))
         .route("/api/tm/journal", get(journal).post(put_journal))
+        .route("/api/tm/scan", get(scan))
         .route("/api/tm/klines", get(klines))
         .route("/api/tm/footprint", get(footprint))
         .route("/api/tm/profile", get(profile))
@@ -880,10 +1111,14 @@ pub fn router(deps: Arc<TmApiDeps>) -> Router {
         .route("/api/tm/unlock", post(unlock))
         .route("/api/tm/lock", post(lock))
         .route("/api/tm/order", post(order))
+        .route("/api/tm/stop", post(set_stop))
         .route("/api/tm/reverse", post(reverse))
         .route("/api/tm/close", post(close))
         .route("/api/tm/cancel", post(cancel))
         .route("/api/tm/cancel_all", post(cancel_all))
+        .route("/api/tm/alerts", get(alerts).post(add_alert))
+        .route("/api/tm/alerts/arm", post(arm_alert))
+        .route("/api/tm/alerts/delete", post(delete_alert))
         .route("/ws", get(ws))
         .layer(cors)
         .layer(middleware::from_fn_with_state(Arc::clone(&deps), guard))
@@ -918,10 +1153,19 @@ mod tests {
         tokio::spawn(async move {
             while let Some(c) = cmd_rx.recv().await {
                 match c {
-                    TmCommand::Submit { req, reply } => {
+                    TmCommand::SetStop { symbol, price, reply } => {
+                        let order = Some(TmOrderDto { symbol, trigger: price.try_into().ok(), ..TmOrderDto::default() });
+                        let _ = reply.send(TmOrderResultDto { ok: true, order, ..TmOrderResultDto::default() });
+                    }
+                    TmCommand::Submit { req, stop, reply } => {
                         let _ = reply.send(TmOrderResultDto {
                             ok: true,
-                            order: Some(TmOrderDto { client_id: req.client_id, symbol: req.instrument.symbol, ..TmOrderDto::default() }),
+                            order: Some(TmOrderDto {
+                                client_id: req.client_id,
+                                symbol: req.instrument.symbol,
+                                stop: stop.and_then(|s| s.try_into().ok()),
+                                ..TmOrderDto::default()
+                            }),
                             ..TmOrderResultDto::default()
                         });
                     }
@@ -934,6 +1178,17 @@ mod tests {
                             "NOPEUSDT" => Err(WatchError::Other("unknown symbol NOPEUSDT".into())),
                             _ => Ok(()),
                         });
+                    }
+                    TmCommand::Alerts { reply } => {
+                        let _ = reply.send(vec![TmAlertDto { id: "a1".into(), ..TmAlertDto::default() }]);
+                    }
+                    TmCommand::AddAlert { id, symbol, rule, note, reply } => {
+                        let alert = Some(TmAlertDto { id, symbol, note, text: Some(serde_json::to_string(&rule).expect("json")), ..TmAlertDto::default() });
+                        let _ = reply.send(TmAlertResultDto { ok: true, alert, reason: None });
+                    }
+                    TmCommand::ArmAlert { id, reply } | TmCommand::DeleteAlert { id, reply } => {
+                        let ok = id == "a1";
+                        let _ = reply.send(TmAlertResultDto { ok, reason: (!ok).then(|| "unknown alert".into()), alert: None });
                     }
                     TmCommand::Orders { reply, .. } => {
                         let _ = reply.send(Vec::new());
@@ -960,6 +1215,7 @@ mod tests {
             out_tx: broadcast::channel(4).0,
             trade_token_secs: 3600,
             pin_failures: Mutex::new(VecDeque::new()),
+            login_failures: Mutex::new(VecDeque::new()),
             trade_floor: AtomicI64::new(0),
             klines: Some(Arc::new(|_, _, limit| {
                 Box::pin(async move { Ok((0..i64::from(limit)).map(|t| TmKlineDto { t, ..TmKlineDto::default() }).collect()) })
@@ -980,6 +1236,7 @@ mod tests {
                     })
                 })
             })),
+            scan: None,
         })
     }
 
@@ -1009,6 +1266,97 @@ mod tests {
                 })
             })
         })
+    }
+
+    const PASSWORD: &str = "scratch-test-password";
+
+    fn deps_with_hash(hash: &str) -> Arc<TmApiDeps> {
+        let mut d = Arc::into_inner(deps()).expect("only handle");
+        d.cfg.auth_password_hash = hash.into();
+        Arc::new(d)
+    }
+
+    fn password_hash() -> String {
+        use argon2::password_hash::{rand_core::OsRng, SaltString};
+        use argon2::PasswordHasher;
+        let salt = SaltString::generate(&mut OsRng);
+        argon2::Argon2::default().hash_password(PASSWORD.as_bytes(), &salt).expect("hash").to_string()
+    }
+
+    fn login_req(password: &str) -> Request<Body> {
+        req(Method::POST, "/api/login", None, Some(serde_json::json!({ "username": "operator", "password": password })))
+    }
+
+    #[tokio::test]
+    async fn login_gives_a_token_that_the_terminal_accepts() {
+        let d = deps_with_hash(&password_hash());
+        let (s, v) = call(&d, login_req("wrong")).await;
+        assert_eq!((s, v.get("token")), (StatusCode::UNAUTHORIZED, None));
+        let (s, v) = call(&d, login_req(PASSWORD)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert!(v["expires_at"].is_string());
+        let token = v["token"].as_str().expect("token");
+        assert!(auth::validate_token(token, SECRET).is_ok());
+        assert_eq!(call(&d, req(Method::GET, "/api/tm/account", Some(token), None)).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn wrong_passwords_are_limited_on_their_own_counter() {
+        let d = deps_with_hash(&password_hash());
+        // A right password does not use up the limit.
+        for _ in 0..=MAX_LOGIN_FAILURES {
+            assert_eq!(call(&d, login_req(PASSWORD)).await.0, StatusCode::OK);
+        }
+        for _ in 0..MAX_LOGIN_FAILURES {
+            assert_eq!(call(&d, login_req("wrong")).await.0, StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(call(&d, login_req(PASSWORD)).await.0, StatusCode::TOO_MANY_REQUESTS);
+        let unlock = req(Method::POST, "/api/tm/unlock", Some(&jwt()), Some(serde_json::json!({ "pin": PIN })));
+        assert_eq!(call(&d, unlock).await.0, StatusCode::OK, "the PIN has its own counter");
+    }
+
+    #[tokio::test]
+    async fn parallel_guesses_do_not_outrun_the_limit() {
+        let d = deps_with_hash(&password_hash());
+        let tries: Vec<_> = (0..MAX_LOGIN_FAILURES * 3)
+            .map(|_| {
+                let d = Arc::clone(&d);
+                tokio::spawn(async move { call(&d, login_req("wrong")).await.0 })
+            })
+            .collect();
+        let mut wrong = 0;
+        for t in tries {
+            match t.await.expect("join") {
+                StatusCode::UNAUTHORIZED => wrong += 1,
+                s => assert_eq!(s, StatusCode::TOO_MANY_REQUESTS),
+            }
+        }
+        assert_eq!(wrong, MAX_LOGIN_FAILURES);
+    }
+
+    #[tokio::test]
+    async fn nobody_logs_in_without_a_usable_hash() {
+        for hash in ["", "  ", "not-a-hash"] {
+            let d = deps_with_hash(hash);
+            for password in ["", PASSWORD, "not-a-hash"] {
+                let (s, v) = call(&d, login_req(password)).await;
+                assert_eq!((s, v.get("token")), (StatusCode::SERVICE_UNAVAILABLE, None), "{hash:?}");
+                assert!(v["error"].as_str().is_some_and(|e| e.contains("AUTH_PASSWORD_HASH")), "{v}");
+            }
+        }
+        // A hash without its digest part parses, and must still let nobody in.
+        let d = deps_with_hash("$argon2id$v=19$m=19456,t=2,p=1");
+        assert_ne!(call(&d, login_req("")).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn login_is_behind_the_host_and_origin_guard() {
+        let d = deps_with_hash(&password_hash());
+        for (name, value) in [(header::ORIGIN, "http://evil.example"), (header::HOST, "evil.example")] {
+            let mut r = login_req(PASSWORD);
+            r.headers_mut().insert(name, value.parse().expect("header"));
+            assert_eq!(call(&d, r).await, (StatusCode::FORBIDDEN, serde_json::Value::Null));
+        }
     }
 
     fn jwt() -> String {
@@ -1043,7 +1391,7 @@ mod tests {
     #[tokio::test]
     async fn reads_need_a_jwt() {
         let d = deps();
-        for uri in ["/api/tm/instruments", "/api/tm/account", "/api/tm/orders", "/api/tm/fills"] {
+        for uri in ["/api/tm/instruments", "/api/tm/account", "/api/tm/orders", "/api/tm/fills", "/api/tm/alerts"] {
             assert_eq!(call(&d, req(Method::GET, uri, None, None)).await.0, StatusCode::UNAUTHORIZED, "{uri}");
             assert_eq!(call(&d, req(Method::GET, uri, Some(&jwt()), None)).await.0, StatusCode::OK, "{uri}");
         }
@@ -1091,6 +1439,100 @@ mod tests {
         assert_eq!(call(&d, req(Method::POST, "/api/tm/close", Some(&j), Some(pos))).await.0, StatusCode::OK);
         let (s, _) = call(&d, req(Method::POST, "/api/tm/cancel_all", Some(&j), Some(serde_json::json!({})))).await;
         assert_eq!(s, StatusCode::OK);
+    }
+
+    /// TERM-01.
+    #[tokio::test]
+    async fn an_order_carries_its_stop_and_the_stop_can_be_moved() {
+        let d = deps();
+        let j = jwt();
+        let tt = issue_trade_token(SECRET, 60).expect("token").trade_token;
+        let post = |uri: &str, body: serde_json::Value| req(Method::POST, uri, Some(&j), Some(body));
+        let mut body = order_body(&tt);
+        assert_eq!(call(&d, post("/api/tm/order", body.clone())).await.1["order"]["stop"], serde_json::Value::Null);
+        body["stop"] = "99900.5".into();
+        assert_eq!(call(&d, post("/api/tm/order", body.clone())).await.1["order"]["stop"], 99900.5);
+        body["stop"] = "near".into();
+        let (_, v) = call(&d, post("/api/tm/order", body)).await;
+        assert_eq!((&v["ok"], &v["reason"]), (&false.into(), &"stop is not a number: \"near\"".into()));
+
+        let stop = |token: &str, price: &str| serde_json::json!({ "trade_token": token, "symbol": "btcusdt", "price": price });
+        assert_eq!(call(&d, req(Method::POST, "/api/tm/stop", None, Some(stop(&tt, "99000")))).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&d, post("/api/tm/stop", stop(&j, "99000"))).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&d, post("/api/tm/stop", stop(&tt, ""))).await.1["ok"], false);
+        let (s, v) = call(&d, post("/api/tm/stop", stop(&tt, "99000"))).await;
+        assert_eq!((s, &v["order"]["symbol"], &v["order"]["trigger"]), (StatusCode::OK, &"BTCUSDT".into(), &99000.0.into()));
+    }
+
+    #[tokio::test]
+    async fn the_screener_needs_the_login_and_says_when_it_is_off() {
+        let d = deps();
+        assert_eq!(call(&d, req(Method::GET, "/api/tm/scan", None, None)).await.0, StatusCode::UNAUTHORIZED);
+        let (s, r) = call(&d, req(Method::GET, "/api/tm/scan", Some(&jwt()), None)).await;
+        assert!(s == StatusCode::OK && r["enabled"] == false && r["rows"] == serde_json::json!([]), "{r}");
+    }
+
+    /// TERM-04: the login is enough, because an alert never sends an order.
+    #[tokio::test]
+    async fn alerts_need_the_login_and_no_trade_token() {
+        let d = deps();
+        let post = |uri: &str, token: Option<&str>, v: serde_json::Value| req(Method::POST, uri, token, Some(v));
+        let price = serde_json::json!({ "id": "a-1", "symbol": "btcusdt", "kind": "price", "price": "100000.10", "note": "high" });
+        for (uri, v) in [
+            ("/api/tm/alerts", price.clone()),
+            ("/api/tm/alerts/arm", serde_json::json!({ "id": "a1" })),
+            ("/api/tm/alerts/delete", serde_json::json!({ "id": "a1" })),
+        ] {
+            assert_eq!(call(&d, post(uri, None, v.clone())).await.0, StatusCode::UNAUTHORIZED, "{uri}");
+            let (s, r) = call(&d, post(uri, Some(&jwt()), v)).await;
+            assert!(s == StatusCode::OK && r["ok"] == true, "{uri}: {r}");
+        }
+        let (_, r) = call(&d, post("/api/tm/alerts", Some(&jwt()), price)).await;
+        assert_eq!((r["alert"]["symbol"].as_str(), r["alert"]["note"].as_str()), (Some("BTCUSDT"), Some("high")));
+        assert_eq!(r["alert"]["text"], r#"{"kind":"price","price":"100000.10"}"#);
+        let (s, r) = call(&d, post("/api/tm/alerts", Some(&jwt()), serde_json::json!({ "id": "a", "symbol": "BTCUSDT", "kind": "price" }))).await;
+        assert!(s == StatusCode::OK && r["ok"] == false && r["reason"] == "price is required", "{r}");
+        let (_, r) = call(&d, post("/api/tm/alerts/arm", Some(&jwt()), serde_json::json!({ "id": "x" }))).await;
+        assert_eq!(r["reason"], "unknown alert");
+    }
+
+    #[test]
+    fn parses_alerts_and_rejects_bad_fields() {
+        let parse = |v: serde_json::Value| {
+            let mut b = serde_json::json!({ "id": "a", "symbol": "BTCUSDT" });
+            b.as_object_mut().unwrap().extend(v.as_object().unwrap().clone());
+            parse_alert(&serde_json::from_value(b).unwrap())
+        };
+        let d = |s: &str| Decimal::from_str(s).unwrap();
+        let level = parse(serde_json::json!({ "kind": "level", "price": "100", "ticks": 5 }));
+        assert_eq!(level, Ok(AlertRule::Level { price: d("100"), near: Near::Ticks(5) }));
+        let level = parse(serde_json::json!({ "kind": "level", "price": "100", "pct": "0.5" })).unwrap();
+        assert_eq!(level, AlertRule::Level { price: d("100"), near: Near::Pct(d("0.5")) });
+        let text = serde_json::to_string(&level).unwrap();
+        assert_eq!(serde_json::from_str::<AlertRule>(&text).unwrap(), level, "{text}");
+        let wall = parse(serde_json::json!({ "kind": "density", "pct": "1", "secs": 10 })).unwrap();
+        let want = AlertRule::Density { within_pct: d("1"), huge_only: false, secs: 10, step: 1, mode: "median".into(), big: d("20"), huge: d("60") };
+        assert_eq!(wall, want, "the thresholds of the ladder");
+        let text = serde_json::to_string(&wall).unwrap();
+        assert_eq!(serde_json::from_str::<AlertRule>(&text).unwrap(), wall, "{text}");
+        for (bad, why) in [
+            (serde_json::json!({ "kind": "nope" }), "unknown alert kind"),
+            (serde_json::json!({ "kind": "price", "price": "0" }), "price must be"),
+            (serde_json::json!({ "kind": "price", "price": "x" }), "not a number"),
+            (serde_json::json!({ "kind": "level", "price": "1" }), "pct is required"),
+            (serde_json::json!({ "kind": "level", "price": "1", "ticks": 0 }), "ticks must be"),
+            (serde_json::json!({ "kind": "level", "price": "1", "ticks": 1, "pct": "1" }), "not both"),
+            (serde_json::json!({ "kind": "level", "price": "1", "pct": "11" }), "pct must be"),
+            (serde_json::json!({ "kind": "density", "pct": "1", "secs": 3601 }), "secs must be"),
+            (serde_json::json!({ "kind": "density", "pct": "1", "step": 7 }), "step must be"),
+            (serde_json::json!({ "kind": "density", "pct": "1", "density": { "mode": "x", "big": 1.0, "huge": 2.0 } }), "density mode"),
+            (serde_json::json!({ "kind": "density", "pct": "1", "density": { "mode": "manual", "big": 0.0, "huge": 2.0 } }), "thresholds"),
+            (serde_json::json!({ "kind": "price", "price": "1", "note": "x".repeat(201) }), "note is longer"),
+            (serde_json::json!({ "kind": "price", "price": "1", "id": "a b" }), "id must be"),
+        ] {
+            let e = parse(bad.clone()).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
     }
 
     /// S-03: locking the screen revokes the trade tokens issued so far, on the server.
@@ -1253,7 +1695,13 @@ mod tests {
         assert!(r.reduce_only);
         assert!(matches!(r.kind, OrderKind::StopMarket { .. }));
         assert!(parse_order(&v, &body("limit", serde_json::json!({}))).unwrap_err().contains("price"));
-        assert!(parse_order(&v, &body("market", serde_json::json!({ "tif": "fok" }))).is_err());
+        assert!(parse_order(&v, &body("market", serde_json::json!({ "tif": "day" }))).is_err());
+        let r = parse_order(&v, &body("limit", serde_json::json!({ "price": "2500", "tif": "fok" }))).expect("ok");
+        assert_eq!(r.tif, Tif::Fok);
+        let r = parse_order(&v, &body("stop_limit", serde_json::json!({ "price": "2499.5", "trigger": "2500" }))).expect("ok");
+        assert_eq!(r.kind, OrderKind::StopLimit { trigger: dec("t", Some("2500")).unwrap(), price: dec("p", Some("2499.5")).unwrap() });
+        assert!(parse_order(&v, &body("stop_limit", serde_json::json!({ "price": "1" }))).unwrap_err().contains("trigger"));
+        assert!(parse_order(&v, &body("stop_limit", serde_json::json!({ "trigger": "1" }))).unwrap_err().contains("price"));
         assert!(parse_order(&v, &body("market", serde_json::json!({ "client_id": "bad id" }))).is_err());
         assert!(parse_order(&v, &body("market", serde_json::json!({ "qty": "1e" }))).is_err());
     }

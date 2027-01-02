@@ -1,0 +1,734 @@
+# Signal registry: what each signal is, where it lives and who reads it. Checked by `python -m lab signals` and
+# `research/lab/tests/test_signal_registry.py`; no runtime reads it.
+#
+# - Every value was read from the code. `unknown` = the code does not say; `none` = the code has nothing of that kind.
+# - `version` numbers the definition recorded here (no signal carries a version of its own). Change the maths of a
+#   signal -> raise its version.
+# - `impl.stage`: live = Rust, or code the Rust side calls; lab = Python research only.
+# - `causality_test`: "path::test_function", or {none: reason}. A test is a perturbation / prefix check of look-ahead.
+# - `params.default`: the code default. config/config.yaml may override it (noted where it does).
+
+signals:
+  # -- live signal engine ------------------------------------------------------------------------------------------
+  - name: cum_delta
+    version: 1
+    impl:
+      - {language: rust, path: crates/bot_core/src/signals/cumulative_delta.rs, symbol: CumulativeDelta, stage: live}
+    inputs: {stream: [prints], depth: none, venues: "every venue fed into one SignalEngine, summed"}
+    sampling: {kind: per_event, assumed_interval: none}
+    params:
+      - {name: cum_delta_window_secs, type: int, default: 60, bounds: unknown}
+    output: {type: scalar, fields: [cum_delta], unit: base asset, range: unknown}
+    warmup: none enforced; 0 while the window is empty
+    known_at: on receipt of the print (window keyed on local receive time)
+    deterministic: false
+    causality_test: {none: "no causality test in the code; streaming state takes past events only"}
+    parity: none; no twin implementation
+    consumers:
+      - crates/bot_core/src/persistence/repositories/signals.rs
+      - crates/dashboard_api/src/serializers.rs
+      - crates/bot_core/src/regime/features.rs
+    evidence: unknown
+    notes: on_trade reads the wall clock; on_trade_at takes the time from the caller.
+
+  - name: ofi
+    version: 1
+    impl:
+      - {language: rust, path: crates/bot_core/src/signals/order_flow_imbalance.rs, symbol: OrderFlowImbalance, stage: live}
+    inputs: {stream: [book], depth: top 5 levels per side, venues: "the venue of the last book update"}
+    sampling: {kind: per_event, assumed_interval: none}
+    params:
+      - {name: ofi_levels, type: int, default: 5, bounds: unknown}
+    output: {type: scalar, fields: [ofi], unit: ratio, range: [-1, 1]}
+    warmup: none; 0 before the first book and for an empty book
+    known_at: on receipt of the book update
+    deterministic: true
+    causality_test: {none: "no causality test in the code; a function of the current book only"}
+    parity: none; no twin implementation
+    consumers:
+      - crates/bot_core/src/persistence/repositories/signals.rs
+      - crates/bot_core/src/regime/features.rs
+    evidence: unknown
+    notes: A static book imbalance (bid - ask volume over total), not an order-flow (book change) measure.
+
+  - name: momentum
+    version: 1
+    impl:
+      - {language: rust, path: crates/bot_core/src/signals/trade_momentum.rs, symbol: TradeMomentum, stage: live}
+    inputs: {stream: [prints], depth: none, venues: "every venue fed into one SignalEngine; the toxicity layer keeps its own on the lead venue"}
+    sampling: {kind: per_event, assumed_interval: none}
+    params:
+      - {name: momentum_window_trades, type: int, default: 100, bounds: unknown}
+    output: {type: scalar, fields: [momentum], unit: "(buy count - sell count) / trades", range: [-1, 1]}
+    warmup: none; 0 with no trades, any number of trades gives a value
+    known_at: on receipt of the print
+    deterministic: true
+    causality_test: {none: "no causality test in the code; streaming state takes past events only"}
+    parity: none; no twin implementation
+    consumers:
+      - crates/bot_core/src/regime/rules.rs
+      - crates/bot_core/src/quoting/toxicity.rs
+      - crates/bot_core/src/persistence/repositories/signals.rs
+    evidence: unknown
+
+  - name: realized_vol
+    version: 1
+    impl:
+      - {language: rust, path: crates/shared_core/src/math/stats.rs, symbol: annualized_volatility, stage: live}
+      - {language: rust, path: crates/bot_core/src/signals/mod.rs, symbol: "SignalEngine::realized_vol", stage: live}
+    inputs: {stream: [book], depth: best bid and ask (mid), venues: "mids of every venue fed into one SignalEngine, in one return series"}
+    sampling: {kind: per_event, assumed_interval: "1.0 s (vol_sample_interval_secs)"}
+    params:
+      - {name: vol_window_size, type: int, default: 120, bounds: "> 0 (0 panics)"}
+      - {name: vol_sample_interval_secs, type: float, default: 1.0, bounds: "<= 0 gives 0"}
+    output: {type: scalar, fields: [realized_vol], unit: "annualised fraction, 365 x 24 x 3600 s", range: ">= 0"}
+    warmup: none enforced; 0 with fewer than 2 returns, then whatever the window holds
+    known_at: on receipt of the book update
+    deterministic: true
+    causality_test: {none: "no causality test in the code; streaming state takes past events only"}
+    parity: none; no twin implementation
+    consumers:
+      - crates/bot_core/src/main.rs
+      - crates/bot_core/src/platform/strategies/mm/mod.rs
+      - crates/bot_core/src/platform/strategies/mm_pro/mod.rs
+      - crates/bot_core/src/bin/backtest.rs
+    evidence: unknown
+    notes: >-
+      `signals.vol_sampling: update` (the default). One log return is added per book update, while the annualisation
+      assumes the configured sample interval of 1 s. The window is 120 returns, not 120 seconds.
+
+  - name: realized_vol
+    version: 2
+    impl:
+      - {language: rust, path: crates/bot_core/src/signals/vol_acceleration.rs, symbol: VenueVols, stage: live}
+      - {language: rust, path: crates/bot_core/src/signals/mod.rs, symbol: "SignalEngine::realized_vol", stage: live}
+    inputs: {stream: [book], depth: best bid and ask (mid), venues: "one return series per venue; one reference venue is read"}
+    sampling: {kind: timer, assumed_interval: "vol_sample_interval_secs of book time (1.0 s)"}
+    params:
+      - {name: vol_window_size, type: int, default: 120, bounds: ">= 2"}
+      - {name: vol_sample_interval_secs, type: float, default: 1.0, bounds: "0.001 to 3600"}
+    output: {type: scalar, fields: [realized_vol], unit: "annualised fraction, 365 x 24 x 3600 s", range: ">= 0"}
+    warmup: none enforced; 0 with fewer than 2 returns; a venue starts again after a gap longer than the window
+    known_at: at the first book of the venue after the grid point
+    deterministic: true
+    causality_test: {none: "no causality test in the code; streaming state takes past events only"}
+    parity: none; no twin implementation
+    consumers:
+      - crates/bot_core/src/main.rs
+      - crates/bot_core/src/platform/strategies/mm/mod.rs
+      - crates/bot_core/src/platform/strategies/mm_pro/mod.rs
+      - crates/bot_core/src/bin/backtest.rs
+    evidence: unknown
+    notes: >-
+      `signals.vol_sampling: time`, not switched on. The reference is the venue with the most samples, the first in
+      routing order on a tie (normally Binance), among those whose newest book is at most 5 s (at least two
+      intervals, at most a window) from the latest book of any venue. chaotic_vol_threshold was not re-checked
+      for this definition.
+
+  - name: vol_accel
+    version: 1
+    impl:
+      - {language: rust, path: crates/bot_core/src/signals/vol_acceleration.rs, symbol: VolAcceleration, stage: live}
+    inputs: {stream: [book], depth: best bid and ask (mid), venues: "as realized_vol"}
+    sampling: {kind: per_event, assumed_interval: "1.0 s (vol_sample_interval_secs)"}
+    params:
+      - {name: vol_window_size, type: int, default: 120, bounds: "> 0 (0 panics)"}
+      - {name: vol_sample_interval_secs, type: float, default: 1.0, bounds: "<= 0 gives 0"}
+    output: {type: scalar, fields: [vol_accel], unit: change of annualised volatility per book update, range: unknown}
+    warmup: 0 until 2 mids are seen
+    known_at: on receipt of the book update
+    deterministic: true
+    causality_test: {none: "no causality test in the code; streaming state takes past events only"}
+    parity: none; no twin implementation
+    consumers:
+      - crates/bot_core/src/persistence/repositories/signals.rs
+      - crates/bot_core/src/regime/features.rs
+    evidence: unknown
+    notes: "`signals.vol_sampling: update` (the default). A difference of consecutive readings, not divided by elapsed time."
+
+  - name: vol_accel
+    version: 2
+    impl:
+      - {language: rust, path: crates/bot_core/src/signals/vol_acceleration.rs, symbol: VenueVols, stage: live}
+    inputs: {stream: [book], depth: best bid and ask (mid), venues: "as realized_vol version 2"}
+    sampling: {kind: timer, assumed_interval: "vol_sample_interval_secs of book time (1.0 s)"}
+    params:
+      - {name: vol_window_size, type: int, default: 120, bounds: ">= 2"}
+      - {name: vol_sample_interval_secs, type: float, default: 1.0, bounds: "0.001 to 3600"}
+    output: {type: scalar, fields: [vol_accel], unit: change of annualised volatility per sample interval, range: unknown}
+    warmup: 0 until 2 samples are in
+    known_at: at the first book of the venue after the grid point
+    deterministic: true
+    causality_test: {none: "no causality test in the code; streaming state takes past events only"}
+    parity: none; no twin implementation
+    consumers:
+      - crates/bot_core/src/persistence/repositories/signals.rs
+      - crates/bot_core/src/regime/features.rs
+    evidence: unknown
+    notes: >-
+      `signals.vol_sampling: time`, not switched on. A difference of consecutive readings of the reference venue,
+      not divided by elapsed time.
+
+  - name: spread_bps
+    version: 1
+    impl:
+      - {language: rust, path: crates/shared_core/src/types/orderbook.rs, symbol: spread_bps, stage: live}
+      - {language: rust, path: crates/bot_core/src/signals/mod.rs, symbol: "SignalEngine::compute", stage: live}
+    inputs: {stream: [book], depth: best bid and ask, venues: "the venue of the book passed to compute"}
+    sampling: {kind: per_event, assumed_interval: none}
+    params: []
+    output: {type: scalar, fields: [spread_bps], unit: bps of mid, range: unknown}
+    warmup: none; 0 when a side is empty
+    known_at: on receipt of the book update
+    deterministic: true
+    causality_test: {none: "no causality test in the code; a function of the current book only"}
+    parity: none; no twin implementation
+    consumers:
+      - crates/bot_core/src/persistence/repositories/signals.rs
+      - crates/bot_core/src/regime/features.rs
+    evidence: unknown
+
+  - name: vpin
+    version: 1
+    impl:
+      - {language: rust, path: crates/bot_core/src/signals/vpin.rs, symbol: Vpin, stage: live}
+    inputs: {stream: [prints], depth: none, venues: lead venue (Binance)}
+    sampling: {kind: per_event, assumed_interval: none}
+    params:
+      - {name: vpin_bucket_usd, type: float, default: 50000, bounds: "100 .. 100000000 (config check)"}
+      - {name: vpin_buckets, type: int, default: 20, bounds: "2 .. 500 (config check)"}
+    output: {type: scalar, fields: [vpin], unit: mean bucket imbalance, range: [0, 1]}
+    warmup: no value until vpin_buckets USD buckets have completed
+    known_at: on receipt of the print that completes a bucket
+    deterministic: true
+    causality_test: {none: "no causality test in the code; streaming state takes past events only"}
+    parity: none; no twin implementation
+    consumers:
+      - crates/bot_core/src/quoting/toxicity.rs
+    evidence: unknown
+
+  - name: large_print_tail
+    version: 1
+    impl:
+      - {language: rust, path: crates/bot_core/src/signals/large_print.rs, symbol: LargePrintDetector, stage: live}
+    inputs: {stream: [prints], depth: none, venues: "toxicity layer: lead venue; SignalEngine: every venue fed into it"}
+    sampling: {kind: per_event, assumed_interval: none}
+    params:
+      - {name: large_print_threshold_eth, type: decimal, default: 10, bounds: unknown}
+      - {name: large_print_tail_window_secs, type: int, default: 60, bounds: unknown}
+      - {name: large_print_tail_threshold, type: int, default: 3, bounds: unknown}
+    output: {type: state, fields: [tail_active], unit: bool, range: [false, true]}
+    warmup: none
+    known_at: on receipt of the print (window keyed on local receive time)
+    deterministic: false
+    causality_test: {none: "no causality test in the code; streaming state takes past events only"}
+    parity: none; no twin implementation
+    consumers:
+      - crates/bot_core/src/quoting/toxicity.rs
+    evidence: unknown
+    notes: >-
+      True when more than large_print_tail_threshold prints above the size threshold fall in the window. The
+      threshold is a size in base units, whatever the pair. on_trade reads the wall clock; on_trade_at does not.
+
+  - name: regime
+    version: 1
+    impl:
+      - {language: rust, path: crates/bot_core/src/regime/rules.rs, symbol: RuleClassifier, stage: live}
+      - {language: rust, path: crates/bot_core/src/regime/debounce.rs, symbol: RegimeDebouncer, stage: live}
+    inputs: {stream: [book, prints], depth: "through realized_vol and momentum", venues: "as realized_vol and momentum"}
+    sampling: {kind: timer, assumed_interval: "1 s classification tick"}
+    params:
+      - {name: chaotic_vol_threshold, type: float, default: 0.80, bounds: unknown}
+      - {name: trending_momentum_threshold, type: float, default: 0.70, bounds: unknown}
+      - {name: min_confidence, type: float, default: 0.5, bounds: unknown}
+      - {name: max_confidence, type: float, default: 1.0, bounds: unknown}
+      - {name: confirm_ticks, type: int, default: 5, bounds: "0 and 1 disable debouncing"}
+      - {name: multipliers, type: map, default: "config: ranging 1.0 / 1.0, trending 1.5 / 0.7, chaotic 2.5 / 0.4 (spread / size)", bounds: unknown}
+    output: {type: state, fields: [regime, confidence, spread_mult, size_mult], unit: "Ranging | Trending | Chaotic", range: unknown}
+    warmup: none before the first book; the first classification is published at once
+    known_at: at the 1 s tick; a new regime after confirm_ticks ticks, Chaotic at once
+    deterministic: true
+    causality_test: {none: "no causality test in the code; classifies the latest signal state"}
+    parity: none; no twin implementation
+    consumers:
+      - crates/bot_core/src/main.rs
+      - crates/bot_core/src/platform/strategies/mm/mod.rs
+      - crates/bot_core/src/platform/strategies/mm_pro/mod.rs
+      - crates/bot_core/src/bin/backtest.rs
+    evidence: unknown
+    notes: The timestamp field reads the wall clock; the label and multipliers do not.
+
+  - name: regime_gmm
+    version: 1
+    impl:
+      - {language: rust, path: crates/bot_core/src/regime/classifier.rs, symbol: GmmClassifier, stage: live}
+      - {language: python, path: research/regime/regime_classifier.py, symbol: RegimeModel, stage: live}
+    inputs: {stream: [book, prints], depth: "through ofi, momentum, vol_accel, cum_delta, spread_bps", venues: as those signals}
+    sampling: {kind: timer, assumed_interval: "1 s classification tick"}
+    params:
+      - {name: model_path, type: path, default: none, bounds: unknown}
+    output: {type: state, fields: [regime, confidence, spread_mult, size_mult], unit: "Ranging | Trending | Chaotic", range: unknown}
+    warmup: unknown
+    known_at: at the 1 s tick
+    deterministic: unknown
+    causality_test: {none: "no causality test in the code"}
+    parity: the rule classifier takes realised volatility, this one does not; their labels are not comparable
+    consumers:
+      - crates/bot_core/src/regime/mod.rs
+    evidence: unknown
+    notes: >-
+      Built only with the cargo feature ml and used only when the model file exists; otherwise the rule classifier.
+
+  # -- quoting -----------------------------------------------------------------------------------------------------
+  - name: as_sigma2
+    version: 1
+    impl:
+      - {language: rust, path: crates/bot_core/src/quoting/avellaneda.rs, symbol: VolEstimator, stage: live}
+    inputs: {stream: [book], depth: best bid and ask (aggregated mid), venues: aggregated mid of the quoting engine}
+    sampling: {kind: per_event, assumed_interval: none}
+    params:
+      - {name: vol_halflife_s, type: float, default: 60, bounds: "1 .. 3600 (config check)"}
+    output: {type: scalar, fields: [sigma2], unit: bps^2 per second, range: ">= 0"}
+    warmup: no value until 20 returns; samples closer than 0.2 s are skipped, a gap over 10 s gives no return
+    known_at: at the quoting cycle that observes the mid
+    deterministic: true
+    causality_test: {none: "no causality test in the code; streaming state takes past events only"}
+    parity: none; no twin implementation
+    consumers:
+      - crates/bot_core/src/quoting/core.rs
+    evidence: unknown
+    notes: Divides each squared return by the real time step. Read only with quoting.model = as.
+
+  - name: toxicity
+    version: 1
+    impl:
+      - {language: rust, path: crates/bot_core/src/quoting/toxicity.rs, symbol: ToxicityState, stage: live}
+      - {language: rust, path: crates/bot_core/src/quoting/toxicity.rs, symbol: toxicity_score, stage: live}
+    inputs: {stream: [fills, prints, book], depth: "own fills, lead-venue prints, mid, normalised 1 s OFI", venues: lead venue (Binance) and own fills}
+    sampling: {kind: per_event, assumed_interval: "evaluated once per quoting cycle"}
+    params:
+      - {name: max_factor, type: float, default: 2.0, bounds: "1 .. 5 (config check)"}
+      - {name: markout_ewma_alpha, type: float, default: 0.2, bounds: "(0, 1] (config check)"}
+      - {name: markout_decay_secs, type: float, default: 60, bounds: "1 .. 3600 (config check)"}
+      - {name: markout_ref_bps, type: float, default: 2.0, bounds: "0.1 .. 100 (config check)"}
+      - {name: vpin_low, type: float, default: 0.4, bounds: "0 <= low < high <= 1 (config check)"}
+      - {name: vpin_high, type: float, default: 0.8, bounds: "0 <= low < high <= 1 (config check)"}
+      - {name: dir_ofi_threshold, type: float, default: 1.0, bounds: "(0, 10] (config check)"}
+      - {name: dir_momentum_threshold, type: float, default: 0.5, bounds: "(0, 1] (config check)"}
+      - {name: dir_widen_mult, type: float, default: 1.5, bounds: "1 .. 3 (config check)"}
+      - {name: dir_hold_ms, type: int, default: 3000, bounds: "0 .. 60000 (config check)"}
+    output: {type: vector, fields: [factor, score, hit_side, bid_mult, ask_mult], unit: spread multiplier, range: "score 0 .. 1; factor 1 .. max_factor"}
+    warmup: neutral while disabled; a component is 0 until it has data
+    known_at: at the quoting cycle; a fill markout 5 s after the fill, read up to one cycle late
+    deterministic: true
+    causality_test: {none: "no causality test in the code; streaming state takes past events only"}
+    parity: none; no twin implementation
+    consumers:
+      - crates/bot_core/src/quoting/core.rs
+    evidence: unknown
+    notes: >-
+      Off by default. config/config.yaml sets max_factor 1.5, markout_ref_bps 4.0 and dir_widen_mult 1.25.
+
+  # -- platform indicators -----------------------------------------------------------------------------------------
+  - name: cvd
+    version: 1
+    impl:
+      - {language: rust, path: crates/bot_core/src/platform/indicators/cvd.rs, symbol: Cvd, stage: live}
+      - {language: rust, path: crates/bot_core/src/platform/indicators/cvd.rs, symbol: from_bars, stage: live}
+    inputs: {stream: [prints], depth: none, venues: one instrument per indicator}
+    sampling: {kind: per_event, assumed_interval: none}
+    params:
+      - {name: reset_daily, type: bool, default: unknown, bounds: unknown}
+    output: {type: scalar, fields: [cum], unit: base asset, range: unknown}
+    warmup: none; starts at 0 on the first print fed (at each UTC day with reset_daily)
+    known_at: on receipt of the print; per bar, final once the bar is closed
+    deterministic: true
+    causality_test: {none: "no causality test in the code; streaming state takes past events only"}
+    parity: footprint_lab Bar.delta per bar equals from_bars deltas (research/lab/features/README.md); no twin test
+    consumers:
+      - crates/bot_core/src/platform/terminal/flow.rs
+      - crates/bot_core/src/platform/strategies/cvd_div.rs
+    evidence: unknown
+    notes: The level of the total depends on where the input starts.
+
+  - name: footprint
+    version: 1
+    impl:
+      - {language: rust, path: crates/bot_core/src/platform/indicators/footprint.rs, symbol: Footprint, stage: live}
+    inputs: {stream: [prints], depth: none, venues: one instrument per indicator}
+    sampling: {kind: bar, assumed_interval: "time, tick-count or range bars, chosen by the caller"}
+    params:
+      - {name: bar, type: enum, default: none, bounds: "time ms, n prints or price range"}
+      - {name: step, type: decimal, default: none, bounds: "<= 0 keeps raw prices"}
+      - {name: imbalance_ratio, type: decimal, default: 1.5, bounds: unknown}
+      - {name: imbalance_min_diff, type: decimal, default: 0, bounds: unknown}
+      - {name: stacked_min, type: int, default: 3, bounds: unknown}
+      - {name: va_share, type: decimal, default: 0.7, bounds: unknown}
+    output: {type: levels, fields: [open_ts, close_ts, open, high, low, close, trades, cells], unit: base asset per price bucket, range: ">= 0 per cell side"}
+    warmup: none
+    known_at: the forming bar is returned too; a bar is final at the first print of the next one
+    deterministic: true
+    causality_test: {none: "no causality test in the code; streaming state takes past events only"}
+    parity: footprint_lab, differences listed in research/lab/features/README.md; no twin test
+    consumers:
+      - crates/bot_core/src/platform/terminal/flow.rs
+    evidence: unknown
+
+  - name: profile
+    version: 1
+    impl:
+      - {language: rust, path: crates/bot_core/src/platform/indicators/profile.rs, symbol: Profile, stage: live}
+      - {language: rust, path: crates/bot_core/src/platform/indicators/mod.rs, symbol: value_area, stage: live}
+    inputs: {stream: [prints], depth: none, venues: one instrument per indicator}
+    sampling: {kind: per_event, assumed_interval: none}
+    params:
+      - {name: step, type: decimal, default: none, bounds: "<= 0 keeps raw prices"}
+      - {name: va_share, type: decimal, default: 0.7, bounds: unknown}
+      - {name: from_to, type: int ms range, default: none, bounds: "[from, to)"}
+    output: {type: levels, fields: [levels, va, volume, delta], unit: base asset per price bucket, range: unknown}
+    warmup: none; no value area for an empty range
+    known_at: covers the prints fed so far inside [from, to)
+    deterministic: true
+    causality_test: {none: "no causality test in the code"}
+    parity: none; no twin implementation
+    consumers:
+      - crates/bot_core/src/platform/terminal/flow.rs
+    evidence: unknown
+    notes: The profile of a whole range is not known before the range ends.
+
+  - name: density
+    version: 1
+    impl:
+      - {language: rust, path: crates/bot_core/src/platform/indicators/density.rs, symbol: DensityTracker, stage: live}
+      - {language: rust, path: crates/bot_core/src/platform/indicators/density.rs, symbol: thresholds, stage: live}
+    inputs: {stream: [book, prints], depth: ladder rows of the terminal deep book, venues: one instrument per tracker}
+    sampling: {kind: per_event, assumed_interval: "5 min traded-volume window"}
+    params:
+      - {name: mode, type: enum, default: "median, big 20 x, huge 60 x", bounds: "median | volume | manual"}
+      - {name: touch_gap_ms, type: int, default: 1000, bounds: fixed constant}
+    output: {type: events, fields: [price, size, bid, huge, since, touches], unit: base asset, range: unknown}
+    warmup: none; volume per minute divides by 5 from the first print, so volume-mode thresholds start low
+    known_at: at the evaluation of the current book
+    deterministic: true
+    causality_test: {none: "no causality test in the code; streaming state takes past events only"}
+    parity: density_lab, differences listed in research/lab/features/README.md; no twin test
+    consumers:
+      - crates/bot_core/src/platform/terminal/book.rs
+    evidence: unknown
+    notes: The volume window drops old prints only when a new print arrives.
+
+  - name: iceberg
+    version: 1
+    impl:
+      - {language: rust, path: crates/bot_core/src/platform/indicators/iceberg.rs, symbol: IcebergDetector, stage: live}
+    inputs: {stream: [book, prints], depth: exact price levels, venues: one instrument per detector}
+    sampling: {kind: per_event, assumed_interval: none}
+    params:
+      - {name: mult, type: decimal, default: 2, bounds: "terminal: >= 1"}
+      - {name: min_size, type: decimal, default: 0, bounds: "terminal: 0 is replaced by the density big threshold"}
+      - {name: idle_ms, type: int, default: 10000, bounds: unknown}
+    output: {type: events, fields: [ts, price, bid, traded, shown, refills], unit: base asset, range: unknown}
+    warmup: none
+    known_at: at the poll after traded volume qualifies; repeated when it doubles
+    deterministic: true
+    causality_test: {none: "no causality test in the code; streaming state takes past events only"}
+    parity: none; absorption is the nearest lab feature and is not a twin
+    consumers:
+      - crates/bot_core/src/platform/terminal/book.rs
+    evidence: unknown
+
+  - name: cluster_search
+    version: 1
+    impl:
+      - {language: rust, path: crates/bot_core/src/platform/indicators/cluster_search.rs, symbol: search, stage: live}
+    inputs: {stream: [bars], depth: none, venues: "one venue and symbol (recorded prints, bucketed)"}
+    sampling: {kind: bar, assumed_interval: "chosen by the caller"}
+    params:
+      - {name: metric, type: enum, default: none, bounds: "volume | abs delta"}
+      - {name: top_pct, type: int, default: unknown, bounds: "clamped to 1 .. 100"}
+      - {name: dir, type: enum, default: none, bounds: "any | up | down"}
+      - {name: hours, type: int pair, default: none, bounds: "UTC [from, to), may wrap"}
+    output: {type: events, fields: [threshold, hits], unit: base asset, range: ">= 0"}
+    warmup: none; empty input gives threshold 0 and no hits
+    known_at: after the last bar of the searched window, not at the hit's own time
+    deterministic: true
+    causality_test: {none: "not causal per hit: the threshold ranks all bars of the window, later ones included"}
+    parity: none; no twin implementation
+    consumers:
+      - crates/bot_core/src/platform/terminal/flow.rs
+    evidence: unknown
+    notes: A search over history. Not usable as a signal at a past time without a trailing threshold.
+
+  # -- lab features ------------------------------------------------------------------------------------------------
+  - name: levels
+    version: 1
+    impl:
+      - {language: python, path: research/lab/features/levels.py, symbol: LevelMap, stage: lab}
+      - {language: python, path: research/lab/features/levels.py, symbol: level_features, stage: lab}
+      - {language: python, path: research/lab/features/levels.py, symbol: TimedLevels, stage: lab}
+    inputs: {stream: [bars], depth: none, venues: one kline series}
+    sampling: {kind: bar, assumed_interval: "the interval of the klines passed in"}
+    params:
+      - {name: left, type: int, default: 2, bounds: unknown}
+      - {name: right, type: int, default: 2, bounds: unknown}
+      - {name: tol_pct, type: float, default: 0.15, bounds: unknown}
+      - {name: lookback, type: int, default: 48, bounds: unknown}
+      - {name: break_tol_pct, type: float, default: tol_pct, bounds: unknown}
+      - {name: min_touches, type: int, default: 1, bounds: unknown}
+    output: {type: levels, fields: [price, resistance, touches, first_bar, last_bar, swing_bars], unit: price, range: unknown}
+    warmup: a swing needs left bars before and right bars after it
+    known_at: a swing at bar i at the close of bar i + right
+    deterministic: true
+    causality_test: research/lab/tests/test_features.py::test_level_map_is_causal
+    parity: no Rust counterpart
+    consumers:
+      - research/lab/setups/_perp.py
+      - research/lab/parity/h04_local.py
+    evidence: unknown
+
+  - name: round_distance
+    version: 1
+    impl:
+      - {language: python, path: research/lab/features/levels.py, symbol: round_distance_bps, stage: lab}
+    inputs: {stream: [prints, bars], depth: none, venues: any price series}
+    sampling: {kind: per_event, assumed_interval: none}
+    params:
+      - {name: step, type: float, default: "round_step(price)", bounds: unknown}
+    output: {type: scalar, fields: [distance_bps], unit: bps, range: ">= 0"}
+    warmup: none
+    known_at: with the price itself
+    deterministic: true
+    causality_test: research/lab/tests/test_features.py::test_round_distance_is_causal
+    parity: no Rust counterpart
+    consumers: []
+    evidence: unknown
+
+  - name: consolidation
+    version: 1
+    impl:
+      - {language: python, path: research/lab/features/consolidation.py, symbol: consolidation, stage: lab}
+      - {language: python, path: research/lab/features/consolidation.py, symbol: is_consolidation, stage: lab}
+    inputs: {stream: [bars], depth: none, venues: one kline series}
+    sampling: {kind: bar, assumed_interval: "the interval of the bars passed in"}
+    params:
+      - {name: window, type: int, default: none, bounds: unknown}
+      - {name: natr_n, type: int, default: 14, bounds: unknown}
+      - {name: max_width_pct, type: float, default: 1.0, bounds: unknown}
+      - {name: max_ratio, type: float, default: none, bounds: unknown}
+    output: {type: vector, fields: [range_high, range_low, width_pct, natr_pct, ratio], unit: "price, price, %, %, ratio", range: unknown}
+    warmup: NaN until window (range) and natr_n (NATR) bars exist
+    known_at: close of the bar
+    deterministic: true
+    causality_test: research/lab/tests/test_features.py::test_consolidation_is_causal
+    parity: no Rust counterpart
+    consumers: []
+    evidence: unknown
+
+  - name: natr
+    version: 1
+    impl:
+      - {language: python, path: research/lab/features/consolidation.py, symbol: natr, stage: lab}
+    inputs: {stream: [bars], depth: none, venues: one kline series}
+    sampling: {kind: bar, assumed_interval: "the interval of the bars passed in"}
+    params:
+      - {name: n, type: int, default: 14, bounds: unknown}
+    output: {type: scalar, fields: [natr_pct], unit: "% of close", range: unknown}
+    warmup: NaN until n bars exist
+    known_at: close of the bar
+    deterministic: true
+    causality_test: research/lab/tests/test_features.py::test_consolidation_is_causal
+    parity: no Rust counterpart
+    consumers:
+      - research/lab/setups/h02.py
+    evidence: unknown
+    notes: Simple mean of the true range, not Wilder smoothing. Tested through the consolidation columns.
+
+  - name: tape_acceleration
+    version: 1
+    impl:
+      - {language: python, path: research/lab/features/tape.py, symbol: tape_acceleration, stage: lab}
+    inputs: {stream: [prints], depth: none, venues: one print series}
+    sampling: {kind: per_event, assumed_interval: none}
+    params:
+      - {name: window_ms, type: int, default: 60000, bounds: "< base_ms"}
+      - {name: base_ms, type: int, default: 1800000, bounds: "> window_ms"}
+    output: {type: vector, fields: [vol_w, accel_vol, accel_trades, buy_share], unit: "base asset, ratio, ratio, share", range: "ratios >= 0, inf on a silent base; share 0 .. 1"}
+    warmup: ratios NaN until the prints cover base_ms
+    known_at: the print's own row
+    deterministic: true
+    causality_test: research/lab/tests/test_features.py::test_tape_acceleration_is_causal
+    parity: no Rust counterpart
+    consumers: []
+    evidence: unknown
+
+  - name: density_lab
+    version: 1
+    impl:
+      - {language: python, path: research/lab/features/density.py, symbol: DensityTracker, stage: lab}
+      - {language: python, path: research/lab/features/density.py, symbol: density_series, stage: lab}
+    inputs: {stream: [book, prints], depth: exact price levels (updates or snapshots), venues: one instrument per tracker}
+    sampling: {kind: per_event, assumed_interval: "5 min UTC volume slots"}
+    params:
+      - {name: k, type: float, default: 2.0, bounds: unknown}
+      - {name: vol_bars, type: int, default: 6, bounds: unknown}
+      - {name: near_bps, type: float, default: 5.0, bounds: unknown}
+      - {name: away_bps, type: float, default: 20.0, bounds: unknown}
+    output: {type: events, fields: [price, bid, born_ms, size, peak, traded, touches, hits, reason], unit: base asset, range: unknown}
+    warmup: no density until vol_bars whole 5 min slots exist
+    known_at: the event's own row, events taken in the given order
+    deterministic: true
+    causality_test: research/lab/tests/test_features.py::test_density_is_causal
+    parity: Rust density, differences listed in research/lab/features/README.md; no twin test
+    consumers:
+      - research/lab/setups/h01.py
+      - research/lab/setups/h01v2.py
+    evidence: unknown
+
+  - name: footprint_lab
+    version: 1
+    impl:
+      - {language: python, path: research/lab/features/footprint.py, symbol: footprint_bars, stage: lab}
+    inputs: {stream: [prints], depth: none, venues: one print series}
+    sampling: {kind: bar, assumed_interval: "bar_ms, epoch aligned"}
+    params:
+      - {name: bar_ms, type: int, default: none, bounds: unknown}
+      - {name: step, type: float, default: none, bounds: "exactly one of step or bucket_bps"}
+      - {name: bucket_bps, type: float, default: none, bounds: "exactly one of step or bucket_bps"}
+      - {name: end_ms, type: int, default: none, bounds: unknown}
+    output: {type: levels, fields: [open_ms, end_ms, step, open, high, low, close, cells, known_row], unit: base asset per price bucket, range: ">= 0 per cell side"}
+    warmup: none
+    known_at: the first print at or after the bar end, or end_ms
+    deterministic: true
+    causality_test: {none: "no test of its own; covered only through the absorption and false breakout tests"}
+    parity: Rust footprint, differences listed in research/lab/features/README.md; no twin test
+    consumers:
+      - research/lab/features/absorption.py
+      - research/lab/features/false_breakout.py
+      - research/lab/setups/h03.py
+      - research/lab/setups/h04.py
+    evidence: unknown
+
+  - name: absorption
+    version: 1
+    impl:
+      - {language: python, path: research/lab/features/absorption.py, symbol: absorptions, stage: lab}
+      - {language: python, path: research/lab/features/absorption.py, symbol: absorption_series, stage: lab}
+    inputs: {stream: [prints, book], depth: "footprint cells; book size optional", venues: one print series}
+    sampling: {kind: bar, assumed_interval: "300000 ms default"}
+    params:
+      - {name: cluster_share, type: float, default: 0.10, bounds: unknown}
+      - {name: k_avg, type: float, default: none, bounds: unknown}
+      - {name: imbalance_min, type: float, default: 0.6, bounds: unknown}
+      - {name: activity_bars, type: int, default: 12, bounds: unknown}
+      - {name: activity_x, type: float, default: 1.0, bounds: unknown}
+      - {name: refill_share, type: float, default: 0.5, bounds: unknown}
+      - {name: bar_ms, type: int, default: 300000, bounds: unknown}
+      - {name: bucket_bps, type: float, default: 2.0, bounds: unknown}
+    output: {type: events, fields: [bar, side, cell, volume, imbalance, bar_volume, refilled, known_ms], unit: "side +1 long, -1 short", range: [-1, 1]}
+    warmup: nothing until activity_bars slots precede the bar
+    known_at: end of the complete bar
+    deterministic: true
+    causality_test: research/lab/tests/test_features.py::test_absorption_is_causal
+    parity: no Rust counterpart; iceberg is the nearest
+    consumers:
+      - research/lab/setups/h03.py
+    evidence: unknown
+
+  - name: false_breakout
+    version: 1
+    impl:
+      - {language: python, path: research/lab/features/false_breakout.py, symbol: false_breakouts, stage: lab}
+      - {language: python, path: research/lab/features/false_breakout.py, symbol: false_breakout_series, stage: lab}
+    inputs: {stream: [prints, bars], depth: "footprint cells and a level map", venues: one print series}
+    sampling: {kind: bar, assumed_interval: "300000 ms default"}
+    params:
+      - {name: stab_min_bps, type: float, default: 5.0, bounds: unknown}
+      - {name: volume_bars, type: int, default: 12, bounds: unknown}
+      - {name: volume_x, type: float, default: 1.5, bounds: unknown}
+      - {name: bar_ms, type: int, default: 300000, bounds: unknown}
+      - {name: bucket_bps, type: float, default: 2.0, bounds: unknown}
+    output: {type: events, fields: [bar, side, level, touches, extreme, stab_bps, poc, volume_ratio, known_ms], unit: "side +1 long, -1 short", range: unknown}
+    warmup: nothing until volume_bars slots precede the bar
+    known_at: end of the complete bar; levels are those known at its open
+    deterministic: true
+    causality_test: research/lab/tests/test_features.py::test_false_breakout_is_causal
+    parity: no Rust counterpart
+    consumers:
+      - research/lab/setups/h04.py
+    evidence: unknown
+
+  - name: vol_close_to_close
+    version: 1
+    impl:
+      - {language: python, path: research/lab/features/volatility.py, symbol: close_to_close, stage: lab}
+    inputs: {stream: [bars], depth: none, venues: one kline series}
+    sampling: {kind: bar, assumed_interval: "the interval argument"}
+    params:
+      - {name: window, type: int, default: none, bounds: ">= 2"}
+      - {name: interval, type: "interval name or seconds", default: none, bounds: "> 0"}
+    output: {type: scalar, fields: [volatility], unit: "annualised fraction, 365 x 24 h", range: ">= 0"}
+    warmup: NaN for the first window bars (window returns need window + 1 closes)
+    known_at: close of the bar
+    deterministic: true
+    causality_test: research/lab/tests/test_volatility.py::test_estimators_are_causal
+    parity: no Rust counterpart; realized_vol is per book update, not per bar
+    consumers: []
+    evidence: unknown
+
+  - name: vol_parkinson
+    version: 1
+    impl:
+      - {language: python, path: research/lab/features/volatility.py, symbol: parkinson, stage: lab}
+    inputs: {stream: [bars], depth: none, venues: one kline series}
+    sampling: {kind: bar, assumed_interval: "the interval argument"}
+    params:
+      - {name: window, type: int, default: none, bounds: ">= 1"}
+      - {name: interval, type: "interval name or seconds", default: none, bounds: "> 0"}
+    output: {type: scalar, fields: [volatility], unit: "annualised fraction, 365 x 24 h", range: ">= 0"}
+    warmup: NaN for the first window - 1 bars
+    known_at: close of the bar
+    deterministic: true
+    causality_test: research/lab/tests/test_volatility.py::test_estimators_are_causal
+    parity: no Rust counterpart
+    consumers: []
+    evidence: unknown
+
+  - name: vol_garman_klass
+    version: 1
+    impl:
+      - {language: python, path: research/lab/features/volatility.py, symbol: garman_klass, stage: lab}
+    inputs: {stream: [bars], depth: none, venues: one kline series}
+    sampling: {kind: bar, assumed_interval: "the interval argument"}
+    params:
+      - {name: window, type: int, default: none, bounds: ">= 1"}
+      - {name: interval, type: "interval name or seconds", default: none, bounds: "> 0"}
+    output: {type: scalar, fields: [volatility], unit: "annualised fraction, 365 x 24 h", range: ">= 0"}
+    warmup: NaN for the first window - 1 bars
+    known_at: close of the bar
+    deterministic: true
+    causality_test: research/lab/tests/test_volatility.py::test_estimators_are_causal
+    parity: no Rust counterpart
+    consumers: []
+    evidence: unknown
+
+  - name: market_regime
+    version: 1
+    impl:
+      - {language: python, path: research/lab/features/regime_label.py, symbol: label_bars, stage: lab}
+    inputs: {stream: [bars], depth: none, venues: "one kline series (lab eval: binance_usdm BTCUSDT)"}
+    sampling: {kind: bar, assumed_interval: 1h}
+    params:
+      - {name: VOL_BARS, type: int, default: 24, bounds: fixed constant}
+      - {name: REFERENCE_BARS, type: int, default: 2160, bounds: fixed constant}
+      - {name: TREND_BARS, type: int, default: 168, bounds: fixed constant}
+      - {name: TREND_Z, type: float, default: 1.0, bounds: fixed constant}
+    output: {type: state, fields: [volatility, trend], unit: none, range: "calm / normal / wild / unknown; up / down / flat / unknown"}
+    warmup: unknown until 2208 closes (volatility) or 169 closes (trend) without a gap
+    known_at: close of the last bar whose data the label uses; it holds for the hour that starts there
+    deterministic: true
+    causality_test: research/lab/tests/test_regime_label.py::test_labels_use_only_the_past
+    parity: no Rust counterpart; regime (bot_core) is a different definition
+    consumers:
+      - research/lab/eval.py
+    evidence: unknown
+    notes: Splits results after the fact (by_regime in lab eval); no setup reads it. The upper and lower tercile of the reference are the volatility cuts.

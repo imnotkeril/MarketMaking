@@ -413,6 +413,7 @@ The old keys are rejected at startup with an error naming the replacement. Envir
 - Data flow: WS task -> `WsIn` mpsc -> engine (single owner of books, paper quotes, inventory, guards) -> `Row` mpsc -> batched writer (2 s, multi-row INSERT). Selector loop rescans every 6 h on a watch channel; the asset watch drives WS resubscription.
 - Schema = migration `20260101000018_polymarket` (`pm_markets` + hypertables `pm_book`, `pm_prints`, `pm_quotes`, `pm_fills`, `pm_rewards`, `pm_risk_events`, `pm_pnl`). `pm_bot` applies the file itself via `raw_sql` on start (every statement `IF NOT EXISTS` / `if_not_exists => TRUE`, a test enforces it) instead of the sqlx migrator, so the running `mm_bot` binaries never see an unknown migration version; their next rebuild applies the same file through the migrator as a no-op.
 - Every paper row carries `run_id` (UTC start time), so restarts never mix runs in reports.
+- PM-04: a restart does not flatten the paper book. Migration `20260101000031_pm_positions` (applied by `pm_bot` the same way) holds one row per market (`inv`, `cost` basis, `cash`), upserted on every fill and re-sent each minute; on start `pm_bot` reads the rows with `inv <> 0` (joined with `pm_markets`) and restores those markets before the first selection. A side stopped by the trend guard is recorded in `pm_quotes.reason` as `trend` (the cap and the reward band stay `cap_or_band`).
 
 **Consequences.** One more container and port; the page needs :8082 reachable from the browser (localhost only). Rewards accrual is a lower bound (the displayed crowd is treated as one maker); fills are queue-aware but cannot see hidden size.
 
@@ -473,10 +474,17 @@ The decisions are in [`docs/platform/BLUEPRINT.md`](platform/BLUEPRINT.md) (ADR-
 | Service | Port | Job | Tables |
 |---|---|---|---|
 | `platform` | 8085 | Records public data of Binance USD-M, Bybit, OKX, Gate and MEXC; instrument catalog; data quality | `pf_*` (migration 021) |
-| `terminal` | 8086 | Manual paper orders on Binance USD-M | `tm_*` (022) |
+| `terminal` | 8086 | Manual paper orders and alerts on Binance USD-M | `tm_*` (022, 034) |
 | `strategy-host` | 8087 | Strategy instances on public data of spot and perpetual venues | `tm_*` for orders and fills, `st_*` (023) |
 
 **Shared parts.** `connectors/` turns venue messages into one event type. `exec/` is the paper engine (queue position, latency, fees) and the only order execution of these services. `account/` puts a risk gate in front of it.
+
+**Manual terminal.** `terminal/` is the order engine of the owner's paper account, the API is `crates/dashboard_api/src/terminal.rs`.
+- Order types: limit, market, stop (market) and stop-limit; time in force GTC, IOC, fill-or-kill, post-only. A stop-limit triggers on the last trade price and then is a limit order. Fill-or-kill is cancelled without any fill unless the book within its limit holds all of it (`exec/paper.rs`).
+- Unless `stop.required` is set to `false`, every position has one protecting stop (`account/stops.rs`, `exec/paper/protect.rs`). An order may name its price; without one the default distance is used (0.1 % for the symbols in `risk.majors`, 0.3 % for others). The stop only reduces, follows the size of the position, ends with it, and can be moved but not cancelled. The risk gate never refuses or delays it. The settings are the `stop:` section of `config/terminal.yaml`; strategy instances do not have it.
+- Alerts (`terminal/alerts.rs`): a price, a level with a distance, or a density (`indicators/density.rs`) that stands near the price. Each is stored with the last price it saw, fires once and then waits to be armed again. An alert never sends an order. An armed one keeps the feed of its symbol open within the limits of `watch`.
+- Density screener (`terminal/density_scan.rs`, off by default): its own task and two sockets (`@depth20@500ms` and `@aggTrade` of the top symbols by 24 h volume), away from the engine loop; the only REST cost is one `ticker/24hr` an hour. The book task of an open symbol gives it the full book once a second. A wall is a row several times the median one and above a USD limit; state is in memory, served by `GET /api/tm/scan`, and staleness is decided at the request. Eaten or pulled is told only of a wall that stood 10 s and went while book and trades were both coming.
+- An order is stored as its request. An image from before these two order types cannot read stored fill-or-kill or stop-limit orders (`docs/RUNBOOK.md` section 17).
 
 **Strategy host.**
 - `runtime/core.rs` is a synchronous core per instance. It takes every input with an explicit time and does no I/O, so live and replay run the same code.
@@ -485,7 +493,8 @@ The decisions are in [`docs/platform/BLUEPRINT.md`](platform/BLUEPRINT.md) (ADR-
 - `runtime/restore.rs` compares the account with its stored fills at the start. If they differ, the instance is killed and nothing is repaired.
 - `runtime/health.rs` lets orders only reduce while a venue clock cannot be trusted or an instrument does not trade.
 - `runtime/stats.rs` gives live and replay the same statistics.
-- `strategies/` has the plugins: `probe`, `mm`, `grid`, `cvd_div`, `pairs`, `mm_pro`, listed in `strategies/registry.rs` (`ALL`). Adding one: `docs/RUNBOOK.md` section 15.6.
+- `runtime/fence.rs` keeps one host per database: a host writes only while it holds the host lock (section 13.1).
+- `strategies/` has the plugins: `probe`, `mm`, `grid`, `cvd_div`, `pairs`, `mm_pro`, `fbo`, `brk`, `absorb`, listed in `strategies/registry.rs` (`ALL`). Adding one: `docs/RUNBOOK.md` section 15.6.
 
 **Replay.** `replay --capture` repeats the exact inputs of a live run and fails unless the digest of the decisions is equal. `replay --from --to` runs an instance over recorded rows.
 
@@ -517,13 +526,22 @@ All of it is `crates/bot_core/src/platform/runtime/`; the binary is `bin/strateg
 | `portfolio.rs`, `kill.rs` | Limits over all instances (gross exposure, total daily loss) and the kill `Desk`: state in memory, `run_switch` (kill file, 1 s), `run_ledger` (storage, alerts) |
 | `health.rs` | Venue clock trusted? Instrument trading? Otherwise orders may only reduce; cancels always pass |
 | `restore.rs` | Warmup, compare account with fills, load snapshot, new generation, close orders that did not survive; closing-only start of a killed instance with a position |
+| `fence.rs` | The host lock (a PostgreSQL advisory lock on its own connection) and the only way the writers open a transaction, so nothing is written without the lock |
 | `control.rs`, `records.rs` | What the API asks for and shows; history pages (keyset, newest first) and the wishes of the owner |
 | `stats.rs`, `latency.rs` | One `Stats` for live and replay; latency of the order path (queue / decide / send / total, p50 / p99 / max every window) |
 | `capture.rs`, `replay.rs`, `source_pf.rs`, `source_md.rs` | Capture file of the exact core inputs; `ReplayHost` and `HistoryHost`; replay sources over `pf_*` and over the `bot` recording (`md_*`) |
 
 **Orders have one road.** Every order goes through `Account::place` (or `cancel_replace`), that is the risk gate, then the paper engine. A test checks there is no other path. The strategy never executes anything: it queues requests, the core drains them, the host stores them and only then calls `resume`.
 
-**Failure behaviour.** A database that fails stops new orders, never cancels. An instance that falls behind its queue is cut off, marked stale and resynced by the next book. Anything wrong with the host as a whole (no kill switch task, a feed that closed, API ended) ends the process before it trades blind; compose restarts it and the restore runs. One instance in trouble blocks only itself.
+**Failure behaviour.** A database that fails stops new orders, never cancels. An instance that falls behind its queue is cut off, marked stale and resynced by the next book. One instance in trouble blocks only itself. Anything wrong with the host as a whole (a guard task such as the kill switch ended, a feed closed, the API or an instance task ended) ends the process before it trades blind; compose restarts it and the restore runs.
+
+**The host lock and a database outage.** The host takes an advisory lock at its start and checks the connection that holds it every second. Writers open their transactions only through `Db::begin`, which fails when the lock is not held and checks the lock session again as part of `BEGIN`. Reads are not restricted. When the connection is lost, the host goes on without its database:
+- Market data, fills of open paper orders, the stale-data watchdog, cancels and the kill switch work as before. The kill state is in memory.
+- Every new order is refused, also a reducing one, so the closing order of a kill waits. It is tried again (after 1 s, slowing to one attempt in 10 s) and goes through once the database takes writes.
+- Results wait in memory or in the journal and are stored afterwards. If the process stops first, the next start stores what the journal holds.
+- `/api/health` answers 503 with `"storage": "missing"`; history pages, start and lifecycle changes answer an error.
+
+The host takes the lock back by itself when no other host ran in between. It ends without another write when another host holds the lock, another host started meanwhile, or the generation of an instance is not the one this process gave it. A database that is unreachable at the **start** of the host ends the start, and compose tries again.
 
 ### 13.2 Tables
 
@@ -531,9 +549,10 @@ All of it is `crates/bot_core/src/platform/runtime/`; the binary is `bin/strateg
 |---|---|---|---|
 | `pf_book`, `pf_bbo`, `pf_trades`, `pf_funding`, `pf_mark`, `pf_oi`, `pf_liquidations`, `pf_gaps`, `pf_clock`, `platform_instruments` | 021 | Recorded public data (hypertables), measured clock offsets, holes, instrument catalog | `pf_book`, `pf_bbo`: 30 days in the migration; on the live database the `pf_book` window was raised to 180 days on 2026-12-16 (TimescaleDB job 1028, `alter_job`, not part of the migration; details in `research/lab/DATA.md`), `pf_bbo` stays at 30 days; others none |
 | `tm_accounts`, `tm_orders`, `tm_fills`, `tm_positions`, `tm_risk_days`, `tm_events`, `tm_journal`, ... | 022, index in 024 | Paper accounts, orders, fills, positions and risk days. The strategy host uses the account `st:<instance>` (`st-host` for the daily window of all instances) | none yet |
+| `tm_alerts` | 034 | Alerts of the manual terminal: rule, last seen price or walls, when armed, when and why fired | until the owner deletes them, at most 50 per account |
 | `st_instances` | 023 | One row per instance: config, `params_hash`, `lifecycle` (candidate / paper / retired), `desired_state`, `generation`, `killed`, `kill_reason` | |
 | `st_snapshots` | 023 | Latest strategy state per instance (restore) | one row each |
-| `st_events` | 023 | Append-only log (kill, kill_cleared, lock, panic, late, position_left, latency, ...) | none |
+| `st_events` | 023 | Append-only log (host_start, kill, kill_cleared, lock, panic, late, position_left, latency, ...) | none |
 | `st_equity` | 023 | One point per instance and minute: equity, realized, unrealized, fees, funding, equity at retail fees, `detail` (incl. refusals by code) | none |
 | `st_markouts` | 023 | Mid move 5 / 30 s after each passive fill | none |
 | `st_host` | 023 | The global kill (one row at most) | |
@@ -548,4 +567,9 @@ The host applies `023` itself at start (idempotent `IF NOT EXISTS`), like 018-02
 - **Never backwards.** The clock of an instance never goes back. After a step back of the wall clock the stamps of one source go on at half the speed of the monotonic clock until the wall clock is reached again (never back, never stopped), so orders, cancels and the closing order of a kill still arrive. A step forward is followed at once. One such clock per source, so venues with different clocks do not push each other.
 - **Late data is dropped.** Market data whose venue time is more than `stale_ms` behind (or ahead of) our clock is dropped; the `late` alarm (WARNING) comes once per episode after the lateness lasted `stale_ms`. A venue clock further than `health.max_clock_offset_ms` (30 s) off, or of unknown offset, lets only reducing orders pass.
 - **Replay equals live.** The host stamps every input once; a `capture` of the inputs replayed by `replay --capture` must give the digest of the live run. Parity of `mm` against the old engine: decisions on the golden windows 99.9981 % equal after F3-26 (`research/f3_parity/REPORT.md`); the closed-loop gate L3 did not pass on the number of orders (-7.4 %, the fill model is different by design).
-- **Result of the 24 h exit run (F3-V04): pending F3-V04.**
+- **Result of the 24 h exit run (F3-V04): 24 h in one piece were not reached; the owner accepted 56.6 h in sum over nine starts on
+  2027-01-01** (longest 19.42 h, build f553e9d). All eight restarts, one of them after a power loss, restored position, realized and fees
+  equal to the fills. Not tested: effects that only show after a full day in one process. The acceptance script prints FAILED for this
+  run; its rule and thresholds were not changed. The host never ended by itself: the breaks were restarts of the PC and of Docker.
+  Funding that settles while the host is down is reported, not booked, and nobody watches positions then. Three market maker
+  instances were stopped by their 20 % drawdown guard during the run.

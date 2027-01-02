@@ -19,9 +19,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use shared_core::market::OrderRequest;
 use sqlx::postgres::PgRow;
-use sqlx::{PgPool, Row};
+use sqlx::{PgExecutor, PgPool, Row};
 
 use super::config::InstanceCfg;
+use super::fence::Db;
 use crate::platform::terminal::{store as terminal_store, RiskDay};
 
 /// Same file the sqlx migrator embeds for `mm_bot` (idempotent, see its header).
@@ -37,6 +38,21 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), sqlx::Error> {
     terminal_store::ensure_schema(pool).await?;
     sqlx::raw_sql(SCHEMA).execute(pool).await?;
     sqlx::raw_sql(ORDERS_BY_TIME).execute(pool).await.map(|_| ())
+}
+
+/// Advisory lock ("opsmove" in ASCII) of `tm_move_orders`, the job that moves
+/// finished orders to `tm_orders_old` (OPS-03, `scripts/ops/history`).
+const MOVE_LOCK: i64 = 0x006f_7073_6d6f_7665;
+
+/// Where every order of a strategy is found: `tm_orders`, or the view over it
+/// and the archive once OPS-03 was applied to this database. The archive holds
+/// finished orders only, so what wants open ones reads `tm_orders`.
+///
+/// # Errors
+/// On any SQL error.
+pub async fn all_orders(db: impl PgExecutor<'_>) -> Result<&'static str, sqlx::Error> {
+    let archive: bool = sqlx::query_scalar("SELECT to_regclass('tm_orders_all') IS NOT NULL").fetch_one(db).await?;
+    Ok(if archive { "tm_orders_all" } else { "tm_orders" })
 }
 
 /// The `tm_*` account of an instance (same as `core::build_account`).
@@ -157,9 +173,10 @@ fn found(rows: u64) -> Result<(), sqlx::Error> {
 ///
 /// # Errors
 /// On any SQL or encode error.
-pub async fn register_instance(pool: &PgPool, cfg: &InstanceCfg, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+pub async fn register_instance(db: impl Into<Db>, cfg: &InstanceCfg, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+    let mut tx = db.into().begin().await?;
     let tiers: Vec<String> = cfg.fee_tier.iter().map(|(venue, tier)| format!("{venue}={tier}")).collect();
-    terminal_store::upsert_account(pool, &account_id(&cfg.id), cfg.deposit, &tiers.join(",")).await?;
+    terminal_store::upsert_account(&mut *tx, &account_id(&cfg.id), cfg.deposit, &tiers.join(",")).await?;
     sqlx::query(
         "INSERT INTO st_instances (id, strategy, config, params_hash, created_at, updated_at) \
          VALUES ($1, $2, $3::jsonb, $4, $5, $5) ON CONFLICT (id) DO UPDATE SET \
@@ -170,9 +187,9 @@ pub async fn register_instance(pool: &PgPool, cfg: &InstanceCfg, now: DateTime<U
     .bind(json_text(cfg)?)
     .bind(params_hash(&cfg.strategy, &cfg.params))
     .bind(now)
-    .execute(pool)
-    .await
-    .map(|_| ())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
 }
 
 const INSTANCE_COLS: &str =
@@ -216,24 +233,24 @@ pub async fn instances(pool: &PgPool) -> Result<Vec<InstanceRow>, sqlx::Error> {
 
 /// # Errors
 /// On any SQL error; `RowNotFound` for an unknown instance.
-pub async fn set_lifecycle(pool: &PgPool, id: &str, lifecycle: Lifecycle, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+pub async fn set_lifecycle(db: impl PgExecutor<'_>, id: &str, lifecycle: Lifecycle, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
     let r = sqlx::query("UPDATE st_instances SET lifecycle = $2, updated_at = $3 WHERE id = $1")
         .bind(id)
         .bind(enum_text(&lifecycle))
         .bind(now)
-        .execute(pool)
+        .execute(db)
         .await?;
     found(r.rows_affected())
 }
 
 /// # Errors
 /// On any SQL error; `RowNotFound` for an unknown instance.
-pub async fn set_desired(pool: &PgPool, id: &str, desired: DesiredState, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+pub async fn set_desired(db: impl PgExecutor<'_>, id: &str, desired: DesiredState, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
     let r = sqlx::query("UPDATE st_instances SET desired_state = $2, updated_at = $3 WHERE id = $1")
         .bind(id)
         .bind(enum_text(&desired))
         .bind(now)
-        .execute(pool)
+        .execute(db)
         .await?;
     found(r.rows_affected())
 }
@@ -242,13 +259,13 @@ pub async fn set_desired(pool: &PgPool, id: &str, desired: DesiredState, now: Da
 ///
 /// # Errors
 /// On any SQL error; `RowNotFound` for an unknown instance.
-pub async fn set_kill(pool: &PgPool, id: &str, kill: Option<&str>, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+pub async fn set_kill(db: impl PgExecutor<'_>, id: &str, kill: Option<&str>, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
     let r = sqlx::query("UPDATE st_instances SET killed = $2, kill_reason = $3, updated_at = $4 WHERE id = $1")
         .bind(id)
         .bind(kill.is_some())
         .bind(kill)
         .bind(now)
-        .execute(pool)
+        .execute(db)
         .await?;
     found(r.rows_affected())
 }
@@ -257,7 +274,7 @@ pub async fn set_kill(pool: &PgPool, id: &str, kill: Option<&str>, now: DateTime
 ///
 /// # Errors
 /// On any SQL error.
-pub async fn set_host_kill(pool: &PgPool, kill: Option<&str>, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+pub async fn set_host_kill(db: impl PgExecutor<'_>, kill: Option<&str>, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO st_host (killed, reason, updated_at) VALUES ($1, $2, $3) \
          ON CONFLICT (one) DO UPDATE SET killed = $1, reason = $2, updated_at = $3",
@@ -265,7 +282,7 @@ pub async fn set_host_kill(pool: &PgPool, kill: Option<&str>, now: DateTime<Utc>
     .bind(kill.is_some())
     .bind(kill)
     .bind(now)
-    .execute(pool)
+    .execute(db)
     .await
     .map(|_| ())
 }
@@ -283,11 +300,11 @@ pub async fn host_kill(pool: &PgPool) -> Result<Kill, sqlx::Error> {
 ///
 /// # Errors
 /// On any SQL error; `RowNotFound` for an unknown instance.
-pub async fn bump_generation(pool: &PgPool, id: &str, now: DateTime<Utc>) -> Result<u64, sqlx::Error> {
+pub async fn bump_generation(db: impl PgExecutor<'_>, id: &str, now: DateTime<Utc>) -> Result<u64, sqlx::Error> {
     let row = sqlx::query("UPDATE st_instances SET generation = generation + 1, updated_at = $2 WHERE id = $1 RETURNING generation")
         .bind(id)
         .bind(now)
-        .fetch_one(pool)
+        .fetch_one(db)
         .await?;
     unsigned(&row, "generation")
 }
@@ -327,7 +344,7 @@ impl From<sqlx::Error> for IntentError {
 /// # Errors
 /// [`IntentError`]; nothing is stored then. An error of the commit itself may
 /// leave the rows behind: they stay `pending` until reconciled.
-pub async fn write_intents(pool: &PgPool, account: &str, orders: &[OrderRequest], now: DateTime<Utc>) -> Result<(), IntentError> {
+pub async fn write_intents(db: impl Into<Db>, account: &str, orders: &[OrderRequest], now: DateTime<Utc>) -> Result<(), IntentError> {
     if orders.is_empty() {
         return Ok(());
     }
@@ -335,7 +352,7 @@ pub async fn write_intents(pool: &PgPool, account: &str, orders: &[OrderRequest]
     let instruments: Vec<String> = orders.iter().map(|o| o.instrument.to_string()).collect();
     let sides: Vec<String> = orders.iter().map(|o| enum_text(&o.side)).collect();
     let requests = orders.iter().map(json_text).collect::<Result<Vec<_>, _>>()?;
-    let mut tx = pool.begin().await?;
+    let mut tx = db.into().begin().await?;
     let inserted: Vec<String> = sqlx::query_scalar(
         "INSERT INTO tm_orders (account, client_id, instrument, side, request, status, created_at, updated_at) \
          SELECT $1, t.client_id, t.instrument, t.side, t.request::jsonb, 'pending', $6, $6 \
@@ -362,49 +379,71 @@ pub async fn write_intents(pool: &PgPool, account: &str, orders: &[OrderRequest]
 /// [`write_intents`] once more, or from the journal (F3-30): a row that is
 /// there with the same request counts as stored, so an earlier attempt that did
 /// commit is no error. Rows are inserted one statement, not all or none.
+/// Returns the client ids this call added.
+///
+/// The journal of an instance that stood still for days holds orders that are
+/// in the archive by now, stored at the same `now`: they count as stored too.
 ///
 /// # Errors
 /// [`IntentError::ReusedClientId`] for ids whose stored request differs; the
 /// other rows are stored then. [`IntentError::Db`] on any SQL error.
-pub async fn write_intents_again(pool: &PgPool, account: &str, orders: &[OrderRequest], now: DateTime<Utc>) -> Result<(), IntentError> {
+pub async fn write_intents_again(
+    db: impl Into<Db>,
+    account: &str,
+    orders: &[OrderRequest],
+    now: DateTime<Utc>,
+) -> Result<Vec<String>, IntentError> {
     if orders.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let ids: Vec<String> = orders.iter().map(|o| o.client_id.clone()).collect();
     let instruments: Vec<String> = orders.iter().map(|o| o.instrument.to_string()).collect();
     let sides: Vec<String> = orders.iter().map(|o| enum_text(&o.side)).collect();
     let requests = orders.iter().map(json_text).collect::<Result<Vec<_>, _>>()?;
-    let inserted: Vec<String> = sqlx::query_scalar(
+    let mut tx = db.into().begin().await?;
+    // No order is on its way to the archive while this looks into both tables.
+    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)").bind(MOVE_LOCK).execute(&mut *tx).await?;
+    let archive = all_orders(&mut *tx).await? == "tm_orders_all";
+    let moved =
+        if archive { "WHERE NOT EXISTS (SELECT FROM tm_orders_old o WHERE o.account = $1 AND o.created_at = $6 AND o.client_id = t.client_id)" } else { "" };
+    let insert = format!(
         "INSERT INTO tm_orders (account, client_id, instrument, side, request, status, created_at, updated_at) \
          SELECT $1, t.client_id, t.instrument, t.side, t.request::jsonb, 'pending', $6, $6 \
-         FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[]) AS t(client_id, instrument, side, request) \
-         ON CONFLICT (account, client_id) DO NOTHING RETURNING client_id",
-    )
-    .bind(account)
-    .bind(&ids)
-    .bind(&instruments)
-    .bind(&sides)
-    .bind(&requests)
-    .bind(now)
-    .fetch_all(pool)
-    .await?;
+         FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[]) AS t(client_id, instrument, side, request) {moved} \
+         ON CONFLICT (account, client_id) DO NOTHING RETURNING client_id"
+    );
+    let inserted: Vec<String> = sqlx::query_scalar(&insert)
+        .bind(account)
+        .bind(&ids)
+        .bind(&instruments)
+        .bind(&sides)
+        .bind(&requests)
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?;
     let there: Vec<&OrderRequest> = orders.iter().filter(|o| !inserted.contains(&o.client_id)).collect();
     if there.is_empty() {
-        return Ok(());
+        tx.commit().await?;
+        return Ok(inserted);
     }
     let ids: Vec<&str> = there.iter().map(|o| o.client_id.as_str()).collect();
-    let rows: Vec<(String, String)> =
+    let mut rows: Vec<(String, String)> =
         sqlx::query_as("SELECT client_id, request::text FROM tm_orders WHERE account = $1 AND client_id = ANY($2)")
             .bind(account)
             .bind(&ids)
-            .fetch_all(pool)
+            .fetch_all(&mut *tx)
             .await?;
+    if archive {
+        let old = "SELECT client_id, request::text FROM tm_orders_old WHERE account = $1 AND created_at = $3 AND client_id = ANY($2)";
+        rows.extend(sqlx::query_as::<_, (String, String)>(old).bind(account).bind(&ids).bind(now).fetch_all(&mut *tx).await?);
+    }
+    tx.commit().await?;
     let same = |o: &OrderRequest| {
         rows.iter().any(|(id, text)| *id == o.client_id && serde_json::from_str::<OrderRequest>(text).is_ok_and(|r| r == *o))
     };
     let reused: Vec<String> = there.into_iter().filter(|o| !same(o)).map(|o| o.client_id.clone()).collect();
     if reused.is_empty() {
-        Ok(())
+        Ok(inserted)
     } else {
         Err(IntentError::ReusedClientId(reused))
     }
@@ -416,7 +455,7 @@ pub async fn write_intents_again(pool: &PgPool, account: &str, orders: &[OrderRe
 ///
 /// # Errors
 /// On any SQL error.
-pub async fn save_risk_day(pool: &PgPool, account: &str, d: &RiskDay) -> Result<(), sqlx::Error> {
+pub async fn save_risk_day(db: impl PgExecutor<'_>, account: &str, d: &RiskDay) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO tm_risk_days (account, day, start_equity, locked_at, lock_reason) VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT (account, day) DO UPDATE SET start_equity = $3, locked_at = $4, lock_reason = $5",
@@ -426,7 +465,7 @@ pub async fn save_risk_day(pool: &PgPool, account: &str, d: &RiskDay) -> Result<
     .bind(d.start_equity)
     .bind(d.lock.as_ref().map(|l| l.at))
     .bind(d.lock.as_ref().map(|l| l.reason.as_str()))
-    .execute(pool)
+    .execute(db)
     .await
     .map(|_| ())
 }
@@ -444,7 +483,7 @@ pub struct Snapshot {
 ///
 /// # Errors
 /// On any SQL or encode error.
-pub async fn save_snapshot(pool: &PgPool, instance: &str, s: &Snapshot) -> Result<bool, sqlx::Error> {
+pub async fn save_snapshot(db: impl PgExecutor<'_>, instance: &str, s: &Snapshot) -> Result<bool, sqlx::Error> {
     let r = sqlx::query(
         "INSERT INTO st_snapshots (instance, generation, ts, data) VALUES ($1, $2, $3, $4::jsonb) \
          ON CONFLICT (instance) DO UPDATE SET generation = EXCLUDED.generation, ts = EXCLUDED.ts, data = EXCLUDED.data \
@@ -454,7 +493,7 @@ pub async fn save_snapshot(pool: &PgPool, instance: &str, s: &Snapshot) -> Resul
     .bind(signed(s.generation)?)
     .bind(s.ts)
     .bind(json_text(&s.data)?)
-    .execute(pool)
+    .execute(db)
     .await?;
     Ok(r.rows_affected() == 1)
 }
@@ -485,14 +524,14 @@ pub struct EventRow {
 ///
 /// # Errors
 /// On any SQL or encode error.
-pub async fn log_event(pool: &PgPool, e: &EventRow) -> Result<(), sqlx::Error> {
+pub async fn log_event(db: impl PgExecutor<'_>, e: &EventRow) -> Result<(), sqlx::Error> {
     sqlx::query("INSERT INTO st_events (instance, generation, ts, kind, detail) VALUES ($1, $2, $3, $4, $5::jsonb)")
         .bind(&e.instance)
         .bind(e.generation.map(signed).transpose()?)
         .bind(e.ts)
         .bind(&e.kind)
         .bind(json_text(&e.detail)?)
-        .execute(pool)
+        .execute(db)
         .await
         .map(|_| ())
 }
@@ -543,7 +582,7 @@ pub struct EquityPoint {
 ///
 /// # Errors
 /// On any SQL or encode error.
-pub async fn save_equity(pool: &PgPool, instance: &str, p: &EquityPoint) -> Result<(), sqlx::Error> {
+pub async fn save_equity(db: impl PgExecutor<'_>, instance: &str, p: &EquityPoint) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO st_equity (instance, ts, equity, realized, unrealized, fees, funding, equity_retail, detail) \
          VALUES ($1, date_trunc('minute', $2::timestamptz), $3, $4, $5, $6, $7, $8, $9::jsonb) \
@@ -559,7 +598,7 @@ pub async fn save_equity(pool: &PgPool, instance: &str, p: &EquityPoint) -> Resu
     .bind(p.funding)
     .bind(p.equity_retail)
     .bind(json_text(&p.detail)?)
-    .execute(pool)
+    .execute(db)
     .await
     .map(|_| ())
 }
@@ -615,7 +654,7 @@ pub struct Markout {
 ///
 /// # Errors
 /// On any SQL or range error.
-pub async fn save_markout(pool: &PgPool, instance: &str, m: &Markout) -> Result<(), sqlx::Error> {
+pub async fn save_markout(db: impl PgExecutor<'_>, instance: &str, m: &Markout) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO st_markouts (instance, client_id, fill_no, horizon_s, instrument, side, price, qty, mid, markout_bps, fill_ts) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (instance, client_id, fill_no, horizon_s) DO NOTHING",
@@ -631,7 +670,7 @@ pub async fn save_markout(pool: &PgPool, instance: &str, m: &Markout) -> Result<
     .bind(m.mid)
     .bind(m.markout_bps)
     .bind(m.fill_ts)
-    .execute(pool)
+    .execute(db)
     .await
     .map(|_| ())
 }

@@ -6,7 +6,7 @@ use rust_decimal_macros::dec;
 use shared_core::market::{InstrumentId, OrderKind, OrderRequest, Tif};
 use shared_core::types::Side::{self, Buy, Sell};
 
-use super::risk::{OpenOrders, OrderWindow, RiskCfg, RiskCode, RiskGate, RiskView};
+use super::risk::{AtLimit, OpenOrders, OrderWindow, RiskCfg, RiskCode, RiskGate, RiskView};
 
 const MARKET: OrderKind = OrderKind::Market;
 
@@ -40,7 +40,7 @@ fn reduce_only(side: Side, qty: Decimal, kind: OrderKind) -> OrderRequest {
 
 /// Reference 100, equity 10,000, `open` resting on the order's side.
 fn view(position: Decimal, open: Decimal) -> RiskView {
-    RiskView { equity: dec!(10000), reference: Some(dec!(100)), position, open_same_side: open, contract_size: dec!(1), locked: false }
+    RiskView { equity: dec!(10000), reference: Some(dec!(100)), position, open_same_side: open, open_stop_limits: AtLimit::default(), contract_size: dec!(1), locked: false }
 }
 
 /// Code of the refusal by a fresh gate, "" if the order passes.
@@ -296,5 +296,56 @@ fn should_refuse_to_open_without_a_reference_price() {
     for cfg in [cfg, RiskCfg::default()] {
         assert_eq!(check(&cfg, &req(Buy, dec!(1), limit(dec!(1))), &v), "no_reference");
         assert_eq!(check(&cfg, &req(Sell, dec!(1), MARKET), &v), "");
+    }
+}
+
+// --- TERM-03: fill-or-kill and stop-limit ---
+
+fn stop_limit(trigger: Decimal, price: Decimal) -> OrderKind {
+    OrderKind::StopLimit { trigger, price }
+}
+
+#[test]
+fn should_count_a_stop_limit_at_its_limit_price() {
+    let cfg = RiskCfg { max_position_usd: dec!(1100), leverage_major: dec!(1000), ..RiskCfg::default() };
+    let flat = view(dec!(0), dec!(0));
+    // Reference 100: 10 at 110 are 1100, one lot more is above the limit.
+    assert_eq!(check(&cfg, &req(Buy, dec!(10), stop_limit(dec!(110), dec!(110))), &flat), "");
+    assert_eq!(check(&cfg, &req(Buy, dec!(10.001), stop_limit(dec!(110), dec!(110))), &flat), "max_position");
+    // A stop-market order of the same size still counts at the reference.
+    assert_eq!(check(&cfg, &req(Buy, dec!(11), OrderKind::StopMarket { trigger: dec!(110) }), &flat), "");
+    // A sell below the market counts at its own, lower price.
+    assert_eq!(check(&cfg, &req(Sell, dec!(12.2), stop_limit(dec!(90), dec!(90))), &flat), "");
+    assert_eq!(check(&cfg, &req(Sell, dec!(12.3), stop_limit(dec!(90), dec!(90))), &flat), "max_position");
+    // Leverage: 100x of 10 is 1000.
+    let poor = RiskView { equity: dec!(10), ..flat };
+    let cfg = RiskCfg { leverage_major: dec!(100), ..cfg };
+    assert_eq!(check(&cfg, &req(Buy, dec!(9), stop_limit(dec!(110), dec!(110))), &poor), "");
+    assert_eq!(check(&cfg, &req(Buy, dec!(9.1), stop_limit(dec!(110), dec!(110))), &poor), "leverage");
+    // One order.
+    let cfg = RiskCfg { max_order_usd: Some(dec!(550)), ..RiskCfg::default() };
+    assert_eq!(check(&cfg, &req(Buy, dec!(5), stop_limit(dec!(110), dec!(110))), &flat), "");
+    assert_eq!(check(&cfg, &req(Buy, dec!(5.1), stop_limit(dec!(110), dec!(110))), &flat), "max_order");
+}
+
+#[test]
+fn should_measure_the_collar_of_a_stop_limit_from_its_trigger() {
+    let cfg = RiskCfg::default();
+    let v = view(dec!(0), dec!(0));
+    // 1 % through the trigger, however far the trigger is from the price.
+    assert_eq!(check(&cfg, &req(Buy, dec!(1), stop_limit(dec!(200), dec!(202))), &v), "");
+    assert_eq!(check(&cfg, &req(Buy, dec!(1), stop_limit(dec!(200), dec!(202.1))), &v), "collar");
+    assert_eq!(check(&cfg, &req(Sell, dec!(1), stop_limit(dec!(50), dec!(49.5))), &v), "");
+    assert_eq!(check(&cfg, &req(Sell, dec!(1), stop_limit(dec!(50), dec!(49.4))), &v), "collar");
+}
+
+#[test]
+fn should_let_a_closing_fok_order_pass_full_order_books_but_not_a_stop_limit() {
+    let gate = RiskGate::new(RiskCfg { max_open_orders: Some(1), ..RiskCfg::default() });
+    let (v, full) = (view(dec!(5), dec!(0)), OpenOrders { venue: 1, total: 1 });
+    let passes = |tif, kind| gate.check_open_orders(&OrderRequest { tif, ..reduce_only(Sell, dec!(1), kind) }, &v, full).is_ok();
+    assert!(passes(Tif::Fok, limit(dec!(100))), "it never rests");
+    for tif in [Tif::Gtc, Tif::Ioc, Tif::Fok] {
+        assert!(!passes(tif, stop_limit(dec!(99), dec!(98.9))), "{tif:?}: it rests until the trigger");
     }
 }

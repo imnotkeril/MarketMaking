@@ -1,0 +1,551 @@
+start,d,timing,variant,period
+2018-07,0.0170515,0.00496912,P as written,train
+2018-08,-0.0890512,0.00429817,P as written,train
+2018-09,-0.140626,0.00321682,P as written,train
+2018-10,-0.0994392,0.00179623,P as written,train
+2018-11,-0.0951476,0.00134856,P as written,train
+2018-12,-0.316401,0.000382482,P as written,train
+2019-01,-0.273288,0.00316018,P as written,train
+2019-02,-0.538725,0.00195169,P as written,train
+2019-03,-1.26047,-0.00998382,P as written,train
+2019-04,-1.48275,-0.0180498,P as written,train
+2019-05,-2.24919,-0.0317657,P as written,train
+2019-06,-1.70541,-0.0540396,P as written,train
+2019-07,-1.26378,-0.069913,P as written,train
+2019-08,-1.29414,-0.071483,P as written,train
+2019-09,-2.00075,-0.0834967,P as written,train
+2019-10,-1.50192,-0.0858405,P as written,train
+2019-11,-1.71203,-0.0936459,P as written,train
+2019-12,-1.54297,-0.0914454,P as written,train
+2020-01,-1.0582,-0.0727933,P as written,train
+2018-07,0.0311851,0.0183653,P vol units,train
+2018-08,-0.0667802,0.0234529,P vol units,train
+2018-09,-0.116773,0.0234709,P vol units,train
+2018-10,-0.0822374,0.020411,P vol units,train
+2018-11,-0.0829763,0.0168648,P vol units,train
+2018-12,-0.296903,0.0227154,P vol units,train
+2019-01,-0.259569,0.0210619,P vol units,train
+2019-02,-0.508878,0.0300408,P vol units,train
+2019-03,-1.19074,0.0600021,P vol units,train
+2019-04,-1.4136,0.0563231,P vol units,train
+2019-05,-2.17481,0.0674996,P vol units,train
+2019-06,-1.62072,0.0225729,P vol units,train
+2019-07,-1.19135,0.00618446,P vol units,train
+2019-08,-1.24436,-0.00458206,P vol units,train
+2019-09,-2.01072,-0.0153959,P vol units,train
+2019-10,-1.5085,-0.0279175,P vol units,train
+2019-11,-1.73886,-0.0281766,P vol units,train
+2019-12,-1.58109,-0.0341846,P vol units,train
+2020-01,-1.083,-0.0224409,P vol units,train
+2018-07,0.00115757,0.00075776,N1 as written,train
+2018-08,-0.00659641,0.00892798,N1 as written,train
+2018-09,-0.0138575,0.0111268,N1 as written,train
+2018-10,-0.0201444,0.00268011,N1 as written,train
+2018-11,-0.021531,0.00555997,N1 as written,train
+2018-12,-0.0487864,-1.68831e-05,N1 as written,train
+2019-01,-0.0518346,0.0076494,N1 as written,train
+2019-02,-0.0730416,0.0285824,N1 as written,train
+2019-03,-0.189281,0.0994942,N1 as written,train
+2019-04,-0.217344,0.187017,N1 as written,train
+2019-05,-0.30673,0.232507,N1 as written,train
+2019-06,-0.243647,0.141065,N1 as written,train
+2019-07,-0.213219,0.089518,N1 as written,train
+2019-08,-0.228708,0.102224,N1 as written,train
+2019-09,-0.429689,-0.012043,N1 as written,train
+2019-10,-0.338861,0.0386347,N1 as written,train
+2019-11,-0.403175,0.212127,N1 as written,train
+2019-12,-0.451066,-0.032662,N1 as written,train
+2020-01,-0.363642,0.0588525,N1 as written,train
+2018-07,0.105774,0.0908556,N1 vol units,train
+2018-08,0.0307661,0.162268,N1 vol units,train
+2018-09,-0.0100762,0.18583,N1 vol units,train
+2018-10,0.00738994,0.152791,N1 vol units,train
+2018-11,0.00715562,0.14316,N1 vol units,train
+2018-12,-0.122683,0.278385,N1 vol units,train
+2019-01,-0.0992477,0.237244,N1 vol units,train
+2019-02,-0.22461,0.43451,N1 vol units,train
+2019-03,-0.670725,0.907567,N1 vol units,train
+2019-04,-0.808311,1.00006,N1 vol units,train
+2019-05,-1.39451,1.32577,N1 vol units,train
+2019-06,-0.724243,1.15817,N1 vol units,train
+2019-07,-0.471512,0.880094,N1 vol units,train
+2019-08,-0.486182,0.849502,N1 vol units,train
+2019-09,-0.645295,1.32413,N1 vol units,train
+2019-10,-0.523527,0.904088,N1 vol units,train
+2019-11,-0.86875,0.757679,N1 vol units,train
+2019-12,-1.02496,0.464261,N1 vol units,train
+2020-01,-0.774782,0.227913,N1 vol units,train
+2018-07,-0.000122625,-0.000121224,N2 as written,train
+2018-08,-0.000210009,-0.000162319,N2 as written,train
+2018-09,-0.000252526,-0.000161625,N2 as written,train
+2018-10,-1.33978e-05,8.24247e-05,N2 as written,train
+2018-11,-0.000131652,-1.0559e-05,N2 as written,train
+2018-12,-0.000502585,-0.000192238,N2 as written,train
+2019-01,-0.000378827,0.000130627,N2 as written,train
+2019-02,-0.00093753,-3.71402e-05,N2 as written,train
+2019-03,-0.00724382,-0.0034928,N2 as written,train
+2019-04,-0.00642656,1.97888e-05,N2 as written,train
+2019-05,-0.00829593,-0.00384725,N2 as written,train
+2019-06,-0.00578256,8.10958e-05,N2 as written,train
+2019-07,-0.00756861,-0.0061556,N2 as written,train
+2019-08,-0.00818354,-0.0064816,N2 as written,train
+2019-09,-0.0118731,-0.00846482,N2 as written,train
+2019-10,-0.00996071,-0.00686443,N2 as written,train
+2019-11,-0.0131192,-0.00911258,N2 as written,train
+2019-12,-0.0145763,-0.0100608,N2 as written,train
+2020-01,-0.0117393,-0.00723319,N2 as written,train
+2018-07,0.000277968,-0.00178788,N2 vol units,train
+2018-08,-0.00271128,-0.00127028,N2 vol units,train
+2018-09,-0.00446662,-0.00303771,N2 vol units,train
+2018-10,-0.0022913,-0.000814826,N2 vol units,train
+2018-11,-0.00268322,-0.000839999,N2 vol units,train
+2018-12,-0.00399015,0.00105539,N2 vol units,train
+2019-01,-0.00738823,-0.000530058,N2 vol units,train
+2019-02,-0.0128001,0.000926915,N2 vol units,train
+2019-03,-0.071749,0.00234756,N2 vol units,train
+2019-04,-0.0582469,0.0221492,N2 vol units,train
+2019-05,-0.0793981,0.024024,N2 vol units,train
+2019-06,-0.0681768,0.0746242,N2 vol units,train
+2019-07,-0.0628096,-0.0336198,N2 vol units,train
+2019-08,-0.0682673,-0.0449523,N2 vol units,train
+2019-09,-0.11717,-0.071688,N2 vol units,train
+2019-10,-0.0947622,-0.0540316,N2 vol units,train
+2019-11,-0.107666,-0.055579,N2 vol units,train
+2019-12,-0.102814,-0.0469265,N2 vol units,train
+2020-01,-0.0816538,-0.0293492,N2 vol units,train
+2018-07,0.16762,0.154377,P as written + TP z,train
+2018-08,-0.15066,0.0704765,P as written + TP z,train
+2018-09,-0.303207,0.0444415,P as written + TP z,train
+2018-10,-0.149999,0.114205,P as written + TP z,train
+2018-11,-0.127111,0.135733,P as written + TP z,train
+2018-12,-0.888986,-0.0542075,P as written + TP z,train
+2019-01,-0.766605,0.0109099,P as written + TP z,train
+2019-02,-1.71657,-0.197673,P as written + TP z,train
+2019-03,-4.25029,-0.61777,P as written + TP z,train
+2019-04,-4.96221,-0.816146,P as written + TP z,train
+2019-05,-7.49656,-1.30067,P as written + TP z,train
+2019-06,-5.62746,-1.09246,P as written + TP z,train
+2019-07,-4.13078,-0.90605,P as written + TP z,train
+2019-08,-4.18207,-0.811397,P as written + TP z,train
+2019-09,-6.5524,-0.989777,P as written + TP z,train
+2019-10,-4.89017,-0.662086,P as written + TP z,train
+2019-11,-5.45805,-0.631823,P as written + TP z,train
+2019-12,-4.88754,-0.461839,P as written + TP z,train
+2020-01,-3.3036,-0.204493,P as written + TP z,train
+2018-07,0.113926,0.0991322,P as written + TP ma,train
+2018-08,-0.22602,1.80666e-05,P as written + TP ma,train
+2018-09,-0.383817,-0.0230972,P as written + TP ma,train
+2018-10,-0.224697,0.0463715,P as written + TP ma,train
+2018-11,-0.202884,0.0679811,P as written + TP ma,train
+2018-12,-0.981705,-0.0986484,P as written + TP ma,train
+2019-01,-0.834774,-0.0325967,P as written + TP ma,train
+2019-02,-1.75035,-0.173353,P as written + TP ma,train
+2019-03,-4.18536,-0.621403,P as written + TP ma,train
+2019-04,-4.82743,-0.779077,P as written + TP ma,train
+2019-05,-7.15882,-1.14595,P as written + TP ma,train
+2019-06,-5.43472,-1.1255,P as written + TP ma,train
+2019-07,-3.93988,-0.797872,P as written + TP ma,train
+2019-08,-3.99957,-0.717583,P as written + TP ma,train
+2019-09,-6.42519,-0.997048,P as written + TP ma,train
+2019-10,-4.67643,-0.485861,P as written + TP ma,train
+2019-11,-5.41055,-0.485068,P as written + TP ma,train
+2019-12,-4.83885,-0.241543,P as written + TP ma,train
+2020-01,-3.18391,0.011337,P as written + TP ma,train
+2018-07,0.217804,0.206466,P vol units + TP z,train
+2018-08,-0.0952203,0.130178,P vol units + TP z,train
+2018-09,-0.246913,0.101197,P vol units + TP z,train
+2018-10,-0.0944918,0.177179,P vol units + TP z,train
+2018-11,-0.0779469,0.193754,P vol units + TP z,train
+2018-12,-0.847825,-0.0105674,P vol units + TP z,train
+2019-01,-0.738361,0.0435991,P vol units + TP z,train
+2019-02,-1.70181,-0.185314,P vol units + TP z,train
+2019-03,-4.42676,-0.746154,P vol units + TP z,train
+2019-04,-5.22861,-0.934034,P vol units + TP z,train
+2019-05,-8.09111,-1.56988,P vol units + TP z,train
+2019-06,-5.88286,-1.03348,P vol units + TP z,train
+2019-07,-4.20294,-0.64383,P vol units + TP z,train
+2019-08,-4.29169,-0.547737,P vol units + TP z,train
+2019-09,-6.88499,-0.697719,P vol units + TP z,train
+2019-10,-5.09534,-0.37265,P vol units + TP z,train
+2019-11,-5.79336,-0.351062,P vol units + TP z,train
+2019-12,-5.21202,-0.219166,P vol units + TP z,train
+2020-01,-3.50689,-0.0298535,P vol units + TP z,train
+2018-07,0.0643506,0.0667007,P vol units + TP ma,train
+2018-08,-0.0474902,0.0763662,P vol units + TP ma,train
+2018-09,-0.100794,0.0791117,P vol units + TP ma,train
+2018-10,-0.0639655,0.088439,P vol units + TP ma,train
+2018-11,-0.0789523,0.0811315,P vol units + TP ma,train
+2018-12,-0.320075,0.0896686,P vol units + TP ma,train
+2019-01,-0.278742,0.124648,P vol units + TP ma,train
+2019-02,-0.552998,0.129743,P vol units + TP ma,train
+2019-03,-1.62304,-0.023549,P vol units + TP ma,train
+2019-04,-2.2689,-0.296532,P vol units + TP ma,train
+2019-05,-4.34337,-1.24458,P vol units + TP ma,train
+2019-06,-2.41188,-0.0813845,P vol units + TP ma,train
+2019-07,-1.25412,0.592398,P vol units + TP ma,train
+2019-08,-1.43146,0.667961,P vol units + TP ma,train
+2019-09,-3.5799,0.0516065,P vol units + TP ma,train
+2019-10,-2.32249,0.599389,P vol units + TP ma,train
+2019-11,-3.02663,0.546502,P vol units + TP ma,train
+2019-12,-2.73807,0.70895,P vol units + TP ma,train
+2020-01,-1.57651,0.941341,P vol units + TP ma,train
+2022-01,-0.0527246,0.00199343,P as written,test
+2022-02,-0.0149905,0.00251456,P as written,test
+2022-03,-0.107594,-0.00121933,P as written,test
+2022-04,-0.187752,-0.00483319,P as written,test
+2022-05,-0.0999207,-0.00302337,P as written,test
+2022-06,-0.115177,-0.00214818,P as written,test
+2022-07,-0.0628447,0.000609438,P as written,test
+2022-08,-0.0586017,0.000846379,P as written,test
+2022-09,-0.0183718,0.000164056,P as written,test
+2022-10,-0.0343877,0.000885857,P as written,test
+2022-11,-0.0170311,0.000444208,P as written,test
+2022-12,-0.340469,0.00828542,P as written,test
+2023-01,-0.245871,0.00828473,P as written,test
+2023-02,-0.306626,0.00939965,P as written,test
+2023-03,-0.147077,0.00241004,P as written,test
+2023-04,-0.0983424,-0.000109572,P as written,test
+2023-05,-0.112768,-0.000135736,P as written,test
+2023-06,-0.118015,-0.000484915,P as written,test
+2023-07,-0.0955782,-0.000463331,P as written,test
+2023-08,-0.180867,-0.000604696,P as written,test
+2023-09,-0.171793,-7.78182e-05,P as written,test
+2023-10,-0.15259,-4.85239e-05,P as written,test
+2023-11,-0.0969329,-0.000977319,P as written,test
+2023-12,-0.0298044,-0.00464694,P as written,test
+2024-01,0.00253912,-0.00655753,P as written,test
+2024-02,0.0306036,-0.00868881,P as written,test
+2024-03,0.0542768,-0.0120614,P as written,test
+2024-04,0.055174,-0.0116379,P as written,test
+2024-05,0.0504833,-0.00979885,P as written,test
+2024-06,0.0366542,-0.00857613,P as written,test
+2024-07,0.0794329,-0.00923375,P as written,test
+2024-08,0.0757285,-0.0075232,P as written,test
+2024-09,0.0516841,-0.00359745,P as written,test
+2024-10,0.0240596,-0.000719643,P as written,test
+2024-11,0.0604552,0.000216028,P as written,test
+2024-12,0.0950921,-0.00248479,P as written,test
+2022-01,-0.0313198,0.0197187,P vol units,test
+2022-02,-0.00444974,0.0136469,P vol units,test
+2022-03,-0.0861825,0.0157098,P vol units,test
+2022-04,-0.156808,0.0176429,P vol units,test
+2022-05,-0.0839032,0.0121428,P vol units,test
+2022-06,-0.103255,0.0110969,P vol units,test
+2022-07,-0.0570523,0.0103191,P vol units,test
+2022-08,-0.0511215,0.012026,P vol units,test
+2022-09,-0.0133128,0.00963561,P vol units,test
+2022-10,-0.0288728,0.0102438,P vol units,test
+2022-11,-0.0147419,0.00797476,P vol units,test
+2022-12,-0.31396,0.0271292,P vol units,test
+2023-01,-0.226074,0.0256376,P vol units,test
+2023-02,-0.281562,0.0312617,P vol units,test
+2023-03,-0.130755,0.0199259,P vol units,test
+2023-04,-0.0848868,0.0163776,P vol units,test
+2023-05,-0.102818,0.0146925,P vol units,test
+2023-06,-0.10995,0.0142649,P vol units,test
+2023-07,-0.0891967,0.0133185,P vol units,test
+2023-08,-0.162303,0.0235531,P vol units,test
+2023-09,-0.157815,0.0207657,P vol units,test
+2023-10,-0.141836,0.0185744,P vol units,test
+2023-11,-0.0891351,0.0156134,P vol units,test
+2023-12,-0.0195795,0.0110907,P vol units,test
+2024-01,0.0101903,0.0077147,P vol units,test
+2024-02,0.0390016,0.00437468,P vol units,test
+2024-03,0.0661557,0.000864401,P vol units,test
+2024-04,0.0665316,0.000462429,P vol units,test
+2024-05,0.0601835,0.00159866,P vol units,test
+2024-06,0.0503022,0.00452549,P vol units,test
+2024-07,0.0880126,-0.00421552,P vol units,test
+2024-08,0.083783,-0.00224109,P vol units,test
+2024-09,0.0573091,0.00376799,P vol units,test
+2024-10,0.0343995,0.0113799,P vol units,test
+2024-11,0.0658768,0.00649653,P vol units,test
+2024-12,0.0935178,-0.0034064,P vol units,test
+2022-01,0.00249455,0.0106709,N1 as written,test
+2022-02,0.0049876,0.0087757,N1 as written,test
+2022-03,-0.0026667,0.0142259,N1 as written,test
+2022-04,-0.0130384,0.0183308,N1 as written,test
+2022-05,-0.012037,0.00616908,N1 as written,test
+2022-06,-0.0147923,0.0103075,N1 as written,test
+2022-07,-0.0134684,0.00377629,N1 as written,test
+2022-08,-0.0115398,0.00741788,N1 as written,test
+2022-09,-0.0062713,0.00204742,N1 as written,test
+2022-10,-0.00769158,0.00727462,N1 as written,test
+2022-11,-0.0117141,0.00144387,N1 as written,test
+2022-12,-0.0465803,0.0453061,N1 as written,test
+2023-01,-0.0485197,0.0325973,N1 as written,test
+2023-02,-0.0453819,0.0395691,N1 as written,test
+2023-03,-0.0232469,0.0221358,N1 as written,test
+2023-04,-0.0199639,0.0161274,N1 as written,test
+2023-05,-0.0271726,0.017086,N1 as written,test
+2023-06,-0.0411785,0.0149614,N1 as written,test
+2023-07,-0.0435957,0.00518398,N1 as written,test
+2023-08,-0.0654,0.0150678,N1 as written,test
+2023-09,-0.0596215,0.0189066,N1 as written,test
+2023-10,-0.0694565,0.0144708,N1 as written,test
+2023-11,-0.0598938,0.0104835,N1 as written,test
+2023-12,-0.0269806,0.00920321,N1 as written,test
+2024-01,-0.0190243,0.00261415,N1 as written,test
+2024-02,-0.00997436,-0.00554935,N1 as written,test
+2024-03,0.0106582,-0.00522092,N1 as written,test
+2024-04,0.0118522,-0.00230687,N1 as written,test
+2024-05,0.011188,0.00274385,N1 as written,test
+2024-06,0.00844682,0.0016527,N1 as written,test
+2024-07,0.0108065,-0.0118477,N1 as written,test
+2024-08,0.0103778,-0.00790472,N1 as written,test
+2024-09,0.0046507,-0.00116149,N1 as written,test
+2024-10,0.00295109,0.00436314,N1 as written,test
+2024-11,0.00436447,-0.00343894,N1 as written,test
+2024-12,0.0171566,-0.00641516,N1 as written,test
+2022-01,-0.0587977,0.0175494,N1 vol units,test
+2022-02,-0.00904439,0.0129307,N1 vol units,test
+2022-03,-0.124346,0.00742978,N1 vol units,test
+2022-04,-0.228748,-0.00105514,N1 vol units,test
+2022-05,-0.126575,-0.00456616,N1 vol units,test
+2022-06,-0.154343,-0.00665897,N1 vol units,test
+2022-07,-0.0965938,-0.00234807,N1 vol units,test
+2022-08,-0.0925485,-0.000801924,N1 vol units,test
+2022-09,-0.0362614,-0.00131775,N1 vol units,test
+2022-10,-0.0602692,-0.000773709,N1 vol units,test
+2022-11,-0.0375834,-0.000955075,N1 vol units,test
+2022-12,-0.516657,-0.00329844,N1 vol units,test
+2023-01,-0.383882,-0.00244178,N1 vol units,test
+2023-02,-0.47391,-0.00243764,N1 vol units,test
+2023-03,-0.234385,-0.00355501,N1 vol units,test
+2023-04,-0.160945,-0.00500202,N1 vol units,test
+2023-05,-0.181444,-0.00343717,N1 vol units,test
+2023-06,-0.190488,-0.00401957,N1 vol units,test
+2023-07,-0.159632,-0.00407356,N1 vol units,test
+2023-08,-0.291508,-0.00704536,N1 vol units,test
+2023-09,-0.278261,-0.00217435,N1 vol units,test
+2023-10,-0.255199,-0.00279475,N1 vol units,test
+2023-11,-0.170967,-0.00242177,N1 vol units,test
+2023-12,-0.0585944,-0.000490339,N1 vol units,test
+2024-01,-0.00540992,-0.000249069,N1 vol units,test
+2024-02,0.0439786,0.000878207,N1 vol units,test
+2024-03,0.092834,0.00145719,N1 vol units,test
+2024-04,0.0953795,0.000814837,N1 vol units,test
+2024-05,0.0866161,0.00151536,N1 vol units,test
+2024-06,0.0655662,-0.000552583,N1 vol units,test
+2024-07,0.133842,-0.00407648,N1 vol units,test
+2024-08,0.12596,-0.00134992,N1 vol units,test
+2024-09,0.0828043,0.00419047,N1 vol units,test
+2024-10,0.0427758,0.0105623,N1 vol units,test
+2024-11,0.0945151,0.0076617,N1 vol units,test
+2024-12,0.149944,0.00535629,N1 vol units,test
+2022-01,-0.000248914,-0.000154018,N2 as written,test
+2022-02,0.00015471,0.000252681,N2 as written,test
+2022-03,0.000111214,0.000374594,N2 as written,test
+2022-04,-0.00119282,-0.000761655,N2 as written,test
+2022-05,-0.000893732,-0.000558559,N2 as written,test
+2022-06,-0.00100704,-0.000532326,N2 as written,test
+2022-07,-0.00092844,-0.000482699,N2 as written,test
+2022-08,-0.000876513,-0.000415883,N2 as written,test
+2022-09,-0.000757927,-0.000396325,N2 as written,test
+2022-10,-0.000803097,-0.000347378,N2 as written,test
+2022-11,-0.000847235,-0.000287202,N2 as written,test
+2022-12,-0.000776243,0.000732802,N2 as written,test
+2023-01,-0.00244506,-0.000831185,N2 as written,test
+2023-02,-0.00264248,6.06248e-05,N2 as written,test
+2023-03,-0.00205293,-0.000812017,N2 as written,test
+2023-04,-0.00166223,0.000160473,N2 as written,test
+2023-05,-0.00210443,-0.00146619,N2 as written,test
+2023-06,-0.00221902,-0.0011278,N2 as written,test
+2023-07,-0.00218016,-0.000944769,N2 as written,test
+2023-08,-0.00289478,-0.00218968,N2 as written,test
+2023-09,-0.00282731,-0.00199654,N2 as written,test
+2023-10,-0.0027779,-0.00175677,N2 as written,test
+2023-11,-0.00274104,-0.0014719,N2 as written,test
+2023-12,-0.00215428,-0.00176935,N2 as written,test
+2024-01,-0.0014202,-0.00145114,N2 as written,test
+2024-02,-0.00160743,-0.00178258,N2 as written,test
+2024-03,-0.00146155,-0.0021557,N2 as written,test
+2024-04,-0.000696275,-0.000761179,N2 as written,test
+2024-05,-0.000848818,-0.000891058,N2 as written,test
+2024-06,-0.000890218,-0.000966696,N2 as written,test
+2024-07,-0.000747054,-0.000806261,N2 as written,test
+2024-08,-0.000787016,-0.000843741,N2 as written,test
+2024-09,-0.00091987,-0.000951387,N2 as written,test
+2024-10,-0.00114494,-0.00114267,N2 as written,test
+2024-11,-0.00109021,-0.00117163,N2 as written,test
+2024-12,-0.00109782,-0.00156877,N2 as written,test
+2022-01,0.00147095,0.00220753,N2 vol units,test
+2022-02,0.00214533,0.00262773,N2 vol units,test
+2022-03,0.00242088,0.00407701,N2 vol units,test
+2022-04,1.59692e-05,0.00323663,N2 vol units,test
+2022-05,0.000331955,0.00208999,N2 vol units,test
+2022-06,0.000518788,0.00299426,N2 vol units,test
+2022-07,0.000370331,0.00264621,N2 vol units,test
+2022-08,0.000568759,0.0029165,N2 vol units,test
+2022-09,0.000472597,0.00222337,N2 vol units,test
+2022-10,0.000501875,0.00276605,N2 vol units,test
+2022-11,0.000618684,0.00331687,N2 vol units,test
+2022-12,0.00308468,0.0128085,N2 vol units,test
+2023-01,0.00191829,0.0126154,N2 vol units,test
+2023-02,0.00402542,0.0207173,N2 vol units,test
+2023-03,0.00379697,0.0118281,N2 vol units,test
+2023-04,0.00285293,0.0128576,N2 vol units,test
+2023-05,0.000821381,0.00754394,N2 vol units,test
+2023-06,-0.000356606,0.00826518,N2 vol units,test
+2023-07,-0.00104657,0.00583895,N2 vol units,test
+2023-08,-0.00289763,0.00233897,N2 vol units,test
+2023-09,-0.00417417,-0.000134855,N2 vol units,test
+2023-10,-0.00446981,0.000512558,N2 vol units,test
+2023-11,-0.00449487,0.00106204,N2 vol units,test
+2023-12,-0.00271598,-0.00109463,N2 vol units,test
+2024-01,-0.00163081,-0.000525005,N2 vol units,test
+2024-02,-0.0020792,-0.00187855,N2 vol units,test
+2024-03,-0.000191604,-0.00242423,N2 vol units,test
+2024-04,0.00136584,0.000790169,N2 vol units,test
+2024-05,0.000735221,0.000391066,N2 vol units,test
+2024-06,0.000727138,0.000283812,N2 vol units,test
+2024-07,0.000897824,0.000166924,N2 vol units,test
+2024-08,0.000907183,0.000239517,N2 vol units,test
+2024-09,0.00102533,0.000812611,N2 vol units,test
+2024-10,0.000925899,0.000999972,N2 vol units,test
+2024-11,0.00134171,0.000681068,N2 vol units,test
+2024-12,0.00151884,-0.00113942,N2 vol units,test
+2022-01,-0.15961,-0.0614463,P as written + TP z,test
+2022-02,-0.020486,0.0199492,P as written + TP z,test
+2022-03,-0.312762,-0.0911525,P as written + TP z,test
+2022-04,-0.553544,-0.157711,P as written + TP z,test
+2022-05,-0.232478,0.0044455,P as written + TP z,test
+2022-06,-0.270799,0.0148495,P as written + TP z,test
+2022-07,-0.0965867,0.0815363,P as written + TP z,test
+2022-08,-0.0819496,0.0862845,P as written + TP z,test
+2022-09,0.0420765,0.107477,P as written + TP z,test
+2022-10,-0.00903437,0.0985428,P as written + TP z,test
+2022-11,0.0439513,0.106102,P as written + TP z,test
+2022-12,-1.03549,-0.102584,P as written + TP z,test
+2023-01,-0.716924,-0.0111481,P as written + TP z,test
+2023-02,-0.919228,-0.0373794,P as written + TP z,test
+2023-03,-0.366145,0.0555066,P as written + TP z,test
+2023-04,-0.193801,0.0783126,P as written + TP z,test
+2023-05,-0.240235,0.0694164,P as written + TP z,test
+2023-06,-0.251915,0.0715593,P as written + TP z,test
+2023-07,-0.181318,0.0744724,P as written + TP z,test
+2023-08,-0.438351,0.0403365,P as written + TP z,test
+2023-09,-0.386924,0.0900997,P as written + TP z,test
+2023-10,-0.341612,0.0926651,P as written + TP z,test
+2023-11,-0.15362,0.121848,P as written + TP z,test
+2023-12,0.0571398,0.129481,P as written + TP z,test
+2024-01,0.150441,0.128359,P as written + TP z,test
+2024-02,0.219384,0.115614,P as written + TP z,test
+2024-03,0.269848,0.0996785,P as written + TP z,test
+2024-04,0.266944,0.10389,P as written + TP z,test
+2024-05,0.254726,0.109656,P as written + TP z,test
+2024-06,0.207891,0.103523,P as written + TP z,test
+2024-07,0.289809,0.073553,P as written + TP z,test
+2024-08,0.272923,0.0683494,P as written + TP z,test
+2024-09,0.222801,0.0848289,P as written + TP z,test
+2024-10,0.141012,0.0833233,P as written + TP z,test
+2024-11,0.227444,0.0862989,P as written + TP z,test
+2024-12,0.307994,0.106558,P as written + TP z,test
+2022-01,-0.159381,-0.0591371,P as written + TP ma,test
+2022-02,-0.0241131,0.0154501,P as written + TP ma,test
+2022-03,-0.315009,-0.0916289,P as written + TP ma,test
+2022-04,-0.55967,-0.163067,P as written + TP ma,test
+2022-05,-0.255954,-0.0243954,P as written + TP ma,test
+2022-06,-0.293549,-0.0134476,P as written + TP ma,test
+2022-07,-0.127224,0.0420466,P as written + TP ma,test
+2022-08,-0.113165,0.0474093,P as written + TP ma,test
+2022-09,0.00786747,0.0655986,P as written + TP ma,test
+2022-10,-0.0411719,0.0580053,P as written + TP ma,test
+2022-11,0.0102779,0.06257,P as written + TP ma,test
+2022-12,-1.04075,-0.114897,P as written + TP ma,test
+2023-01,-0.725926,-0.0358588,P as written + TP ma,test
+2023-02,-0.922469,-0.0605141,P as written + TP ma,test
+2023-03,-0.393367,0.0165171,P as written + TP ma,test
+2023-04,-0.219556,0.0402726,P as written + TP ma,test
+2023-05,-0.260563,0.036617,P as written + TP ma,test
+2023-06,-0.263141,0.0521785,P as written + TP ma,test
+2023-07,-0.1937,0.0616891,P as written + TP ma,test
+2023-08,-0.467611,0.0158879,P as written + TP ma,test
+2023-09,-0.425923,0.053465,P as written + TP ma,test
+2023-10,-0.384661,0.0482807,P as written + TP ma,test
+2023-11,-0.196991,0.0841868,P as written + TP ma,test
+2023-12,0.0182835,0.103088,P as written + TP ma,test
+2024-01,0.111173,0.104036,P as written + TP ma,test
+2024-02,0.179907,0.0930684,P as written + TP ma,test
+2024-03,0.233388,0.0813389,P as written + TP ma,test
+2024-04,0.233152,0.0801686,P as written + TP ma,test
+2024-05,0.222761,0.0846234,P as written + TP ma,test
+2024-06,0.17636,0.0779643,P as written + TP ma,test
+2024-07,0.263114,0.0537603,P as written + TP ma,test
+2024-08,0.248852,0.0521112,P as written + TP ma,test
+2024-09,0.199215,0.0703313,P as written + TP ma,test
+2024-10,0.122975,0.0710639,P as written + TP ma,test
+2024-11,0.226763,0.0902133,P as written + TP ma,test
+2024-12,0.324711,0.124724,P as written + TP ma,test
+2022-01,-0.125004,-0.0311198,P vol units + TP z,test
+2022-02,0.0102316,0.0519618,P vol units + TP z,test
+2022-03,-0.278798,-0.0638021,P vol units + TP z,test
+2022-04,-0.514811,-0.133379,P vol units + TP z,test
+2022-05,-0.194413,0.0393182,P vol units + TP z,test
+2022-06,-0.241749,0.0433176,P vol units + TP z,test
+2022-07,-0.0676684,0.114862,P vol units + TP z,test
+2022-08,-0.0493516,0.126244,P vol units + TP z,test
+2022-09,0.077005,0.151721,P vol units + TP z,test
+2022-10,0.0201406,0.137355,P vol units + TP z,test
+2022-11,0.0622024,0.138154,P vol units + TP z,test
+2022-12,-1.00864,-0.0789425,P vol units + TP z,test
+2023-01,-0.692405,0.0122404,P vol units + TP z,test
+2023-02,-0.907,-0.0252146,P vol units + TP z,test
+2023-03,-0.344177,0.0842337,P vol units + TP z,test
+2023-04,-0.176963,0.110454,P vol units + TP z,test
+2023-05,-0.234962,0.0983685,P vol units + TP z,test
+2023-06,-0.249383,0.104068,P vol units + TP z,test
+2023-07,-0.181883,0.10598,P vol units + TP z,test
+2023-08,-0.428409,0.0831511,P vol units + TP z,test
+2023-09,-0.382113,0.125712,P vol units + TP z,test
+2023-10,-0.342937,0.124615,P vol units + TP z,test
+2023-11,-0.150179,0.157763,P vol units + TP z,test
+2023-12,0.0888316,0.186568,P vol units + TP z,test
+2024-01,0.190274,0.191245,P vol units + TP z,test
+2024-02,0.271321,0.182689,P vol units + TP z,test
+2024-03,0.340083,0.170956,P vol units + TP z,test
+2024-04,0.328011,0.164259,P vol units + TP z,test
+2024-05,0.308128,0.163891,P vol units + TP z,test
+2024-06,0.286339,0.179231,P vol units + TP z,test
+2024-07,0.348968,0.119394,P vol units + TP z,test
+2024-08,0.327468,0.113458,P vol units + TP z,test
+2024-09,0.260265,0.129668,P vol units + TP z,test
+2024-10,0.193956,0.143818,P vol units + TP z,test
+2024-11,0.267682,0.130639,P vol units + TP z,test
+2024-12,0.322891,0.126472,P vol units + TP z,test
+2022-01,-0.0283902,0.0235264,P vol units + TP ma,test
+2022-02,0.00580796,0.0256055,P vol units + TP ma,test
+2022-03,-0.114891,-0.00620371,P vol units + TP ma,test
+2022-04,-0.224807,-0.032223,P vol units + TP ma,test
+2022-05,-0.0823836,0.0341497,P vol units + TP ma,test
+2022-06,-0.137908,0.0123308,P vol units + TP ma,test
+2022-07,-0.0643843,0.0422403,P vol units + TP ma,test
+2022-08,-0.0521747,0.0541462,P vol units + TP ma,test
+2022-09,0.0241389,0.0816804,P vol units + TP ma,test
+2022-10,-0.00879959,0.0734408,P vol units + TP ma,test
+2022-11,-0.00236498,0.0675948,P vol units + TP ma,test
+2022-12,-0.597063,-0.12444,P vol units + TP ma,test
+2023-01,-0.32436,0.0558077,P vol units + TP ma,test
+2023-02,-0.524886,-0.0499522,P vol units + TP ma,test
+2023-03,-0.110923,0.138582,P vol units + TP ma,test
+2023-04,-0.0402966,0.158429,P vol units + TP ma,test
+2023-05,-0.0890795,0.145749,P vol units + TP ma,test
+2023-06,-0.102426,0.158976,P vol units + TP ma,test
+2023-07,-0.0617213,0.166128,P vol units + TP ma,test
+2023-08,-0.283671,0.118657,P vol units + TP ma,test
+2023-09,-0.240187,0.147576,P vol units + TP ma,test
+2023-10,-0.2249,0.143633,P vol units + TP ma,test
+2023-11,-0.0988861,0.158376,P vol units + TP ma,test
+2023-12,0.0467759,0.154908,P vol units + TP ma,test
+2024-01,0.109888,0.145537,P vol units + TP ma,test
+2024-02,0.153288,0.129488,P vol units + TP ma,test
+2024-03,0.194057,0.111528,P vol units + TP ma,test
+2024-04,0.187063,0.103406,P vol units + TP ma,test
+2024-05,0.173807,0.0954075,P vol units + TP ma,test
+2024-06,0.154102,0.110582,P vol units + TP ma,test
+2024-07,0.185655,0.0575182,P vol units + TP ma,test
+2024-08,0.166997,0.0427881,P vol units + TP ma,test
+2024-09,0.123512,0.0463596,P vol units + TP ma,test
+2024-10,0.0845409,0.0542411,P vol units + TP ma,test
+2024-11,0.103769,0.022821,P vol units + TP ma,test
+2024-12,0.113824,0.00311608,P vol units + TP ma,test

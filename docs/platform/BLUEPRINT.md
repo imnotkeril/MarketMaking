@@ -8,16 +8,16 @@ Goal (owner, 2026-12-07): turn the paper MM bot into one trading platform where 
 plug-in, the owner can trade by hand in a DOM/footprint terminal, and every idea goes through an honest lab before it
 runs. **Skill, not profit. Paper only**: live gates G0-G11 of the trading-live router stay closed and unchanged.
 
-## Status of the F3-00 addenda (F3-27, 2026-12-16)
+## Status of the F3-00 addenda (F3-27, code column checked again 2027-01-01)
 
-The five addenda marked PROPOSED (ADR-P1, P2, P3, P5, P9) were written before F3. **No agreement of the owner to them is recorded in the repository docs** (project notes), so they stay PROPOSED: this section only says how the code of F3 stands against them. The owner accepts them by saying so in chat; then the word PROPOSED is changed to ACCEPTED with the date.
+The five addenda (ADR-P1, P2, P3, P5, P9) were written before F3 and **accepted by the owner on 2027-01-01**. This section says how the code of F3 stands against them. Two limits of the acceptance: the gap of ADR-P2 stays open (the closed-loop comparison with the old engine missed its tolerance on the number of orders, and the live comparison is not finished), and ADR-P9 does not cover removing `bot` or `bot-btc`.
 
 | Addendum | Against the code at `develop` (F3-27) |
 |---|---|
-| ADR-P1 `Execution` synchronous, clock-explicit; two paper engines | As described: `platform/exec/paper.rs` (`PaperExecution`) for the platform, `PaperVenueClient` for `bot` |
-| ADR-P2 one `InstanceCore`, `restore`, runtime clock, parity on four levels, plugins own their indicators | As described (`runtime/core.rs`, `restore.rs`, ARCHITECTURE section 13.3). Parity: L2 (decisions on golden windows) passed, 99.9981 %; **L3 closed loop not passed** on the number of orders (`research/f3_parity/REPORT.md`); L4 (live) pending F3-V04 |
-| ADR-P3 plugins as modules, `replay --instance`, `backtest` unchanged | As described: `platform/strategies/` has six plugins (`probe`, `mm`, `grid`, `cvd_div`, `pairs`, `mm_pro`); `lab_*` tables exist since migration 025 (F4) |
-| ADR-P5 sub-account per instance, host-level gross and daily loss, locks and kills | As described (`runtime/portfolio.rs`, `kill.rs`); per-instance daily loss also locks until UTC midnight. "Mandatory stop on every position" for `ManualTrader` still open |
+| ADR-P1 `Execution` synchronous, clock-explicit; two paper engines | As described: `platform/exec/paper.rs` (`PaperExecution`) for the platform, `PaperVenueClient` for `bot`. Since then fill-or-kill and stop-limit orders were added, which the addendum names as absent |
+| ADR-P2 one `InstanceCore`, `restore`, runtime clock, parity on four levels, plugins own their indicators | As described (`runtime/core.rs`, `restore.rs`, ARCHITECTURE section 13.3). Parity: L2 (decisions on golden windows) passed, 99.9981 %; **L3 closed loop not passed** on the number of orders (`research/f3_parity/REPORT.md`); L4 (live) still open: the two windows measured on 2026-12-16 are outside tolerance |
+| ADR-P3 plugins as modules, `replay --instance`, `backtest` unchanged | As described: `platform/strategies/` has nine plugins (`probe`, `mm`, `grid`, `cvd_div`, `pairs`, `mm_pro`, `fbo`, `brk`, `absorb`); `lab_*` tables exist since migration 025 (F4) |
+| ADR-P5 sub-account per instance, host-level gross and daily loss, locks and kills | As described (`runtime/portfolio.rs`, `kill.rs`); per-instance daily loss also locks until UTC midnight. "Mandatory stop on every position" for `ManualTrader` is implemented since (`account/stops.rs`, on unless `stop.required` is `false`) |
 | ADR-P9 own binary and service `strategy_host` on 127.0.0.1:8087; `bot` / `bot-btc` stay | As described (`docker-compose.yml` service `strategy-host`); retiring `bot` / `bot-btc` is not done and needs the owner |
 
 ## 1. Where we start (as built)
@@ -84,7 +84,7 @@ arb) need no order side at all.
 their private connectors. Cost: the MM engine must be ported to the new traits (ADR-P2 migration path), and existing
 recorder tables keep the old `venue` text column (values already strings).
 
-**Addendum (F3-00, 2026-12-12, PROPOSED).** As built in F2, `Execution` is synchronous and clock-explicit (the caller passes
+**Addendum (F3-00, 2026-12-12, ACCEPTED 2027-01-01).** As built in F2, `Execution` is synchronous and clock-explicit (the caller passes
 `now` and market events, events are returned, there is no event stream), without `amend`, `balances`, FOK or StopLimit; F3
 keeps that form. Two paper engines still exist (`PaperVenueClient` for `bot`, `PaperExecution` for the platform) and differ on
 prints through our price. Binance / Coinbase / Kraken spot join `MarketData` through an adapter over the old connectors.
@@ -126,7 +126,7 @@ pub trait Strategy: Send {
 container on the same day, and only after parity switches `bot`/`bot-btc` to the host. `pm_bot` follows (Binary
 instruments), then `arb_bot` becomes a data-only plugin (no intents).
 
-**Addendum (F3-00, 2026-12-12, PROPOSED).**
+**Addendum (F3-00, 2026-12-12, ACCEPTED 2027-01-01).**
 - Both hosts drive one synchronous `InstanceCore`; the trait gains `restore(snapshot)`, and `Event` gains refused, stale /
   fresh and locked / unlocked.
 - "Backtest = live paper on old data" is exact only for a capture of the host's inputs. `pf_*` history is thinner than the live
@@ -154,7 +154,7 @@ instruments), then `arb_bot` becomes a data-only plugin (no intents).
 **Consequences.** A new bot is a Rust module + params schema + registry line; the lab can test it on history before
 it runs. The owner's Python projects are ported as Python only for the lab (validation kit, pairs statistics).
 
-**Addendum (F3-00, 2026-12-12, PROPOSED).** Plugins start as modules in `bot_core::platform::strategies`, not as a separate
+**Addendum (F3-00, 2026-12-12, ACCEPTED 2027-01-01).** Plugins start as modules in `bot_core::platform::strategies`, not as a separate
 crate (that needs indicators and runtime split out of `bot_core` first). The replay CLI is a new binary `replay --instance
 <yaml>`; the old `backtest` stays unchanged as the parity reference. `lab_runs` rows come with F4.
 
@@ -183,7 +183,7 @@ daily loss lock 5 %, profit lock optional, leverage caps 5x alts / 20x BTC-ETH, 
 Open item carried from the handoff: the Live page showed ETH daily loss at 110 % of the limit with the kill switch
 off; F1 starts by checking which basis `risk/manager.rs` uses (fees included?) before the logic is generalised.
 
-**Addendum (F3-00, 2026-12-12, PROPOSED).** Each instance has its own paper sub-account and gate; a host-level check adds gross
+**Addendum (F3-00, 2026-12-12, ACCEPTED 2027-01-01).** Each instance has its own paper sub-account and gate; a host-level check adds gross
 exposure and total daily loss. Daily loss locks until the next UTC midnight; drawdown, panic policy and manual kill persist
 until cleared with the PIN (the old `bot` treats daily loss as a persisted kill). The "mandatory stop on every position" for
 `ManualTrader` is not implemented as of F2 and stays open.
@@ -253,7 +253,7 @@ plugin reaches A/A parity, then their compose service is removed. Connectors are
 for all instances). Ports, JWT, Host/Origin guards as today. Separate containers stay allowed for heavy or risky
 components (lab jobs, replay batches).
 
-**Addendum (F3-00, 2026-12-12, PROPOSED).** The StrategyHost is its own binary and service `strategy_host` (127.0.0.1:8087), not
+**Addendum (F3-00, 2026-12-12, ACCEPTED 2027-01-01).** The StrategyHost is its own binary and service `strategy_host` (127.0.0.1:8087), not
 part of `platform`, for the same reason as `terminal`: strategy deploys must not restart the recorder. Connectors are shared
 inside the host, not across services. Reaching parity does not by itself remove `bot` / `bot-btc`: they also record `md_*`,
 write `signals`, serve the dashboard login and feed the Live page; their removal is a separate, owner-approved task.

@@ -13,6 +13,8 @@
 //! generation is used up. Trouble with one instance only blocks that one; the
 //! API says why. A venue that does not answer blocks its own instances until it
 //! does: they are tried again every [`LATE_EVERY`], the others run meanwhile.
+//! A database that goes away while the host runs ends nothing: see
+//! [`bot_core::platform::runtime::fence`] (F3-38).
 //!
 //! A killed instance that still holds a position starts as well, but only to
 //! close it. What an instance without a task left open is shown, counts in the
@@ -20,16 +22,18 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bot_core::config::{check_secrets, ExecutionMode};
 use bot_core::persistence::connect;
-use bot_core::platform::connectors::{self, ConnectorConfig};
+use bot_core::platform::connectors::{self, ConnectorConfig, SpotMdFormat};
 use bot_core::platform::fees;
 use bot_core::platform::runtime::capture::{Caps, Capture, Header};
 use bot_core::platform::runtime::control::{run_facts, Control, Part};
 use bot_core::platform::runtime::core::{build_account, InputKind};
+use bot_core::platform::runtime::fence::{hold, Db, Fence, HostLock, Refused};
 use bot_core::platform::runtime::health::{missing_history, recorded, run_health, Health};
 use bot_core::platform::runtime::host::{
     blocked, blocked_holding, launch, load_instances, run_feed, subscriptions, tick_at, CaptureSection, Handle, HostCfg, HostClock,
@@ -49,14 +53,14 @@ use futures_util::future::join_all;
 use rust_decimal::Decimal;
 use shared_core::fees::FeeSchedule;
 use shared_core::market::{Instrument, InstrumentId, InstrumentStatus, MarketData, MdEvent, Stream, Subscription, VenueId};
-use sqlx::{Connection, PgConnection, PgPool};
+use sqlx::postgres::PgConnectOptions;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{self, JoinError, JoinSet};
 use tracing::{error, info, warn};
 
-/// Postgres advisory lock of the one running host ("mm-strat" in ASCII).
-const HOST_LOCK: i64 = 0x6d6d_2d73_7472_6174;
 const ATTEMPTS: u32 = 5;
+/// One a second.
+const LOCK_ATTEMPTS: u32 = 10;
 /// The instances of the other venues wait for these.
 const VENUE_ATTEMPTS: u32 = 2;
 /// Subscriptions until the clock of a venue could be measured.
@@ -71,8 +75,6 @@ const WARMUP_CHUNK: chrono::Duration = chrono::Duration::minutes(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(8);
 /// For the last kill states and alarms after that.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
-/// How often the connection that holds the host lock is checked.
-const LOCK_EVERY: Duration = Duration::from_secs(10);
 
 #[tokio::main]
 async fn main() {
@@ -81,7 +83,7 @@ async fn main() {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    if let Err(e) = run().await {
+    if let Err(e) = Box::pin(run()).await {
         error!(error = %e, "strategy_host failed");
         std::process::exit(1);
     }
@@ -114,54 +116,24 @@ where
 }
 
 /// Connects and takes the host lock: a second host would overwrite the
-/// positions of the first. The lock lives as long as the returned connection
-/// (a restart of the database releases it).
-async fn open_db(url: &str) -> Result<(PgPool, PgConnection), String> {
+/// positions of the first. The returned [`HostLock`] has it.
+async fn open_db(url: &str) -> Result<(Db, HostLock, Fence), String> {
     let pool = retry("database", ATTEMPTS, || connect(url)).await?;
-    let mut lock = pool.acquire().await.map_err(|e| db(&e))?.detach();
+    let fence = Fence::default();
+    // The parse error does not echo the URL.
+    let mut lock = HostLock::new(PgConnectOptions::from_str(url).map_err(|e| db(&e))?, fence.clone());
+    let mut attempt = 1;
     // The container we replace may still be closing.
-    for _ in 0..10 {
-        let free: bool =
-            sqlx::query_scalar("SELECT pg_try_advisory_lock($1)").bind(HOST_LOCK).fetch_one(&mut lock).await.map_err(|e| db(&e))?;
-        if free {
-            retry("schema", ATTEMPTS, || store::ensure_schema(&pool)).await?;
-            return Ok((pool, lock));
+    while let Err(Refused::NotYet(why) | Refused::Never(why)) = lock.take().await {
+        if attempt == LOCK_ATTEMPTS {
+            return Err(why);
         }
+        attempt += 1;
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    Err("another strategy_host is running on this database".into())
-}
-
-/// The connection that holds the host lock.
-#[async_trait::async_trait]
-trait Alive: Send {
-    async fn alive(&mut self) -> Result<(), String>;
-}
-
-#[async_trait::async_trait]
-impl Alive for PgConnection {
-    async fn alive(&mut self) -> Result<(), String> {
-        self.ping().await.map_err(|e| db(&e))
-    }
-}
-
-/// Ends when the connection that holds the host lock is gone: the lock went
-/// with it (a restart of the database), and a second host could take it now.
-async fn hold_lock(mut lock: impl Alive, every: Duration) {
-    loop {
-        tokio::time::sleep(every).await;
-        match tokio::time::timeout(every, lock.alive()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                error!(error = %e, "the host lock is lost");
-                return;
-            }
-            Err(_) => {
-                error!("the connection with the host lock does not answer");
-                return;
-            }
-        }
-    }
+    retry("schema", ATTEMPTS, || store::ensure_schema(&pool)).await?;
+    lock.start().await.map_err(|e| db(&e))?;
+    Ok((Db::fenced(pool, fence.clone()), lock, fence))
 }
 
 /// Connectors of the configured venues.
@@ -169,11 +141,11 @@ type Sources = BTreeMap<VenueId, Arc<dyn MarketData>>;
 
 /// Connects to nothing yet. A venue whose touch some instance wants gets the
 /// fast touch (F3-28, Binance `bookTicker`; F3-31); the others connect as before.
-fn build_sources(planned: &[Planned]) -> Result<Sources, String> {
+fn build_sources(planned: &[Planned], spot_md: SpotMdFormat) -> Result<Sources, String> {
     let ids: BTreeSet<&VenueId> = planned.iter().flat_map(|p| &p.cfg.instruments).map(|id| &id.venue).collect();
     let touch = |venue: &VenueId| planned.iter().flat_map(|p| &p.wants).any(|(id, streams)| id.venue == *venue && streams.contains(&Stream::Bbo));
     let build = |id: &VenueId| {
-        let cfg = ConnectorConfig { fast_bbo: touch(id), ..ConnectorConfig::default() };
+        let cfg = ConnectorConfig { fast_bbo: touch(id), spot_md, ..ConnectorConfig::default() };
         Ok((id.clone(), connectors::build(id, cfg).map_err(|e| e.to_string())?))
     };
     ids.into_iter().map(build).collect()
@@ -317,7 +289,7 @@ struct Host {
     cfg: HostCfg,
     fees: BTreeMap<String, FeeSchedule>,
     sources: Sources,
-    pool: PgPool,
+    db: Db,
     clock: HostClock,
     portfolio: Portfolio,
     desk: Desk,
@@ -351,7 +323,7 @@ impl Host {
     /// How this instance may start, or why not. Registers it in any case.
     async fn plan(&self, venues: &Venues, p: &Planned) -> Result<Plan, String> {
         let now = self.clock.wall();
-        let close = match restore::way(&self.pool, &p.cfg, &self.desk, now).await.map_err(|e| db(&e))? {
+        let close = match restore::way(&self.db, &p.cfg, &self.desk, now).await.map_err(|e| db(&e))? {
             Way::Trade => None,
             Way::Close { reason, held } => Some((reason, held)),
             Way::Blocked(reason) => return Ok(Plan::Not(Outcome::Blocked(reason))),
@@ -368,7 +340,7 @@ impl Host {
         }
         if p.cfg.warmup_mins > 0 {
             let from = now - chrono::Duration::minutes(p.cfg.warmup_mins.into());
-            let rows = recorded(&self.pool, &p.wants, from, now).await.map_err(|e| db(&e))?;
+            let rows = recorded(self.db.pool(), &p.wants, from, now).await.map_err(|e| db(&e))?;
             if let Some(reason) = missing_history(&p.wants, &rows) {
                 return Ok(Plan::Not(Outcome::Blocked(reason)));
             }
@@ -401,7 +373,7 @@ impl Host {
         };
         let account = build_account(cfg, &venues.catalog, self.fees.clone(), now).map_err(|e| e.to_string())?;
         let journal_path = self.cfg.journal.as_ref().map(|j| j.path(&cfg.id));
-        let begun = restore::begin_journaled(&self.pool, cfg, account, strategy, &self.desk, now, only_close, journal_path.as_deref())
+        let begun = restore::begin_journaled(&self.db, cfg, account, strategy, &self.desk, now, only_close, journal_path.as_deref())
             .await
             .map_err(|e| db(&e))?;
         let Start { core, generation, state, closing } = match begun {
@@ -420,7 +392,7 @@ impl Host {
             generation,
             stats: state.stats,
             closing,
-            storage: journal::storage(&self.pool, self.cfg.journal.as_ref(), &cfg.id, generation),
+            storage: journal::storage(&self.db, self.cfg.journal.as_ref(), &cfg.id, generation),
             capture: open_capture(self.cfg.capture.as_ref(), &header),
             planned,
             clock: self.clock,
@@ -512,7 +484,7 @@ impl Host {
     /// its room in the limit of the host; with `alarm` somebody is told.
     async fn idle(&self, p: &Planned, reason: String, alarm: bool) -> Arc<StInstanceDto> {
         let (id, now) = (&p.cfg.id, self.clock.wall());
-        let held = restore::held(&self.pool, &p.cfg, now).await.unwrap_or_else(|e| {
+        let held = restore::held(self.db.pool(), &p.cfg, now).await.unwrap_or_else(|e| {
             error!(instance = %id, error = %e, "what it holds is not known and not counted");
             None
         });
@@ -558,8 +530,8 @@ fn load_config() -> Result<(HostCfg, Vec<Planned>), String> {
 }
 
 /// The kill switch as stored, with the kill file already looked at.
-async fn open_desk(cfg: &HostCfg, planned: &[Planned], pool: &PgPool) -> Result<Desk, String> {
-    let halts = Halts::load(pool, Utc::now()).await.map_err(|e| db(&e))?;
+async fn open_desk(cfg: &HostCfg, planned: &[Planned], store: &Db) -> Result<Desk, String> {
+    let halts = Halts::load(store.pool(), Utc::now()).await.map_err(|e| db(&e))?;
     let notifier = Notifier::new(&std::env::var("ST_NOTIFY_CMD").unwrap_or_default());
     let desk = Desk::new(planned.iter().map(|p| p.cfg.id.clone()).collect(), halts, notifier, Utc::now);
     desk.check_file(&cfg.risk.kill_file).await;
@@ -582,14 +554,14 @@ async fn run() -> Result<(), String> {
 
     let fees = fees::load_dir(Path::new(&cfg.fees_dir)).map_err(|e| e.to_string())?;
     let db_url = env("DATABASE_URL")?;
-    let (pool, lock) = open_db(&db_url).await?;
-    let sources = build_sources(&planned)?;
+    let (db, lock, fence) = open_db(&db_url).await?;
+    let sources = build_sources(&planned, cfg.binance_spot_md)?;
     let mut venues = Venues::default();
     venues.load(&sources).await;
-    let desk = open_desk(&cfg, &planned, &pool).await?;
+    let desk = open_desk(&cfg, &planned, &db).await?;
     let portfolio = Portfolio::new(cfg.risk.limits());
     let health = Health::new(sources.clone(), &venues.catalog, cfg.health.max_clock_offset_ms);
-    let host = Arc::new(Host { cfg, fees, sources, pool, clock: HostClock::new(Utc::now), portfolio, desk, health, db_url });
+    let host = Arc::new(Host { cfg, fees, sources, db, clock: HostClock::new(Utc::now), portfolio, desk, health, db_url });
 
     let (batch, outcomes) = host.open(&venues, &planned.iter().collect::<Vec<_>>()).await?;
     let (mut parts, mut waiting) = (Vec::new(), Vec::new());
@@ -607,22 +579,22 @@ async fn run() -> Result<(), String> {
         };
         parts.push(Part { cfg, status, control });
     }
-    let records = Arc::new(PgRecords::new(host.pool.clone()));
+    let records = Arc::new(PgRecords::new(&host.db));
     let control = Control::new(parts, host.desk.clone(), host.portfolio.clone(), records, Utc::now);
     let api = tokio::spawn(serve(host.api(jwt_secret, control_pin, Arc::clone(&control) as _)));
     let mut fleet = Fleet::default();
     fleet.add(batch, &host);
     let (batches, more) = mpsc::channel(1);
     let mut guards = JoinSet::new();
-    guards.spawn(hold_lock(lock, LOCK_EVERY));
+    guards.spawn(hold(lock, fence));
     guards.spawn(run_switch(host.desk.clone(), host.cfg.risk.kill_file.clone()));
     guards.spawn(run_health(host.health.clone()));
-    guards.spawn(run_ledger(host.desk.clone(), Box::new(PgLedger(host.pool.clone()))));
+    guards.spawn(run_ledger(host.desk.clone(), Box::new(PgLedger::new(&host.db))));
     guards.spawn(run_facts(Arc::clone(&control)));
     guards.spawn(run_late(Arc::clone(&host), Arc::clone(&control), venues, waiting, batches, LATE_EVERY));
     let result = supervise(&host, &control, fleet, more, api, &mut guards).await;
     guards.shutdown().await;
-    if !tokio::time::timeout(FLUSH_TIMEOUT, host.desk.flush(&mut PgLedger(host.pool.clone()))).await.unwrap_or(false) {
+    if !tokio::time::timeout(FLUSH_TIMEOUT, host.desk.flush(&mut PgLedger::new(&host.db))).await.unwrap_or(false) {
         error!("the last kill states or alarms are not stored");
     }
     result
@@ -647,6 +619,10 @@ async fn run_late(
 ) {
     while !waiting.is_empty() {
         tokio::time::sleep(every).await;
+        if !host.db.is_open() {
+            // A start needs the database from its first step on.
+            continue;
+        }
         if venues.load(&host.sources).await {
             // It knows nothing of this venue yet, and would call it delisted.
             host.health.refresh().await;
@@ -897,40 +873,6 @@ mod tests {
         assert!(fleet.names.is_empty());
     }
 
-    /// A lock connection that answers `answers` times, then fails or hangs.
-    struct Lock {
-        answers: u32,
-        hangs: bool,
-    }
-
-    #[async_trait]
-    impl Alive for Lock {
-        async fn alive(&mut self) -> Result<(), String> {
-            if self.answers > 0 {
-                self.answers -= 1;
-                return Ok(());
-            }
-            if self.hangs {
-                std::future::pending::<()>().await;
-            }
-            Err("connection closed".into())
-        }
-    }
-
-    /// R-09 (F3-25): the host lock is watched; a lost or silent connection ends
-    /// the guard and with it the host.
-    #[tokio::test(start_paused = true)]
-    async fn should_end_when_the_connection_with_the_host_lock_is_gone() {
-        for hangs in [false, true] {
-            let every = Duration::from_secs(10);
-            let guard = tokio::spawn(hold_lock(Lock { answers: 3, hangs }, every));
-            tokio::time::sleep(Duration::from_secs(35)).await;
-            assert!(!guard.is_finished(), "kept while it answers (hangs: {hangs})");
-            tokio::time::sleep(Duration::from_secs(20)).await;
-            assert!(guard.is_finished(), "ended (hangs: {hangs})");
-        }
-    }
-
     /// Waits until the API would show `state`.
     async fn wait(status: &mut watch::Receiver<Arc<StInstanceDto>>, what: &str, ok: impl Fn(&StInstanceDto) -> bool) {
         let seen = tokio::time::timeout(Duration::from_secs(20), status.wait_for(|s| ok(s))).await.is_ok();
@@ -968,10 +910,29 @@ mod tests {
         assert!(HostCfg::from_yaml(&without_journal(&yaml).replace("config/KILL", "KILL")).unwrap().journal.is_none());
     }
 
+    /// `binance_spot_md`: json by default and as shipped; sbe starts only in a build with the feature (CODE-04).
+    #[test]
+    fn should_select_the_binance_spot_md_format_and_refuse_sbe_without_the_feature() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let yaml = std::fs::read_to_string(root.join("config/strategies.yaml")).unwrap().replace("config/KILL", "KILL");
+        let yaml = without_journal(&yaml);
+        assert!(yaml.contains("binance_spot_md: json"), "shipped default is json");
+        assert_eq!(HostCfg::from_yaml(&yaml).unwrap().binance_spot_md, SpotMdFormat::Json);
+        assert_eq!(HostCfg::from_yaml(&yaml.replace("binance_spot_md: json\n", "")).unwrap().binance_spot_md, SpotMdFormat::Json);
+        let sbe = HostCfg::from_yaml(&yaml.replace("binance_spot_md: json", "binance_spot_md: sbe"));
+        if cfg!(feature = "sbe") {
+            assert_eq!(sbe.unwrap().binance_spot_md, SpotMdFormat::Sbe);
+        } else {
+            let e = sbe.unwrap_err();
+            assert!(e.contains("binance_spot_md") && e.contains("--features sbe"), "{e}");
+        }
+        assert!(HostCfg::from_yaml(&yaml.replace("binance_spot_md: json", "binance_spot_md: xml")).is_err());
+    }
+
     /// A host on the scratch database with these venues and instances.
     async fn scratch_host(fakes: &[&Arc<Fake>], planned: &[Planned]) -> (Arc<Host>, Venues) {
         let db_url = std::env::var("ST_TEST_DATABASE_URL").expect("ST_TEST_DATABASE_URL");
-        let pool = PgPool::connect(&db_url).await.unwrap();
+        let db = connect(&db_url).await.unwrap().into();
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let yaml = std::fs::read_to_string(root.join("config/strategies.yaml")).unwrap();
         // Tests run in the directory of the crate, and have no `/journal` volume: the journal stays off here.
@@ -987,7 +948,7 @@ mod tests {
             clock: HostClock::new(Utc::now),
             cfg,
             sources,
-            pool,
+            db,
             desk,
             db_url,
         });
@@ -1018,7 +979,7 @@ mod tests {
             Part { cfg: running.cfg.clone(), status: first.clone(), control: Some(sender) },
             Part { cfg: waiting.cfg.clone(), status: second.clone(), control: None },
         ];
-        let records = Arc::new(PgRecords::new(host.pool.clone()));
+        let records = Arc::new(PgRecords::new(&host.db));
         let control = Control::new(parts, host.desk.clone(), host.portfolio.clone(), records, Utc::now);
         let alive = || control.state().instances.iter().map(|i| i.alive).collect::<Vec<_>>();
         assert_eq!(alive(), [true, false]);
@@ -1078,7 +1039,7 @@ mod tests {
             )
             .bind(store::account_id(&p.cfg.id))
             .bind(id.to_string())
-            .execute(&host.pool)
+            .execute(host.db.pool())
             .await
             .unwrap();
         }
@@ -1098,10 +1059,10 @@ mod tests {
         let (_, outcomes) = host.open(&venues, &[&planned[0]]).await.unwrap();
         // Its fills do not add up to the position: it is not closed blindly either.
         assert!(matches!(&outcomes[0], Outcome::Blocked(r) if r.contains("not restored")), "already killed: no second alert");
-        assert!(host.desk.flush(&mut PgLedger(host.pool.clone())).await);
+        assert!(host.desk.flush(&mut PgLedger::new(&host.db)).await);
         let alerts: Vec<String> = sqlx::query_scalar("SELECT message FROM alerts WHERE symbol = ANY($1) ORDER BY ts")
             .bind(planned.iter().map(|p| p.cfg.id.clone()).collect::<Vec<_>>())
-            .fetch_all(&host.pool)
+            .fetch_all(host.db.pool())
             .await
             .unwrap();
         assert_eq!(alerts.len(), 3, "two kills and the position left: {alerts:?}");

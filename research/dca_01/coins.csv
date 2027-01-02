@@ -1,0 +1,18 @@
+symbol,first_bar,median_quote_volume,days,source,chosen
+BTCUSDT,2017-08-17,205188553,30,exchange info,True
+EOSUSDT,2018-05-28,80789705,30,exchange info,True
+ETHUSDT,2017-08-17,58268218,30,exchange info,True
+BNBUSDT,2017-11-06,37936429,30,exchange info,True
+BCCUSDT,2017-11-11,24636975,30,exchange info,True
+TRXUSDT,2018-06-11,18541841,20,exchange info,False
+XRPUSDT,2018-05-04,18204212,30,exchange info,True
+ONTUSDT,2018-06-08,17875942,23,exchange info,False
+ADAUSDT,2018-04-17,17614739,30,exchange info,True
+LTCUSDT,2017-12-13,11995325,30,exchange info,True
+ETCUSDT,2018-06-12,10962040,19,exchange info,False
+IOTAUSDT,2018-05-31,10381805,30,exchange info,True
+ICXUSDT,2018-06-13,7900870,18,exchange info,False
+NEOUSDT,2017-11-20,7183446,30,exchange info,True
+VENUSDT,2018-06-22,5008726,9,exchange info,False
+XLMUSDT,2018-05-31,4156017,30,exchange info,True
+QTUMUSDT,2018-03-19,1308204,30,exchange info,True

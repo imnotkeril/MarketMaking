@@ -21,7 +21,7 @@ use dashboard_api::halt::HaltInfo;
 use dashboard_api::storage::{serve_waiting, Storage};
 use shared_core::types::{Alert, BotError, Fill, HealthSnapshot, PnLState, PositionState, Quote, RegimeState, SignalState};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::PgPool;
+use sqlx::{Executor, PgConnection, PgPool, Row};
 use tracing::{debug, error, info, warn};
 
 use super::repositories::pnl_snapshots::PnlSnapshotRow;
@@ -61,9 +61,30 @@ pub const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECT_ATTEMPTS: u32 = 4;
 
 /// Pool settings shared by every bot connection.
+///
+/// A connection that comes back inside a transaction is closed, which rolls it
+/// back (F3-37). sqlx counts a transaction only once its BEGIN is answered: a
+/// call given up on before that leaves one open that sqlx never ends, and the
+/// plain writes after it on that connection return Ok without being committed.
+/// The check is one round trip in the release, not in the path of the caller;
+/// an error in it closes the connection, as a failed ping there does.
 #[must_use]
 pub fn pool_options() -> PgPoolOptions {
-    PgPoolOptions::new().max_connections(10).acquire_timeout(ACQUIRE_TIMEOUT)
+    PgPoolOptions::new()
+        .max_connections(10)
+        .acquire_timeout(ACQUIRE_TIMEOUT)
+        .after_release(|conn, _| Box::pin(outside_transaction(conn)))
+}
+
+/// Whether the server has no transaction open on `conn`. sqlx knows, but does
+/// not tell. A single simple query outside of one starts its own transaction,
+/// so both times are the same; a prepared one would not do, there they differ.
+async fn outside_transaction(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
+    let open: bool = conn.fetch_one("SELECT now() <> statement_timestamp()").await?.try_get(0)?;
+    if open {
+        warn!("a connection came back to the pool inside a transaction: closed, the transaction is rolled back");
+    }
+    Ok(!open)
 }
 
 /// `MM_NO_DATABASE=1` is the only way to run a recording service without a

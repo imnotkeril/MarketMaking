@@ -1,0 +1,5 @@
+# name|params added to the instance (YAML map entries). Fixed before the first replay from step 1 (REPORT.md):
+# MEXC copies a 2 bps leader move with a median delay of ~250 ms (book) / ~500 ms (prints); k = 2 bps, hold 500 ms.
+base|
+lead2|lead_enabled: true, lead_stream: trades, lead_move_bps: "2", lead_hold_ms: 500, lead_basis_ms: 30000
+lead2s|lead_enabled: true, lead_stream: trades, lead_move_bps: "2", lead_hold_ms: 500, lead_basis_ms: 30000, lead_skew: "0.5", lead_skew_cap_bps: "3"

@@ -99,6 +99,7 @@ impl MarketData for Venue {
 enum Do {
     Submit(NewOrder),
     /// Cancels every order it has open.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only the Linux-only /dev/full test builds it
     CancelAll,
 }
 
@@ -313,6 +314,7 @@ impl Run {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         timeout(PATIENCE, self.task).await.expect("does not stop").unwrap();
+        assert_eq!(self.handle.status.borrow().lags, 0, "the runner dropped its queue, so the test did not run as written");
     }
 }
 
@@ -337,6 +339,8 @@ impl Lab {
         let mut cfg = testkit::cfg(50);
         cfg.id = format!("{name}-{unique}");
         cfg.instruments = vec![instrument.id.clone()];
+        // A slow disk is not a stale book (F3-40).
+        cfg.stale_ms = 30_000;
         cfg.validate().unwrap();
         let dir = std::env::temp_dir().join(format!("f330-{}", cfg.id));
         std::fs::create_dir_all(&dir).unwrap();
@@ -373,7 +377,7 @@ impl Lab {
         let configured = journaled.then_some(path.as_path());
         let begun =
             restore::begin_journaled(&self.pool, &self.cfg, self.account(), strategy, &desk, wall(), only_close, configured).await.unwrap();
-        assert!(desk.flush(&mut PgLedger(self.pool.clone())).await);
+        assert!(desk.flush(&mut PgLedger::new(&self.pool)).await);
         let Start { core, generation, state, closing } = begun?;
 
         let venue: Arc<dyn MarketData> = Arc::new(Venue(self.instrument.clone()));

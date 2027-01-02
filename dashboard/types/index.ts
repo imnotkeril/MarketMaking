@@ -1001,8 +1001,8 @@ export type PfWsMessage = { type: "pf_state"; data: PfState }; // 1 s
 // Manual PAPER trading terminal. Mirrors `Tm*` in crates/dashboard_api/src/serializers.rs.
 
 export type TmSide = "BUY" | "SELL";
-export type TmOrderKind = "limit" | "market" | "stop_market";
-export type TmTif = "gtc" | "ioc" | "post_only";
+export type TmOrderKind = "limit" | "market" | "stop_market" | "stop_limit";
+export type TmTif = "gtc" | "ioc" | "fok" | "post_only";
 export type TmOrderStatus = "pending" | "open" | "partially_filled" | "filled" | "cancelled" | "rejected";
 
 export interface TmInstrument {
@@ -1016,6 +1016,8 @@ export interface TmInstrument {
   min_notional: number | null;
   contract_size: number;
   max_leverage: number;
+  /** Distance of the stop the server sets by default (0.003 = 0.3 %); null: stops are not mandatory. */
+  default_stop_pct: number | null;
 }
 
 export interface TmBook {
@@ -1205,6 +1207,12 @@ export interface TmOrder {
   reason: string | null;
   created: number;
   updated: number;
+  /** The stop that protects a position: it cannot be cancelled, only moved (TERM-01). */
+  protective: boolean;
+  /** Stop price the position gets once this order fills; null: the default. */
+  stop: number | null;
+  /** A stop-limit order that reached its trigger and is a limit order now; missing from an older server. */
+  triggered?: boolean;
 }
 
 export interface TmPosition {
@@ -1218,6 +1226,10 @@ export interface TmPosition {
   fees: number;
   funding: number;
   notional: number;
+  /** Trigger of the protecting stop. */
+  stop: number | null;
+  /** What the owner should know about the stop, e.g. that it was missing after a restart. */
+  stop_note: string | null;
 }
 
 export interface TmLock {
@@ -1337,6 +1349,64 @@ export interface TmDayStats {
   worst: number;
 }
 
+/** An alert (TERM-04): it fires once, then it is off until it is armed again. */
+export interface TmAlert {
+  id: string;
+  symbol: string;
+  kind: "price" | "level" | "density";
+  price: number | null; // price, level
+  ticks: number | null; // level: distance in ticks, else `pct`
+  pct: number | null; // level, density: distance in %
+  huge_only: boolean;
+  secs: number | null; // density: how long it stands
+  step: number | null; // density: ladder step and thresholds of this alert
+  mode: "median" | "volume" | "manual" | null;
+  big: number | null;
+  huge: number | null;
+  note: string;
+  armed: boolean;
+  armed_at: number;
+  watched: boolean; // false: the server has no feed of the symbol, it cannot fire
+  fired_at: number | null;
+  fired_price: number | null;
+  text: string | null; // what happened
+  while_down: boolean; // the price got there while the terminal was not running
+  created: number;
+}
+
+export interface TmAlertResult {
+  ok: boolean;
+  reason: string | null;
+  alert: TmAlert | null;
+}
+
+/** A large resting order of the density screener (TERM-05). */
+export interface TmScanRow {
+  symbol: string;
+  bid: boolean;
+  price: number;
+  dist_pct: number; // to the mid of the last book
+  usd: number;
+  ratio: number; // size / median row
+  age_s: number; // since it was first seen as a wall
+  touches: number;
+  state: "stands" | "eaten" | "pulled";
+  stale: boolean; // no book for too long: as it was `book_age_s` ago
+  book_age_s: number;
+  deep: boolean; // from the full book of an open symbol
+}
+
+export interface TmScan {
+  enabled: boolean;
+  symbols: number;
+  fresh: number; // symbols with a fresh book
+  min_usd: number;
+  min_ratio: number;
+  hidden: number; // rows left out
+  error: string | null;
+  rows: TmScanRow[];
+}
+
 export interface TmUnlock {
   trade_token: string;
   expires_at: number;
@@ -1357,7 +1427,8 @@ export type TmWsMessage =
   | { type: "tm_trades"; data: TmTrades } // 50 ms batches
   | { type: "tm_market"; data: TmMarket } // 1 s
   | { type: "tm_account"; data: TmAccount } // on change + 1 s
-  | { type: "tm_exec"; data: TmExec }; // per execution event
+  | { type: "tm_exec"; data: TmExec } // per execution event
+  | { type: "tm_alerts"; data: TmAlert[] }; // the whole list, on change
 
 // ---------------------------------------------------------------- strategies (F3, :8087)
 // Strategy host, PAPER ONLY. Mirrors `St*` in crates/dashboard_api/src/serializers.rs; paths, PIN rules

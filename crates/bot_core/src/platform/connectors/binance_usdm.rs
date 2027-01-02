@@ -5,7 +5,7 @@
 //! `@markPrice@1s` (mark + index + predicted funding) and `@forceOrder`; the
 //! legacy root URL silently drops the `/market` streams (seen 2026-12-07).
 //! Open interest has no WS stream and is polled from REST. Every REST call
-//! stops on 429 / 418 / 403 until the pause of the process is over.
+//! pays from the USD-M budget of the process and stops on 429 / 418 / 403.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -22,11 +22,11 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use super::{
-    chunk, de_dec, de_dec_opt, de_i64_opt, event, get_json_paused, http_client, levels, measure_clock, perp_symbols, requested, run_ws,
+    chunk, de_dec, de_dec_opt, de_i64_opt, event, get_json_paid, http_client, levels, measure_clock, perp_symbols, requested, run_ws,
     spawn_clock_task, stale_for, venue_err, ClockOffset, ConnectorConfig, TimeSource, Wanted, WsParser, WsSpec,
 };
 
-use crate::platform::terminal::rest_budget::{usdm_pause, VenuePause};
+use crate::platform::terminal::rest_budget::{self, weight, VenueBudget};
 
 pub(crate) const REST: &str = "https://fapi.binance.com";
 const WS_PUBLIC: &str = "wss://fstream.binance.com/public/stream?streams=";
@@ -46,18 +46,18 @@ struct Inner {
     clock: Arc<ClockOffset>,
     cfg: ConnectorConfig,
     rest: String,
-    pause: Arc<VenuePause>,
+    budget: Arc<VenueBudget>,
 }
 
 impl Inner {
-    fn at(rest: &str, pause: Arc<VenuePause>, cfg: ConnectorConfig) -> Result<Self, BotError> {
+    fn at(rest: &str, budget: Arc<VenueBudget>, cfg: ConnectorConfig) -> Result<Self, BotError> {
         let clock = Arc::new(ClockOffset::new());
-        Ok(Self { venue: VenueId::new("binance_usdm")?, http: http_client(&cfg)?, clock, cfg, rest: rest.to_string(), pause })
+        Ok(Self { venue: VenueId::new("binance_usdm")?, http: http_client(&cfg)?, clock, cfg, rest: rest.to_string(), budget })
     }
 
-    /// GET + JSON decode of `/fapi/v1/<path>`; nothing is sent while the venue has us on hold.
-    async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, BotError> {
-        get_json_paused(&self.http, &self.venue, &format!("{}/fapi/v1/{path}", self.rest), &self.pause).await
+    /// GET + JSON decode of `/fapi/v1/<path>`, which costs `weight`.
+    async fn get<T: serde::de::DeserializeOwned>(&self, path: &str, weight: u32) -> Result<T, BotError> {
+        get_json_paid(&self.http, &self.venue, &format!("{}/fapi/v1/{path}", self.rest), &self.budget, weight).await
     }
 }
 
@@ -65,14 +65,14 @@ impl BinanceUsdm {
     /// # Errors
     /// HTTP client construction failure.
     pub fn new(cfg: ConnectorConfig) -> Result<Self, BotError> {
-        Ok(Self { inner: Arc::new(Inner::at(REST, usdm_pause(), cfg)?) })
+        Ok(Self { inner: Arc::new(Inner::at(REST, rest_budget::usdm(), cfg)?) })
     }
 }
 
 #[async_trait]
 impl TimeSource for Inner {
     async fn fetch_server_time(&self) -> Result<DateTime<Utc>, BotError> {
-        let t: ServerTime = self.get("time").await?;
+        let t: ServerTime = self.get("time", weight::TIME).await?;
         DateTime::from_timestamp_millis(t.server_time).ok_or_else(|| venue_err(&self.venue, "bad serverTime"))
     }
     fn clock(&self) -> &ClockOffset {
@@ -95,9 +95,9 @@ impl MarketData for BinanceUsdm {
 
     async fn instruments(&self) -> Result<Vec<Instrument>, BotError> {
         let i = &self.inner;
-        let info: ExchangeInfo = i.get("exchangeInfo").await?;
+        let info: ExchangeInfo = i.get("exchangeInfo", weight::EXCHANGE_INFO).await?;
         // Only symbols with a non-default interval are listed; best effort.
-        let intervals: Vec<FundingInfo> = match i.get("fundingInfo").await {
+        let intervals: Vec<FundingInfo> = match i.get("fundingInfo", weight::FUNDING_INFO).await {
             Ok(v) => v,
             Err(e) => {
                 warn!(venue = %i.venue, error = %e, "fundingInfo unavailable, assuming 8h");
@@ -193,10 +193,10 @@ async fn poll_open_interest(inner: Arc<Inner>, id: InstrumentId, tx: mpsc::Sende
             () = tx.closed() => return,
             _ = tick.tick() => {}
         }
-        if inner.pause.check().is_err() {
+        if inner.budget.check().is_err() {
             continue;
         }
-        match inner.get::<RawOpenInterest>(&path).await {
+        match inner.get::<RawOpenInterest>(&path, weight::OPEN_INTEREST).await {
             Ok(raw) => {
                 let ev = event(&id, Some(raw.time), Utc::now(), &inner.clock, MdPayload::OpenInterest(OpenInterest { qty: raw.open_interest, notional: None }));
                 if tx.send(ev).await.is_err() {
@@ -560,9 +560,9 @@ mod tests {
     #[tokio::test]
     async fn should_stop_every_poll_until_retry_after_and_then_go_on() {
         let v = MockVenue::start(1, 1).await;
-        let pause = Arc::new(VenuePause::default());
+        let budget = VenueBudget::isolated();
         let cfg = ConnectorConfig { poll_every: Duration::from_millis(20), ..ConnectorConfig::default() };
-        let inner = Arc::new(Inner::at(&v.base, pause.clone(), cfg).unwrap());
+        let inner = Arc::new(Inner::at(&v.base, budget.clone(), cfg).unwrap());
         let (tx, mut rx) = mpsc::channel(64);
         v.refuse_after(0, 429, Some("1"));
         for s in ["BTCUSDT", "ETHUSDT", "SOLUSDT"] {
@@ -571,12 +571,16 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let n = v.requests();
         assert!((1..=3).contains(&n), "one refusal at most per poll, then silence: {n}");
-        assert!(pause.check().is_err());
+        assert!(budget.check().is_err());
         assert!(inner.fetch_server_time().await.unwrap_err().to_string().contains("on hold"));
         assert_eq!(v.requests(), n, "the clock waits too");
         v.recover();
         let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
         assert!(matches!(ev.payload, MdPayload::OpenInterest(OpenInterest { qty, .. }) if qty == dec!(5)), "{ev:?}");
+        drop((tx, rx)); // ends the polls
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        inner.fetch_server_time().await.unwrap();
+        assert_eq!(budget.spent(), v.weight(), "polls and clock pay what the venue counts");
     }
 
     #[tokio::test]

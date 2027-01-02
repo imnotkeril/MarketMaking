@@ -1,0 +1,75 @@
+# H08 v1 (INT-P06, SPEC-INTEGRATION M3-4). Frozen by its first run; a change is version 2. Format: README.md in this folder.
+id: H08
+version: 1
+family: SA-3-pair-scan
+kind: bars
+statement: |
+  pair walk-forward: pairs picked on 180 days, traded on the next 30
+  In every 30-day block the pairs are selected from the 180 days before it only (Engle-Granger, q <= 0.05 over all pairs of
+  the eligible coins, half-life 4 to 48 hours, net edge above costs; the 10 lowest p, at most 2 per coin) and then traded in
+  the block with the hedge line fixed on the train days: entry at 2 standard deviations, exit at 0.5, stop at 4, time stop
+  3 half-lives. Claim: the net result per trade at the retail tier is positive. Null: net bps of gross notional <= 0.
+sources:
+  - "docs/plan.md INT-P06; SPEC-INTEGRATION M3-4; scan S01 (in-sample only, nominates, proves nothing)"
+  - "exit, stop and re-arm rules: crates/bot_core/src/platform/strategies/pairs.rs"
+
+data_spec:
+  source: tables bars and funding_hist (python -m lab backfill), lab.data.bars
+  venue: binance_usdm
+  interval: 1h
+  instruments: [BTCUSDT, ETHUSDT, SOLUSDT, BNBUSDT, XRPUSDT, ADAUSDT, DOGEUSDT, LINKUSDT, AVAXUSDT, DOTUSDT, LTCUSDT, BCHUSDT, ATOMUSDT, NEARUSDT, APTUSDT, ARBUSDT, OPUSDT, INJUSDT, SUIUSDT, TIAUSDT, FILUSDT, AAVEUSDT, UNIUSDT, ETCUSDT, HBARUSDT, ICPUSDT, TRXUSDT, XLMUSDT, ENAUSDT, 1000PEPEUSDT, 1000SHIBUSDT, WLDUSDT, SEIUSDT, JUPUSDT, FETUSDT, ONDOUSDT, STXUSDT, TAOUSDT, ZECUSDT, HYPEUSDT, MKRUSDT, CRVUSDT, LDOUSDT, RUNEUSDT, ALGOUSDT, VETUSDT, GRTUSDT, SANDUSDT, MANAUSDT]
+  from: "2024-01-01"
+  to: "run blocks 7 to 35 of the 30-day grid: --from 2024-07-29 --to 2026-12-16 (the exits of the last block use later bars)"
+  cut: "a bar with volume 0 is no bar; a coin is in a train window only with 90 % of its hours and a trade in its last day (MKRUSDT stops 2025-09-08)"
+  universe_src: "the 49 coins of S01: chosen with today's knowledge (survivorship), which favours the result"
+
+engine:
+  slippage_bps: {value: 2, assumed: true, why: "per fill; the plugin's 1 bps is for ETH and BTC, the other perps have wider books"}
+  funding: settled
+  fees: {verdict_tier: retail, beside: [vip3]}
+  notional_usd: 1000
+  deposit_usd: 16000
+
+horizon: {feature_window_min: 60, max_hold_min: 8640, note: "time stop 3 half-lives of at most 48 h = 144 h; the z-score uses the train line and no look-back"}
+walk_forward: {test_days: 30, train_days: 180}
+
+# Every number of the rule is an axis with one value, so that the setup gets it as a parameter. One set, no choice on train.
+grid:
+  sets: 1
+  axes:
+    entry_z: {values: [2], src: "config/strategies/pairs-eth-btc.yaml"}
+    exit_z: {values: [0.5], src: "config/strategies/pairs-eth-btc.yaml"}
+    stop_z: {values: [4], src: "config/strategies/pairs-eth-btc.yaml"}
+    time_stop_half_lives: {values: [3], src: "config/strategies/pairs-eth-btc.yaml"}
+    min_half_life_h: {values: [4], assumed: true, why: "a faster spread does not survive hourly decisions and four taker fills"}
+    max_half_life_h: {values: [48], assumed: true, why: "the time stop stays within 6 days, several trades fit in a block"}
+    q_max: {values: [0.05], src: "S01 kill rule"}
+    top_pairs: {values: [10], assumed: true, why: "enough trades for a test, few enough to be only the best"}
+    max_pairs_per_coin: {values: [2], assumed: true, why: "one trending coin must not be every trade"}
+    max_beta: {values: [5], src: "MAX_BETA of the pairs plugin; beta in [1/5, 5]"}
+    adf_max_lag: {values: [24], src: "S01"}
+    train_bars: {values: [4320], src: "180 days of hours, walk_forward.train_days"}
+    min_coverage: {values: [0.9], src: "MIN_COVERAGE_PCT of the pairs plugin"}
+    order_cost_bps: {values: [7], src: "taker 5 (config/fees) + engine.slippage_bps 2, for the edge filter"}
+
+objective: "no choice is made (one set); the statistic of the series is the Sharpe of hourly net P&L"
+
+trials:
+  count: 1177
+  of_them: "1 parameter set + 1176 pairs (49 x 48 / 2), each pair recorded once however many blocks scanned it (python -m lab.setups.h08 trials)"
+  family: "SA-3-pair-scan: the 2352 runs of S01 are trials of the same search and count in the deflated Sharpe if stored in the same database"
+
+exposure:
+  rule1_queue: {exposed: false, effect: "market orders only"}
+  rule2_taker_price: {exposed: true, effect: "fills at the next hourly open plus 2 bps; no book is known"}
+  rule3_far_density: {exposed: false, effect: "closed bars only"}
+  rule4_subsecond: {exposed: false, effect: "closed bars only"}
+  rule5_quoting_latency: {exposed: false, effect: "no quoting; both legs are taken to fill at one open"}
+
+kill:
+  - "verdict negative (CI entirely below 0): static-hedge pair selection on this universe is retired"
+  - "OOS gross (before fees and funding) <= 0: the selected relation does not hold out of sample"
+  - "fewer than 30 OOS trades: parked as too few trades; no new sets"
+
+prior_look: "the whole period was on screen in the pairs screener and in scan S01; no run of this rule was made before registration"
+run_time: "about 0.12 s per pair on 4320 bars, at most 1176 pairs a block: 29 blocks about 66 min of one CPU, about 35 min in two processes"

@@ -8,7 +8,8 @@
 //! Config: `$TM_CONFIG_PATH` (default `config/terminal.yaml`). Secrets from the
 //! environment like `platform`: `DATABASE_URL` (the service waits for it;
 //! `MM_NO_DATABASE=1` runs memory-only, restarts lose state), `JWT_SECRET`,
-//! `CONTROL_PIN`.
+//! `CONTROL_PIN`, and `AUTH_PASSWORD_HASH` for `POST /api/login` (without it the
+//! terminal runs and its login answers 503).
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -20,10 +21,11 @@ use bot_core::persistence::db::{self, Opened};
 use bot_core::platform::connectors::{BinanceUsdm, ConnectorConfig};
 use bot_core::platform::exec::{FeeBook, PaperConfig, PaperExecution};
 use bot_core::platform::fees;
+use bot_core::platform::terminal::density_scan::{self, DensityScan, ScanCfg};
 use bot_core::platform::terminal::engine::{Engine, EngineCfg, EngineIo};
 use bot_core::platform::terminal::flow::{self, FlowSource, PrintRing};
 use bot_core::platform::terminal::rest_budget::{self, RestBudget};
-use bot_core::platform::terminal::{backfill, klines, store, Account, RiskCfg};
+use bot_core::platform::terminal::{backfill, klines, store, Account, RiskCfg, StopCfg};
 use chrono::Utc;
 use config::{Config, File};
 use dashboard_api::serializers::{TmAccountDto, TmInstrumentDto};
@@ -104,8 +106,14 @@ struct TmConfig {
     watch: WatchSection,
     #[serde(default)]
     rest: RestSection,
+    /// Density screener (TERM-05), off by default.
+    #[serde(default)]
+    scan: ScanCfg,
     #[serde(default)]
     risk: RiskCfg,
+    /// Mandatory stop of every manual position (TERM-01).
+    #[serde(default)]
+    stop: StopCfg,
     #[serde(default = "default_fees_dir")]
     fees_dir: String,
 }
@@ -146,6 +154,8 @@ fn parse<S: config::Source + Send + Sync + 'static>(source: S, path: &str) -> Re
     if !range.contains(&cfg.rest.history_weight_per_min) {
         return Err(format!("rest.history_weight_per_min must be {} .. {}", range.start(), range.end()));
     }
+    cfg.stop.check()?;
+    cfg.scan.check()?;
     Ok(cfg)
 }
 
@@ -168,7 +178,7 @@ async fn open_db(url: Option<&str>, api: (&str, u16)) -> Result<Opened, BotError
     db::open("terminal", url, api, |p| async move { store::ensure_schema(&p).await }).await
 }
 
-fn instrument_dto(i: &Instrument, risk: &RiskCfg) -> TmInstrumentDto {
+fn instrument_dto(i: &Instrument, risk: &RiskCfg, stop: &StopCfg) -> TmInstrumentDto {
     TmInstrumentDto {
         symbol: i.id.symbol.clone(),
         venue: i.id.venue.to_string(),
@@ -179,6 +189,7 @@ fn instrument_dto(i: &Instrument, risk: &RiskCfg) -> TmInstrumentDto {
         min_notional: i.min_notional.map(to_f64),
         contract_size: to_f64(i.contract_size),
         max_leverage: to_f64(risk.leverage_cap(&i.id.symbol)),
+        default_stop_pct: stop.required.then(|| to_f64(stop.default_pct(&i.id.symbol, &risk.majors))),
     }
 }
 
@@ -215,6 +226,10 @@ async fn run() -> Result<(), String> {
     for w in check_secrets(&jwt_secret, &control_pin, ExecutionMode::Paper, dev_insecure).map_err(|e| e.to_string())? {
         warn!("MM_DEV_INSECURE=1: {w}. NEVER use this outside local paper development");
     }
+    let auth_password_hash = std::env::var("AUTH_PASSWORD_HASH").unwrap_or_default();
+    if auth_password_hash.trim().is_empty() {
+        warn!("AUTH_PASSWORD_HASH is not set: the login of the terminal is off");
+    }
     info!(venue = %cfg.venue, account = %cfg.account.id, "terminal starting (PAPER ONLY)");
 
     let schedules = fees::load_dir(Path::new(&cfg.fees_dir)).map_err(|e| e.to_string())?;
@@ -232,7 +247,7 @@ async fn run() -> Result<(), String> {
     let source = Arc::new(BinanceUsdm::new(ConnectorConfig::default()).map_err(|e| e.to_string())?);
     let instruments = load_instruments(&source).await?;
     info!(n = instruments.len(), "instruments loaded");
-    let inst_dtos: Vec<TmInstrumentDto> = instruments.iter().map(|i| instrument_dto(i, &cfg.risk)).collect();
+    let inst_dtos: Vec<TmInstrumentDto> = instruments.iter().map(|i| instrument_dto(i, &cfg.risk, &cfg.stop)).collect();
 
     let pool_ro = pool.clone();
     if let Some(p) = &pool {
@@ -245,7 +260,7 @@ async fn run() -> Result<(), String> {
         FeeBook::new(schedules, cfg.account.fee_tier.clone()),
     );
     let now = Utc::now();
-    let account = Account::new(cfg.account.id.clone(), cfg.account.deposit_usdt, exec, cfg.risk.clone(), now);
+    let account = Account::new(cfg.account.id.clone(), cfg.account.deposit_usdt, exec, cfg.risk.clone(), now).with_stops(cfg.stop.clone());
 
     let out_tx = broadcast::channel(4096).0;
     let (account_tx, account_rx) = watch::channel(Arc::new(TmAccountDto::default()));
@@ -261,6 +276,12 @@ async fn run() -> Result<(), String> {
         Some(src),
         EngineIo { out_tx: out_tx.clone(), account_tx, md_tx },
     );
+    let scan = (cfg.scan.max_symbols > 0).then(|| DensityScan::new(cfg.scan.clone()));
+    if let Some(s) = &scan {
+        engine.set_scan(s.clone());
+        let http = reqwest::Client::builder().user_agent("mm-terminal/0.1").timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string())?;
+        tokio::spawn(density_scan::run(s.clone(), inst_dtos.iter().map(|i| i.symbol.clone()).collect(), http));
+    }
     engine.restore(now).await.map_err(|e| format!("restore: {e}"))?;
 
     let ring = PrintRing::new();
@@ -268,7 +289,7 @@ async fn run() -> Result<(), String> {
     let budget = Arc::new(RestBudget::new(cfg.rest.history_weight_per_min));
     let backfill = Some(Arc::new(backfill::Backfill::new(budget.clone())?));
     let flow = FlowSource { ring, pool: pool_ro, venue: venue.as_str().to_string(), backfill };
-    let deps = api_deps(&cfg, jwt_secret, control_pin, venue, inst_dtos, account_rx, cmd_tx, out_tx, flow, budget, storage)?;
+    let deps = api_deps(&cfg, jwt_secret, control_pin, auth_password_hash, venue, inst_dtos, account_rx, cmd_tx, out_tx, flow, budget, storage, scan)?;
     tokio::spawn(async move {
         if let Err(e) = serve(deps).await {
             error!(error = %e, "terminal api stopped");
@@ -277,9 +298,32 @@ async fn run() -> Result<(), String> {
 
     tokio::select! {
         () = engine.run(cmd_rx, md_rx) => {}
-        _ = tokio::signal::ctrl_c() => info!("terminal stopping"),
+        () = wait_for_shutdown_signal() => info!("terminal stopping"),
     }
     Ok(())
+}
+
+/// Resolves on SIGINT or, on Unix, SIGTERM (`docker stop`).
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -287,6 +331,7 @@ fn api_deps(
     cfg: &TmConfig,
     jwt_secret: String,
     control_pin: String,
+    auth_password_hash: String,
     venue: VenueId,
     inst_dtos: Vec<TmInstrumentDto>,
     account_rx: watch::Receiver<Arc<TmAccountDto>>,
@@ -295,12 +340,13 @@ fn api_deps(
     flow: FlowSource,
     budget: Arc<RestBudget>,
     storage: Storage,
+    scan: Option<Arc<DensityScan>>,
 ) -> Result<Arc<TmApiDeps>, String> {
     let api = dashboard_api::ApiConfig {
         host: cfg.api.host.clone(),
         port: cfg.api.port,
         jwt_secret,
-        auth_password_hash: String::new(),
+        auth_password_hash,
         control_pin,
         jwt_expiry_secs: 3600,
         quote_interval_ms: 1000,
@@ -326,6 +372,7 @@ fn api_deps(
         out_tx,
         trade_token_secs: cfg.api.trade_token_hours.saturating_mul(3600),
         pin_failures: Mutex::new(VecDeque::new()),
+        login_failures: Mutex::new(VecDeque::new()),
         trade_floor: std::sync::atomic::AtomicI64::new(0),
         klines: Some(klines::fetcher(budget)?),
         footprint: Some(footprint),
@@ -333,6 +380,7 @@ fn api_deps(
         clusters: Some(clusters),
         settings,
         journal,
+        scan: scan.map(|s| -> dashboard_api::terminal::ScanFn { Arc::new(move || s.table(Utc::now().timestamp_millis())) }),
     }))
 }
 
@@ -387,6 +435,26 @@ account: { id: t, deposit_usdt: '1000', fee_tier: retail }
             assert!(with(&format!("rest: {{ history_weight_per_min: {bad} }}")).unwrap_err().contains("60 .. 1200"), "{bad}");
         }
         assert!(with("rest: { weight: 5 }").is_err());
+    }
+
+    #[test]
+    fn should_make_a_stop_mandatory_by_default() {
+        let d = with("").unwrap().stop;
+        assert!(d.required);
+        assert_eq!((d.default_major_pct.to_string(), d.default_alt_pct.to_string()), ("0.001".into(), "0.003".into()));
+        let s = with("stop: { default_alt_pct: '0.01' }").unwrap().stop;
+        assert!(s.required && s.default_alt_pct.to_string() == "0.01");
+        assert!(!with("stop: { required: false }").unwrap().stop.required);
+        assert!(with("stop: { default_major_pct: '0' }").unwrap_err().contains("between 0 and 1"));
+        assert!(with("stop: { default: '0.01' }").is_err());
+    }
+
+    #[test]
+    fn should_keep_the_screener_off_unless_the_config_asks_for_it() {
+        assert_eq!(with("").unwrap().scan.max_symbols, 0);
+        assert_eq!(with("scan: { max_symbols: 50, min_usd: '50000' }").unwrap().scan.max_symbols, 50);
+        assert!(with("scan: { max_symbols: 101 }").unwrap_err().contains("0 .. 100"));
+        assert!(with("scan: { symbols: 5 }").is_err());
     }
 
     /// OPS-02: the old code gave up after a few attempts and ran without persistence.

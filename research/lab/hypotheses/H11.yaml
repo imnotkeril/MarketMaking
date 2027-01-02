@@ -1,0 +1,68 @@
+# H11 v1 (INT-P13, SPEC-INTEGRATION M8-3). Frozen by its first run; a change is version 2. Format: README.md in this folder.
+id: H11
+version: 1
+family: MAC-1-us-releases
+kind: bars
+statement: |
+  macro release drift: follow the first reaction to a US rate decision, inflation or jobs report
+  Reaction = move from the last hourly close at or before the release to the close of the first hourly bar that opened at or
+  after it. If it is at least m %, a trade in its direction is entered at the next open and held for a fixed number of hours,
+  without stop or target. Claim: the net result per trade at the retail tier is positive. Null: net bps <= 0.
+rationale: >
+  The number is public at once, its meaning (rate path, press conference 30 minutes after a decision, positions to be moved) is worked
+  out over hours; if that is slow, the first reaction continues. That the range is higher after a release is known and earns nothing by
+  itself, so the rule needs a direction. Only continuation is claimed; fading the reaction would be another hypothesis with its own trials.
+  The whole first reaction is used, measured from before the release, because 08:30 New York time falls in the middle of an hourly bar.
+sources:
+  - "docs/plan.md INT-P13; SPEC-INTEGRATION M8-3; rule chosen before any price after a release was looked at"
+
+data_spec:
+  source: tables bars and funding_hist (python -m lab backfill), lab.data.bars; calendar lab/data/events.csv
+  venue: binance_usdm
+  interval: 1h
+  instruments: [BTCUSDT, ETHUSDT]
+  from: "2024-01-01"
+  to: "blocks 0 to 35 of the 30-day grid: --from 2024-01-01 --to 2026-12-16 (the exits of the last block use later bars)"
+  events: {file: lab/data/events.csv, sha256: "02934433519e2fe38567618545492262894de19c9816cc4ddb8ec38c28c8957a", rows: {fomc: 24, cpi: 35, nfp: 35}, checked: "2026-12-23, every row on the page of the issuer (Fed, BLS), release time as printed there"}
+  universe_src: "the two largest coins, named by the task; both pooled, none picked by result; chosen with today's knowledge"
+
+engine:
+  slippage_bps: {value: 2, assumed: true, why: "per fill, as H08; the entry is one to one and a half hours after the release, not in its first minute"}
+  funding: settled
+  fees: {verdict_tier: retail, beside: [vip3]}
+  notional_usd: 1000
+  deposit_usd: 16000
+
+horizon: {feature_window_min: 180, max_hold_min: 1440, note: "the reaction spans at most three hourly bars"}
+walk_forward: {test_days: 30}
+
+grid:
+  sets: 4
+  axes:
+    min_move_pct: {values: [0, 0.5], assumed: true, why: "every release, or only those that moved the price by several times the costs"}
+    hold_bars: {values: [4, 24], assumed: true, why: "the rest of the US session, or one full day"}
+
+objective: "t-statistic of per-trade net bps on train, among sets with >= 30 train trades"
+
+trials: {count: 4, of_them: "4 parameter sets; the three kinds of release and the 2 coins are pooled, never picked"}
+
+rules_note: >
+  The time of a release is known in advance, its content is not: a signal is decided at a close after the release only. One position per
+  coin: when a rate decision follows an inflation report within the hold, the second signal is skipped. A missing bar in the reaction
+  means no trade. The calendar is pinned by its hash in setups/h11.py, because the engine's gate cannot see files a setup reads.
+
+exposure:
+  rule1_queue: {exposed: false, effect: "market orders only"}
+  rule2_taker_price: {exposed: true, effect: "fills at the next hourly open plus 2 bps; no book is known"}
+  rule3_far_density: {exposed: false, effect: "closed bars only"}
+  rule4_subsecond: {exposed: false, effect: "closed bars only; nothing is claimed about the first minutes"}
+  rule5_quoting_latency: {exposed: false, effect: "no quoting"}
+  bars_only: "bar fills are optimistic: no queue, no path inside the bar. A verdict `evidence` leads to a check on ticks, not to paper trading"
+
+kill:
+  - "verdict negative (CI entirely below 0): following the first hour after US releases is retired for these coins"
+  - "OOS gross (before fees and funding) <= 0: no drift after the first reaction"
+  - "fewer than 30 OOS trades: parked as too few trades; no new sets"
+
+prior_look: "the period was on screen in the pairs screener, scan S01 and H08, and the results of the releases are general knowledge; no price after a release was looked up and no run of this rule was made before registration"
+data_gaps: "94 releases, two coins that move together: a small effect cannot be proven with this. Releases the shutdown of autumn 2025 cancelled are not in the calendar"
