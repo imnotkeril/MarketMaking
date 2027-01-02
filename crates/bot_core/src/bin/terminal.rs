@@ -298,9 +298,32 @@ async fn run() -> Result<(), String> {
 
     tokio::select! {
         () = engine.run(cmd_rx, md_rx) => {}
-        _ = tokio::signal::ctrl_c() => info!("terminal stopping"),
+        () = wait_for_shutdown_signal() => info!("terminal stopping"),
     }
     Ok(())
+}
+
+/// Resolves on SIGINT or, on Unix, SIGTERM (`docker stop`).
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
