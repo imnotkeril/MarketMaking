@@ -474,6 +474,14 @@ The owner's paper account on Binance USD-M (`terminal` service, page `/terminal`
 
 Trading needs the login and then the PIN (`POST /api/tm/unlock`), which gives a trade token for `trade_token_hours` (4). `POST /api/tm/lock` ends every token issued so far.
 
+**Login while the bot is stopped.** The terminal serves the same login as the bot, with the same password (`AUTH_PASSWORD_HASH`) and the same token. The page asks the bot of the selected pair first and the terminal only when the bot gives no answer at all; any answer of the bot is final. The pages that show the bot's data say that it does not answer.
+
+| Method | Path (port 8086) | Auth | Answer |
+|---|---|---|---|
+| POST | `/api/login` | none, behind the Host / Origin guard | Body `{"password":"..."}` -> `{"token","expires_at"}` (1 h). 401 wrong password. 429 after 5 wrong ones in a minute (its own counter, not the PIN's). 503 when `AUTH_PASSWORD_HASH` is missing or is not an argon2 hash: nobody gets in |
+
+The limit is one for all callers, so wrong guesses of one also lock out the others for that minute. The bot's own login has no limit. After a change of the password run `docker compose up -d --no-deps terminal`.
+
 ### 17.1 The protecting stop
 
 - Unless `stop.required` is `false`, **every position has one stop**. An order may name its price; it becomes the stop of the whole position at the first fill that opens or adds to it.
