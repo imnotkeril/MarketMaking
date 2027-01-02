@@ -262,6 +262,7 @@ services:
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-mm_bot}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@timescaledb:5432/${POSTGRES_DB:-mm_bot}
       RUST_LOG: ${RUST_LOG:-info}
+      AUTH_PASSWORD_HASH: ${AUTH_PASSWORD_HASH:?set AUTH_PASSWORD_HASH in .env (README Credentials)}
       JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env (>= 32 random bytes)}
       CONTROL_PIN: ${CONTROL_PIN:?set CONTROL_PIN in .env (6+ digits, not trivial)}
       MM_DEV_INSECURE: ${MM_DEV_INSECURE:-}

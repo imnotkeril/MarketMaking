@@ -154,7 +154,8 @@ curl -fsS http://localhost:8080/api/health
 curl -fsS http://localhost:8081/api/health
 ```
 
-Then open http://localhost:3300 and log in with the password you hashed. Day-to-day operation (start/stop,
+Then open http://localhost:3300 and log in with the password you hashed (the bot answers the login, or the
+paper terminal while the bot is stopped). Day-to-day operation (start/stop,
 kill, clear-kill, restart behaviour, password rotation): [`docs/RUNBOOK.md`](docs/RUNBOOK.md).
 
 | Service | URL |

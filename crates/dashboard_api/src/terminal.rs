@@ -65,6 +65,8 @@ const TRADE_SUBJECT: &str = "trade";
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Wrong PINs tolerated per minute before `429`.
 const MAX_PIN_FAILURES: usize = 5;
+/// Wrong passwords tolerated per minute before `429` (its own counter).
+const MAX_LOGIN_FAILURES: usize = 5;
 
 /// Reply channel of a command.
 pub type Reply<T> = oneshot::Sender<T>;
@@ -259,6 +261,8 @@ pub struct TmApiDeps {
     pub out_tx: broadcast::Sender<Arc<Vec<u8>>>,
     pub trade_token_secs: u64,
     pub pin_failures: Mutex<VecDeque<chrono::DateTime<Utc>>>,
+    /// Wrong or unfinished password checks of the last minute.
+    pub login_failures: Mutex<VecDeque<chrono::DateTime<Utc>>>,
     /// Trade tokens issued at or before this second (unix) are revoked by a lock (S-03).
     pub trade_floor: AtomicI64,
     /// `None`: klines endpoint answers 503.
@@ -754,6 +758,59 @@ async fn unlock(State(deps): State<Arc<TmApiDeps>>, headers: HeaderMap, Json(b):
     }
 }
 
+fn say(status: StatusCode, error: &str) -> Response {
+    (status, Json(serde_json::json!({ "error": error }))).into_response()
+}
+
+/// `POST /api/login` (TERM-06): the login of the `bot` API, served here too so that
+/// the pages open while `bot` is stopped. Same body, answer, token and secret.
+async fn login(State(deps): State<Arc<TmApiDeps>>, Json(b): Json<rest_handlers::LoginRequest>) -> Response {
+    let hash = deps.cfg.auth_password_hash.clone();
+    if hash.trim().is_empty() {
+        return say(StatusCode::SERVICE_UNAVAILABLE, "login is off on the terminal: AUTH_PASSWORD_HASH is not set");
+    }
+    let failures = || deps.login_failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Utc::now();
+    {
+        let mut f = failures();
+        while f.front().is_some_and(|t| *t < now - chrono::Duration::minutes(1)) {
+            f.pop_front();
+        }
+        if f.len() >= MAX_LOGIN_FAILURES {
+            return say(StatusCode::TOO_MANY_REQUESTS, "too many wrong passwords, wait a minute");
+        }
+        // Taken before the check and given back unless the password is wrong, so
+        // that parallel guesses cannot outrun the limit.
+        f.push_back(now);
+    }
+    let release = || {
+        let mut f = failures();
+        if let Some(i) = f.iter().rposition(|t| *t == now) {
+            f.remove(i);
+        }
+    };
+    // argon2 off the async threads: the engine runs on the same runtime.
+    match tokio::task::spawn_blocking(move || auth::verify_password(&b.password, &hash)).await {
+        Ok(Ok(())) => release(),
+        Ok(Err(auth::AuthError::InvalidCredentials)) => {
+            warn!("terminal login: wrong password");
+            return say(StatusCode::UNAUTHORIZED, "invalid credentials");
+        }
+        _ => {
+            release();
+            warn!("terminal login: AUTH_PASSWORD_HASH cannot be used");
+            return say(StatusCode::SERVICE_UNAVAILABLE, "login is off on the terminal: AUTH_PASSWORD_HASH is not a valid argon2 hash");
+        }
+    }
+    match auth::issue_token(&deps.cfg.jwt_secret, deps.cfg.jwt_expiry_secs) {
+        Ok((token, expires_at)) => {
+            info!("terminal login: token issued");
+            Json(rest_handlers::LoginResponse { token, expires_at: expires_at.to_rfc3339() }).into_response()
+        }
+        Err(_) => say(StatusCode::INTERNAL_SERVER_ERROR, "token could not be issued"),
+    }
+}
+
 /// `http://localhost` / `http://127.0.0.1` with nothing but a port or path
 /// after the host (not `http://localhost.evil.example`).
 fn local_http(u: &str) -> bool {
@@ -1035,6 +1092,7 @@ pub fn router(deps: Arc<TmApiDeps>) -> Router {
     let cors = cors_layer(&deps.cfg);
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/login", post(login))
         .route("/api/tm/instruments", get(instruments))
         .route("/api/tm/account", get(account))
         .route("/api/tm/orders", get(orders))
@@ -1157,6 +1215,7 @@ mod tests {
             out_tx: broadcast::channel(4).0,
             trade_token_secs: 3600,
             pin_failures: Mutex::new(VecDeque::new()),
+            login_failures: Mutex::new(VecDeque::new()),
             trade_floor: AtomicI64::new(0),
             klines: Some(Arc::new(|_, _, limit| {
                 Box::pin(async move { Ok((0..i64::from(limit)).map(|t| TmKlineDto { t, ..TmKlineDto::default() }).collect()) })
@@ -1207,6 +1266,97 @@ mod tests {
                 })
             })
         })
+    }
+
+    const PASSWORD: &str = "scratch-test-password";
+
+    fn deps_with_hash(hash: &str) -> Arc<TmApiDeps> {
+        let mut d = Arc::into_inner(deps()).expect("only handle");
+        d.cfg.auth_password_hash = hash.into();
+        Arc::new(d)
+    }
+
+    fn password_hash() -> String {
+        use argon2::password_hash::{rand_core::OsRng, SaltString};
+        use argon2::PasswordHasher;
+        let salt = SaltString::generate(&mut OsRng);
+        argon2::Argon2::default().hash_password(PASSWORD.as_bytes(), &salt).expect("hash").to_string()
+    }
+
+    fn login_req(password: &str) -> Request<Body> {
+        req(Method::POST, "/api/login", None, Some(serde_json::json!({ "username": "operator", "password": password })))
+    }
+
+    #[tokio::test]
+    async fn login_gives_a_token_that_the_terminal_accepts() {
+        let d = deps_with_hash(&password_hash());
+        let (s, v) = call(&d, login_req("wrong")).await;
+        assert_eq!((s, v.get("token")), (StatusCode::UNAUTHORIZED, None));
+        let (s, v) = call(&d, login_req(PASSWORD)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert!(v["expires_at"].is_string());
+        let token = v["token"].as_str().expect("token");
+        assert!(auth::validate_token(token, SECRET).is_ok());
+        assert_eq!(call(&d, req(Method::GET, "/api/tm/account", Some(token), None)).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn wrong_passwords_are_limited_on_their_own_counter() {
+        let d = deps_with_hash(&password_hash());
+        // A right password does not use up the limit.
+        for _ in 0..=MAX_LOGIN_FAILURES {
+            assert_eq!(call(&d, login_req(PASSWORD)).await.0, StatusCode::OK);
+        }
+        for _ in 0..MAX_LOGIN_FAILURES {
+            assert_eq!(call(&d, login_req("wrong")).await.0, StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(call(&d, login_req(PASSWORD)).await.0, StatusCode::TOO_MANY_REQUESTS);
+        let unlock = req(Method::POST, "/api/tm/unlock", Some(&jwt()), Some(serde_json::json!({ "pin": PIN })));
+        assert_eq!(call(&d, unlock).await.0, StatusCode::OK, "the PIN has its own counter");
+    }
+
+    #[tokio::test]
+    async fn parallel_guesses_do_not_outrun_the_limit() {
+        let d = deps_with_hash(&password_hash());
+        let tries: Vec<_> = (0..MAX_LOGIN_FAILURES * 3)
+            .map(|_| {
+                let d = Arc::clone(&d);
+                tokio::spawn(async move { call(&d, login_req("wrong")).await.0 })
+            })
+            .collect();
+        let mut wrong = 0;
+        for t in tries {
+            match t.await.expect("join") {
+                StatusCode::UNAUTHORIZED => wrong += 1,
+                s => assert_eq!(s, StatusCode::TOO_MANY_REQUESTS),
+            }
+        }
+        assert_eq!(wrong, MAX_LOGIN_FAILURES);
+    }
+
+    #[tokio::test]
+    async fn nobody_logs_in_without_a_usable_hash() {
+        for hash in ["", "  ", "not-a-hash"] {
+            let d = deps_with_hash(hash);
+            for password in ["", PASSWORD, "not-a-hash"] {
+                let (s, v) = call(&d, login_req(password)).await;
+                assert_eq!((s, v.get("token")), (StatusCode::SERVICE_UNAVAILABLE, None), "{hash:?}");
+                assert!(v["error"].as_str().is_some_and(|e| e.contains("AUTH_PASSWORD_HASH")), "{v}");
+            }
+        }
+        // A hash without its digest part parses, and must still let nobody in.
+        let d = deps_with_hash("$argon2id$v=19$m=19456,t=2,p=1");
+        assert_ne!(call(&d, login_req("")).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn login_is_behind_the_host_and_origin_guard() {
+        let d = deps_with_hash(&password_hash());
+        for (name, value) in [(header::ORIGIN, "http://evil.example"), (header::HOST, "evil.example")] {
+            let mut r = login_req(PASSWORD);
+            r.headers_mut().insert(name, value.parse().expect("header"));
+            assert_eq!(call(&d, r).await, (StatusCode::FORBIDDEN, serde_json::Value::Null));
+        }
     }
 
     fn jwt() -> String {

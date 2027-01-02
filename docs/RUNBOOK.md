@@ -137,7 +137,7 @@ Always edit `.env` (never `docker-compose.yml`) and verify with `docker compose 
 | `GRAFANA_PASSWORD` | Run the `grafana cli admin reset-admin-password` command from README, then update `.env` | |
 | `JWT_SECRET` | Change `.env`, `docker compose up -d bot bot-btc` | All dashboard sessions are signed out; log in again |
 | `CONTROL_PIN` | Change `.env`, `docker compose up -d bot bot-btc` | Takes effect after the bots restart |
-| Dashboard password | New `hash_password` output into `AUTH_PASSWORD_HASH` (single quotes), `docker compose up -d bot bot-btc` | |
+| Dashboard password | New `hash_password` output into `AUTH_PASSWORD_HASH` (single quotes), `docker compose up -d --no-deps terminal`, and `bot bot-btc` only if they are meant to run | |
 
 Recreating a bot is a graceful restart: it stays running afterwards unless a kill row exists, in which case it comes back halted.
 
@@ -235,7 +235,7 @@ Incident template (copy into `docs/` when something happens): time (UTC) and sym
 
 ## 12. API routes (bot REST + WebSocket, ports 8080 / 8081)
 
-10 routes, from `crates/dashboard_api/src/lib.rs` `router()`. Every route is behind the Host/Origin guard (403 for a foreign Host or Origin). "JWT" = `Authorization: Bearer <token>` from `/api/login`. The bot does **not** serve `/llms.txt` today (see the gap note in the CHANGELOG known issues).
+10 routes, from `crates/dashboard_api/src/lib.rs` `router()`. Every route is behind the Host/Origin guard (403 for a foreign Host or Origin). "JWT" = `Authorization: Bearer <token>` from `/api/login`. The bot does **not** serve `/llms.txt` today (see the gap note in the CHANGELOG known issues). The paper terminal serves the same `POST /api/login` on port 8086 (section 17).
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
@@ -473,6 +473,14 @@ The owner's paper account on Binance USD-M (`terminal` service, page `/terminal`
 | Health | `curl -s localhost:8086/api/health` |
 
 Trading needs the login and then the PIN (`POST /api/tm/unlock`), which gives a trade token for `trade_token_hours` (4). `POST /api/tm/lock` ends every token issued so far.
+
+**Login while the bot is stopped.** The terminal serves the same login as the bot, with the same password (`AUTH_PASSWORD_HASH`) and the same token. The page asks the bot of the selected pair first and the terminal only when the bot gives no answer at all; any answer of the bot is final. The pages that show the bot's data say that it does not answer.
+
+| Method | Path (port 8086) | Auth | Answer |
+|---|---|---|---|
+| POST | `/api/login` | none, behind the Host / Origin guard | Body `{"password":"..."}` -> `{"token","expires_at"}` (1 h). 401 wrong password. 429 after 5 wrong ones in a minute (its own counter, not the PIN's). 503 when `AUTH_PASSWORD_HASH` is missing or is not an argon2 hash: nobody gets in |
+
+The limit is one for all callers, so wrong guesses of one also lock out the others for that minute. The bot's own login has no limit. After a change of the password run `docker compose up -d --no-deps terminal`.
 
 ### 17.1 The protecting stop
 

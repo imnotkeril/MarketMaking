@@ -4,10 +4,12 @@
  * Hydrated once from localStorage (`mm_bot_jwt`) via `hydrate()`; every
  * component reads the same state through `useAuth`. A timer auto-logs-out when
  * the JWT `exp` passes; REST clients call `logout()` on any 401.
+ * Login asks the bot and, if it is silent, the terminal (`lib/login.ts`).
  * In mock mode (NEXT_PUBLIC_DATA_MODE=mock) login always succeeds with a fake token.
  */
 import { create } from "zustand";
-import type { LoginResponse } from "@/types";
+import { requestLogin } from "@/lib/login";
+import { TM_API } from "@/lib/tmUrl";
 import { usePairStore } from "@/stores/pairStore";
 
 export const TOKEN_KEY = "mm_bot_jwt";
@@ -90,25 +92,13 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       set({ token: fakeToken, expiresAt: null, hydrated: true });
       return { ok: true };
     }
-    try {
-      const apiUrl = usePairStore.getState().selected.api;
-      const res = await fetch(`${apiUrl}/api/login`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username: user, password }),
-      });
-      if (!res.ok) {
-        return { ok: false, message: res.status === 401 ? "Invalid credentials" : "Login failed" };
-      }
-      const data = (await res.json()) as LoginResponse;
-      const exp = decodeExp(data.token);
-      writeStorage(data.token);
-      set({ token: data.token, expiresAt: exp, hydrated: true });
-      scheduleExpiry(exp, get().logout);
-      return { ok: true };
-    } catch {
-      return { ok: false, message: "Network error" };
-    }
+    const res = await requestLogin(usePairStore.getState().selected.api, TM_API, user, password);
+    if (!res.ok) return res;
+    const exp = decodeExp(res.token);
+    writeStorage(res.token);
+    set({ token: res.token, expiresAt: exp, hydrated: true });
+    scheduleExpiry(exp, get().logout);
+    return { ok: true };
   },
 
   logout: () => {

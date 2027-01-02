@@ -5,6 +5,7 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 ## [Unreleased]
 
 ### Added
+- The dashboard login works while the `bot` is stopped: `POST /api/login` also on the paper terminal (port 8086, same password and token, 5 wrong passwords a minute, 503 without `AUTH_PASSWORD_HASH`). The page asks the terminal only when the bot gives no answer, and pages that show the bot's data say so when it does not answer.
 - Density screener of the paper terminal, off by default (`scan` of `config/terminal.yaml`): large resting orders over up to 100 Binance USD-M symbols, with age, touches and eaten or pulled. It sees the nearest 20 levels of a book, and the full book of an open symbol. `GET /api/tm/scan`, widget "Density screener".
 - Trading alerts of the `bot`: position near its limit, daily loss near the kill limit, a venue slow for a while, no fills for long (config section `alerts`). They only inform.
 - `pm_bot` (paper) carries its positions across restarts: per-market `inv`, cost basis and `cash` in the new table `pm_positions` (migration 031, written on every fill, restored on start), and the quote cancel reason `trend` for a side stopped by the trend guard (was `cap_or_band`).
