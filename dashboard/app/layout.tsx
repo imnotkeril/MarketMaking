@@ -4,6 +4,7 @@ import "./globals.css";
 import { TopBar } from "@/components/layout/TopBar";
 import { NavBar } from "@/components/layout/NavBar";
 import { AppShell } from "@/components/layout/AppShell";
+import { BotDownNote } from "@/components/layout/BotDownNote";
 
 const inter = Inter({
   subsets: ["latin"],
@@ -33,7 +34,10 @@ export default function RootLayout({
         <AppShell>
           <TopBar />
           <NavBar />
-          <main className="flex-1 overflow-auto">{children}</main>
+          <main className="flex-1 overflow-auto">
+            <BotDownNote />
+            {children}
+          </main>
         </AppShell>
       </body>
     </html>
