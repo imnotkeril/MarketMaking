@@ -8,7 +8,8 @@
 //! Config: `$TM_CONFIG_PATH` (default `config/terminal.yaml`). Secrets from the
 //! environment like `platform`: `DATABASE_URL` (the service waits for it;
 //! `MM_NO_DATABASE=1` runs memory-only, restarts lose state), `JWT_SECRET`,
-//! `CONTROL_PIN`.
+//! `CONTROL_PIN`, and `AUTH_PASSWORD_HASH` for `POST /api/login` (without it the
+//! terminal runs and its login answers 503).
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -225,6 +226,10 @@ async fn run() -> Result<(), String> {
     for w in check_secrets(&jwt_secret, &control_pin, ExecutionMode::Paper, dev_insecure).map_err(|e| e.to_string())? {
         warn!("MM_DEV_INSECURE=1: {w}. NEVER use this outside local paper development");
     }
+    let auth_password_hash = std::env::var("AUTH_PASSWORD_HASH").unwrap_or_default();
+    if auth_password_hash.trim().is_empty() {
+        warn!("AUTH_PASSWORD_HASH is not set: the login of the terminal is off");
+    }
     info!(venue = %cfg.venue, account = %cfg.account.id, "terminal starting (PAPER ONLY)");
 
     let schedules = fees::load_dir(Path::new(&cfg.fees_dir)).map_err(|e| e.to_string())?;
@@ -284,7 +289,7 @@ async fn run() -> Result<(), String> {
     let budget = Arc::new(RestBudget::new(cfg.rest.history_weight_per_min));
     let backfill = Some(Arc::new(backfill::Backfill::new(budget.clone())?));
     let flow = FlowSource { ring, pool: pool_ro, venue: venue.as_str().to_string(), backfill };
-    let deps = api_deps(&cfg, jwt_secret, control_pin, venue, inst_dtos, account_rx, cmd_tx, out_tx, flow, budget, storage, scan)?;
+    let deps = api_deps(&cfg, jwt_secret, control_pin, auth_password_hash, venue, inst_dtos, account_rx, cmd_tx, out_tx, flow, budget, storage, scan)?;
     tokio::spawn(async move {
         if let Err(e) = serve(deps).await {
             error!(error = %e, "terminal api stopped");
@@ -303,6 +308,7 @@ fn api_deps(
     cfg: &TmConfig,
     jwt_secret: String,
     control_pin: String,
+    auth_password_hash: String,
     venue: VenueId,
     inst_dtos: Vec<TmInstrumentDto>,
     account_rx: watch::Receiver<Arc<TmAccountDto>>,
@@ -317,7 +323,7 @@ fn api_deps(
         host: cfg.api.host.clone(),
         port: cfg.api.port,
         jwt_secret,
-        auth_password_hash: String::new(),
+        auth_password_hash,
         control_pin,
         jwt_expiry_secs: 3600,
         quote_interval_ms: 1000,
@@ -343,6 +349,7 @@ fn api_deps(
         out_tx,
         trade_token_secs: cfg.api.trade_token_hours.saturating_mul(3600),
         pin_failures: Mutex::new(VecDeque::new()),
+        login_failures: Mutex::new(VecDeque::new()),
         trade_floor: std::sync::atomic::AtomicI64::new(0),
         klines: Some(klines::fetcher(budget)?),
         footprint: Some(footprint),
