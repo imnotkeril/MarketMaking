@@ -137,7 +137,7 @@ Always edit `.env` (never `docker-compose.yml`) and verify with `docker compose 
 | `GRAFANA_PASSWORD` | Run the `grafana cli admin reset-admin-password` command from README, then update `.env` | |
 | `JWT_SECRET` | Change `.env`, `docker compose up -d bot bot-btc` | All dashboard sessions are signed out; log in again |
 | `CONTROL_PIN` | Change `.env`, `docker compose up -d bot bot-btc` | Takes effect after the bots restart |
-| Dashboard password | New `hash_password` output into `AUTH_PASSWORD_HASH` (single quotes), `docker compose up -d bot bot-btc` | |
+| Dashboard password | New `hash_password` output into `AUTH_PASSWORD_HASH` (single quotes), `docker compose up -d --no-deps terminal`, and `bot bot-btc` only if they are meant to run | |
 
 Recreating a bot is a graceful restart: it stays running afterwards unless a kill row exists, in which case it comes back halted.
 
@@ -235,7 +235,7 @@ Incident template (copy into `docs/` when something happens): time (UTC) and sym
 
 ## 12. API routes (bot REST + WebSocket, ports 8080 / 8081)
 
-10 routes, from `crates/dashboard_api/src/lib.rs` `router()`. Every route is behind the Host/Origin guard (403 for a foreign Host or Origin). "JWT" = `Authorization: Bearer <token>` from `/api/login`. The bot does **not** serve `/llms.txt` today (see the gap note in the CHANGELOG known issues).
+10 routes, from `crates/dashboard_api/src/lib.rs` `router()`. Every route is behind the Host/Origin guard (403 for a foreign Host or Origin). "JWT" = `Authorization: Bearer <token>` from `/api/login`. The bot does **not** serve `/llms.txt` today (see the gap note in the CHANGELOG known issues). The paper terminal serves the same `POST /api/login` on port 8086 (section 17).
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
