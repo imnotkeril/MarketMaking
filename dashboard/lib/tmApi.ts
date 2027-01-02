@@ -643,9 +643,11 @@ export async function addAlert(symbol: string, body: Record<string, unknown>): P
   return r.data?.ok ? null : (r.data?.reason ?? `terminal unreachable (HTTP ${r.status})`);
 }
 
-export async function alertCommand(what: "arm" | "delete", id: string): Promise<void> {
+export async function alertCommand(what: "arm" | "delete", id: string): Promise<boolean> {
   const r = await call<TmAlertResult>("POST", `/api/tm/alerts/${what}`, { id });
-  if (!r.data?.ok) useTmStore.getState().say(`Alert: ${r.data?.reason ?? `terminal unreachable (HTTP ${r.status})`}`, "err");
+  if (r.data?.ok) return true;
+  useTmStore.getState().say(`Alert: ${r.data?.reason ?? `terminal unreachable (HTTP ${r.status})`}`, "err");
+  return false;
 }
 
 /** PIN -> trade token. */

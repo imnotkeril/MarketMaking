@@ -1,7 +1,7 @@
 // Alerts of the terminal page (TERM-04). Run: node dashboard/lib/tmAlerts.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { alertBody, alertText, firedKeys, freshlyFired, linePrice } from "./tmAlerts.ts";
+import { alertBody, alertText, firedKeys, freshlyFired, linePrice, placeMarks } from "./tmAlerts.ts";
 
 const base = { id: "a", symbol: "BTCUSDT", kind: "price", price: 100, ticks: null, pct: null, huge_only: false, secs: null, armed: true, fired_at: null };
 const level = { ...base, kind: "level", ticks: 5 };
@@ -45,4 +45,18 @@ test("the form sends only what its kind needs, or says what is missing", () => {
   assert.equal(alertBody({ ...form, kind: "level", near: "1.5" }, ladder), "Ticks are whole numbers");
   assert.equal(alertBody({ ...form, kind: "density", pct: "" }, ladder), "Enter the distance");
   assert.equal(alertBody({ ...form, kind: "density", secs: "-1" }, ladder), "Enter the seconds (0 or more)");
+});
+
+test("the labels of close alert lines stand side by side, far ones at the edge", () => {
+  const m = (y, w = 40) => ({ y, w });
+  assert.deepEqual(placeMarks([m(100), m(200)], 16, 400), [0, 0]);
+  // same price, near price, and a third one that touches only the second
+  assert.deepEqual(placeMarks([m(100), m(100), m(110)], 16, 400), [0, 42, 84]);
+  assert.deepEqual(placeMarks([m(100), m(110), m(120)], 16, 400), [0, 42, 0]);
+  // a free place between two labels is used only when the label fits in
+  assert.deepEqual(placeMarks([m(100), m(110), m(120, 50), m(105, 10)], 16, 400), [0, 42, 84, 136]);
+});
+
+test("an alert line out of view has no label and takes no place", () => {
+  assert.deepEqual(placeMarks([{ y: null, w: 40 }, { y: -3, w: 40 }, { y: 401, w: 40 }, { y: 400, w: 40 }], 16, 400), [null, null, null, 0]);
 });

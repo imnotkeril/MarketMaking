@@ -45,6 +45,30 @@ export function linePrice(a: AlertLike, symbol: string): number | null {
   return a.armed && a.symbol === symbol && a.kind !== "density" ? a.price : null;
 }
 
+/** A label at its line: `y` of the line (null: no line), width `w`, px. */
+export interface Mark {
+  y: number | null;
+  w: number;
+}
+
+/**
+ * Distance of each label from the right edge of a pane, px; null: its line is
+ * out of view. Labels of lines closer than `h` stand side by side, so each one
+ * can be clicked.
+ */
+export function placeMarks(marks: readonly Mark[], h: number, paneHeight: number): (number | null)[] {
+  const placed: { y: number; from: number; to: number }[] = [];
+  return marks.map(({ y, w }) => {
+    if (y === null || y < 0 || y > paneHeight) return null;
+    let from = 0;
+    for (const p of placed.filter((q) => Math.abs(q.y - y) < h).sort((a, b) => a.from - b.from)) {
+      if (from < p.to && from + w > p.from) from = p.to + 2;
+    }
+    placed.push({ y, from, to: from + w });
+    return from;
+  });
+}
+
 export interface AlertForm {
   kind: AlertKind;
   price: string;

@@ -90,7 +90,11 @@ export function useChartTools(args: Args): ReactNode {
     toolRef.current = t;
     draft.current = null;
     setToolState(t);
-    if (box.current) box.current.style.cursor = t ? "crosshair" : "";
+    if (box.current) {
+      box.current.style.cursor = t ? "crosshair" : "";
+      // the labels of the alerts let the clicks of a drawing through
+      box.current.toggleAttribute("data-drawing", t !== null);
+    }
     layer.current?.redraw();
   };
 
