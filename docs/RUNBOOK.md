@@ -502,7 +502,7 @@ The `stop:` section of `config/terminal.yaml` is commented out, so the defaults 
 
 ### 17.3 Alerts
 
-Add them in the "Alerts" widget, or with "+ Alert" on a chart and a click on the price. They need the login, not the PIN, and never send an order.
+Add them in the "Alerts" widget, or with "+ Alert" on a chart and a click on the price. Delete them in the widget, or with the label "ALERT ✕" at the line on a chart. They need the login, not the PIN, and never send an order.
 
 | Kind | Fires when |
 |---|---|

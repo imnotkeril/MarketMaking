@@ -5,6 +5,7 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 ## [Unreleased]
 
 ### Added
+- An alert can be deleted at its line on a chart of the paper terminal: click the label `ALERT ✕`. Labels of close lines stand side by side.
 - The dashboard login works while the `bot` is stopped: `POST /api/login` also on the paper terminal (port 8086, same password and token, 5 wrong passwords a minute, 503 without `AUTH_PASSWORD_HASH`). The page asks the terminal only when the bot gives no answer, and pages that show the bot's data say so when it does not answer.
 - Density screener of the paper terminal, off by default (`scan` of `config/terminal.yaml`): large resting orders over up to 100 Binance USD-M symbols, with age, touches and eaten or pulled. It sees the nearest 20 levels of a book, and the full book of an open symbol. `GET /api/tm/scan`, widget "Density screener".
 - Trading alerts of the `bot`: position near its limit, daily loss near the kill limit, a venue slow for a while, no fills for long (config section `alerts`). They only inform.
@@ -38,6 +39,7 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 - New plugin hypotheses in the lab use cross fills by default.
 
 ### Fixed
+- The paper terminal stops on SIGTERM, so `docker stop` ends it at once instead of killing it after the grace period; `scripts/backup.sh` takes the size of a dump from the file system instead of reading the whole file.
 - The bot never starts from a zero position when its fills cannot be loaded.
 - Depth snapshots, open-interest polls and the instrument catalog share one pause after a 429 or 418 from Binance.
 - F3 review fixes: a panic of an instance task now stores its kill, the host lock is watched and released with its connection, the purity test of plugins also scans the code they import, serde_json 1.0.157 (RustSec: audit 5 -> 2; running images keep the old build until rebuilt). The golden-window rerun of the `mm` port stays at 99.9981 % identical commands.
